@@ -109,20 +109,22 @@ export function onDataChange(cb: (d: DataChangeDetail) => void): () => void {
 }
 
 /**
- * Recompute the cached mastery level of a lesson after new evidence (debounced per lesson,
- * lazily loads the progress module so this file stays small).
+ * Recompute the cached mastery level of a lesson after new evidence. Runs are serialized per
+ * lesson so the last run always sees the latest evidence. Lazily loads the progress module.
  */
-const pendingRecompute = new Map<string, Promise<void>>();
+const recomputeQueue = new Map<string, Promise<void>>();
 export function scheduleRecompute(lessonId: string): Promise<void> {
   if (!lessonId || lessonId.startsWith('exam:')) return Promise.resolve();
-  const existing = pendingRecompute.get(lessonId);
-  if (existing) return existing;
-  const p = import('../progress')
+  const prev = recomputeQueue.get(lessonId) ?? Promise.resolve();
+  const p: Promise<void> = prev
+    .then(() => import('../progress'))
     .then(({ recomputeLesson }) => recomputeLesson(lessonId))
     .then(() => undefined)
     .catch(() => undefined)
-    .finally(() => pendingRecompute.delete(lessonId));
-  pendingRecompute.set(lessonId, p);
+    .finally(() => {
+      if (recomputeQueue.get(lessonId) === p) recomputeQueue.delete(lessonId);
+    });
+  recomputeQueue.set(lessonId, p);
   return p;
 }
 
@@ -177,7 +179,7 @@ export async function getProgress(lessonId: string): Promise<ProgressRecord | un
 export async function recordEvidence(lessonId: string, kind: EvidenceKind, value: number, meta?: EvidenceRecord['meta']): Promise<void> {
   await getDB().evidence.add(meta ? { lessonId, kind, value, at: now(), meta } : { lessonId, kind, value, at: now() });
   emitDataChange({ table: 'evidence', lessonId });
-  if (kind !== 'opened' && kind !== 'time') void scheduleRecompute(lessonId);
+  if (kind !== 'opened' && kind !== 'time') await scheduleRecompute(lessonId);
 }
 
 export async function bumpActivity(delta: Partial<Pick<ActivityRecord, 'minutes' | 'lessonsOpened' | 'reviews' | 'quizzes' | 'exercises'>>): Promise<void> {

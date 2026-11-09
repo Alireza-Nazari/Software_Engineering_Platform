@@ -44,16 +44,18 @@ const SAMPLE = (directed: boolean, weighted: boolean) =>
     ],
     directed,
     weighted,
+    { A: [0.04, 0.5], B: [0.3, 0.08], C: [0.3, 0.92], D: [0.62, 0.08], E: [0.62, 0.92], F: [0.86, 0.5], G: [1, 0.08] },
   );
 
-const SIZE = 340;
+const GW = 440;
+const GH = 300;
 const R = 18;
 
 function GraphSvg({ g, marks, uid }: { g: Graph; marks: Record<string, Mark>; uid: string }) {
-  const pts = circleLayout(g.vertices.length, SIZE / 2, SIZE / 2, SIZE / 2 - 40);
-  const at = new Map(g.vertices.map((v, i) => [v, pts[i]!]));
+  const fallback = circleLayout(g.vertices.length, GW / 2, GH / 2, GH / 2 - 36);
+  const at = new Map(g.vertices.map((v, i) => [v, g.pos?.[v] ? { x: 30 + g.pos[v]![0] * (GW - 60), y: 30 + g.pos[v]![1] * (GH - 60) } : fallback[i]!]));
   return (
-    <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} role="img" aria-label={`${g.directed ? 'Directed' : 'Undirected'} graph with vertices ${g.vertices.join(', ')} and edges ${g.edges.map((e) => `${e.u}${g.directed ? '→' : '–'}${e.v}${g.weighted ? ` (${e.w})` : ''}`).join(', ')}`}>
+    <svg className="lab-fit" width={GW} height={GH} viewBox={`0 0 ${GW} ${GH}`} role="img" aria-label={`${g.directed ? 'Directed' : 'Undirected'} graph with vertices ${g.vertices.join(', ')} and edges ${g.edges.map((e) => `${e.u}${g.directed ? '→' : '–'}${e.v}${g.weighted ? ` (${e.w})` : ''}`).join(', ')}`}>
       <ArrowDefs id={uid} />
       {g.edges.map((e) => {
         const a = at.get(e.u);
@@ -185,7 +187,7 @@ export default function GraphExplorer({ initial, standalone }: ExplorerProps<Ini
         ]}
       />
       <div className="lab-split">
-        <Canvas label="Graph drawing" minHeight={SIZE + 20}>
+        <Canvas label="Graph drawing" minHeight={GH + 20}>
           {s.vertices.length === 0 ? <p className="lab-empty">No vertices. Add one to start.</p> : <GraphSvg g={s} marks={marks} uid={uid} />}
         </Canvas>
         <div className="lab-stack graph-side">

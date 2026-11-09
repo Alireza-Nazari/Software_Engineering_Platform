@@ -107,8 +107,12 @@ export function useTrace<S>(initial: S, initialTitle = 'Ready.', initialDetail?:
     setPlaying(false);
     setInner((s) => ({ ...s, index: Math.max(0, Math.min(i, s.frames.length - 1)) }));
   }, []);
-  const next = useCallback(() => go(index + 1), [go, index]);
-  const prev = useCallback(() => go(index - 1), [go, index]);
+  const step = useCallback((d: number) => {
+    setPlaying(false);
+    setInner((s) => ({ ...s, index: Math.max(0, Math.min(s.index + d, s.frames.length - 1)) }));
+  }, []);
+  const next = useCallback(() => step(1), [step]);
+  const prev = useCallback(() => step(-1), [step]);
   const first = useCallback(() => go(0), [go]);
   const last = useCallback(() => go(frames.length - 1), [go, frames.length]);
   const toggle = useCallback(() => {

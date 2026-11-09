@@ -17,6 +17,8 @@ export interface Graph {
   weighted: boolean;
   vertices: string[];
   edges: GEdge[];
+  /** Normalized drawing positions (0..1); vertices without one are placed on free slots. */
+  pos: Record<string, [number, number]>;
   /** Traversal bookkeeping shown beside the drawing. */
   frontier: string[];
   frontierName: string;
@@ -28,8 +30,20 @@ export interface Graph {
 export const G_MAX = 10;
 export const NAMES = 'ABCDEFGHIJ'.split('');
 
-export function createGraph(vertices: string[], edges: [string, string, number?][], directed = false, weighted = false): Graph {
-  return { directed, weighted, vertices: [...vertices], edges: edges.map(([u, v, w]) => ({ u, v, w: w ?? 1 })), frontier: [], frontierName: '', order: [], dist: {}, prev: {} };
+/** Free drawing slots for vertices, in the order new vertices take them. */
+export const SLOTS: [number, number][] = [
+  [0.08, 0.5], [0.32, 0.15], [0.32, 0.85], [0.6, 0.15], [0.6, 0.85], [0.84, 0.5], [0.97, 0.12], [0.08, 0.1], [0.46, 0.5], [0.97, 0.88],
+];
+
+export function freeSlot(pos: Record<string, [number, number]>): [number, number] {
+  const used = Object.values(pos);
+  return SLOTS.find(([x, y]) => !used.some(([a, b]) => Math.abs(a - x) < 0.05 && Math.abs(b - y) < 0.05)) ?? [0.5, 0.5];
+}
+
+export function createGraph(vertices: string[], edges: [string, string, number?][], directed = false, weighted = false, positions: Record<string, [number, number]> = {}): Graph {
+  const pos: Record<string, [number, number]> = {};
+  for (const v of vertices) pos[v] = positions[v] ?? freeSlot(pos);
+  return { directed, weighted, vertices: [...vertices], edges: edges.map(([u, v, w]) => ({ u, v, w: w ?? 1 })), pos, frontier: [], frontierName: '', order: [], dist: {}, prev: {} };
 }
 
 export function edgeKey(g: Pick<Graph, 'directed'>, u: string, v: string): string {
@@ -60,6 +74,7 @@ export function addVertex(src: Graph): Op<Graph> {
   }
   s.vertices.push(name);
   s.vertices.sort();
+  s.pos[name] = freeSlot(s.pos);
   rec.add(`Add vertex ${name}. It has no edges yet: degree 0.`, { tone: 'success', marks: { [`v:${name}`]: 'new' } });
   return rec.op(`add ${name}`);
 }
@@ -74,6 +89,7 @@ export function removeVertex(src: Graph, name: string): Op<Graph> {
   const touching = s.edges.filter((e) => e.u === name || e.v === name);
   rec.add(`Remove ${name} and its ${touching.length} incident edge${touching.length === 1 ? '' : 's'}.`, { marks: { [`v:${name}`]: 'removed', ...Object.fromEntries(touching.map((e) => [edgeKey(s, e.u, e.v), 'removed' as Mark])) } });
   s.vertices = s.vertices.filter((v) => v !== name);
+  delete s.pos[name];
   s.edges = s.edges.filter((e) => e.u !== name && e.v !== name);
   rec.add(`Done. In an adjacency list this costs O(V + E) in the worst case: every list may mention ${name}.`, { tone: 'success' });
   return rec.op(`remove ${name}`);

@@ -72,6 +72,12 @@ function floatSteps(cur: BinState, x: number, typed: string): Op<BinState> {
   return { label: `float ${typed}`, frames };
 }
 
+/** Split indices 0..n-1 at the given cut points (bytes, or float fields). */
+function chunk(n: number, cuts: number[]): number[][] {
+  const edges = [0, ...cuts.filter((c) => c < n), n];
+  return edges.slice(1).map((e, k) => Array.from({ length: e - edges[k]! }, (_, j) => edges[k]! + j));
+}
+
 export default function BinaryExplorer({ initial, standalone }: ExplorerProps<Initial>) {
   const width0: Width = [8, 16, 32].includes(Number(initial.width)) ? (Number(initial.width) as Width) : 8;
   const signed0 = initial.signed !== false;
@@ -204,8 +210,11 @@ export default function BinaryExplorer({ initial, standalone }: ExplorerProps<In
             ]}
           />
           <Canvas label="Bits" minHeight={150}>
-            <ol className="bin-bits" aria-label={`${int.width} bits, most significant first: ${int.bits.join('')}`} data-width={int.width}>
-              {int.bits.map((b, i) => {
+            <div className="bin-bits" role="group" aria-label={`${int.width} bits, most significant first: ${int.bits.join('')}`}>
+              {chunk(int.bits.length, [8, 16, 24]).map((idx) => (
+              <ol key={idx[0]} className="bin-group">
+              {idx.map((i) => {
+                const b = int.bits[i]!;
                 const place = int.width - 1 - i;
                 return (
                   <li key={i} className="bin-bit-wrap">
@@ -218,7 +227,9 @@ export default function BinaryExplorer({ initial, standalone }: ExplorerProps<In
                   </li>
                 );
               })}
-            </ol>
+              </ol>
+              ))}
+            </div>
             {int.quotient !== null && int.remainders.length > 0 && (
               <p className="hint bin-rem">
                 Remainders (LSB first): <span className="font-mono">{int.remainders.join(' ')}</span> · quotient <span className="font-mono">{int.quotient}</span>
@@ -237,15 +248,19 @@ export default function BinaryExplorer({ initial, standalone }: ExplorerProps<In
             ]}
           />
           <Canvas label="Float32 bits" minHeight={150}>
-            <ol className="bin-bits bin-float" aria-label={`float32 bits: sign ${fp.bits[0]}, exponent ${fp.bits.slice(1, 9).join('')}, mantissa ${fp.bits.slice(9).join('')}`}>
-              {s.fbits.map((b, i) => (
+            <div className="bin-bits bin-float" role="group" aria-label={`float32 bits: sign ${fp.bits[0]}, exponent ${fp.bits.slice(1, 9).join('')}, mantissa ${fp.bits.slice(9).join('')}`}>
+              {chunk(32, [1, 9, 17, 25]).map((idx) => (
+              <ol key={idx[0]} className="bin-group">
+              {idx.map((i) => { const b = s.fbits[i]!; return (
                 <li key={i} className="bin-bit-wrap" data-field={i === 0 ? 'sign' : i <= 8 ? 'exp' : 'man'}>
                   <button type="button" className="lab-cell bin-bit" aria-pressed={b === 1} aria-label={`${i === 0 ? 'Sign bit' : i <= 8 ? `Exponent bit ${8 - i}` : `Mantissa bit ${31 - i}`}, currently ${b}`} data-mark={marks[i]} onClick={() => flipFloat(i)}>
                     {b}
                   </button>
                 </li>
+              ); })}
+              </ol>
               ))}
-            </ol>
+            </div>
             <ul className="bin-fields" aria-hidden="true">
               <li data-field="sign">sign (1)</li>
               <li data-field="exp">exponent (8, bias 127)</li>

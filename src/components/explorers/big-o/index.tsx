@@ -41,7 +41,7 @@ function useWidth<T extends HTMLElement>(fallback: number) {
 }
 
 const H = 300;
-const M = { l: 52, r: 76, t: 14, b: 34 };
+const M = { l: 52, r: 76, t: 26, b: 34 };
 
 function Chart({ st, width }: { st: BigOState; width: number }) {
   const clipId = useId().replace(/[^a-zA-Z0-9]/g, '');
@@ -66,6 +66,11 @@ function Chart({ st, width }: { st: BigOState; width: number }) {
     })
     .sort((a, b) => a.yy - b.yy);
   for (let i = 1; i < labels.length; i++) if (labels[i]!.yy - labels[i - 1]!.yy < 13) labels[i]!.yy = labels[i - 1]!.yy + 13;
+  const overflow = labels.length ? labels[labels.length - 1]!.yy - (M.t + ih + 4) : 0;
+  if (overflow > 0) for (let i = labels.length - 1; i >= 0; i--) {
+    const limit = i === labels.length - 1 ? M.t + ih + 4 : labels[i + 1]!.yy - 13;
+    labels[i]!.yy = Math.min(labels[i]!.yy, limit);
+  }
   const fmtLin = (v: number) => (v >= 1e6 ? `${(v / 10 ** Math.floor(Math.log10(v))).toFixed(1)}e${Math.floor(Math.log10(v))}` : Math.round(v).toLocaleString('en-US'));
 
   return (
@@ -96,7 +101,7 @@ function Chart({ st, width }: { st: BigOState; width: number }) {
       <text x={M.l + iw} y={H - 4} className="bigo-tick" textAnchor="end">
         input size n
       </text>
-      <text x={M.l - 44} y={M.t + 2} className="bigo-tick" textAnchor="start" dominantBaseline="hanging">
+      <text x={M.l - 44} y={4} className="bigo-tick" textAnchor="start" dominantBaseline="hanging">
         steps
       </text>
       <g clipPath={`url(#${clipId})`}>

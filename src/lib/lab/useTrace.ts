@@ -66,9 +66,10 @@ interface Inner<S> {
 
 let logSeq = 0;
 
-export function useTrace<S>(initial: S, initialTitle = 'Ready.', initialDetail?: string): TraceApi<S> {
+/** `initialOp` starts the explorer on a ready-made trace (paused at step 1) instead of a single frame. */
+export function useTrace<S>(initial: S, initialTitle = 'Ready.', initialDetail?: string, initialOp?: Op<S>): TraceApi<S> {
   const reduced = usePrefersReducedMotion();
-  const [inner, setInner] = useState<Inner<S>>(() => ({ label: 'start', frames: [{ state: initial, title: initialTitle, detail: initialDetail }], index: 0 }));
+  const [inner, setInner] = useState<Inner<S>>(() => (initialOp && initialOp.frames.length ? { label: initialOp.label, frames: initialOp.frames, index: 0 } : { label: 'start', frames: [{ state: initial, title: initialTitle, detail: initialDetail }], index: 0 }));
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<Speed>('normal');
   const [autoplayPref, setAutoplayPref] = useState<boolean | null>(null);

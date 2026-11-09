@@ -27,7 +27,7 @@ for (const theme of ['light', 'dark']) {
       await page.evaluate(() => window.scrollBy(0, -80));
     } else if (action === 'playground') {
       await page.waitForSelector('[data-playground-ready]', { timeout: 20000 });
-      await page.getByRole('button', { name: /^Run/ }).first().click();
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
       await page.waitForSelector('[data-run-phase="done"], [data-run-phase="input"]', { timeout: 60000 });
     } else if (action.startsWith('eval:')) {
       await page.evaluate(action.slice(5));

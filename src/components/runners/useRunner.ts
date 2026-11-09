@@ -159,7 +159,8 @@ export function useRunner(runtimeBase: string) {
     [flushOutput, onOutput, runtimeBase],
   );
 
-  const run = useCallback((req: RunRequest) => execute(req, [], false), [execute]);
+  /** Runs a request; `stdin` = lines already provided for input() (the playground's Input tab). */
+  const run = useCallback((req: RunRequest, stdin: string[] = []) => execute(req, stdin, false), [execute]);
 
   const submitInput = useCallback(
     (line: string) => {

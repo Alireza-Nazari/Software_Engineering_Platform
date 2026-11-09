@@ -67,9 +67,16 @@ export default function MemorySvg({ layout: L, title, titleId, className, descri
       {L.frames.map((f, fi) => (
         <g key={`f${fi}`}>
           <rect x={f.x} y={f.y} width={f.w} height={f.h} rx="8" fill="var(--surface-2)" stroke={f.active ? 'var(--border-strong)' : 'var(--border)'} strokeWidth={f.active ? 1.5 : 1} />
-          <text x={f.x + 12} y={f.y + 18} fill={f.active ? 'var(--fg-muted)' : 'var(--fg-subtle)'} fontFamily="var(--font-ui)" fontSize="11.5" fontWeight="600" letterSpacing="0.04em">
-            {f.label.toUpperCase()}
-          </text>
+          {/* "Global frame" is a caption; function frames keep their exact (case-sensitive) name. */}
+          {f.label === 'Global frame' ? (
+            <text x={f.x + 12} y={f.y + 18} fill={f.active ? 'var(--fg-muted)' : 'var(--fg-subtle)'} fontFamily="var(--font-ui)" fontSize="11.5" fontWeight="600" letterSpacing="0.04em">
+              {f.label.toUpperCase()}
+            </text>
+          ) : (
+            <text x={f.x + 12} y={f.y + 18} fill={f.active ? 'var(--fg)' : 'var(--fg-muted)'} fontSize="12" fontWeight="600">
+              {f.label}
+            </text>
+          )}
           {f.names.map((n, ni) => {
             const pseudo = n.kind === 'return' || n.kind === 'yield';
             return (

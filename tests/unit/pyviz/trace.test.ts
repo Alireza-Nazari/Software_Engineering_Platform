@@ -133,3 +133,16 @@ describe('tracer (Pyodide)', () => {
     expect(Object.keys(localsOf(t, -1))).toEqual(['x']);
   });
 });
+
+describe('lab examples', async () => {
+  const { VIZ_EXAMPLES } = await import('../../../src/lib/pyviz/examples');
+  it.each(VIZ_EXAMPLES.map((e) => [e.id, e] as const))('%s runs to completion without errors', async (_id, ex) => {
+    const t = await trace(ex.code, { objects: ex.objects });
+    expect(t.error).toBeNull();
+    expect(t.truncated).toBe(false);
+    expect(t.steps.length).toBeGreaterThan(3);
+    expect(t.steps.length).toBeLessThan(200);
+    const steps = buildSteps(t);
+    expect(steps.every((s) => s.summary.length > 0)).toBe(true);
+  });
+});

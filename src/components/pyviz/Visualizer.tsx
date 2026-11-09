@@ -144,9 +144,10 @@ export default function Visualizer({ code, title, runtimeBase, vizId, editable =
     if (top < ol.scrollTop || top + li.offsetHeight > ol.scrollTop + ol.clientHeight) ol.scrollTop = top - ol.clientHeight / 2;
   }, [i, steps]);
 
-  const go = (n: number) => {
+  /** Absolute step, or relative with `by` (functional update: rapid clicks never drop steps). */
+  const go = (n: number, by = false) => {
     setPlaying(false);
-    setI(Math.max(0, Math.min(last, n)));
+    setI((x) => Math.max(0, Math.min(last, by ? x + n : n)));
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
@@ -154,8 +155,8 @@ export default function Visualizer({ code, title, runtimeBase, vizId, editable =
     const t = e.target as HTMLElement;
     if (t.closest('textarea, select, input')) return; // native controls keep their keys
     const keys: Record<string, () => void> = {
-      ArrowRight: () => go(i + 1),
-      ArrowLeft: () => go(i - 1),
+      ArrowRight: () => go(1, true),
+      ArrowLeft: () => go(-1, true),
       Home: () => go(0),
       End: () => go(last),
     };
@@ -305,7 +306,7 @@ export default function Visualizer({ code, title, runtimeBase, vizId, editable =
                 <button type="button" className="icon-btn icon-btn-sm" onClick={() => go(0)} disabled={i === 0} aria-label="First step" aria-keyshortcuts="Home">
                   <ChevronFirst size={16} aria-hidden />
                 </button>
-                <button type="button" className="icon-btn icon-btn-sm" onClick={() => go(i - 1)} disabled={i === 0} aria-label="Previous step" aria-keyshortcuts="ArrowLeft">
+                <button type="button" className="icon-btn icon-btn-sm" onClick={() => go(-1, true)} disabled={i === 0} aria-label="Previous step" aria-keyshortcuts="ArrowLeft">
                   <ChevronLeft size={16} aria-hidden />
                 </button>
                 <button
@@ -317,7 +318,7 @@ export default function Visualizer({ code, title, runtimeBase, vizId, editable =
                 >
                   {playing ? <Pause size={15} aria-hidden /> : atEnd ? <RotateCcw size={14} aria-hidden /> : <Play size={15} aria-hidden />}
                 </button>
-                <button type="button" className="icon-btn icon-btn-sm" onClick={() => go(i + 1)} disabled={atEnd} aria-label="Next step" aria-keyshortcuts="ArrowRight">
+                <button type="button" className="icon-btn icon-btn-sm" onClick={() => go(1, true)} disabled={atEnd} aria-label="Next step" aria-keyshortcuts="ArrowRight">
                   <ChevronRight size={16} aria-hidden />
                 </button>
                 <button type="button" className="icon-btn icon-btn-sm" onClick={() => go(last)} disabled={atEnd} aria-label="Last step" aria-keyshortcuts="End">

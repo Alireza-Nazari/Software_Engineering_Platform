@@ -182,7 +182,7 @@ export function layoutDiagram(model: DiagramModel, opts: LayoutOptions = {}): La
   const frameW = Math.ceil(
     Math.max(
       132,
-      ...model.frames.map((f) => uiW((f.label ?? 'Global frame').toUpperCase()) * 1.04 + 2 * PAD),
+      ...model.frames.map((f) => uiW((f.label ?? "Global frame").toUpperCase()) * 1.1 + 2 * PAD),
       ...model.frames.flatMap((f) => f.names.map((n) => textW(n.name) + (n.ref ? 24 : textW(n.value ?? '') + 28) + 2 * PAD)),
     ),
   );
@@ -266,9 +266,14 @@ export function layoutDiagram(model: DiagramModel, opts: LayoutOptions = {}): La
   }
   // arrival points: spread arrivals on each side of a target so heads never overlap
   const arrivals = new Map<string, Src[]>();
+  /** The target sits below its source container in the same column: route through the gutter. */
+  const below = (s: Src) => {
+    const t = placed.get(s.target)!;
+    return !!s.from && t.x <= s.from.x + 4 && t.x + t.w > s.from.x && t.y >= s.from.y + s.from.h;
+  };
   const sideOf = (s: Src) => {
     const t = placed.get(s.target)!;
-    return t.x > s.sx + 20 ? 'left' : 'right';
+    return t.x > s.sx + 20 || below(s) ? 'left' : 'right';
   };
   for (const s of srcs) {
     const key = `${s.target}:${sideOf(s)}`;
@@ -287,14 +292,37 @@ export function layoutDiagram(model: DiagramModel, opts: LayoutOptions = {}): La
   }
   let maxX = rightEdge;
   const loops = new Map<string, number>();
+  const gutters = new Map<number, number>();
+  const lanes = new Map<LObject, number>();
   const arrows: LArrow[] = srcs.map((s) => {
     const t = placed.get(s.target)!;
     const ty = endY.get(s)!;
+    if (below(s)) {
+      // Down out of the container, left into the gutter, down to the target, right into it.
+      const from = s.from!;
+      const k = gutters.get(t.x) ?? 0;
+      gutters.set(t.x, k + 1);
+      const lane = from.y + from.h + 8 + (lanes.get(from) ?? 0) * 5;
+      lanes.set(from, (lanes.get(from) ?? 0) + 1);
+      const gx = t.x - 12 - k * 6;
+      const ex = t.x - 1;
+      return {
+        d: `M${r(s.sx)},${r(s.sy)} V${r(lane)} H${r(gx)} V${r(ty)} H${r(ex - 7)}`,
+        head: `M${r(ex)},${r(ty)} l-8,-4.5 v9 z`,
+        tone: s.tone,
+        faded: s.faded,
+      };
+    }
     if (sideOf(s) === 'left') {
       const ex = t.x - 1;
       const dx = Math.max(28, (ex - s.sx) * 0.5);
+      // From a name: leave horizontally. From a cell: leave vertically (below the box when the
+      // target sits lower, above when higher) so the curve never runs across neighbouring cells.
+      const c1 = s.from
+        ? `${r(s.sx)},${r(ty >= s.sy - 4 ? s.from.y + s.from.h + 18 : s.from.y - 18)}`
+        : `${r(s.sx + dx)},${r(s.sy)}`;
       return {
-        d: `M${r(s.sx)},${r(s.sy)} C${r(s.sx + dx)},${r(s.sy)} ${r(ex - dx)},${r(ty)} ${r(ex - 7)},${r(ty)}`,
+        d: `M${r(s.sx)},${r(s.sy)} C${c1} ${r(ex - dx)},${r(ty)} ${r(ex - 7)},${r(ty)}`,
         head: `M${r(ex)},${r(ty)} l-8,-4.5 v9 z`,
         tone: s.tone,
         faded: s.faded,

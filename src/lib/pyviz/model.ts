@@ -309,7 +309,7 @@ export function buildSteps(trace: RawTrace): StepView[] {
     return {
       index: i,
       line: s.line,
-      prevLine: prevLine === s.line && s.ev === 'line' ? null : prevLine,
+      prevLine: prevLine === s.line ? null : prevLine,
       event: s.ev,
       where: frameWhere(top),
       diagram: buildDiagram(s, prev),

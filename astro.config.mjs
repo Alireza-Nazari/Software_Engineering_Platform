@@ -8,6 +8,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { unified } from '@astrojs/markdown-remark';
 import { remarkRunnableCells } from './src/lib/markdown/remark-runnable-cells.mjs';
 import { remarkMermaid } from './src/lib/markdown/remark-mermaid.mjs';
+import { remarkLessonTemplate } from './src/lib/markdown/remark-lesson-template.mjs';
 import { rehypeExternalLinks } from './src/lib/markdown/rehype-external-links.mjs';
 import { shikiCodeChrome } from './src/lib/markdown/shiki-code-chrome.mjs';
 
@@ -23,8 +24,9 @@ export default defineConfig({
   markdown: {
     processor: unified({
       // Order matters: runnable cells claim ```python run / ```output pairs first,
-      // then ```mermaid fences become <Mermaid> figures. Everything else reaches Shiki.
-      remarkPlugins: [remarkRunnableCells, remarkMermaid],
+      // then ```mermaid fences become <Mermaid> figures (everything else reaches Shiki),
+      // then the lesson template inserts the auto-rendered objectives section.
+      remarkPlugins: [remarkRunnableCells, remarkMermaid, remarkLessonTemplate],
       rehypePlugins: [rehypeExternalLinks],
     }),
     syntaxHighlight: { type: 'shiki', excludeLangs: ['mermaid', 'math'] },

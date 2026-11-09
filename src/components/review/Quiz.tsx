@@ -199,7 +199,18 @@ export default function Quiz({ lessonId, title = 'Check your understanding', que
           </div>
           {missed.length > 0 ? (
             <p className="text-ui text-fg-muted">
-              Read the explanation under each red answer{missedConcepts.length ? ` (${missedConcepts.join(', ')})` : ''}, then retry the {missed.length === 1 ? 'question' : `${missed.length} questions`} you missed.
+              Read the explanation under each red answer, then retry the {missed.length === 1 ? 'question' : `${missed.length} questions`} you missed.
+              {missedConcepts.length > 0 && (
+                <span className="quiz-result-concepts">
+                  <span className="sr-only">Concepts to review: </span>
+                  {missedConcepts.slice(0, 4).map((c) => (
+                    <span key={c} className="badge badge-outline">
+                      {c}
+                    </span>
+                  ))}
+                  {missedConcepts.length > 4 && <span className="hint">+{missedConcepts.length - 4} more</span>}
+                </span>
+              )}
             </p>
           ) : (
             <p className="text-ui text-fg-muted">{practice ? 'Every missed question is now answered correctly.' : 'Every answer is correct. The explanations are still worth a skim.'}</p>

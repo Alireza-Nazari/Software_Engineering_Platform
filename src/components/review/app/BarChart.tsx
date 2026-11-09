@@ -25,11 +25,10 @@ export default function BarChart({ bars, title, unit, height = 96 }: { bars: Bar
       <figcaption id={`${id}-t`} className="bar-chart-head">
         <span className="text-ui font-medium text-fg">{title}</span>
         <span className="code-chip" aria-live="polite">
-          {h ? `${h.label}: ${fmt(h.value)}` : `${fmt(total)} total`}
+          {h ? `${h.label}: ${fmt(h.value)}` : total ? `${fmt(total)} · peak ${max}` : 'Nothing yet'}
         </span>
       </figcaption>
       <div className="bar-chart-plot" style={{ '--h': `${height}px` } as React.CSSProperties} aria-hidden="true" onMouseLeave={() => setHover(null)}>
-        <span className="bar-chart-max code-chip">{max}</span>
         {bars.map((b, i) => (
           <span key={i} className="bar-chart-col" data-active={hover === i || undefined} onMouseEnter={() => setHover(i)}>
             <span className="bar-chart-bar" data-emphasis={b.emphasis || undefined} data-zero={b.value === 0 || undefined} style={{ '--v': `${(b.value / max) * 100}%` } as React.CSSProperties} />

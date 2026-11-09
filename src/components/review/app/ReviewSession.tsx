@@ -176,6 +176,8 @@ export default function ReviewSession({ queue, srs, deckCards, deckLessons, onEd
       if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector('dialog[open]')) return;
       const k = e.key;
+      // A focused button already handles Space/Enter natively (no double action).
+      if ((k === ' ' || k === 'Enter') && (e.target as HTMLElement | null)?.closest('button, a, summary')) return;
       if (k === '?') return setHelp((h) => !h);
       if (k === 'Escape') {
         if (help) return setHelp(false);

@@ -330,7 +330,7 @@ function TodayPanel({ data, lastSession, curriculumHref, onStart, onCreate, onBr
               </div>
             </dl>
             <div className="flex flex-wrap items-center gap-3">
-              <button type="button" className="btn btn-primary btn-lg" onClick={onStart} autoFocus>
+              <button type="button" className="btn btn-primary btn-lg" onClick={onStart}>
                 Start review
               </button>
               <span className="hint">

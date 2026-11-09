@@ -116,6 +116,60 @@ export function NodeBox({ x, y, w, h, label, mark, rx = 6, title }: { x: number;
   );
 }
 
+/** Generic binary tree drawing (BST, heap): in-order x, depth y, every edge drawn parent → child. */
+export function BinaryTreeSvg<K extends string | number>({
+  root,
+  left,
+  right,
+  label,
+  mark,
+  sub,
+  ariaLabel,
+  dx = 44,
+  dy = 62,
+  r = 17,
+  minWidth = 200,
+}: {
+  root: K | null;
+  left: (k: K) => K | null;
+  right: (k: K) => K | null;
+  label: (k: K) => ReactNode;
+  mark?: (k: K) => Mark | undefined;
+  sub?: (k: K) => ReactNode;
+  ariaLabel: string;
+  dx?: number;
+  dy?: number;
+  r?: number;
+  minWidth?: number;
+}) {
+  const { pos, width, depth } = layoutBinary<K>(root, left, right);
+  const pad = r + 6;
+  const w = Math.max(minWidth, (width - 1) * dx + pad * 2);
+  const h = Math.max(1, depth - 1) * dy + pad * 2 + (sub ? 14 : 0);
+  const off = (w - ((width - 1) * dx + pad * 2)) / 2;
+  const at = (k: K): Pos => {
+    const p = pos.get(k)!;
+    return { x: off + pad + p.x * dx, y: pad + p.y * dy };
+  };
+  const keys = [...pos.keys()];
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} role="img" aria-label={ariaLabel}>
+      {keys.flatMap((k) =>
+        [left(k), right(k)]
+          .filter((c): c is K => c !== null && pos.has(c))
+          .map((c) => {
+            const mc = mark?.(c);
+            return <Edge key={`${k}-${c}`} a={at(k)} b={at(c)} ra={r} rb={r} mark={mc === 'path' || mc === 'found' || mc === 'compare' || mc === 'active' ? mc : undefined} />;
+          }),
+      )}
+      {keys.map((k) => {
+        const p = at(k);
+        return <NodeCircle key={k} x={p.x} y={p.y} r={r} label={label(k)} mark={mark?.(k)} sub={sub?.(k)} />;
+      })}
+    </svg>
+  );
+}
+
 export function Edge({ a, b, mark, arrow, markerId, ra = 0, rb = 0 }: { a: Pos; b: Pos; mark?: Mark; arrow?: boolean; markerId?: string; ra?: number; rb?: number }) {
   const [p, q] = ra || rb ? trim(a, b, ra, rb) : [a, b];
   const accent = mark === 'active' || mark === 'path' || mark === 'found';

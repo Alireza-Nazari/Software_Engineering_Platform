@@ -87,14 +87,13 @@ export default function RunnableCell({ lang, code, expected, setup, seed, title,
         </span>
         <span className="rc-actions">
           {editing && edited && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSource(code)} title="Restore the original code">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSource(code)} title="Restore the original code" aria-label="Reset code">
               <RotateCcw size={13} aria-hidden /> <span className="rc-hide-xs">Reset</span>
             </button>
           )}
-          <button type="button" className="btn btn-ghost btn-sm" aria-pressed={editing} onClick={() => setEditing((v) => !v)} title={editing ? 'Stop editing' : 'Edit this code'}>
+          <button type="button" className="btn btn-ghost btn-sm" aria-pressed={editing} onClick={() => setEditing((v) => !v)} title={editing ? 'Stop editing' : 'Edit this code'} aria-label={editing ? 'Done editing' : `Edit ${label} code`}>
             {editing ? <Check size={13} aria-hidden /> : <Pencil size={13} aria-hidden />}
             <span className="rc-hide-xs">{editing ? 'Done' : 'Edit'}</span>
-            {!editing && <span className="sr-only"> {label} code</span>}
           </button>
           <a className="icon-btn icon-btn-sm" href={playgroundHref} title="Open in the playground" aria-label="Open in the playground">
             <ExternalLink size={14} aria-hidden />

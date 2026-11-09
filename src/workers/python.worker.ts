@@ -69,8 +69,12 @@ function emit(stream: OutputChunk['stream'], text: string) {
   if (pending && pending.stream !== stream) flush();
   if (!pending) pending = { stream, text: '' };
   pending.text += text;
-  // Batch: at most one message every 40 ms or 8 KB, so long loops stream smoothly.
-  if (pending.text.length > 8192 || Date.now() - lastFlush > 40) flush();
+  // Leading-edge batching: a write after a quiet period is posted at once (so a line
+  // printed right before a long computation is visible), bursts are coalesced into at most
+  // one message per 16 ms or 8 KB. The worker cannot run timers while learner code runs, so
+  // only the last <16 ms of a burst can wait until the next write or the end of the run.
+  const now = Date.now();
+  if (pending.text.length > 8192 || now - lastFlush > 16) flush();
 }
 
 const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
@@ -141,7 +145,7 @@ function run(msg: PyRunMessage) {
   emitted = 0;
   truncated = false;
   pending = null;
-  lastFlush = Date.now();
+  lastFlush = 0;
   if (!py || !runJson) {
     post({ type: 'done', id: msg.id, result: { status: 'unavailable', durationMs: 0, note: 'The Python runtime is not loaded.' } });
     return;

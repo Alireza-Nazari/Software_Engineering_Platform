@@ -419,14 +419,13 @@ export default function Playground({ runtimeBase, seeds }: Props) {
           )}
           {active && (
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => download(active.name, active.content, 'text/plain;charset=utf-8')} title={`Download ${active.name}`}>
-              <Download size={14} aria-hidden /> <span className="pg-hide-sm">.{active.name.split('.').pop()}</span>
+              <Download size={14} aria-hidden /> <span className="pg-hide-sm" aria-hidden="true">.{active.name.split('.').pop()}</span>
               <span className="sr-only">Download {active.name}</span>
             </button>
           )}
           {lang === 'python' && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => doRun('test')} disabled={busy || !active} title="Run test_* functions (Ctrl/Cmd+Shift+Enter)">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => doRun('test')} disabled={busy || !active} title="Run test_* functions (Ctrl/Cmd+Shift+Enter)" aria-label="Run tests">
               <FlaskConical size={14} aria-hidden /> <span className="pg-hide-sm">Run tests</span>
-              <span className="sr-only pg-show-sm">Run tests</span>
             </button>
           )}
           {busy ? (

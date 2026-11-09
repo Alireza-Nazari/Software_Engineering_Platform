@@ -4,6 +4,7 @@
  */
 import { useEffect, useState } from 'react';
 import './review.css';
+import './review-app.css';
 
 /** Trusted, build-time HTML (lesson content) — never learner text. */
 export function Html({ html, className, as = 'div', id }: { html: string; className?: string; as?: 'div' | 'span'; id?: string }) {

@@ -39,10 +39,12 @@ export function inspect(value: unknown, opts: { depth?: number } = {}): string {
     }
     const o = v as object;
     if (seen.has(o)) return '[Circular]';
-    if (o instanceof Date) return Number.isNaN(o.getTime()) ? 'Invalid Date' : o.toISOString();
-    if (o instanceof RegExp) return String(o);
-    if (o instanceof Error) return o.stack && o.stack.includes(o.message) ? `${o.name}: ${o.message}` : String(o);
-    if (o instanceof Promise) return 'Promise { <pending> }';
+    const tag = Object.prototype.toString.call(o).slice(8, -1);
+    // Tags instead of instanceof, so values from another realm (Node's vm) format the same.
+    if (tag === 'Date') return Number.isNaN((o as Date).getTime()) ? 'Invalid Date' : (o as Date).toISOString();
+    if (tag === 'RegExp') return String(o);
+    if (tag === 'Error') return `${(o as Error).name}: ${(o as Error).message}`;
+    if (tag === 'Promise') return 'Promise { <pending> }';
     const nested = depth > maxDepth;
     seen.add(o);
     try {
@@ -53,20 +55,23 @@ export function inspect(value: unknown, opts: { depth?: number } = {}): string {
         for (const k of extra) items.push(`${IDENT.test(k) ? k : quote(k)}: ${fmt((o as unknown as Record<string, unknown>)[k], depth + 1, false)}`);
         return wrap('[', items, ']', '');
       }
-      if (o instanceof Map) {
+      if (tag === 'Map') {
+        const map = o as Map<unknown, unknown>;
         if (nested) return '[Map]';
-        return wrap(`Map(${o.size}) {`, [...o].map(([k, x]) => `${fmt(k, depth + 1, false)} => ${fmt(x, depth + 1, false)}`), '}', '');
+        return wrap(`Map(${map.size}) {`, [...map].map(([k, x]) => `${fmt(k, depth + 1, false)} => ${fmt(x, depth + 1, false)}`), '}', '');
       }
-      if (o instanceof Set) {
+      if (tag === 'Set') {
+        const set = o as Set<unknown>;
         if (nested) return '[Set]';
-        return wrap(`Set(${o.size}) {`, [...o].map((x) => fmt(x, depth + 1, false)), '}', '');
+        return wrap(`Set(${set.size}) {`, [...set].map((x) => fmt(x, depth + 1, false)), '}', '');
       }
-      if (ArrayBuffer.isView(o) && !(o instanceof DataView)) {
+      if (/^(Ui|I)nt(8|16|32)Array$|^Float(32|64)Array$|^Uint8ClampedArray$|^Big(Ui|I)nt64Array$/.test(tag)) {
         const arr = Array.from(o as unknown as ArrayLike<number>);
         return wrap(`${o.constructor.name}(${arr.length}) [`, arr.map(String), ']', '');
       }
       const proto = Object.getPrototypeOf(o);
-      const name = proto === null ? '[Object: null prototype]' : proto.constructor && proto.constructor !== Object ? proto.constructor.name : '';
+      const ctor = proto?.constructor as { name?: string } | undefined;
+      const name = proto === null ? '[Object: null prototype]' : ctor && ctor.name && ctor.name !== 'Object' ? ctor.name : '';
       if (nested) return name ? `[${name}]` : '[Object]';
       const items = Object.keys(o).map((k) => `${IDENT.test(k) ? k : quote(k)}: ${fmt((o as Record<string, unknown>)[k], depth + 1, false)}`);
       return wrap(name ? `${name} {` : '{', items, '}', '');

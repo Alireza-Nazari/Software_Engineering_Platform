@@ -68,6 +68,64 @@ export function _setDBForTests(db: AcademyDB | null): void {
   instance = db;
 }
 
+// ------------------------------------------------------------------ change events
+
+/** Window event fired after every learner-data write made through this store. */
+export const DATA_EVENT = 'sea:data-change';
+export interface DataChangeDetail {
+  table: string;
+  lessonId?: string;
+}
+
+/** Notify islands on this page (and other tabs, via BroadcastChannel) that data changed. */
+export function emitDataChange(detail: DataChangeDetail): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent<DataChangeDetail>(DATA_EVENT, { detail }));
+    channel()?.postMessage(detail);
+  } catch {
+    /* ignore */
+  }
+}
+
+let bc: BroadcastChannel | null | undefined;
+function channel(): BroadcastChannel | null {
+  if (bc === undefined) bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(DATA_EVENT) : null;
+  return bc;
+}
+
+/** Subscribe to data changes from this tab and other tabs. Returns an unsubscribe function. */
+export function onDataChange(cb: (d: DataChangeDetail) => void): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  const local = (e: Event) => cb((e as CustomEvent<DataChangeDetail>).detail ?? { table: '*' });
+  const remote = (e: MessageEvent) => cb((e.data as DataChangeDetail) ?? { table: '*' });
+  window.addEventListener(DATA_EVENT, local);
+  const ch = channel();
+  ch?.addEventListener('message', remote);
+  return () => {
+    window.removeEventListener(DATA_EVENT, local);
+    ch?.removeEventListener('message', remote);
+  };
+}
+
+/**
+ * Recompute the cached mastery level of a lesson after new evidence (debounced per lesson,
+ * lazily loads the progress module so this file stays small).
+ */
+const pendingRecompute = new Map<string, Promise<void>>();
+export function scheduleRecompute(lessonId: string): Promise<void> {
+  if (!lessonId || lessonId.startsWith('exam:')) return Promise.resolve();
+  const existing = pendingRecompute.get(lessonId);
+  if (existing) return existing;
+  const p = import('../progress')
+    .then(({ recomputeLesson }) => recomputeLesson(lessonId))
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => pendingRecompute.delete(lessonId));
+  pendingRecompute.set(lessonId, p);
+  return p;
+}
+
 export const now = (): number => Date.now();
 
 /** Local calendar day "YYYY-MM-DD". */
@@ -78,8 +136,12 @@ export function localDay(t: number = Date.now()): string {
 
 // ------------------------------------------------------------------ progress + evidence
 
-/** Records that a lesson was opened (evidence "opened" + progress row + daily activity). */
-export async function touchLesson(lessonId: string): Promise<ProgressRecord> {
+/**
+ * Records that a lesson was opened (evidence "opened" + progress row + daily activity).
+ * `meta` (optional) carries what the lesson contains — { quiz, exercises, cards, minutes } —
+ * so the mastery engine knows, e.g., how many exercises must pass, even off the lesson page.
+ */
+export async function touchLesson(lessonId: string, meta?: EvidenceRecord['meta']): Promise<ProgressRecord> {
   const db = getDB();
   const t = now();
   return db.transaction('rw', db.progress, db.evidence, db.activity, async () => {
@@ -99,9 +161,12 @@ export async function touchLesson(lessonId: string): Promise<ProgressRecord> {
           updatedAt: t,
         };
     await db.progress.put(next);
-    await db.evidence.add({ lessonId, kind: 'opened', value: 1, at: t });
+    await db.evidence.add(meta ? { lessonId, kind: 'opened', value: 1, at: t, meta } : { lessonId, kind: 'opened', value: 1, at: t });
     await bumpActivity({ lessonsOpened: 1 });
     return next;
+  }).then((rec) => {
+    emitDataChange({ table: 'progress', lessonId });
+    return rec;
   });
 }
 
@@ -110,7 +175,9 @@ export async function getProgress(lessonId: string): Promise<ProgressRecord | un
 }
 
 export async function recordEvidence(lessonId: string, kind: EvidenceKind, value: number, meta?: EvidenceRecord['meta']): Promise<void> {
-  await getDB().evidence.add({ lessonId, kind, value, at: now(), meta });
+  await getDB().evidence.add(meta ? { lessonId, kind, value, at: now(), meta } : { lessonId, kind, value, at: now() });
+  emitDataChange({ table: 'evidence', lessonId });
+  if (kind !== 'opened' && kind !== 'time') void scheduleRecompute(lessonId);
 }
 
 export async function bumpActivity(delta: Partial<Pick<ActivityRecord, 'minutes' | 'lessonsOpened' | 'reviews' | 'quizzes' | 'exercises'>>): Promise<void> {
@@ -161,6 +228,8 @@ export async function setChecklistItem(lessonId: string, key: string, checked: b
     }
     await db.evidence.add({ lessonId, kind: 'checklist', value: checked ? 1 : 0, at: t, meta: { key } });
   });
+  emitDataChange({ table: 'progress', lessonId });
+  await scheduleRecompute(lessonId);
 }
 
 // ------------------------------------------------------------------ settings
@@ -172,6 +241,7 @@ export async function getSetting<T>(key: SettingKey): Promise<T> {
 
 export async function setSetting<T>(key: SettingKey, value: T): Promise<void> {
   await getDB().settings.put({ key, value, updatedAt: now() });
+  emitDataChange({ table: 'settings' });
 }
 
 // ------------------------------------------------------------------ ids

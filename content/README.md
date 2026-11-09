@@ -1,6 +1,7 @@
 # Writing lessons
 
-Read `SPEC.md` Parts 4–8 first; this is the practical checklist. Contracts: `docs/CONTRACTS.md` §4–5.
+Read `SPEC.md` Parts 4–8 and **`docs/golden-lesson.md`** first (the standard, the full checklist
+and annotated excerpts); this is the practical summary. Contracts: `docs/CONTRACTS.md` §4–5.
 
 ## 1. Find your lesson in the plan
 
@@ -91,7 +92,8 @@ flowchart LR
 - Plain fences support `title="…"`, `{1,3-5}` highlights, `diff` and `showLineNumbers`.
 - Components (no import needed): `Callout`, `Figure` (+ `slot="guide"` reading guide), `Mermaid`,
   `CodeBlock`, `RunnableCell`, `PyViz`, `Explorer`, `Comparison`, `DecisionTree`, `Stepper`/`Step`,
-  `Quiz`, `Exercises`, `Flashcards`, `KeyPoints`, `References`, `Checkpoint`, `MasteryChecklist`.
+  `MemoryDiagram`, `Quiz`, `Exercises`, `Flashcards`, `KeyPoints`, `References`, `Checkpoint`,
+  `MasteryChecklist`.
 - Link lessons with `/learn/<stageDir>/<module>/<slug>/`. Links to later lessons must be listed
   in `forwardRefs` or `usedLater`.
 

@@ -141,6 +141,7 @@ Types: `src/contracts/mdx.ts`. Map: `src/components/mdx/index.ts`.
 | `<Comparison>` | `caption?`, `columns`, `rows: {label, cells}[]`, `recommend?` | cells are inline Markdown |
 | `<DecisionTree>` | `title?`, `root: DecisionNode` | leaves may link a lesson id |
 | `<Stepper>` / `<Step>` | `title?` / `title` | progressive enhancement |
+| `<MemoryDiagram>` | `alt`, `frames: {label?, names: {name, ref?, state?}[]}[]`, `objects: {id, type, note?, value?, items?, state?}[]`, `legend?` | build-time names→objects SVG (SPEC 6.1/7.2); `items` entries are `'text'` or `{ ref, label?, state? }`; `state: 'changed'\|'new'\|'garbage'`; compact layout below 640 px. Recipes: `docs/golden-lesson.md` §5 |
 
 ### 5.2 Islands replaced in place
 

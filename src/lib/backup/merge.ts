@@ -215,11 +215,11 @@ const updatedAt = (r: AnyRecord) => (typeof r.updatedAt === 'number' ? r.updated
 
 const ACTIVITY_COUNTERS: (keyof ActivityRecord)[] = ['minutes', 'lessonsOpened', 'reviews', 'quizzes', 'exercises'];
 
-export function planMerge(local: Partial<Record<TableName, AnyRecord[]>>, incoming: BackupFile): MergePlan {
+export function planMerge(local: Partial<Record<TableName, readonly object[]>>, incoming: BackupFile): MergePlan {
   const tables: TablePlan[] = [];
   for (const table of EXPORT_TABLES) {
     const inc = ((incoming.tables as Record<string, AnyRecord[] | undefined>)[table] ?? []) as AnyRecord[];
-    const loc = local[table] ?? [];
+    const loc = (local[table] ?? []) as AnyRecord[];
     const plan: TablePlan = { table, add: [], same: 0, update: [], conflicts: [] };
     if (!inc.length) {
       tables.push(plan);

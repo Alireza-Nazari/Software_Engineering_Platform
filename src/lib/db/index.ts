@@ -215,7 +215,8 @@ export async function saveExerciseAttempt(a: Omit<ExerciseAttemptRecord, 'id'>):
   return id;
 }
 
-export async function setChecklistItem(lessonId: string, key: string, checked: boolean): Promise<void> {
+/** `total` (optional): number of outcomes in the lesson's checklist, so "done" is knowable. */
+export async function setChecklistItem(lessonId: string, key: string, checked: boolean, total?: number): Promise<void> {
   const db = getDB();
   const t = now();
   await db.transaction('rw', db.progress, db.evidence, async () => {
@@ -228,7 +229,7 @@ export async function setChecklistItem(lessonId: string, key: string, checked: b
     } else {
       await db.progress.put({ ...prev, checklist: { ...prev.checklist, [key]: checked }, updatedAt: t });
     }
-    await db.evidence.add({ lessonId, kind: 'checklist', value: checked ? 1 : 0, at: t, meta: { key } });
+    await db.evidence.add({ lessonId, kind: 'checklist', value: checked ? 1 : 0, at: t, meta: total === undefined ? { key } : { key, total } });
   });
   emitDataChange({ table: 'progress', lessonId });
   await scheduleRecompute(lessonId);

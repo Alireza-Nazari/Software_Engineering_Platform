@@ -161,6 +161,44 @@ export interface MasteryChecklistProps {
   lesson?: string;
 }
 
+// ---------------------------------------------------------------- object-reference diagram
+
+/** Highlight state: `changed`/`new` = touched by this step (accent), `garbage` = unreachable (dashed). */
+export type MemoryState = 'changed' | 'new' | 'garbage';
+/** A cell inside a container object: a plain value (`'1'`) or a reference to another object. */
+export type MemoryItem = string | { ref: string; label?: string; state?: MemoryState };
+export interface MemoryName {
+  name: string;
+  /** Id of the object this name refers to. */
+  ref?: string;
+  state?: MemoryState;
+}
+export interface MemoryObject {
+  id: string;
+  /** Type label shown in the box header: 'list', 'int', 'tuple', 'str' … */
+  type: string;
+  /** Short annotation after the type, e.g. 'id 0x…a0' or 'immutable'. */
+  note?: string;
+  /** Scalar value text (for int, str, …). Ignored when `items` is set. */
+  value?: string;
+  /** Container slots, left to right. */
+  items?: MemoryItem[];
+  state?: MemoryState;
+}
+/**
+ * `<MemoryDiagram alt="…" frames={[{ label: 'Global frame', names: [{ name: 'a', ref: 'L' }] }]}
+ *   objects={[{ id: 'L', type: 'list', items: ['1', '2'] }]} />`
+ * Build-time SVG of names (frames) and objects with "refers to" arrows (SPEC 6.1, 7.2).
+ */
+export interface MemoryDiagramProps {
+  /** Text alternative: which names refer to which objects, in words. Required. */
+  alt: string;
+  frames: { label?: string; names: MemoryName[] }[];
+  objects: MemoryObject[];
+  /** Show the legend row ("refers to", highlight meanings). Default true. */
+  legend?: boolean;
+}
+
 // ---------------------------------------------------------------- comparison & decision
 
 /**

@@ -75,7 +75,11 @@ async function render(el: HTMLElement) {
     const s = target.querySelector('svg');
     if (s) {
       s.removeAttribute('height');
-      s.style.maxWidth = '100%';
+      // Render at the diagram's natural width, never wider than the column. Without an explicit
+      // width the SVG sits in a shrink-to-fit box and falls back to the 300px default.
+      const natural = s.viewBox?.baseVal?.width;
+      if (natural) s.style.setProperty('--w', `${Math.ceil(natural)}px`);
+      s.style.removeProperty('max-width');
       s.setAttribute('role', 'presentation');
     }
     el.dataset.state = 'ready';

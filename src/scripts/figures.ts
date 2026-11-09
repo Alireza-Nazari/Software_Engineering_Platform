@@ -35,7 +35,9 @@ document.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-figure-download]');
   if (!btn) return;
   const fig = btn.closest('[data-figure]');
-  const svg = fig?.querySelector<SVGSVGElement>('[data-figure-canvas] svg:not([aria-hidden="true"][width="14"])');
+  // First rendered SVG: responsive diagrams (MemoryDiagram) ship a wide and a compact layout
+  // and hide one with CSS; download the one the reader is looking at.
+  const svg = [...(fig?.querySelectorAll<SVGSVGElement>('[data-figure-canvas] svg:not([aria-hidden="true"][width="14"])') ?? [])].find((el) => el.getClientRects().length > 0);
   const img = fig?.querySelector<HTMLImageElement>('[data-figure-canvas] img');
   const name = slug(fig?.querySelector('.figure-text')?.textContent ?? 'figure');
   if (!svg) {

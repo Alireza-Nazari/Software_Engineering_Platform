@@ -22,6 +22,7 @@ import Comparison from './Comparison.astro';
 import DecisionTree from './DecisionTree.astro';
 import Stepper from './Stepper.astro';
 import Step from './Step.astro';
+import MemoryDiagram from './MemoryDiagram.astro';
 import Objectives from '../lesson/Objectives.astro';
 
 export const mdxComponents = {
@@ -43,6 +44,7 @@ export const mdxComponents = {
   DecisionTree,
   Stepper,
   Step,
+  MemoryDiagram,
   /** Internal: inserted automatically by remark-lesson-template (template section 2). */
   Objectives,
 };
@@ -66,4 +68,5 @@ export {
   DecisionTree,
   Stepper,
   Step,
+  MemoryDiagram,
 };

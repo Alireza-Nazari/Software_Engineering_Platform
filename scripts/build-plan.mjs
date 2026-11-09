@@ -181,7 +181,17 @@ const plan = {
   }),
   lessons,
 };
-writeFileSync('coverage/plan.json', JSON.stringify(plan, null, 2));
+// Deterministic output: keep the previous `generated` date when nothing else changed,
+// so rebuilding never produces a diff (parallel teams rebuild constantly).
+{
+  const prev = existsSync('coverage/plan.json') ? JSON.parse(readFileSync('coverage/plan.json', 'utf8')) : null;
+  if (prev) {
+    const strip = (p) => JSON.stringify({ ...p, generated: '' });
+    if (strip(prev) === strip(plan)) plan.generated = prev.generated;
+  }
+  const next = JSON.stringify(plan, null, 2);
+  if (!prev || JSON.stringify(prev, null, 2) !== next) writeFileSync('coverage/plan.json', next);
+}
 
 if (!process.argv.includes('--quiet')) {
   console.log(`plan: ${lessons.length} lessons`);

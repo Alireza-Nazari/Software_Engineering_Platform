@@ -275,6 +275,13 @@ export function layoutDiagram(model: DiagramModel, opts: LayoutOptions = {}): La
     const t = placed.get(s.target)!;
     return t.x > s.sx + 20 || below(s) ? 'left' : 'right';
   };
+  // Gutter routes out of one container: the leftmost cell takes the shallowest lane, the
+  // outermost gutter and the lowest arrival, so the routes nest without crossing.
+  const belowRank = new Map<Src, { i: number; n: number }>();
+  for (const lo of placed.values()) {
+    const mine = srcs.filter((s) => s.from === lo && below(s)).sort((a, b) => a.sx - b.sx);
+    mine.forEach((s, i) => belowRank.set(s, { i, n: mine.length }));
+  }
   for (const s of srcs) {
     const key = `${s.target}:${sideOf(s)}`;
     arrivals.set(key, [...(arrivals.get(key) ?? []), s]);
@@ -282,7 +289,14 @@ export function layoutDiagram(model: DiagramModel, opts: LayoutOptions = {}): La
   const endY = new Map<Src, number>();
   for (const [key, group] of arrivals) {
     const t = placed.get(key.split(':')[0])!;
-    group.sort((a, b) => a.sy - b.sy || a.sx - b.sx);
+    group.sort((a, b) => {
+      const ra = belowRank.get(a);
+      const rb = belowRank.get(b);
+      if (ra && rb && a.from === b.from) return rb.i - ra.i;
+      if (ra && !rb) return 1;
+      if (rb && !ra) return -1;
+      return a.sy - b.sy || a.sx - b.sx;
+    });
     const top = t.y + 13;
     const span = Math.max(0, t.h - 26);
     const step = group.length > 1 ? Math.min(10, span / (group.length - 1)) : 0;
@@ -292,19 +306,15 @@ export function layoutDiagram(model: DiagramModel, opts: LayoutOptions = {}): La
   }
   let maxX = rightEdge;
   const loops = new Map<string, number>();
-  const gutters = new Map<number, number>();
-  const lanes = new Map<LObject, number>();
   const arrows: LArrow[] = srcs.map((s) => {
     const t = placed.get(s.target)!;
     const ty = endY.get(s)!;
     if (below(s)) {
       // Down out of the container, left into the gutter, down to the target, right into it.
       const from = s.from!;
-      const k = gutters.get(t.x) ?? 0;
-      gutters.set(t.x, k + 1);
-      const lane = from.y + from.h + 8 + (lanes.get(from) ?? 0) * 5;
-      lanes.set(from, (lanes.get(from) ?? 0) + 1);
-      const gx = t.x - 12 - k * 6;
+      const { i, n } = belowRank.get(s)!;
+      const lane = from.y + from.h + 8 + i * 5;
+      const gx = t.x - 12 - (n - 1 - i) * 6;
       const ex = t.x - 1;
       return {
         d: `M${r(s.sx)},${r(s.sy)} V${r(lane)} H${r(gx)} V${r(ty)} H${r(ex - 7)}`,

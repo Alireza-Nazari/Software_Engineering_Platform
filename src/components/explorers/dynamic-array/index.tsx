@@ -138,8 +138,10 @@ export default function DynamicArrayExplorer({ initial, standalone }: ExplorerPr
         ]}
       />
       <Canvas label="Array memory" minHeight={150}>
-        <Row label="array" slots={slots} prefix="a" marks={marks} len={s.items.length} />
-        {s.next && <Row label="new" slots={s.next} prefix="b" marks={marks} len={s.next.length} />}
+        <div className="lab-stack">
+          <Row label="array" slots={slots} prefix="a" marks={marks} len={s.items.length} />
+          {s.next && <Row label="new" slots={s.next} prefix="b" marks={marks} len={s.next.length} />}
+        </div>
       </Canvas>
       <Legend marks={['active', 'compare', 'new', 'removed', 'found']} labels={{ compare: 'must move', active: 'moving' }} />
       <Narration trace={trace} />

@@ -2,7 +2,6 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-// @ts-expect-error — plain ESM script without types
 import { findLessonDirs, lintLesson, loadPlan } from '../../../scripts/lib/content-lint.mjs';
 
 const FIXTURES = 'tests/fixtures/content/stages';
@@ -11,7 +10,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'sea-lint-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 type Result = { id: string; status: string; errors: string[]; warnings: string[]; stats: Record<string, number> };
-const lintDir = (root: string): Result[] => findLessonDirs(root).map((loc: unknown) => lintLesson(loc, ctx));
+const lintDir = (root: string): Result[] => findLessonDirs(root).map((loc) => lintLesson(loc, ctx) as Result);
 
 describe('content linter', () => {
   it('passes the complete fixture lesson with no errors or warnings', () => {

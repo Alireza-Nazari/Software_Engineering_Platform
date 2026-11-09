@@ -7,10 +7,13 @@
  */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { CornerDownLeft, Search } from 'lucide-react';
-import type { SearchTriggerProps } from './types';
+import type { QuickLink, SearchTriggerProps } from './types';
 import './search.css';
 
-export default function SearchTrigger({ quickLinks }: SearchTriggerProps) {
+export default function SearchTrigger({ quickLinksUrl }: SearchTriggerProps) {
+  const [quickLinks, setQuickLinks] = useState<QuickLink[]>([]);
+  const [loadError, setLoadError] = useState(false);
+  const loaded = useRef(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
@@ -36,8 +39,9 @@ export default function SearchTrigger({ quickLinks }: SearchTriggerProps) {
 
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return quickLinks;
-    return quickLinks.filter((l) => `${l.label} ${l.hint ?? ''} ${l.group}`.toLowerCase().includes(q));
+    if (!q) return quickLinks.filter((l) => l.group !== 'Lesson');
+    const words = q.split(/\s+/);
+    return quickLinks.filter((l) => words.every((w) => `${l.label} ${l.hint ?? ''} ${l.group}`.toLowerCase().includes(w))).slice(0, 50);
   }, [query, quickLinks]);
 
   function open() {
@@ -45,6 +49,16 @@ export default function SearchTrigger({ quickLinks }: SearchTriggerProps) {
     if (!d || d.open) return;
     setQuery('');
     setActive(0);
+    if (!loaded.current) {
+      loaded.current = true;
+      fetch(quickLinksUrl)
+        .then((r) => (r.ok ? (r.json() as Promise<QuickLink[]>) : Promise.reject(new Error(String(r.status)))))
+        .then(setQuickLinks)
+        .catch(() => {
+          loaded.current = false;
+          setLoadError(true);
+        });
+    }
     d.showModal();
     requestAnimationFrame(() => inputRef.current?.focus());
   }
@@ -107,10 +121,12 @@ export default function SearchTrigger({ quickLinks }: SearchTriggerProps) {
           <kbd className="kbd">Esc</kbd>
         </div>
         <ul id="palette-results" role="listbox" className="palette-list" aria-label="Results">
-          {results.length === 0 && <li className="palette-empty">No matches. Full-text search over lessons arrives with the search index.</li>}
+          {results.length === 0 && (
+            <li className="palette-empty">{loadError ? 'Quick links could not be loaded.' : quickLinks.length ? 'No matches. Full-text search over lesson content arrives with the search index.' : 'Loading…'}</li>
+          )}
           {results.map((r, i) => (
             <li
-              key={r.href}
+              key={`${r.group}:${r.href}`}
               id={`palette-opt-${i}`}
               role="option"
               aria-selected={i === active}

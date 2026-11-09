@@ -60,7 +60,7 @@ export interface Stepper {
  */
 export function useStepper(total: number, { start = 0, intervalMs = 1400 }: { start?: number; intervalMs?: number } = {}): Stepper {
   const reduced = useReducedMotion();
-  const clamp = useCallback((i: number) => Math.max(0, Math.min(total - 1, i)), [total]);
+  const clamp = useCallback((i: number) => (Number.isFinite(i) ? Math.max(0, Math.min(total - 1, Math.trunc(i))) : 0), [total]);
   const [index, setIndex] = useState(() => clamp(start));
   const [playing, setPlaying] = useState(false);
 

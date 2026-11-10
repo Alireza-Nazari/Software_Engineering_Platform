@@ -11,8 +11,9 @@ No shared files were edited. Notes for the integrator and other teams:
    ` ```text title=".gitignore" `. If foundation wants highlighting, map `gitignore` → `ini` or
    add a grammar.
 3. **Linter false positive:** `content-lint.mjs` flags `\bTODO\b` case-insensitively in prose, so a
-   file name such as `todo.txt` trips "placeholder text". Lessons renamed it; consider matching
-   only uppercase `TODO` or ignoring inline code.
+   file name such as `todo.txt` trips "placeholder text", and so does Git's own term "todo list"
+   for interactive rebase. Lessons renamed the file and write "to-do list" in prose; consider
+   matching only uppercase `TODO` or ignoring inline code.
 4. **verify-code (runners team):** every `python run` cell in these lessons was verified by hand
    with CPython 3.13.1 and Pyodide 3.14.2 and passes `mypy --strict`. Git/shell blocks are plain
    ` ```bash ` / ` ```text ` (not runnable) and come from real sessions recorded in the lesson text.

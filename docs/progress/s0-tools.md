@@ -13,6 +13,7 @@ Team: s0-tools (content). Scope: Stage 0 modules `editor`, `git`, `python-enviro
 | 0.03.02 | s0/git/first-repository | Real session incl. `git add -p` (answers via stdin) and a gitignore model checked against `git check-ignore` |
 | 0.03.03 | s0/git/history-and-diffs | Reproducible session; difflib and blame models match Git output |
 | 0.03.04 | s0/git/branches-and-the-commit-graph | Reproducible session incl. detached HEAD warning and rescue |
+| 0.03.05 | s0/git/merging-and-conflicts | Reproducible session: fast-forward, ort merge, real conflict with zdiff3 and index stages, adjacent-line conflict, --ff-only/--no-ff |
 | project | content/projects/stage-0 | Business problem, requirements, architecture, 5 milestones with acceptance criteria, build guide, tests, debugging tasks, rubric, checklist. GitHub-side steps marked as not run (need an account) |
 
 ## Method

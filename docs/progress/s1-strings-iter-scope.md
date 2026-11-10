@@ -14,6 +14,12 @@ Modules: Stage 1 `strings` (9 lessons), `iteration` (4), `scope-and-closures` (4
 | 1.02.05 | str-vs-repr | dispatch figure, container stepper, PyViz |
 | 1.02.06 | unicode-and-utf8 | three-layer figure, UTF-8 encoding stepper, NFC/NFD figure |
 | 1.02.07 | encode-and-decode | Unicode-sandwich figure, decoder stepper |
+| 1.02.08 | regex-fundamentals | scan-path figure, greedy-backtracking stepper, ReDoS flow |
+| 1.02.09 | regex-groups-flags | group-numbering figure, findall-with-groups stepper |
+
+The strings module (9/9) is complete. Final gates on the branch (2026-11-10): `lint-content`
+10 lessons, 0 errors, 0 warnings; `astro check` 0 errors, 0 warnings; `vitest` 50/50;
+`astro build` green; `npm run coverage` counts Stage 1 at 39 items, 10 lessons complete.
 
 ## How every lesson was verified (2026-11-10)
 
@@ -30,7 +36,7 @@ Modules: Stage 1 `strings` (9 lessons), `iteration` (4), `scope-and-closures` (4
 
 ## Not done yet (plan order)
 
-strings: regex-fundamentals, regex-groups-flags; iteration: iterables-and-iterators,
+iteration: iterables-and-iterators,
 generators, yield-from-and-send, lazy-evaluation; scope-and-closures: legb-scope,
 global-and-nonlocal, closures, late-binding.
 

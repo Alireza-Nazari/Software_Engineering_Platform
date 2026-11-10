@@ -1,0 +1,510 @@
+---
+id: s8/time-and-order/timeouts-and-their-tuning
+code: "8.02.02"
+title: "Timeouts: suspecting failure and tuning the wait"
+description: "Choose and test timeout values that limit waiting, preserve an overall deadline, and treat an unanswered request as an uncertain outcome."
+stage: 8
+module: time-and-order
+slug: timeouts-and-their-tuning
+order: 2
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I045]
+prerequisites: [s8/time-and-order/physical-clocks-and-skew]
+related: [s7/reliability/timeouts, s8/why-distributed/why-it-is-hard]
+usedLater: [s8/time-and-order/causality-and-order, s8/reliability-patterns/timeouts-on-calls]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [timeouts, deadlines, failure-detection, latency, distributed-systems]
+objectives:
+  - "Distinguish an expired wait from evidence that a remote operation failed."
+  - "Calculate a timeout candidate from a latency sample and an acceptable false-timeout rate."
+  - "Carry one deadline through sequential calls without resetting the time budget."
+  - "Debug a timeout policy using phase timings and late-result evidence."
+  - "Choose a timeout policy that balances responsiveness, resource use, and uncertain outcomes."
+mastery:
+  recognize:
+    - "Identify connection, idle, attempt, and overall time limits in a client configuration."
+  explain:
+    - "Describe two different server histories that produce the same client timeout."
+  implement:
+    - "Compute a child call's allowance from the remaining deadline, a local cap, and a response reserve."
+  debug:
+    - "Fix a timer reset that lets sequential calls exceed the original budget."
+  design:
+    - "Specify a timeout policy with measurement scope, expiry behavior, and a rollout check."
+  evaluate:
+    - "Reject a percentile estimate drawn only from successful requests or too few observations."
+references:
+  - title: "Timeouts, retries, and backoff with jitter"
+    author: "Marc Brooker, Amazon Web Services"
+    type: article
+    url: https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/
+    section: "Timeouts; deployment and connection-establishment example"
+    version: "2019 article; checked 2026-11-10"
+    why: "Connects latency percentiles to timeout choices and shows why connection setup changes the measurements."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Deadlines"
+    author: "gRPC Authors"
+    type: docs
+    url: https://grpc.io/docs/guides/deadlines/
+    section: "Deadlines on the Client; Deadlines on the Server; Deadline Propagation"
+    version: "Unversioned guide; checked 2026-11-10"
+    why: "Explains propagation of remaining time and the server application's responsibility for stopping work."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Coroutines and tasks"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-task.html#timeouts
+    section: "Timeouts: asyncio.timeout_at and asyncio.wait_for"
+    version: "Python 3.13; examples executed on CPython 3.13.1"
+    why: "Defines cancellation and exception behavior for the local deadline demonstration."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation examples also available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "time — Time access and conversions"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/time.html#time.monotonic
+    section: "time.monotonic and time.monotonic_ns"
+    version: "Python 3.13"
+    why: "Documents the clock to use for local elapsed-time measurements and its undefined reference point."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation examples also available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+{/* Code, exercise tests and reference URLs verified 2026-11-10. Keep status draft until visual QA at 1440 px and 390 px, light and dark. */}
+
+## Why this matters
+
+A checkout service stops waiting after 200 milliseconds, but the order service may already have saved the order. Treating that timeout as “nothing happened” can create a duplicate when the customer tries again. Waiting forever avoids that particular decision but leaves requests holding resources indefinitely.
+
+## Where it fits
+
+[Physical clocks and monotonic clocks](/learn/8-distributed/time-and-order/physical-clocks-and-skew/) explains how to measure local elapsed time without using a clock that can jump backward. Here, that measurement becomes a decision about how long to wait.
+
+Next, [causality and order](/learn/8-distributed/time-and-order/causality-and-order/) studies which events can influence others; a timer expiring does not order every event on a remote server. Later, [timeouts on calls](/learn/8-distributed/reliability-patterns/timeouts-on-calls/) applies these budgets at service boundaries.
+
+<Figure caption="From measuring time to deciding when to stop waiting" alt="Monotonic elapsed time leads to a timeout decision, which leads to deadline policies for service calls.">
+<Mermaid code={`flowchart TB
+  M["Local elapsed time"] -->|measure a wait| T["Timeout decision"]
+  T -->|allocate remaining time| C["Service-call policy"]
+`} />
+<Fragment slot="guide">
+Read downward: each box is a capability, and the arrows show how a clock measurement becomes a waiting policy rather than proof about another machine.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+You phone a bakery to reserve a cake. You will stay on the line for two minutes. The baker writes your name in the order book, then the call goes silent before you hear confirmation.
+
+Hanging up tells you that your waiting limit expired. It does not erase the order book. The baker might have stopped working, the connection might have failed, or the confirmation might simply be late.
+
+The caller is the client, the baker is the server, and the conversation is a request followed by a response. Your two-minute limit is a **timeout**: a duration after which you stop waiting for a particular operation. Its expiry changes what you do locally. It cannot reveal everything that happened remotely.
+
+Translate that into a small, invented service timeline. Times are milliseconds after sending the request:
+
+1. At 0 ms, the client sends an order.
+2. At 120 ms, the server saves it.
+3. At 200 ms, the client stops waiting.
+4. At 260 ms, the confirmation arrives too late for that wait.
+
+A shorter wait would make the customer hear “unknown” sooner. A longer wait would let this response arrive. Neither choice changes when the server saved the order.
+
+## Core explanation
+
+### Suspicion is a local conclusion
+
+A **failure detector** is a mechanism that suspects a server has failed. A timer is the simplest one: if no reply comes in time, suspect the server. But networks can delay messages without limit. So silence could mean a stopped server, a slow server, or a reply still in transit. The client cannot tell which.
+
+Keep three outcomes separate: confirmed success, confirmed failure, and unknown outcome. A timeout often belongs in the third category. A **false timeout** means abandoning a wait even though the operation would have returned successfully if allowed more time. Production data rarely reveals that counterfactual perfectly.
+
+### Name the scope of every timer
+
+**Latency** is elapsed time between a specified start and finish. A measured latency and its timeout must cover the same interval.
+
+| Limit | Interval it is intended to cover | Question to check in the client documentation |
+|---|---|---|
+| Connection timeout | Establishing a connection | Does it include name lookup and secure setup? |
+| Read or idle timeout | A period without incoming data | Does each received chunk reset it? |
+| Attempt timeout | One attempt to perform a request | Does it include waiting for an available connection? |
+| Overall deadline | The whole caller operation | Do all phases and later attempts share it? |
+
+Names vary between libraries. A configured “read timeout” need not limit the total time to download a response. Bytes arriving frequently enough can keep resetting an idle timer.
+
+A **deadline** is the point on a clock at which the waiting budget expires. A **remaining budget** is the time left until that point. Use readings from the same clock, also called one **clock domain**. A **cap** is a configured upper limit on one call. Then:
+
+- Deadline = start time + overall budget.
+- Remaining budget = maximum of zero and (deadline − current time).
+- Child allowance = minimum of its own cap and the remaining budget after a response reserve.
+
+The **response reserve** is time deliberately kept for producing the caller's answer and releasing resources. It is an engineering allowance, not a guarantee of exact scheduling.
+
+Suppose the overall budget is 500 ms. Preparation takes 120 ms, the response reserve is 40 ms, and the next call has a 400 ms cap. Its allowance is 340 ms: `min(400, 500 - 120 - 40)`. If nothing remains, do not start another call. Check the deadline again before accepting a result.
+
+### Tune against a distribution and a purpose
+
+A **percentile** is a position in a sorted list of measurements. The 99th percentile, p99, is the value that 99 out of 100 measurements do not exceed. The slow end of the list is the **tail latency**.
+
+Choose an acceptable fraction of healthy operations that may exceed the wait. A target of 1% points toward p99; 0.1% points toward p99.9. AWS describes this as a starting method for calls within a Region, with adjustments for network delay and tightly grouped latencies. It is a candidate to validate, not a promise about future traffic. [AWS: Timeouts](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/).
+
+For an original example, suppose 1,000 measured calls contain 990 durations of 40 ms, nine of 90 ms, and one of 200 ms. A 50 ms wait rejects ten otherwise successful calls: 1%. A 100 ms wait rejects one: 0.1%. A 250 ms wait rejects none in this sample, but makes the client wait longer when a response never comes.
+
+Do not add two dependencies' p99 values and call the result the p99 of the whole request. Their slow cases may occur on different requests or together. Measure the complete operation as well as its parts.
+
+Use this tuning procedure:
+
+1. Define where measurement starts and ends, including client-side waiting.
+2. Separate request types, deployment conditions, and network paths with different costs.
+3. Select a candidate from representative measurements and an explicit false-timeout target.
+4. Add a justified allowance for variation, then fit it inside the caller's remaining budget.
+5. Try it on limited traffic and compare useful completions, timeouts, and resource occupancy.
+
+If a useful dependency response typically needs 400 ms but the caller has 100 ms left, no setting satisfies both goals. Reduce work, change the interaction, or report that the result is unavailable within this budget.
+
+| Common wrong choice | Better choice |
+|---|---|
+| Multiply average latency by two | Examine the tail and state an acceptable loss rate |
+| Give every phase a fresh 500 ms | Create one deadline and subtract elapsed time |
+| Raise the timeout until the graph looks quiet | Check whether users still receive useful answers in time |
+| Record a timeout as a failed write | Record an unknown outcome unless other evidence resolves it |
+
+## Diagrams and flows
+
+<Figure caption="A saved order can coexist with a client timeout" alt="The client sends an order, the service saves it in a database, the client times out, and a successful response arrives later.">
+<Mermaid code={`sequenceDiagram
+  participant C as Client
+  participant S as Order service
+  participant D as Database
+  C->>S: 0 ms — submit order
+  S->>D: Save order
+  D-->>S: 120 ms — committed
+  Note over C: 200 ms — stop waiting
+  S-->>C: 260 ms — late confirmation
+`} />
+<Fragment slot="guide">
+Read downward through the three participants: request and reply arrows show information moving, while the client's timer note changes only its waiting state; the separate database makes the lasting effect visible.
+</Fragment>
+</Figure>
+
+<Figure caption="Client state records knowledge, not the server's whole history" alt="A waiting client can observe success, observe failure, or reach an unknown outcome when its timer expires; later status evidence may resolve the unknown outcome.">
+<Mermaid code={`stateDiagram-v2
+  [*] --> Waiting: send request
+  Waiting --> Success: success response
+  Waiting --> Failure: confirmed failure response
+  Waiting --> Unknown: deadline expires
+  Unknown --> Resolved: later status evidence
+  Success --> [*]: return success
+  Failure --> [*]: report failure
+  Resolved --> [*]: report known outcome
+`} />
+<Fragment slot="guide">
+Follow each labeled transition from Waiting: boxes represent client knowledge, response arrows supply evidence, and expiry enters Unknown because it supplies no server-side result.
+</Fragment>
+</Figure>
+
+Before opening each step, calculate how much of a 500 ms budget remains.
+
+<Stepper title="Spend one budget across two calls">
+<Step title="Start: 500 ms remains">
+The local clock reads 1,000 ms. Set the deadline to 1,500 ms once. Keep 40 ms for preparing the final response.
+</Step>
+<Step title="After preparation: 380 ms remains">
+Preparation ends at 1,120 ms. A dependency with a 400 ms cap receives only 340 ms: the remaining 380 ms minus the 40 ms reserve.
+</Step>
+<Step title="After the first call: 80 ms remains">
+The call uses 300 ms and finishes at 1,420 ms. A second dependency can receive at most 40 ms. Resetting to 500 ms here would silently extend the user's wait.
+</Step>
+<Step title="At the reserve: start no more work">
+At 1,460 ms only the 40 ms reserve remains. Skip the next dependency and produce the response. Actual scheduling can run late, so the reserve must be measured and reviewed too.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Every output below came from running the code on **CPython 3.13.1**. The first three cells use whole milliseconds and made-up clock readings, so they make no network calls. They treat a response that arrives exactly at the timeout as late. Real libraries may break that tie differently.
+
+### 1. Minimal: expiry does not undo a write
+
+Predict the two lines before running. `saved_at_ms` is the simulated server event, independent of when the client stops waiting.
+
+```python run title="unknown_outcome.py"
+saved_at_ms = 120
+response_at_ms = 260
+timeout_ms = 200
+
+client_result = "success" if response_at_ms < timeout_ms else "unknown"
+print("client:", client_result)
+print("saved before timeout:", saved_at_ms < timeout_ms)
+```
+
+```output
+client: unknown
+saved before timeout: True
+```
+
+**Execution flow.** The first comparison decides whether the response arrived in time. The second checks a different event. Confusing them is the bug behind “timed out means not saved.”
+
+### 2. Intermediate: make a candidate from measured latencies
+
+The nearest-rank method chooses element `ceil(p × n)` in a sorted sample, counting from one. Here `p` is a fraction, so `0.99` means p99. All sample values are nonnegative durations.
+
+```python run title="tune_sample.py"
+from math import ceil
+
+
+def percentile_ms(samples: list[int], p: float) -> int:
+    if not samples or not 0 < p <= 1:
+        raise ValueError("need samples and 0 < p <= 1")
+    ordered = sorted(samples)
+    return ordered[ceil(p * len(ordered)) - 1]
+
+
+samples = [40] * 990 + [90] * 9 + [200]
+print("p99:", percentile_ms(samples, 0.99), "ms")
+print("p99.9:", percentile_ms(samples, 0.999), "ms")
+for timeout_ms in (50, 100, 250):
+    late = sum(duration >= timeout_ms for duration in samples)
+    print(f"{timeout_ms} ms: {late}/{len(samples)} late ({late / len(samples):.1%})")
+```
+
+```output
+p99: 40 ms
+p99.9: 90 ms
+50 ms: 10/1000 late (1.0%)
+100 ms: 1/1000 late (0.1%)
+250 ms: 0/1000 late (0.0%)
+```
+
+**Common mistake.** A p99.9 computed from ten observations is just a fragile estimate near the maximum. Even these 1,000 synthetic observations cannot establish a production guarantee. Try moving 100 of the 40 ms calls to 150 ms and watch the old policy lose its justification.
+
+### 3. Advanced: debug a reset budget
+
+A second call begins 450 ms into a 500 ms operation. The buggy calculation constructs a new deadline. The corrected one keeps the original deadline and reserves 40 ms.
+
+```python run title="debug_reset.py"
+def reset_allowance(now_ms: int, budget_ms: int) -> int:
+    deadline_ms = now_ms + budget_ms  # BUG: extends the original operation.
+    return deadline_ms - now_ms
+
+
+def remaining_allowance(
+    deadline_ms: int, now_ms: int, cap_ms: int, reserve_ms: int
+) -> int:
+    return max(0, min(cap_ms, deadline_ms - now_ms - reserve_ms))
+
+
+start_ms = 1000
+deadline_ms = start_ms + 500
+print("buggy:", reset_allowance(1450, 500), "ms")
+print("fixed:", remaining_allowance(deadline_ms, 1450, 400, 40), "ms")
+print("at reserve:", remaining_allowance(deadline_ms, 1460, 400, 40), "ms")
+```
+
+```output
+buggy: 500 ms
+fixed: 10 ms
+at reserve: 0 ms
+```
+
+**Debugging procedure.** Record the initial deadline and each phase's start, finish, and allowance. Find the first allowance that exceeds the remaining budget. Trace where its deadline was created, move that creation to the operation boundary, and test expiry before, at, and after the boundary. Merely shortening every phase hides the reset defect.
+
+### 4. Real world: let the runtime enforce the deadline
+
+Arithmetic alone cannot interrupt a waiting operation. This complete companion program uses Python's asynchronous scheduler, the **event loop**, to enforce a local deadline. **Cancellation** is a request to stop ongoing work. The simulated dependency waits on an event that is never set, so the cancellation path does not depend on guessing a sleep duration.
+
+Save this as `deadline_demo.py`, or run the supplied file from this lesson's directory. It is a terminal example because `asyncio.run()` needs to own the event loop.
+
+```python title="deadline_demo.py"
+import asyncio
+
+
+async def dependency() -> None:
+    try:
+        await asyncio.Event().wait()
+    finally:
+        print("dependency: cleanup")
+
+
+async def main() -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 0.01
+    try:
+        async with asyncio.timeout_at(deadline):
+            await dependency()
+    except TimeoutError:
+        print("caller: outcome unknown")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+```bash title="From the lesson directory; macOS or Linux"
+python3 deadline_demo.py
+```
+
+```text title="Output, CPython 3.13.1"
+dependency: cleanup
+caller: outcome unknown
+```
+
+**Execution flow.** Expiry requests cancellation; the suspended dependency executes `finally`; leaving the context raises `TimeoutError`, caught outside it. No duration is printed because scheduling varies. Here cleanup is immediate, but cancellation is cooperative and cannot roll back a remote write. [Python 3.13: Timeouts](https://docs.python.org/3.13/library/asyncio-task.html#timeouts).
+
+**Alternative implementations.** `asyncio.wait_for()` wraps one asynchronous operation with a relative timeout; its total wait can exceed that timeout while cancellation finishes. A client's native deadline support is preferable when it also covers transport phases and propagates remaining time. Keep one overall deadline in either approach.
+
+## Mental model
+
+**A timeout spends your patience; it does not establish the other machine's history.** Keep one deadline like a spending limit, and give each child only what remains.
+
+This is a simplification: real timers are scheduled work, not an exact physical cutoff. Reserve time for cleanup and distinguish abandoning a result from stopping its computation.
+
+## How it works underneath
+
+A waiting call is a race between two events: the reply arrives, or the timer fires. Whichever happens first ends the local wait. The runtime must then ignore the loser. A late reply must not finish the same wait a second time.
+
+The underlying transport may continue sending or receiving after the application has stopped waiting. Likewise, cancellation may reach the service after its write has committed. The **commit** is the point where the database makes that transaction durable; a client timer has no authority to reverse it.
+
+Use a monotonic clock for local elapsed-time arithmetic. In Python 3.13, `time.monotonic()` is unaffected by system clock updates, and its reference point is undefined. Do not send its raw reading to another host and compare it to that host's reading. [Python: monotonic clock](https://docs.python.org/3.13/library/time.html#time.monotonic).
+
+**Deadline propagation** carries the caller's remaining budget to downstream work. gRPC accounts for elapsed time when converting a deadline into a transmitted timeout. Automatic propagation depends on the language implementation, and server code remains responsible for stopping activity it spawned. A custom duration header also needs explicit rules for transit time and local waiting; restarting its full duration at every hop can extend the operation. [gRPC: Deadline Propagation](https://grpc.io/docs/guides/deadlines/#deadline-propagation).
+
+<Callout type="deeper" title="Measurements can hide the slowest work">
+A call abandoned at 100 ms has an unknown completion latency, not necessarily a latency of 100 ms. This is a **censored observation**: the measurement ends before the event of interest. Dropping timed-out calls makes successful-only latency charts look faster as failures increase. Keep timeout counts separately and use server-side completion data or controlled tests to investigate the missing tail.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="If I timed out, the server failed">
+You know that you did not obtain a usable result within the wait. The server may have completed successfully. Resolve an unknown write through a status query or a duplicate-safe operation contract.
+</Callout>
+
+<Callout type="misconception" title="A bigger timeout always makes the system more reliable">
+It may admit more late successes, but those successes might arrive after the user has left. Meanwhile, more requests remain active. Evaluate useful completions and occupied resources together.
+</Callout>
+
+<Callout type="misconception" title="Every call can have the full user timeout">
+Sequential waits add together. Reusing the full duration for each call silently extends the total budget; reusing one deadline prevents that reset.
+</Callout>
+
+<Callout type="misconception" title="A read timeout bounds the whole response">
+An idle timeout can restart whenever data arrives. Bound the overall operation separately when a slowly delivered response must not occupy resources indefinitely.
+</Callout>
+
+<Callout type="misconception" title="p99.9 means the next thousand requests will have one timeout">
+It describes observations under a measurement convention. Traffic, deployments, and sample size can change its predictive value. Equal-to-deadline handling matters too.
+</Callout>
+
+<Callout type="still-confused" title="Keep two independent records">
+Write two rows: “Did the client receive confirmation?” and “Did the server save the order?” At 200 ms in our timeline, the answers are no and yes. If the request had been lost, they would be no and no. The client sees the same first row in both cases, so it cannot infer the second row from expiry alone.
+</Callout>
+
+## In practice
+
+Record elapsed time, phase, timeout scope, remaining budget, and an operation identifier. Break latency down into waiting for a connection, connection setup, request transmission, server work, and response receipt where instrumentation permits. Compare new connections with reused ones.
+
+A **retry** is another attempt at the same logical operation. It consumes the original budget and adds load. The decision to retry also needs duplicate safety: **idempotency** means repeating an operation has the same intended effect as doing it once. A timeout does not supply that property.
+
+**Performance and concurrency.** In a simplified steady system receiving 100 requests per second, an average wait of 2 seconds means about 200 requests waiting at once: 100 × 2. Cutting that wait to 0.2 seconds gives about 20. This estimate assumes stable traffic; it explains why a longer timeout needs a capacity review, even with asynchronous code.
+
+**Security.** Clamp caller-provided budgets to a server limit. Otherwise an untrusted caller could ask you to hold resources for hours. Combine idle limits with an overall bound where slow streams would otherwise keep connections occupied.
+
+For a rollout, change one operation's policy on a small traffic slice. Watch user-visible success, expiry counts, outstanding work, and late completions. Compare equivalent traffic and keep a rollback value. A drop in timeouts accompanied by worse response times is not automatically an improvement.
+
+**When not to add complexity.** A small service with stable timings can use a measured fixed cap under an overall deadline. Do not build an adaptive estimator without evidence that fixed settings are inadequate. A long-lived stream needs its own idle and lifetime policy; copying a short checkout deadline may terminate useful work.
+
+## Design perspective
+
+| Policy | Benefit | Cost or limitation |
+|---|---|---|
+| Fixed per-attempt cap | Easy to configure and explain | Must be reviewed when latency changes |
+| Shared overall deadline | Limits the total budget across phases | Requires propagation and cleanup discipline |
+| Adaptive cap from recent latency | Can track changing conditions | May lengthen waits during overload; needs bounds and stable measurements |
+| Background job plus status lookup | Separates acceptance from eventual completion | Requires durable job state and a way to report progress |
+
+These options can be combined. A background job still needs timeouts on individual remote calls, even though its completion budget differs from the user's initial request.
+
+<Figure caption="Choose whether waiting can satisfy the caller" alt="A decision flow checks whether useful work fits the caller's budget, then chooses bounded waiting or a different completion contract.">
+<Mermaid code={`flowchart TB
+  Q{"Useful result fits budget?"} -->|yes| S{"Latency reasonably stable?"}
+  Q -->|no| A["Reduce work or use a job"]
+  S -->|yes| F["Measured fixed cap"]
+  S -->|no| M["Separate workloads; measure tails"]
+  F -->|enforce total time| D["Shared overall deadline"]
+  M -->|bound any adaptation| D
+`} />
+<Fragment slot="guide">
+Start at the budget question and follow labeled choices: each leaf changes either the waiting policy or the completion contract, so an impossible budget cannot be disguised by a larger timeout.
+</Fragment>
+</Figure>
+
+**Public case study.** Marc Brooker describes an Amazon service whose roughly 20 ms timeout failed after deployments because it included new secure-connection setup. Reused connections avoided that cost. The team eventually established connections before accepting traffic. The lesson for our design is to measure startup conditions separately before changing every request's timeout. [AWS deployment example](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/).
+
+**Architectural impact.** Each dependency spends part of the caller's budget. Optional work can be skipped, required work can produce an unavailable result, and slow essential work may need a job-based interface. These are product decisions expressed through timeout policy.
+
+<Callout type="design" title="The review question">
+“What is still allowed to happen after this caller stops waiting, and how will we discover the outcome?” Require an answer about both resource cleanup and persistent effects.
+</Callout>
+
+## Exercises
+
+Predict first, then run the coding tasks. Finish by proposing a policy with a measurable rollout criterion.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+A timeout is a duration; a deadline is a point on a clock; suspicion is a local belief. Tail latency describes slow observations. A censored observation leaves the eventual completion time unknown.
+
+| Expression or API | Meaning |
+|---|---|
+| `deadline - now` | Remaining time in the same clock domain |
+| `max(0, min(cap, remaining - reserve))` | Nonnegative child allowance |
+| `time.monotonic()` | Local seconds unaffected by wall-clock updates |
+| `asyncio.timeout_at(deadline)` | Async context using the event loop's clock |
+
+### Review rules and interview checks
+
+Keep units explicit in variable names. Never pass a zero allowance into a library without checking its meaning: zero might mean “no limit.” Refuse new work locally when the budget is exhausted.
+
+Why can a timeout coexist with a committed write? They describe different events. Why can successful-only p99 improve during an incident? Timed-out calls disappear from that sample. Why can two individually acceptable waits break a user-facing promise? Their durations add within one request.
+
+These questions connect the clock lesson to failure handling now, and to reasoning about event order in the next lesson.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain a timeout timeline where the server succeeded and the client still has an unknown outcome.
+- Compute and test a child allowance without resetting the original deadline.
+- Justify a timeout candidate with measurement scope, a false-timeout target, and a plan for late work.
+</Checkpoint>
+
+<MasteryChecklist />

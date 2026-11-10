@@ -19,7 +19,3 @@ Files touched: only `content/stages/0-environment/shell/**`, `content/stages/0-e
    include the real path of the symlink target. Static pages and Mermaid render; islands do not.
    Suggested (foundation, `astro.config.mjs`): add the resolved `node_modules` path to
    `vite.server.fs.allow`, or document that worktrees need a real install.
-
-4. **Console blocks.** Lessons use ` ```console ` fences with `$ ` prompts for real shell sessions.
-   Shiki renders them as `console` (shellsession). If the code-block chrome should label them
-   "Terminal", add `console: 'Terminal'` to `LANG_LABELS` in `src/lib/markdown/shiki-code-chrome.mjs`.

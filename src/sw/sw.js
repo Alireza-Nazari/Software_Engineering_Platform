@@ -243,7 +243,8 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET' || req.headers.has('range')) return;
+  // `x-sea-bypass`: the download manager fetches fresh copies itself (it writes the caches).
+  if (req.method !== 'GET' || req.headers.has('range') || req.headers.has('x-sea-bypass')) return;
   const url = new URL(req.url);
   if (url.origin !== SCOPE.origin || !url.pathname.startsWith(SCOPE_PATH)) return;
   if (url.pathname === `${SCOPE_PATH}sw.js`) return;

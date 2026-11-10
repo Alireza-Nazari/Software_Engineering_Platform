@@ -13,6 +13,7 @@ import type { BookmarkRecord, HighlightColor, HighlightRecord, NoteRecord } from
 import { useStoreQuery, announce } from './hooks';
 import { NotesDrawer, type DrawerTab } from './NotesDrawer';
 import { lessonRoot, paintHighlights } from './highlighter';
+import { describeRange } from '../../lib/notes/anchor';
 import './data.css';
 
 export const OPEN_NOTES_EVENT = 'sea:open-notes';
@@ -80,12 +81,10 @@ export default function LessonActions({ lessonId, title, sections, version }: Le
     if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0);
     if (!root.contains(range.commonAncestorContainer)) return;
-    void import('../../lib/notes/anchor').then(({ describeRange }) => {
-      const d = describeRange(root, range);
-      if (!d || d.quote.length > 2000) return;
-      const rect = range.getBoundingClientRect();
-      setToolbar({ kind: 'new', x: rect.left + rect.width / 2, y: rect.top, sel: d, focus });
-    });
+    const d = describeRange(root, range);
+    if (!d || d.quote.length > 2000) return;
+    const rect = range.getBoundingClientRect();
+    setToolbar({ kind: 'new', x: rect.left + rect.width / 2, y: rect.top, sel: d, focus });
   }, []);
 
   useEffect(() => {

@@ -406,6 +406,23 @@ async function runBatch(python, jobsForFile, workroot) {
   });
 }
 
+/** Writes coverage/code-verification.json (read by scripts/check-coverage.mjs) after a full run. */
+function writeVerification(perLesson) {
+  if (filters.length || flag('fixtures')) return; // partial runs must not overwrite the full result
+  try {
+    const plan = JSON.parse(readFileSync(join(ROOT, 'coverage/plan.json'), 'utf8'));
+    const byDir = new Map(plan.lessons.map((l) => [`content/stages/${l.stageDir}/${l.module}/${l.slug}`, l.id]));
+    const lessons = {};
+    for (const [dir, t] of perLesson) {
+      const id = byDir.get(dir);
+      if (id) lessons[id] = t;
+    }
+    writeFileSync(join(ROOT, 'coverage/code-verification.json'), `${JSON.stringify({ lessons }, null, 2)}\n`);
+  } catch {
+    // No plan (fresh checkout before `npm run syllabus`): coverage simply reports no verification data.
+  }
+}
+
 async function main() {
   const roots = [join(ROOT, 'content/stages')];
   if (flag('fixtures')) roots.push(join(ROOT, 'tests/fixtures/content'));
@@ -508,8 +525,13 @@ async function main() {
 
   // Evaluate.
   const report = { python: py.version, files: units.length, checked: 0, passed: 0, failed: 0, skipped: 0, warnings: 0, failures: [], warningsList: [] };
+  const perLesson = new Map(); // lesson folder (relative to content/) -> { blocks, verified, failed }
   for (const u of units) {
     const rel = relative(ROOT, u.file).split(sep).join('/');
+    const tally = perLesson.get(dirname(rel)) ?? { blocks: 0, verified: 0, failed: 0 };
+    perLesson.set(dirname(rel), tally);
+    const before = { passed: report.passed, failed: report.failed };
+    tally.blocks += u.items.length;
     for (const i of u.items) {
       const where = i.block ? `${rel}:${i.block.line}${i.block.title ? ` (${i.block.title})` : ''}` : `${rel} exercise "${i.exercise.id}"`;
       const fail = (reason, details = '') => {
@@ -579,7 +601,12 @@ async function main() {
         fail('output differs from the expected output', `${diff(b.expected, r.output)}${hint}`);
       }
     }
+    if (u.file.endsWith('.mdx')) {
+      tally.verified += report.passed - before.passed;
+      tally.failed += report.failed - before.failed;
+    } else tally.blocks -= u.items.length; // exercises.yaml: not code blocks, reported separately
   }
+  writeVerification(perLesson);
 
   if (json) {
     console.log(JSON.stringify(report, null, 2));

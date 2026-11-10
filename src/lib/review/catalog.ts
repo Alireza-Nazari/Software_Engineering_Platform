@@ -6,6 +6,7 @@
  */
 import { getCollection } from 'astro:content';
 import { getAllLessons, getLesson, getStages, lessonHref } from '../curriculum';
+import { hasExamFiles } from '../content/exam-files';
 import { getWrittenLessons } from '../content/written';
 import { renderCards, renderQuestions } from '../content/render-data';
 import { renderMarkdown } from '../markdown/render';
@@ -150,8 +151,13 @@ export interface ExamMeta {
   href: string;
 }
 
+/** The exams collection is empty until exam files are written; skip it then so the build stays quiet. */
+async function loadExams() {
+  return hasExamFiles() ? getCollection('exams') : [];
+}
+
 export async function getExams(): Promise<ExamMeta[]> {
-  const exams = await getCollection('exams');
+  const exams = await loadExams();
   const stages = getStages();
   return exams
     .map((e) => {
@@ -171,7 +177,7 @@ export async function getExams(): Promise<ExamMeta[]> {
 }
 
 export async function getExam(stageDir: string, kind: 'entry' | 'final') {
-  const exams = await getCollection('exams');
+  const exams = await loadExams();
   const st = getStages().find((s) => s.dir === stageDir);
   const e = exams.find((x) => x.data.stage === st?.number && x.data.kind === kind);
   if (!e || !st) return null;

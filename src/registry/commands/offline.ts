@@ -1,6 +1,7 @@
 /** Offline commands for the Cmd-K palette. Contract: src/contracts/commands.ts. Owner: offline. */
 import type { CommandSpec } from '../../contracts/commands';
 import { href } from '../../lib/paths';
+import { checkForUpdate } from '../../components/offline/lib/sw-client';
 
 export const commands: CommandSpec[] = [
   {
@@ -28,7 +29,6 @@ export const commands: CommandSpec[] = [
     icon: 'RefreshCw',
     keywords: ['update', 'version', 'refresh', 'service worker'],
     run: async () => {
-      const { checkForUpdate } = await import('../../components/offline/lib/sw-client');
       await checkForUpdate();
     },
   },

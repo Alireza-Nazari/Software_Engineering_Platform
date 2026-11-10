@@ -41,6 +41,13 @@ export default function UpdatePrompt() {
     else setTimeout(run, 2000);
   }, [mounted, state.status, state.online]);
 
+  // On phones the notice is dismissed on its own after a few seconds so it never lingers over content.
+  useEffect(() => {
+    if (!mounted || !state.justBecameReady || !window.matchMedia('(max-width: 479px)').matches) return;
+    const t = setTimeout(dismissReadyNotice, 8000);
+    return () => clearTimeout(t);
+  }, [mounted, state.justBecameReady]);
+
   if (!mounted) return null;
   const showUpdate = state.updateReady && state.online && !laterFor;
   const showReady = state.justBecameReady && !showUpdate;

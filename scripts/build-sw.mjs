@@ -227,7 +227,9 @@ export function buildManifest(dist, opts = {}) {
     .digest('hex')
     .slice(0, 12);
   const totalBytes = packages.reduce((a, p) => a + p.bytes, 0);
-  const coreBytes = packages.filter((p) => p.kind !== 'runtime').reduce((a, p) => a + p.bytes, 0);
+  // Core = what the service worker installs up front (the app shell); on-demand stage packages and
+  // background runtimes are downloaded by the learner and do not count against the install budget.
+  const coreBytes = packages.filter((p) => p.precache === 'install').reduce((a, p) => a + p.bytes, 0);
   return {
     schema: MANIFEST_SCHEMA,
     version,
@@ -271,7 +273,7 @@ function main() {
     const w = [0, 1, 2, 3].map((i) => Math.max(...rows.map((r) => r[i].length), 8));
     console.log(`build-sw: version ${manifest.version}, ${manifest.packages.length} packages`);
     for (const r of rows) console.log(`  ${r[0].padEnd(w[0])}  ${r[1].padStart(w[1])} files  ${r[2].padStart(w[2])}  ${r[3]}`);
-    console.log(`  core (without runtimes) ${formatBytes(manifest.coreBytes)} of ${formatBytes(CORE_BUDGET_BYTES)} budget · total ${formatBytes(manifest.totalBytes)} · ${Math.round(performance.now() - t0)} ms`);
+    console.log(`  core (install-time packages) ${formatBytes(manifest.coreBytes)} of ${formatBytes(CORE_BUDGET_BYTES)} budget · total ${formatBytes(manifest.totalBytes)} · ${Math.round(performance.now() - t0)} ms`);
   }
   if (manifest.coreBytes > CORE_BUDGET_BYTES) {
     const msg = `build-sw: core bundle ${formatBytes(manifest.coreBytes)} exceeds the ${formatBytes(CORE_BUDGET_BYTES)} budget (SPEC Part 12)`;

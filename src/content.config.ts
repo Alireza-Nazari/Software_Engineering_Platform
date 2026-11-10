@@ -21,6 +21,7 @@ import {
   quizFileSchema,
   stageOverviewSchema,
 } from './lib/content/schema';
+import { hasExamFiles } from './lib/content/exam-files';
 import { lessonIdFromPath } from './lib/content/paths';
 
 const CONTENT_DIR = process.env.SEA_CONTENT_DIR ?? './content/stages';
@@ -53,8 +54,11 @@ const stages = defineCollection({
   loader: glob({ pattern: '*/stage.mdx', base: CONTENT_DIR, generateId: byStageDir }),
   schema: stageOverviewSchema,
 });
+// Exam files are optional until stage exams are authored; the glob loader warns when nothing matches.
 const exams = defineCollection({
-  loader: glob({ pattern: '*/exam*.yaml', base: CONTENT_DIR, generateId: ({ entry }) => entry.replace(/\.yaml$/, '') }),
+  loader: hasExamFiles()
+    ? glob({ pattern: '*/exam*.yaml', base: CONTENT_DIR, generateId: ({ entry }) => entry.replace(/\.yaml$/, '') })
+    : { name: 'no-exams', load: async () => {} },
   schema: examFileSchema,
 });
 const projects = defineCollection({

@@ -171,6 +171,9 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
     [requestDraw],
   );
 
+  /** The camera set by the last automatic fit; while it is untouched, resizes re-fit the view. */
+  const autoFit = useRef<Camera | null>(null);
+
   const fitTo = useCallback(
     (nodes: { x: number; y: number }[], animate = true) => {
       const box = boundsOf(nodes, 30);
@@ -184,11 +187,22 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
     (animate = true) => {
       if (!graph) return;
       const nodes = stageFilter === null ? graph.nodes : graph.nodes.filter((n) => n.stage === stageFilter);
-      // Include stage label space above clusters.
-      fitTo([...nodes, ...graph.stages.filter((s) => s.r && (stageFilter === null || s.number === stageFilter)).map((s) => ({ x: s.x, y: s.y - s.r - 24 }))], animate);
+      // Fit the whole stage halos (not only the nodes) plus the label space above each one, so
+      // clusters at the left and right edges are not cut off on narrow screens.
+      const halos = graph.stages
+        .filter((s) => s.r && (stageFilter === null || s.number === stageFilter))
+        .flatMap((s) => [
+          { x: s.x - s.r, y: s.y - s.r - 24 },
+          { x: s.x + s.r, y: s.y + s.r },
+        ]);
+      fitTo([...nodes, ...halos], animate);
+      autoFit.current = cameraRef.current;
     },
     [graph, stageFilter, fitTo],
   );
+
+  const fitAllRef = useRef(fitAll);
+  fitAllRef.current = fitAll;
 
   // Canvas sizing (CSS pixels * devicePixelRatio).
   useEffect(() => {
@@ -206,6 +220,8 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
         first = false;
         const fromHash = selectFromHash();
         if (!fromHash) fitAll(false);
+      } else if (graph && autoFit.current && cameraRef.current === autoFit.current) {
+        fitAllRef.current(false); // the learner has not panned or zoomed: keep the whole graph in view
       }
       requestDraw();
     });

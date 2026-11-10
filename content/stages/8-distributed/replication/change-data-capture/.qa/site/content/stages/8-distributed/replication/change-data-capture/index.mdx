@@ -1,0 +1,701 @@
+---
+id: s8/replication/change-data-capture
+code: "8.04.05"
+title: "Change data capture: the replication log as an integration point; in brief: Multi-leader replication, conflict resolution and CRDTs"
+description: "Build a replay-safe change consumer, explain snapshot handoff, and choose how to handle conflicting writes from multiple leaders."
+stage: 8
+module: replication
+slug: change-data-capture
+order: 5
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I014, S8-M01-I011]
+prerequisites: [s8/replication/replication-logs]
+related: [s8/replication/replication-lag]
+usedLater:
+  - s8/replication/leaderless-quorums
+  - s8/kafka/kafka-connect-and-debezium
+  - s8/event-driven-patterns/cdc-as-outbox
+forwardRefs: []
+estimatedMinutes: 60
+difficulty: intermediate
+tags: [cdc, replication, snapshots, idempotency, multi-leader, crdts]
+objectives:
+  - "Trace a committed database change into a search index and identify the failure in independent dual writes."
+  - "Explain how a snapshot and a retained log boundary initialize a consumer without missing changes."
+  - "Implement a consumer that handles duplicate updates, deletes, and restart checkpoints safely."
+  - "Diagnose stale search results using source progress, consumer progress, and retention limits."
+  - "Compare conflict resolution policies for multi-leader writes and demonstrate a grow-only counter merge."
+mastery:
+  recognize:
+    - "Identify the source, connector, sink, event key, and checkpoint in a CDC pipeline."
+  explain:
+    - "Explain both crash windows around a sink write and a separately saved checkpoint."
+    - "Explain why copying rows before starting capture can miss a committed update."
+  implement:
+    - "Pass the versioned-delete and counter-merge exercise tests, including duplicate and reordered inputs."
+  debug:
+    - "Repair the checkpoint-first consumer so a failed write remains eligible for replay."
+  design:
+    - "Specify snapshot handoff, ordering, delete handling, and recovery for a product search index."
+  evaluate:
+    - "Choose between polling, raw CDC, and an outbox, and reject a CRDT when its merge cannot preserve the required business rule."
+references:
+  - title: "PostgreSQL 18: Logical Decoding Concepts"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/logicaldecoding-explanation.html
+    section: "47.2.1 Logical Decoding; 47.2.2 Replication Slots; 47.2.5 Exported Snapshots"
+    version: "PostgreSQL 18"
+    why: "Explains the log-to-row boundary, replay after a crash, and the resources a replication slot retains."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Debezium connector for PostgreSQL"
+    author: Debezium contributors
+    type: docs
+    url: https://debezium.io/documentation/reference/3.7/connectors/postgresql.html
+    section: "Snapshots; Data change events; Replica identity; delete events; Behavior when things go wrong"
+    version: "Debezium 3.7"
+    why: "Connects the lesson's simplified event model to a real connector, including snapshot records and delete tombstones."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Outbox Event Router"
+    author: Debezium contributors
+    type: docs
+    url: https://debezium.io/documentation/reference/3.7/transformations/outbox-event-router.html
+    section: "Basic outbox table"
+    version: "Debezium 3.7"
+    why: "Shows how explicit business events can carry stable event identifiers and entity keys through CDC."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Conflict-free Replicated Data Types (CRDTs)"
+    author: "Nuno Preguiça, Carlos Baquero, and Marc Shapiro"
+    type: paper
+    url: https://arxiv.org/abs/1805.06358
+    section: "Introduction; State-based replication"
+    version: "arXiv:1805.06358v1, 2018"
+    why: "Introduces convergence and the merge properties behind the counter in this lesson."
+    free: true
+    offline: false
+    license: "arXiv non-exclusive distribution license; no redistribution permission assumed"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+A shop changes a product's price in its database, but search still shows the old price. The application saved the database row and crashed before updating search. Change data capture lets another process discover the committed change and repair the search copy, even though the original request has ended.
+
+## Where it fits
+
+The [previous lesson on replication logs](/learn/8-distributed/replication/replication-logs/) explains how a database records changes for replicas. Here the reader of those changes builds something different: a search index, cache, or reporting table. The new problem is keeping that reader correct through initialization, retries, and failures.
+
+```mermaid caption="From replication to integration" alt="Replication logs feed change data capture, which builds a search index and prepares for connector tooling."
+flowchart TB
+  L["Replication logs"] -->|record changes| C["Change data capture"]
+  C -->|maintain derived data| S["Search index"]
+  C -->|automate capture| D["Connector tooling"]
+```
+
+Read downward: the log supplies changes, CDC carries them, and the two lower boxes show the result and the tooling that implements the transfer.
+
+**Kafka Connect** is a framework for running data-transfer plugins; **Debezium** supplies plugins that capture database changes. Their deployment comes later in [Kafka Connect and Debezium](/learn/8-distributed/kafka/kafka-connect-and-debezium/). The [next lesson](/learn/8-distributed/replication/leaderless-quorums/) studies **quorums**, overlapping groups of replicas used for reads and writes. This lesson's short multi-leader introduction prepares you to ask who may accept a write before comparing those designs.
+
+## Intuitive explanation
+
+Imagine a shopkeeper maintaining a price book and a display board. For every change, the shopkeeper writes in the book and then walks outside to update the board. If the shop closes between those actions, the book and board disagree.
+
+Now give the price book a numbered change journal. A helper reads the journal and updates the board. The helper keeps a bookmark at the last completed entry. After an interruption, the helper resumes from that bookmark.
+
+The book is the **source**, the authoritative database. The board is the **sink**, the destination that receives changes. The journal is the database log. The bookmark is a **checkpoint**, a saved progress marker used for recovery. Updating the board is an **application of an event**: turning a description of a change into a new destination state.
+
+There is one essential condition: writing the book and its journal must belong to the same reliable database operation. A separate notebook that the application might forget to update would recreate the original problem.
+
+Here is the smallest model of a helper. The journal already contains committed changes; producing that journal is the database's job.
+
+```python run title="price_board.py"
+changes: list[tuple[int, int]] = [(7, 1200), (7, 1350)]
+search: dict[int, int] = {}
+for product_id, price_cents in changes:
+    search[product_id] = price_cents
+print(search)
+```
+
+```output
+{7: 1350}
+```
+
+**Execution flow.** Both entries address product 7. Applying them in order leaves its latest price, 1,350 cents, in search. This models a **projection**, a stored view derived from another system's data. It omits crashes and deletes; those omissions become the next questions to answer.
+
+## Core explanation
+
+### Capture changes after the authoritative write
+
+**Change data capture (CDC)** detects changes to stored data and makes them available to other systems. **Log-based CDC** reads the database's change log. Other implementations query tables periodically or use database triggers, code that runs automatically when rows change.
+
+The useful boundary is a **committed transaction**: a group of database operations the database has accepted as one durable unit. A consumer should expose committed results, not intermediate values from a transaction that might be rolled back. If a capture protocol streams unfinished transactions, the consumer must respect their eventual commit or abort.
+
+A typical path has five steps:
+
+1. The application changes the source inside a transaction.
+2. The database commits and records enough information for recovery and capture.
+3. A **connector**, a process that reads and translates changes, produces events.
+4. A **consumer**, the process handling those events, updates the sink.
+5. The consumer saves progress only after the corresponding effects are safe.
+
+A **broker** is a service that stores and distributes messages between producers and consumers. A broker can sit between steps 3 and 4 so several consumers can progress independently. CDC does not require one, and adding one does not automatically make the entire path atomic.
+
+### Why two independent writes fail
+
+An application that writes the source and search separately performs a **dual write**. Either destination can accept its write while the other fails. Reversing the order changes which copy is wrong. It does not remove the interval between them.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Update search after a sale | Save the row, then make one search request | Consume the committed change with a recoverable checkpoint |
+| Survive retries | Increment a total on every delivery | Deduplicate by event identity or apply an absolute value safely |
+| Initialize an empty index | Copy rows, then start watching new changes | Coordinate a consistent snapshot with a retained log boundary |
+| Remove a product | Ignore events with no new row | Apply the delete using its key |
+| Recover after a write failure | Save progress before attempting the sink write | Save progress with, or after, the durable effect |
+
+CDC moves the retry responsibility to a persistent pipeline. It does not promise instantaneous search results. **Lag** is how far the sink trails the source, measured as elapsed time or a distance in the stream. A successful source write can therefore precede visible search changes. Applications must decide whether that delay is acceptable.
+
+### What an event needs to say
+
+An **event key** identifies the entity being changed, such as product 7. An **event identity** identifies one particular change to that entity. They are different: product 7 can have thousands of changes.
+
+An **envelope** is the metadata wrapped around an event's row data. Our teaching envelope contains a source position, key, operation, and new value. A real envelope may also contain old values, transaction information, table names, and schema information. A **schema** describes the fields and their types.
+
+| Operation | Meaning in this lesson | Destination action |
+|---|---|---|
+| Create or update | New absolute row value | Insert or replace the row by key |
+| Delete | The row no longer exists | Remove it by key |
+| Snapshot read | The row existed in the initial copy | Install its starting value |
+
+**Upsert** means insert a missing key or update an existing one. Applying the same absolute value twice is **idempotent**: repetition has the same effect as one application. Incrementing a counter twice is not. Idempotency handles duplicates; it does not by itself handle an older value arriving after a newer one.
+
+### Positions, order, and replay
+
+A **source position** describes where a change belongs in the source stream. A **delivery offset** describes its place in a transport stream, if one exists. Neither is automatically an entity version or a globally unique event identity. Keep the connector's resume token intact rather than inventing a timestamp-based replacement.
+
+Our examples use positive integers for a single ordered stream, with exactly one event per position. Under that assumption, checkpoint 12 means every event through 12 has been applied. **Replay** means reading some earlier events again, usually after a restart. A consumer may receive event 12 again when its effect succeeded but its acknowledgment was lost.
+
+With multiple workers, the largest completed position is not necessarily a safe checkpoint. If 12 finishes while 11 is still pending, saving 12 would skip 11 on restart. Save the largest fully completed prefix, or maintain independent progress for each ordered stream. A **partition** is one such independently ordered part of a larger stream.
+
+### Starting with existing data
+
+A **snapshot** is a consistent view of rows at a defined database boundary. A table scan performed without a suitable consistency mechanism is not necessarily a snapshot: it can mix rows from different moments.
+
+Suppose a copy reads product 7 at 1,200 cents. The source then commits 1,350 cents before capture starts. Search receives the old copy, and capture sees only changes after the new price. That update has fallen into a gap.
+
+The safe conceptual sequence is:
+
+1. Establish a boundary with the database and preserve the changes needed after it.
+2. Read a consistent snapshot associated with that boundary.
+3. Install the snapshot while preserving changes that arrive during the copy.
+4. Apply those changes in the required order, then continue streaming.
+
+**Retention** is how long the required history remains available. Some connectors deliberately overlap the snapshot and stream and remove duplicates. Others coordinate visibility differently. The requirement is that every relevant change is represented, and an older snapshot row cannot overwrite a newer streamed value. A hand-picked timestamp is not a substitute for the connector's snapshot protocol.
+
+## Diagrams and flows
+
+The first diagram follows one event through a direct connector-to-sink pipeline. There is no broker in this version, so the acknowledgment refers to this sink's durable result.
+
+```mermaid caption="A retry after the sink committed" alt="The writer commits product 7 at the source, a reader applies event 12 at the sink, then crashes before acknowledging. Restart resends event 12 and the sink ignores the repeat."
+sequenceDiagram
+  participant W as Writer
+  participant DB as Source
+  participant C as Reader
+  participant S as Sink
+  W->>DB: 1. Commit price 1350
+  DB-->>C: 2. Event 12 for key 7
+  C->>S: 3. Apply and save checkpoint 12
+  S-->>C: Durable success
+  Note over C: Crash before source acknowledgment
+  DB-->>C: 4. Resend event 12 after restart
+  C->>S: 5. Apply event 12 again
+  S-->>C: Already completed
+  C-->>DB: 6. Acknowledge safe progress
+```
+
+Read top to bottom: the writer and source establish the fact, the reader transfers it, and the sink's saved checkpoint makes the second delivery harmless. Separate participants reveal why an acknowledgment can disappear even after the sink has finished. With a broker, source-to-broker progress and broker-to-sink progress are separate checkpoints.
+
+```mermaid caption="The consumer's recovery states" alt="A consumer starts with a snapshot if it has no checkpoint. It streams after snapshot handoff, resumes retained history after interruption, or requires rebuilding if its history has expired."
+stateDiagram-v2
+  [*] --> Decide: Start
+  Decide --> Snapshot: No usable starting state
+  Decide --> Resume: Saved state exists
+  Snapshot --> Streaming: Snapshot and handoff complete
+  Streaming --> Resume: Interruption
+  Resume --> Streaming: Required history retained
+  Resume --> Rebuild: Required history gone
+  Rebuild --> Snapshot: Start coordinated rebuild
+```
+
+Read each arrow as a recovery decision: a checkpoint is useful only with matching sink state and available history, so the missing-history branch returns to initialization. The states describe lifecycle choices, not a promise that a product automatically repairs every failure.
+
+<Stepper title="Predict the state at a crash boundary">
+<Step title="1. Source commits event 12">
+
+| Source price | Sink price | Sink checkpoint |
+|---|---|---|
+| 1350 | 1200 | 11 |
+
+The source is ahead. A crash here leaves event 12 available for later delivery.
+</Step>
+<Step title="2. Sink commits the price and checkpoint together">
+
+| Source price | Sink price | Sink checkpoint |
+|---|---|---|
+| 1350 | 1350 | 12 |
+
+Both destination changes share one transaction. A failure before its commit keeps the previous pair; a failure after it keeps this pair.
+</Step>
+<Step title="3. Reader restarts and receives event 12 again">
+
+| Incoming position | Saved checkpoint | Action |
+|---|---|---|
+| 12 | 12 | Skip the already committed effect |
+
+The consumer compares progress before writing. Predict the result for event 13: it must be applied, because it is beyond the saved checkpoint.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+The cells use **CPython 3.13.1** and only its standard library. Their displayed outputs were produced by running them. They simulate delivery with lists; the SQLite example uses actual transactions but does not read a real database replication log. Each cell runs independently.
+
+### 1. Minimal: reproduce the dual-write gap
+
+Inject a failure after the authoritative write. Catching an exception keeps the demonstration running; a real process crash would stop the application at that point.
+
+```python run title="dual_write.py"
+source: dict[int, int] = {7: 1200}
+search: dict[int, int] = {7: 1200}
+try:
+    source[7] = 1350
+    raise RuntimeError("process stopped before search write")
+except RuntimeError:
+    print("request interrupted")
+print("source:", source[7])
+print("search:", search[7])
+```
+
+```output
+request interrupted
+source: 1350
+search: 1200
+```
+
+**Common mistake.** Retrying the original business operation can create a second sale while trying to repair search. Capture should repeat the derived update, with a stable identity or version, without repeating the user's purchase.
+
+### 2. Intermediate: duplicates, old updates, and deletes
+
+This consumer uses an entity version assigned by one authoritative writer. It keeps the version even after a delete so an older update cannot resurrect the product. That retained deletion metadata is a **tombstone**, a remembered deletion. The operation and version must be updated together in a concurrent production sink.
+
+```python run title="versioned_projection.py"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Change:
+    key: int
+    version: int
+    price: int | None  # None means delete in this teaching model.
+
+prices: dict[int, int] = {}
+versions: dict[int, int] = {}
+events = [
+    Change(7, 1, 1200),
+    Change(7, 2, 1350),
+    Change(7, 2, 1350),
+    Change(7, 3, None),
+    Change(7, 2, 1350),
+    Change(7, 4, 1400),
+]
+for event in events:
+    if event.version <= versions.get(event.key, 0):
+        print("skip", event.version)
+        continue
+    if event.price is None:
+        prices.pop(event.key, None)
+    else:
+        prices[event.key] = event.price
+    versions[event.key] = event.version
+    print("apply", event.version, sorted(prices.items()))
+```
+
+```output
+apply 1 [(7, 1200)]
+apply 2 [(7, 1350)]
+skip 2
+apply 3 []
+skip 2
+apply 4 [(7, 1400)]
+```
+
+**Execution flow.** Version 2 is harmless when repeated and too old after deletion at version 3. Version 4 represents a legitimate recreation. Versions must continue increasing across deletion and recreation; resetting them to 1 would cause the consumer to reject the new product.
+
+This rule is valid for absolute state from one ordering authority. It would be wrong to discard an older, previously unseen increment: both increments might matter. A position from an unrelated source is also not comparable to these versions.
+
+### 3. Advanced: the snapshot gap
+
+Model a coordinated snapshot at boundary 10. In the bad path, capture begins at 11 after copying the old value. In the good path, retained events after boundary 10 fill the gap.
+
+```python run title="snapshot_handoff.py"
+snapshot: dict[int, int] = {7: 1200}
+boundary = 10
+retained: list[tuple[int, int, int]] = [(11, 7, 1350), (12, 8, 800)]
+
+def rebuild(start_after: int) -> dict[int, int]:
+    result = dict(snapshot)
+    for position, key, price in retained:
+        if position > start_after:
+            result[key] = price
+    return result
+
+print("gap:", sorted(rebuild(11).items()))
+print("covered:", sorted(rebuild(boundary).items()))
+```
+
+```output
+gap: [(7, 1200), (8, 800)]
+covered: [(7, 1350), (8, 800)]
+```
+
+**Common mistake.** The snapshot and boundary are given as a coordinated pair here. Reading a maximum sequence number and then issuing unrelated row queries would not establish that pair in a live database. Also, a snapshot supplies current state, not every historical event: it cannot reconstruct how many times a product changed price before the boundary.
+
+### 4. Real world: commit the effect and checkpoint together
+
+The complete script is also saved as `cdc_lab.py` beside this lesson. SQLite provides the transactional destination. The source stream has ordered, unique positions; a repeated delivery reuses its original position. The deliberate failure occurs after the row write but before saving progress, inside the same transaction.
+
+```python run title="cdc_lab.py"
+import sqlite3
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Event:
+    position: int
+    key: int
+    price: int | None
+
+def apply(db: sqlite3.Connection, event: Event, fail: bool = False) -> bool:
+    with db:
+        row = db.execute("SELECT position FROM progress WHERE id = 1").fetchone()
+        assert row is not None
+        if event.position <= int(row[0]):
+            return False
+        if event.price is None:
+            db.execute("DELETE FROM products WHERE id = ?", (event.key,))
+        else:
+            db.execute(
+                "INSERT INTO products(id, price) VALUES (?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET price = excluded.price",
+                (event.key, event.price),
+            )
+        if fail:
+            raise RuntimeError("injected failure before commit")
+        db.execute("UPDATE progress SET position = ? WHERE id = 1", (event.position,))
+    return True
+
+def show(db: sqlite3.Connection, label: str) -> None:
+    products = db.execute("SELECT id, price FROM products ORDER BY id").fetchall()
+    row = db.execute("SELECT position FROM progress WHERE id = 1").fetchone()
+    assert row is not None
+    print(f"{label}: rows={products}, checkpoint={row[0]}")
+
+def main() -> None:
+    db = sqlite3.connect(":memory:")
+    db.executescript(
+        "CREATE TABLE products(id INTEGER PRIMARY KEY, price INTEGER NOT NULL);"
+        "CREATE TABLE progress(id INTEGER PRIMARY KEY CHECK(id = 1), position INTEGER);"
+        "INSERT INTO progress VALUES (1, 0);"
+    )
+    events = [Event(1, 7, 1200), Event(2, 7, 1350), Event(3, 7, None)]
+    apply(db, events[0])
+    try:
+        apply(db, events[1], fail=True)
+    except RuntimeError:
+        print("injected failure")
+    show(db, "after rollback")
+    print("retry applied:", apply(db, events[1]))
+    show(db, "after retry")
+    print("duplicate applied:", apply(db, events[1]))
+    apply(db, events[2])
+    show(db, "after delete")
+    db.close()
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+injected failure
+after rollback: rows=[(7, 1200)], checkpoint=1
+retry applied: True
+after retry: rows=[(7, 1350)], checkpoint=2
+duplicate applied: False
+after delete: rows=[], checkpoint=3
+```
+
+**Execution flow.** `with db` commits when the block succeeds and rolls back when the exception escapes it. The failed event changes neither saved value. Retrying therefore remains possible. A duplicate after a successful commit sees the checkpoint and skips the effect.
+
+The database is in memory so every run starts clean. The exception tests transaction rollback, not persistence through a machine power loss. A real deployment needs persistent storage, appropriate database durability settings, and a recovery test that actually restarts the processes. One worker owns this stream; the function is not a multiworker coordination protocol.
+
+**Alternative implementations.** A sink with no transaction shared with the checkpoint can apply an idempotent, version-checked write first, then acknowledge progress. Replays remain possible. For additive effects, store an event ID and its effect in one transaction so a duplicate cannot add twice. Neither strategy makes an unrelated email or external payment atomic with the local database.
+
+### 5. Debugging demonstration: a checkpoint that lies
+
+This buggy consumer saves progress before attempting a destination write. The test injects failure at that exact boundary and then tries the same event again.
+
+```python run title="checkpoint_first_bug.py"
+checkpoint = 0
+sink: dict[int, int] = {}
+
+def consume(position: int, fail: bool) -> None:
+    global checkpoint
+    if position <= checkpoint:
+        return
+    checkpoint = position  # BUG: promises an effect that has not happened.
+    if fail:
+        raise RuntimeError("destination unavailable")
+    sink[7] = 1350
+
+try:
+    consume(1, fail=True)
+except RuntimeError:
+    print("write failed")
+consume(1, fail=False)
+print("checkpoint:", checkpoint, "sink:", sink)
+```
+
+```output
+write failed
+checkpoint: 1 sink: {}
+```
+
+**Debugging procedure.** First compare the checkpoint to the missing event's position. Next reproduce the write failure while recording whether progress advances. Then inspect the durable destination, not just the success log message. Repair the ordering or transaction boundary and replay the affected range. Merely restarting this buggy code cannot fix its false checkpoint.
+
+## Mental model
+
+**The checkpoint is a promise about completed effects, not a receipt for delivered messages.**
+
+Imagine a notebook with a checkmark beside every completed task. Receiving page 12 does not let you check off page 11. If the notebook is lost, some tasks may repeat. If it claims unfinished work is done, that work may never happen.
+
+This simplifies pipelines that deliberately define completion at an intermediate durable store. A connector can acknowledge the source after a broker stores an event, while the search consumer is still behind. That is safe only because the broker now owns the replay responsibility. Each checkpoint must name its own boundary.
+
+## How it works underneath
+
+### From physical storage to useful events
+
+A **write-ahead log (WAL)** records database changes before the corresponding data pages need to reach durable storage. **Logical decoding** translates storage-level records into row-level changes. PostgreSQL 18 uses a **replication slot**, server-side state tracking a consumer's required history, to support this process. Slots survive disconnections, can resend recent changes after a server crash, and can retain storage while a consumer is absent. These are reasons to handle replay and monitor retained history. [PostgreSQL logical decoding concepts](https://www.postgresql.org/docs/18/logicaldecoding-explanation.html).
+
+The connector and destination do not necessarily share transaction boundaries. Consider a source transaction that lowers stock and inserts an order. If the destination applies those two row events separately, a reader might temporarily see only one effect. Preserving the source's atomic visibility requires transaction metadata, buffering until commit, and a destination that can publish the group together. A search page often tolerates partial progress; a financial reconciliation process may not.
+
+An event's old and new values also have a cost. Capturing more columns increases payload size and may require more source information. A primary key tells the consumer which row to remove, but the old price or old description may not be available. Do not infer a missing value from whatever happens to be in the destination: it might already be stale.
+
+### Multiple leaders change the problem (awareness)
+
+Return to the shop's price book. Now two branches can edit their own copies while disconnected. Branch A changes product 7 to 1,300 cents, while branch B changes it to 1,400. Copying both journals reveals the disagreement but does not decide the correct price.
+
+**Multi-leader replication** lets more than one replica accept writes. A **conflict** arises when independently accepted changes cannot simply be combined under the application's rules. These two price edits are **concurrent** in the distributed sense: neither was made with knowledge of the other. This does not require their clocks to show the same time.
+
+**Conflict resolution** supplies an explicit policy. Options include assigning one owner per product, retaining both versions for a person to review, or choosing one deterministically. **Last-write-wins** chooses the value with the greatest ordering label, often a timestamp plus a tie-breaker. Clock errors can make the winner differ from the last real-world action, and one edit is discarded even when every replica agrees on the winner.
+
+A **conflict-free replicated data type (CRDT)** instead defines operations and merge rules that make replicas converge: replicas eventually reach the same state after receiving the relevant updates. A state-based CRDT exchanges states. Its merge is associative, commutative, and idempotent: grouping, order, and repetition do not change the result. [Preguiça, Baquero, and Shapiro's CRDT overview](https://arxiv.org/abs/1805.06358).
+
+For a **grow-only counter**, each replica owns one nondecreasing component. Replica A's component records all increments made at A, not just the newest increment. Merge by taking the maximum for each component; read the total by summing them.
+
+```python run title="grow_only_counter.py"
+def merge(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
+    keys = left.keys() | right.keys()
+    return {key: max(left.get(key, 0), right.get(key, 0)) for key in sorted(keys)}
+
+a = {"A": 2, "B": 0}
+b = {"A": 0, "B": 3}
+combined = merge(a, b)
+print(combined, "total:", sum(combined.values()))
+print("reverse order:", merge(b, a) == combined)
+print("repeat delivery:", merge(combined, b) == combined)
+```
+
+```output
+{'A': 2, 'B': 3} total: 5
+reverse order: True
+repeat delivery: True
+```
+
+**Execution flow.** A contributes two increments and B contributes three. Taking the maximum preserves each replica's knowledge without adding a repeated state twice. Taking the maximum of the two totals would yield three and lose A's contribution; adding totals on every delivery would overcount retries.
+
+Each replica needs a stable identity and exclusive ownership of its component. Losing its saved count and restarting from zero breaks the model. The counter cannot decrement, choose a product price, or guarantee that two branches never sell the same last item. Convergence means agreement; it does not prove that the agreed result satisfies every business rule.
+
+You will meet these choices in offline editing and regional writes. For ordinary search integration, keep one source authoritative and the destination derived. CDC is a transport for changes, not a conflict resolution policy, and its presence does not turn a system into a multi-leader database.
+
+## Misconceptions
+
+<Callout type="misconception" title="CDC makes search change as soon as my write succeeds">
+The source can commit before capture, delivery, and indexing finish. If a user must immediately see their own update, read the authoritative value or wait for a defined destination progress condition. A fast pipeline still has a lag contract.
+</Callout>
+
+<Callout type="misconception" title="Each database change arrives exactly once">
+A crash can lose an acknowledgment after an effect succeeds. Specify what happens when delivery repeats. Even if one component offers exactly-once behavior within its boundary, the external destination must participate in the guarantee or tolerate replay.
+</Callout>
+
+<Callout type="misconception" title="An upsert handles every replay problem">
+Repeating the same upsert is safe, but a late old upsert can replace a newer value. Preserve per-key order or use an atomic version check. Remember deletions long enough to reject older writes too.
+</Callout>
+
+<Callout type="misconception" title="Once the rows are copied, I can start the stream anywhere">
+The copy and stream must cover one continuous history. A gap loses changes; an unmanaged overlap can overwrite new data with old snapshot rows. Preserve a coordinated boundary and use the connector's handoff procedure.
+</Callout>
+
+<Callout type="misconception" title="A CRDT means there are no business conflicts">
+A merge can make every replica agree that two increments happened. It does not make two sales of the last item acceptable. Check the rule the application needs to preserve, not just whether the merge converges.
+</Callout>
+
+<Callout type="still-confused" title="Two columns: effect and progress">
+Write down two facts for event 12: “price saved?” and “checkpoint saved?” If neither is saved, replay it. If the price alone is saved, replay may repeat the effect, so the write needs to be safe to repeat. If only the checkpoint is saved, recovery will skip unfinished work. A shared transaction permits only the first state or both facts saved together. This accounting exercise is the crash model without any messaging terminology.
+</Callout>
+
+## In practice
+
+### Recognize a real connector's vocabulary
+
+Debezium 3.7's PostgreSQL connector can initialize with a consistent snapshot and then stream committed row changes. Its operation codes include `c` for create, `u` for update, `d` for delete, and `r` for snapshot read. PostgreSQL's **replica identity** setting controls which old-row information is available for updates and deletes. Confirm that the event carries the key your consumer needs. [Debezium PostgreSQL connector](https://debezium.io/documentation/reference/3.7/connectors/postgresql.html).
+
+A Debezium delete event has an absent new row. With the default configuration, a separate **Kafka tombstone**, a keyed record with a null message value, follows it to support removal of old records during log compaction. This differs from the versioned deletion metadata retained by our Python consumer. Identify which layer's tombstone you are discussing. [Delete events](https://debezium.io/documentation/reference/3.7/connectors/postgresql.html#postgresql-delete-events).
+
+### Reproduce the failure drill
+
+From the repository root on macOS with zsh, run the saved example:
+
+```bash title="Run the local CDC failure drill"
+python3 content/stages/8-distributed/replication/change-data-capture/cdc_lab.py
+```
+
+```output
+injected failure
+after rollback: rows=[(7, 1200)], checkpoint=1
+retry applied: True
+after retry: rows=[(7, 1350)], checkpoint=2
+duplicate applied: False
+after delete: rows=[], checkpoint=3
+```
+
+The command creates no files and needs no database server. It exercises rollback, retry, duplicate suppression, and deletion. In a staging deployment, extend the same drill by stopping the connector, restarting the consumer, and checking a real deletion after replay. Verify destination data and progress together.
+
+### Operate the complete path
+
+Track source progress, connector progress, sink progress, and the age of the oldest unapplied change. A connector that is caught up does not prove that search is current. Track write failures separately from transport availability, and measure the time until a destination read actually returns the update.
+
+**Backpressure** means a slow downstream component limits how fast upstream work can proceed. When the sink falls behind, the system must buffer changes somewhere. At 2,000 events per second and 500 bytes per event, a two-hour outage generates 7.2 GB of event payload: multiply 2,000 by 500 by 7,200. Source WAL volume, indexes, replicas, and transport overhead require additional space. Catch-up also needs processing capacity above the ongoing arrival rate.
+
+Do not hide persistent conversion errors by advancing progress past them. Preserve the failing event and decide whether to stop its ordered stream or use an explicit repair procedure. Skipping a malformed price update may leave a product wrong forever even while a dashboard reports zero lag.
+
+Parallelize independent keys while preserving each key's ordering rule. When changing a schema, deploy consumers that accept the new representation before relying on it, and test old retained events against the new code. Renaming a column can break replay long after the source migration succeeds.
+
+Restrict captured tables and columns to the data consumers need. Credentials used for capture can expose many rows, and before-images can carry sensitive values that were later removed. Apply access controls and retention policies to the stream, backups, and sinks as well as the source. Test deletions through every intended destination.
+
+If a daily export meets the product's needs, use it. Low volume and modest freshness requirements often favor a simpler scheduled rebuild. CDC earns its operational cost when repeated full copies are expensive, many consumers need changes, or freshness matters enough to operate a continuous pipeline.
+
+## Design perspective
+
+### Choose the integration contract
+
+| Approach | Useful when | Main cost or failure to address |
+|---|---|---|
+| Scheduled full export | Small data; daily freshness is enough | Recopying data; publish a complete new generation |
+| Poll for changed rows | Reliable update markers exist | Scan load, timestamp ties, late commits, and separately tracked deletes |
+| Log-based CDC | Many writers modify existing tables | Capture operations, retained history, and coupling to row schemas |
+| Transactional outbox plus CDC | Consumers need named business events | Application changes and an explicit event schema |
+| Independent dual writes | Best-effort copies with a repair process | Partial success and ongoing reconciliation |
+
+A **transactional outbox** is a table of intended messages written in the same transaction as the business change. CDC can capture those rows. This preserves intent such as “order accepted,” which a changed status column alone may not explain. An outbox still needs delivery retries and safe consumers. Its detailed treatment comes in [CDC as an outbox](/learn/8-distributed/event-driven-patterns/cdc-as-outbox/).
+
+```mermaid caption="Choose the smallest integration mechanism that meets the requirement" alt="Daily freshness leads to scheduled export. Otherwise a need for business intent leads to outbox plus CDC. Row synchronization leads to log CDC when access is available, or carefully designed polling."
+flowchart TB
+  F{"Daily refresh sufficient?"} -->|yes| E["Scheduled export"]
+  F -->|no| I{"Need business intent?"}
+  I -->|yes| O["Outbox plus CDC"]
+  I -->|no| L{"Log access available?"}
+  L -->|yes| C["Log-based CDC"]
+  L -->|no| P["Polling with delete tracking"]
+```
+
+Read each question as a requirement filter: freshness comes first, event meaning comes second, and source access decides the remaining implementation. The leaves are starting points for a design review, not automatic choices.
+
+### Public system case study: Debezium's outbox router
+
+Debezium's documented outbox router separates an event's unique ID from its entity key. The ID supports duplicate detection; the key groups changes for an entity. Its router converts captured outbox rows into messages for consumers. This is a concrete example of using CDC as plumbing beneath an application-owned event contract. [Outbox Event Router, basic outbox table](https://debezium.io/documentation/reference/3.7/transformations/outbox-event-router.html#basic-outbox-table).
+
+For our shop, copying a price column may be enough for search. A shipping service instead needs a clear event saying an order is ready. That design inference follows from the different questions consumers ask: current row state versus business intent. Neither destination should guess intent from every physical row update.
+
+### Plan the rebuild before the outage
+
+Choose a retention horizon from the longest outage you intend to recover without a fresh snapshot, plus time to catch up. A finite log cannot support arbitrarily old checkpoints. When history is gone, fail visibly and rebuild from a new coordinated snapshot instead of silently starting at the newest event.
+
+Build a replacement search index separately, capture changes during its construction, then switch readers when it reaches an agreed progress boundary. This **cutover** is the moment readers begin using the new generation. Keep the old generation long enough to roll back the routing decision if validation fails. Counts alone are weak validation: two indexes can contain the same number of rows but different keys or prices. Compare samples, deletions, and known updated records too.
+
+Raw CDC makes table structure an integration contract. An outbox adds application work but lets that contract evolve separately. Multi-leader writes add another responsibility: deciding which competing facts are acceptable before asking downstream consumers to project them. Avoid making every consumer invent its own winner.
+
+<Callout type="design" title="The design-review question">
+“After a crash between these two steps, what durable evidence tells us whether this event's effect happened, and can we still replay it?” Ask this at the source, broker, and sink boundaries. Then ask who decides the winner if two sources accept conflicting writes.
+</Callout>
+
+## Exercises
+
+Work from recognizing the pipeline to repairing and designing one. For the debugging exercise, predict the failure before running its tests. For the design exercise, write the restart procedure as carefully as the happy path.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and field reference
+
+CDC carries changes; a projection stores their derived result. A checkpoint names completed progress. An entity version orders one entity's states, while an event identity distinguishes a particular change. A tombstone remembers a deletion. A CRDT converges under its stated update and merge rules.
+
+| Teaching syntax | Meaning and constraint |
+|---|---|
+| `position <= checkpoint` | Already applied in one ordered stream with a completed-prefix checkpoint |
+| `version <= versions[key]` | Obsolete absolute state for that key under one version authority |
+| `prices.pop(key, None)` | Delete safely even when the row is already absent |
+| `with db:` | Commit or roll back the SQLite transaction used in the lab |
+| `max(left[key], right[key])` | Merge one grow-only counter component; never sum duplicate states |
+
+### Rules, pitfalls, and interview prompts
+
+Keep progress and effects consistent. Keep source resume tokens separate from transport offsets. Preserve enough deletion history to reject older data. Before discarding that metadata, prove that older events can no longer return through retries, rebuilds, or retained backups.
+
+Explain the dual-write crash window without using product names. Then explain why an idempotent upsert can still be wrong under reordering. Finally, give an example of replicas agreeing on a state that violates a business rule. These questions connect transaction boundaries, replication lag, and application invariants, which are rules that must remain true.
+
+<KeyPoints />
+
+## Go deeper
+
+The product documentation is versioned; the event shapes in the lab are deliberately smaller teaching models. Read the PostgreSQL concepts for source mechanics, Debezium for connector behavior, and the CRDT paper for the conditions behind convergence.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace a crash before and after the sink commit, and explain whether replay loses, repeats, or safely skips the effect.
+- Build and test a versioned projection that preserves deletes and a snapshot handoff that covers every change.
+- Choose an integration mechanism and explain when multi-leader conflicts need a business policy instead of a counter merge.
+
+</Checkpoint>
+
+<MasteryChecklist />

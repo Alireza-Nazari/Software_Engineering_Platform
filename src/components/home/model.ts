@@ -198,6 +198,11 @@ export function describeWeakness(w: WeakSignal): string {
   return parts.join(' · ');
 }
 
+/** Turns a weakness description into a sentence opening: "You missed …" / "You have 2 card lapses". */
+export function sentence(desc: string): string {
+  return desc.startsWith('missed') ? `You ${desc}` : `You have ${desc}`;
+}
+
 // ------------------------------------------------------------------ continue + recommendations
 
 export function lastOpened(progress: ProgressRecord[]): ProgressRecord | undefined {
@@ -276,7 +281,7 @@ export function recommend({ index, snapshot, limit = 4 }: RecommendInput): Recom
       if (!p) continue;
       const w = weakById.get(pre);
       if (w) {
-        push({ kind: 'revisit', title: `Revisit ${p.title}`, reason: `You ${describeWeakness(w)}; review ${p.code} first. ${currentLesson.code} builds on it.`, path: p.path, lessonId: p.id, code: p.code });
+        push({ kind: 'revisit', title: `Revisit ${p.title}`, reason: `${sentence(describeWeakness(w))}; review ${p.code} first. ${currentLesson.code} builds on it.`, path: p.path, lessonId: p.id, code: p.code });
         break;
       }
     }
@@ -285,7 +290,7 @@ export function recommend({ index, snapshot, limit = 4 }: RecommendInput): Recom
   const topWeak = weak.find((w) => !used.has(w.lessonId) && index.byId.has(w.lessonId));
   if (topWeak) {
     const l = index.byId.get(topWeak.lessonId)!;
-    push({ kind: 'practice', title: `Practise ${l.title}`, reason: `You ${describeWeakness(topWeak)}. Redo its quiz and exercises.`, path: l.path, lessonId: l.id, code: l.code });
+    push({ kind: 'practice', title: `Practise ${l.title}`, reason: `${sentence(describeWeakness(topWeak))}. Redo its quiz and exercises.`, path: l.path, lessonId: l.id, code: l.code });
   }
 
   if (currentLesson && levelRank(lvl(currentLesson.id)) < levelRank('proficient') && !current?.markedDoneAt) {

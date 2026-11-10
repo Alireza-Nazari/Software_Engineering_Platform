@@ -6,6 +6,7 @@
  * server (the registry reads `meta` eagerly at build time).
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import type React from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, Pause, Play, RotateCcw } from 'lucide-react';
 import './lab-sys.css';
 
@@ -38,6 +39,20 @@ export function useInterval(fn: () => void, ms: number, active: boolean) {
     }, ms);
     return () => window.clearInterval(id);
   }, [ms, active]);
+}
+
+/** Observe an element's content width (null until measured, e.g. during SSR). */
+export function useElementWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number | null] {
+  const ref = useRef<T>(null);
+  const [w, setW] = useState<number | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([e]) => setW(Math.floor(e!.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, w];
 }
 
 export interface Stepper {
@@ -398,21 +413,48 @@ export function SequenceDiagram({
 }) {
   const pad = 16;
   const headH = 46;
-  const width = Math.max(320, participants.length * laneWidth);
+  // Draw at the container's real width so text keeps its size; below a minimum lane spacing
+  // the region scrolls horizontally instead of shrinking the text.
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [cw, setCw] = useState<number | null>(null);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([e]) => setCw(Math.floor(e!.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const minWidth = participants.length * 112 + pad * 2;
+  const width = cw ? Math.max(cw, minWidth) : Math.max(320, participants.length * laneWidth);
+  const spacing = (width - pad * 2) / participants.length;
+  const fit = (text: string, lanes: number) => {
+    const max = Math.max(10, Math.floor((lanes * spacing + spacing * 0.7) / 6.7));
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  };
   const height = headH + 18 + messages.length * rowHeight + 12;
   const xOf = (id: string) => {
     const i = participants.findIndex((p) => p.id === id);
     return pad + (i + 0.5) * ((width - pad * 2) / participants.length);
   };
+  // Keep the current message in view when the diagram is wider than its container.
+  const cur = messages[current];
+  const curMid = cur ? (xOf(cur.from) + xOf(cur.to)) / 2 : null;
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || curMid === null || el.scrollWidth <= el.clientWidth + 1) return;
+    const scale = el.scrollWidth / width;
+    const target = curMid * scale - el.clientWidth / 2;
+    el.scrollTo({ left: Math.max(0, target), behavior: 'auto' });
+  }, [curMid, width]);
   const shown = messages.slice(0, current + 1);
   const desc = shown.map((m, i) => `${i + 1}. ${labelOf(participants, m.from)} to ${labelOf(participants, m.to)}: ${m.label}${m.detail ? ` (${m.detail})` : ''}${m.kind === 'lost' ? ' — lost' : ''}`).join('. ');
 
   return (
-    <div className="lsx-scroll" tabIndex={0} role="group" aria-label={`${title} (scrollable)`}>
-      <svg className="lsx-svg lsx-minw" viewBox={`0 0 ${width} ${height}`} style={{ ['--min-w' as string]: `${Math.min(width, 560)}px` }} role="img" aria-label={`${title}. ${desc}`}>
+    <div className="lsx-scroll" ref={wrapRef} tabIndex={0} role="group" aria-label={`${title} (scrollable)`}>
+      <svg className="lsx-svg lsx-minw" viewBox={`0 0 ${width} ${height}`} style={{ ['--min-w' as string]: `${minWidth}px` }} role="img" aria-label={`${title}. ${desc}`}>
         {participants.map((p) => {
           const x = xOf(p.id);
-          const w = Math.min(laneWidth - 18, 132);
+          const w = Math.min(spacing - 14, 132);
           return (
             <g key={p.id}>
               <line x1={x} y1={headH} x2={x} y2={height - 6} className="lane" />
@@ -467,7 +509,7 @@ export function SequenceDiagram({
               </text>
               {m.detail && (
                 <text x={m.kind === 'self' ? x1 + 36 : mid} y={y + 15} textAnchor={m.kind === 'self' ? 'start' : 'middle'} className="t-muted t-mono t-small">
-                  {m.detail}
+                  {fit(m.detail, Math.max(1, Math.abs(x2raw - x1) / spacing))}
                 </text>
               )}
               {m.note && (

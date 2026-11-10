@@ -91,7 +91,7 @@ export const STYLES: Style[] = [
       n('web', 'Web framework', 240, 30, 'external', undefined, 132, 30),
       n('ctrl', 'OrderController', 240, 76, 'service', undefined, 132, 32),
       n('uc', 'PlaceOrder', 160, 182, 'core', 'use case', 120, 40),
-      n('ent', 'Order', 300, 196, 'core', 'entity', 100, 36),
+      n('ent', 'Order', 300, 212, 'core', 'entity', 100, 34),
       n('gw', 'OrderGateway', 440, 182, 'port', 'interface', 116, 40),
       n('sqlgw', 'SqlOrderGateway', 450, 76, 'service', 'adapter', 132, 32),
       n('db', 'Database', 488, 30, 'store', undefined, 120, 30),

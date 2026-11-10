@@ -51,7 +51,7 @@ export default function IsolationLevelsExplorer({ initial, standalone }: Explore
   };
 
   const finalText = Object.entries(full.final)
-    .map(([k, v]) => `${k.split(':')[1]} = ${v}`)
+    .map(([k, v]) => `${k.replace(':', ' ')} = ${v}`)
     .join(', ');
 
   return (
@@ -93,6 +93,9 @@ export default function IsolationLevelsExplorer({ initial, standalone }: Explore
                 const r = run.results[i];
                 const cell = (
                   <div className="lsx-stmt">
+                    <span className="lsx-stmt-tx" aria-hidden="true">
+                      {st.tx}
+                    </span>
                     <code>{st.sql}</code>
                     {r && (
                       <span className="lsx-stmt-result" data-status={r.status}>

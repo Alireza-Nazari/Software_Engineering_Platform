@@ -4,7 +4,7 @@
  */
 import { useState } from 'react';
 import type { ExplorerMeta, ExplorerProps } from '../../../contracts/explorer';
-import { Arrow, Chip, EventLog, Explain, ExplorerFrame, Stat, useInterval, useReducedMotion, type EdgeTone, type LogEntry } from '../../../lib/lab-sys/ui';
+import { Arrow, Chip, EventLog, Explain, ExplorerFrame, Stat, useElementWidth, useInterval, useReducedMotion, type EdgeTone, type LogEntry } from '../../../lib/lab-sys/ui';
 import { Play, RotateCcw, Square } from 'lucide-react';
 import { STATE_INFO, TRANSITIONS, TYPICAL_LIFE, apply, available, countersOf, whyNot, type PEvent, type PState } from './model';
 
@@ -21,24 +21,53 @@ export const meta: ExplorerMeta = {
 
 const W = 110;
 const H = 38;
-const POS: Record<PState, { x: number; y: number }> = {
-  new: { x: 70, y: 50 },
-  ready: { x: 250, y: 50 },
-  running: { x: 470, y: 50 },
-  zombie: { x: 650, y: 50 },
-  blocked: { x: 360, y: 200 },
-  terminated: { x: 650, y: 200 },
+type Pos = Record<PState, { x: number; y: number }>;
+type Edge = { x1: number; y1: number; x2: number; y2: number; lx: number; ly: number; anchor?: 'start' | 'middle' | 'end' };
+
+/** Wide layout (two rows). */
+const WIDE: { box: string; minW: number; pos: Pos; edges: Record<PEvent, Edge> } = {
+  box: '0 0 720 235',
+  minW: 540,
+  pos: {
+    new: { x: 70, y: 50 },
+    ready: { x: 250, y: 50 },
+    running: { x: 470, y: 50 },
+    zombie: { x: 650, y: 50 },
+    blocked: { x: 360, y: 200 },
+    terminated: { x: 650, y: 200 },
+  },
+  edges: {
+    admit: { x1: 125, y1: 50, x2: 195, y2: 50, lx: 160, ly: 40 },
+    dispatch: { x1: 305, y1: 42, x2: 415, y2: 42, lx: 360, ly: 33 },
+    preempt: { x1: 415, y1: 60, x2: 305, y2: 60, lx: 360, ly: 80 },
+    block: { x1: 450, y1: 69, x2: 385, y2: 181, lx: 432, ly: 135, anchor: 'start' },
+    wake: { x1: 335, y1: 181, x2: 268, y2: 69, lx: 290, ly: 135, anchor: 'end' },
+    exit: { x1: 525, y1: 50, x2: 595, y2: 50, lx: 560, ly: 40 },
+    reap: { x1: 650, y1: 69, x2: 650, y2: 181, lx: 660, ly: 128, anchor: 'start' },
+  },
 };
 
-/** Edge geometry per event: endpoints and label anchor. */
-const EDGES: Record<PEvent, { x1: number; y1: number; x2: number; y2: number; lx: number; ly: number; anchor?: 'start' | 'middle' | 'end' }> = {
-  admit: { x1: 125, y1: 50, x2: 195, y2: 50, lx: 160, ly: 40 },
-  dispatch: { x1: 305, y1: 42, x2: 415, y2: 42, lx: 360, ly: 33 },
-  preempt: { x1: 415, y1: 60, x2: 305, y2: 60, lx: 360, ly: 80 },
-  block: { x1: 450, y1: 69, x2: 385, y2: 181, lx: 432, ly: 135, anchor: 'start' },
-  wake: { x1: 335, y1: 181, x2: 268, y2: 69, lx: 290, ly: 135, anchor: 'end' },
-  exit: { x1: 525, y1: 50, x2: 595, y2: 50, lx: 560, ly: 40 },
-  reap: { x1: 650, y1: 69, x2: 650, y2: 181, lx: 660, ly: 128, anchor: 'start' },
+/** Narrow layout (phones): tall, so text keeps its size. */
+const NARROW: typeof WIDE = {
+  box: '0 0 360 470',
+  minW: 0,
+  pos: {
+    new: { x: 75, y: 35 },
+    ready: { x: 75, y: 130 },
+    running: { x: 285, y: 130 },
+    blocked: { x: 180, y: 250 },
+    zombie: { x: 285, y: 345 },
+    terminated: { x: 285, y: 440 },
+  },
+  edges: {
+    admit: { x1: 75, y1: 54, x2: 75, y2: 111, lx: 83, ly: 87, anchor: 'start' },
+    dispatch: { x1: 130, y1: 122, x2: 230, y2: 122, lx: 180, ly: 114 },
+    preempt: { x1: 230, y1: 138, x2: 130, y2: 138, lx: 180, ly: 154 },
+    block: { x1: 270, y1: 149, x2: 205, y2: 231, lx: 245, ly: 200, anchor: 'start' },
+    wake: { x1: 155, y1: 231, x2: 90, y2: 149, lx: 112, ly: 200, anchor: 'end' },
+    exit: { x1: 310, y1: 149, x2: 310, y2: 326, lx: 318, ly: 290, anchor: 'start' },
+    reap: { x1: 285, y1: 364, x2: 285, y2: 421, lx: 293, ly: 397, anchor: 'start' },
+  },
 };
 
 const SHORT: Record<PEvent, string> = { admit: 'admit', dispatch: 'dispatch', preempt: 'timer', block: 'I/O wait', wake: 'I/O done', exit: 'exit()', reap: 'wait()' };
@@ -47,6 +76,8 @@ export default function ProcessLifecycleExplorer({ standalone }: ExplorerProps) 
   const [state, setState] = useState<PState>('new');
   const [history, setHistory] = useState<PEvent[]>([]);
   const [auto, setAuto] = useState(false);
+  const [wrapRef, width] = useElementWidth<HTMLDivElement>();
+  const L = width !== null && width < 520 ? NARROW : WIDE;
   const reduced = useReducedMotion();
   const last = history.at(-1);
   const lastT = last ? TRANSITIONS.find((t) => t.event === last) : undefined;
@@ -117,10 +148,10 @@ export default function ProcessLifecycleExplorer({ standalone }: ExplorerProps) 
         </div>
       </div>
 
-      <div className="lsx-stage lsx-stage-plain lsx-scroll" tabIndex={0} role="group" aria-label="State diagram (scrollable)">
-        <svg className="lsx-svg lsx-minw" viewBox="0 0 720 235" style={{ ['--min-w' as string]: '540px' }} role="img" aria-label={`Process state diagram. Current state: ${STATE_INFO[state].label}. Possible next events: ${available(state).map((t) => t.label).join(', ') || 'none'}.`}>
+      <div ref={wrapRef} className="lsx-stage lsx-stage-plain lsx-scroll" tabIndex={0} role="group" aria-label="State diagram">
+        <svg className="lsx-svg lsx-minw" viewBox={L.box} style={{ ['--min-w' as string]: `${L.minW}px` }} role="img" aria-label={`Process state diagram. Current state: ${STATE_INFO[state].label}. Possible next events: ${available(state).map((t) => t.label).join(', ') || 'none'}.`}>
           {TRANSITIONS.map((t) => {
-            const g = EDGES[t.event];
+            const g = L.edges[t.event];
             const tone: EdgeTone = last === t.event ? 'accent' : can.has(t.event) ? 'default' : 'muted';
             return (
               <g key={t.event}>
@@ -131,8 +162,8 @@ export default function ProcessLifecycleExplorer({ standalone }: ExplorerProps) 
               </g>
             );
           })}
-          {(Object.keys(POS) as PState[]).map((s) => {
-            const p = POS[s];
+          {(Object.keys(L.pos) as PState[]).map((s) => {
+            const p = L.pos[s];
             const cur = s === state;
             return (
               <g key={s} className="anim">

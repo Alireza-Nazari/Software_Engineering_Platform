@@ -31,7 +31,8 @@ const R = 128;
 
 function polar(pos: number, r: number) {
   const a = (pos / RING) * Math.PI * 2 - Math.PI / 2;
-  return { x: CX + r * Math.cos(a), y: CY + r * Math.sin(a) };
+  // rounded so server and browser render identical attributes (Math.cos differs in the last bits)
+  return { x: Math.round((CX + r * Math.cos(a)) * 100) / 100, y: Math.round((CY + r * Math.sin(a)) * 100) / 100 };
 }
 
 export default function ConsistentHashingExplorer({ initial, standalone }: ExplorerProps<Initial>) {

@@ -92,10 +92,11 @@ export default function MvccExplorer({ standalone }: ExplorerProps) {
               <th scope="col">xmax</th>
               {active.map((t) => (
                 <th key={t.xid} scope="col">
-                  seen by {t.xid}
+                  <span className="lsx-sr">visible to transaction </span>
+                  {t.xid} sees
                 </th>
               ))}
-              <th scope="col">seen by a new query</th>
+              <th scope="col">new query sees</th>
             </tr>
           </thead>
           <tbody>
@@ -154,7 +155,7 @@ function XidCell({ state, xid }: { state: MvccState; xid: number }) {
 function Seen({ yes }: { yes: boolean }) {
   return (
     <span className="lsx-seen" data-yes={yes ? 'true' : 'false'}>
-      {yes ? 'visible' : 'hidden'}
+      {yes ? 'yes' : 'no'}
     </span>
   );
 }
@@ -174,7 +175,8 @@ function TxCard({ tx, state, apply }: { tx: Tx; state: MvccState; apply: (r: OpR
         <Chip tone={STATUS_TONE[tx.status]}>{tx.status === 'active' ? 'running' : tx.status}</Chip>
       </div>
       <p className="lsx-note font-mono">
-        snapshot: running at start = [{tx.snapshot.xip.join(', ')}], next xid = {tx.snapshot.xmax}
+        snapshot: sees commits of xid &lt; {tx.snapshot.xmax}
+        {tx.snapshot.xip.length ? `, except running ${tx.snapshot.xip.join(', ')}` : ''}
       </p>
       {activeTx ? (
         <>

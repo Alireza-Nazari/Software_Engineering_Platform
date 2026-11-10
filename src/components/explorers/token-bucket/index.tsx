@@ -202,7 +202,7 @@ export default function TokenBucketExplorer({ initial, standalone }: ExplorerPro
         </div>
         <div className="lsx-side">
           <div className="lsx-stats">
-            <Stat label="Tokens now" value={tokensNow.toFixed(1)} hint={`of ${params.capacity}`} tone="accent" />
+            <Stat label="Tokens now" value={tokensNow.toFixed(1)} hint={`of ${params.capacity}`} />
             <Stat label="Allowed (10 s)" value={okCount} tone="success" />
             <Stat label="Rejected (10 s)" value={recent.length - okCount} tone={recent.length - okCount ? 'danger' : 'default'} />
           </div>

@@ -121,7 +121,7 @@ export default function ReplicationLagExplorer({ initial, standalone }: Explorer
           </svg>
         </div>
         <div className="lsx-side">
-          <Explain title={cur ? titleOf(cur) : 'Ready'} tone={cur?.kind === 'read' ? (cur.stale || cur.nonMonotonic ? 'danger' : 'success') : 'default'}>
+          <Explain title={cur ? titleOf(cur) : 'Ready'} tone={cur?.kind === 'read' ? (cur.stale || cur.nonMonotonic ? 'danger' : 'success') : 'muted'}>
             {cur ? explainOf(cur, policy) : `Press next to replay. Follower 1 lags ${lag1} ms and follower 2 lags ${lag2} ms behind the leader.`}
           </Explain>
           <div className="lsx-stats">
@@ -142,8 +142,8 @@ function EventMark({ e, x, current }: { e: Event; x: (t: number) => number; curr
     const y2 = laneY('leader');
     return (
       <g>
-        <Arrow x1={x(e.t)} y1={y1} x2={x(e.t)} y2={y2 - 6} tone={current ? 'accent' : 'default'} />
-        <text x={x(e.t) + 5} y={y1 - 8} className={`t-small${current ? ' t-accent t-strong' : ''}`}>
+        <Arrow x1={x(e.t)} y1={y1} x2={x(e.t)} y2={y2 - 6} tone="default" />
+        <text x={x(e.t) + 5} y={y1 - 8} className={`t-small${current ? ' t-strong' : ' t-muted'}`}>
           write "{e.write.value}"
         </text>
         {e.ackAt > e.t && (
@@ -162,8 +162,8 @@ function EventMark({ e, x, current }: { e: Event; x: (t: number) => number; curr
     const y2 = laneY(e.replica);
     return (
       <g>
-        <Arrow x1={x(e.write.t)} y1={y1 + 4} x2={x(e.t)} y2={y2 - 6} tone={current ? 'accent' : 'muted'} dashed />
-        <circle cx={x(e.t)} cy={y2} r={4} className={current ? 'fill-accent' : 'fill-muted'} />
+        <Arrow x1={x(e.write.t)} y1={y1 + 4} x2={x(e.t)} y2={y2 - 6} tone={current ? 'default' : 'muted'} dashed />
+        <circle cx={x(e.t)} cy={y2} r={4} className={current ? 'lsx-rl-cur' : 'fill-muted'} />
       </g>
     );
   }

@@ -30,7 +30,7 @@ const CY = 165;
 const RAD = 118;
 const pos = (i: number, n: number) => {
   const a = (i / n) * Math.PI * 2 - Math.PI / 2;
-  return { x: CX + RAD * Math.cos(a), y: CY + RAD * Math.sin(a) };
+  return { x: Math.round((CX + RAD * Math.cos(a)) * 100) / 100, y: Math.round((CY + RAD * Math.sin(a)) * 100) / 100 };
 };
 
 const SPEEDS = { slow: 2, normal: 6 } as const;

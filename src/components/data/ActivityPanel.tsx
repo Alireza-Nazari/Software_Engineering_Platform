@@ -44,7 +44,10 @@ export default function ActivityPanel() {
   cols.forEach((c, i) => {
     const d = new Date(`${c[0].date}T12:00:00`);
     const prev = i > 0 ? new Date(`${cols[i - 1][0].date}T12:00:00`) : null;
-    if (!prev || prev.getMonth() !== d.getMonth()) months.push({ col: i, label: d.toLocaleDateString(undefined, { month: 'short' }) });
+    if (prev && prev.getMonth() === d.getMonth()) return;
+    // Skip a label that would collide with the previous one (partial first month).
+    if (months.length && i - months[months.length - 1].col < 3) months.pop();
+    months.push({ col: i, label: d.toLocaleDateString(undefined, { month: 'short' }) });
   });
 
   return (

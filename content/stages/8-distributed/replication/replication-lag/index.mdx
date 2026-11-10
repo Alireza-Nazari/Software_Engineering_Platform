@@ -1,0 +1,510 @@
+---
+id: s8/replication/replication-lag
+code: "8.04.02"
+title: "Replication lag and the anomalies it causes"
+description: "Trace stale reads to replication progress, measure the right kind of lag, and choose a read policy that preserves a user's required history."
+stage: 8
+module: replication
+slug: replication-lag
+order: 2
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I010-02]
+prerequisites:
+  - s8/replication/single-leader-sync-vs-async
+  - s8/consistency-and-availability/session-guarantees
+related:
+  - s8/consistency-and-availability/eventual-consistency
+usedLater:
+  - s8/replication/failover-and-split-brain
+  - s8/replication/replication-logs
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [replication, replication-lag, stale-reads, read-your-writes, monotonic-reads]
+objectives:
+  - "Predict which profile version each follower returns from an ordered event trace."
+  - "Distinguish stale reads, read-your-writes violations, and monotonic-read violations."
+  - "Separate transport backlog from replay backlog and explain why an idle timestamp can mislead."
+  - "Implement a version-aware read decision with bounded waiting and an explicit fallback."
+  - "Choose a read policy for a product requirement and justify its latency and capacity costs."
+mastery:
+  recognize:
+    - "Identify two different lag anomalies in a four-event read history."
+  explain:
+    - "Explain why receiving or durably storing a change does not make it visible to queries."
+  implement:
+    - "Route a read only to a server whose applied position reaches the required session position."
+  debug:
+    - "Find a received-versus-applied routing bug and write a test that exposes it."
+  design:
+    - "Specify a read policy, wait deadline, and timeout behavior for a profile-edit flow."
+  evaluate:
+    - "Reject a freshness claim based only on average lag, an idle timestamp, or a fixed sleep."
+references:
+  - title: "PostgreSQL 18: Log-Shipping Standby Servers"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/warm-standby.html
+    section: "26.2.5 Streaming Replication; 26.2.8 Synchronous Replication"
+    version: "PostgreSQL 18"
+    why: "Explains asynchronous visibility delay and the difference between durable receipt and remote application."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain its notices when redistributing documentation."
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "PostgreSQL 18: The Cumulative Statistics System"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/monitoring-stats.html
+    section: "27.2.4 pg_stat_replication, especially replay_lsn and the lag-column note"
+    version: "PostgreSQL 18"
+    why: "Defines replication progress fields and explains why lag intervals are neither catch-up estimates nor always zero when idle."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain its notices when redistributing documentation."
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "PostgreSQL 18: System Administration Functions"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/functions-admin.html
+    section: "9.28.3 Backup Control Functions; 9.28.4 Recovery Control Functions"
+    version: "PostgreSQL 18"
+    why: "Defines WAL-position differences, receive and replay positions, and the timestamp of the last replayed transaction."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain its notices when redistributing documentation."
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+You change your profile name, see “Saved,” and reload the page; the old name returns. Another reload shows the new name, then the old name again. A successful write and a healthy database connection can coexist with both failures when reads reach copies that have not applied the same changes.
+
+## Where it fits
+
+[Single-leader replication](/learn/8-distributed/replication/single-leader-sync-vs-async/) introduced the **leader**, which accepts writes, and **followers**, which copy them. [Session guarantees](/learn/8-distributed/consistency-and-availability/session-guarantees/) described promises made to one user's sequence of requests. Here we connect those promises to the progress of individual followers.
+
+```mermaid caption="From replication progress to read behavior" alt="Single-leader replication and session guarantees both lead to replication lag; lag then informs failover decisions."
+flowchart TB
+  L["Single leader"] -->|copies take time| R["Replication lag"]
+  S["Session guarantees"] -->|constrain reads| R
+  R -->|missing history matters| F["Failover"]
+```
+
+Read downward: copying creates a delay, session promises constrain which copies may serve reads, and missing history matters when changing leaders.
+
+The next lesson covers **failover**, replacing an unavailable leader, and **split brain**, competing servers acting as leader: [Failover and split brain](/learn/8-distributed/replication/failover-and-split-brain/). This lesson assumes one stable leader and one ordered history.
+
+## Intuitive explanation
+
+Imagine a reception desk with a master appointment book and two assistants with copied books. The receptionist corrects your name and says “Done.” An assistant can still read your old name until they copy the correction. Asking a different assistant can even take you from a newer copy back to an older one.
+
+The master book is the leader. Each copied book is a follower. The stream of corrections is the **replication log**, an ordered record of changes. Copying a correction into a follower's readable state is **applying**, also called **replaying**, that change.
+
+**Replication lag** is the delay or progress gap between a change at the leader and its arrival or application at a follower. For a read, application is the important milestone. We must name the milestone whenever we report lag.
+
+Suppose version 1 says “Ana” and version 2 says “Ana Silva.” The leader can acknowledge version 2 while a follower still serves version 1. Nothing has undone the write. You asked a copy that has not reached it.
+
+## Core explanation
+
+### One write, several milestones
+
+A **commit** makes a transaction's changes accepted as a unit. An **acknowledgment** is the success response sent to the client. With asynchronous replication, that response does not wait for every follower to apply the commit.
+
+Follow one committed profile update:
+
+1. The leader records the change and its commit.
+2. The leader acknowledges success under its configured durability policy.
+3. A follower receives the log data. It can still serve the old profile.
+4. The follower saves the data to durable storage, which survives the failures covered by that storage's guarantees.
+5. The follower replays the transaction. A new read can now see its changes.
+
+Steps 2 and 3 can overlap or occur in either order. The essential fact is that asynchronous success does not require step 5. **Durability** asks whether stored changes survive failures; **visibility** asks whether a read can observe them.
+
+### Three observable anomalies
+
+An **anomaly** is a result that breaks the promised reading behavior. Whether an old answer is unacceptable depends on that promise.
+
+| Observed history | Name | What would prevent it? |
+|---|---|---|
+| Leader has version 2; a read returns version 1 | Stale read: an older committed state | A read source current enough for the requirement |
+| Your version 2 write succeeds; your next read returns version 1 | Read-your-writes violation | Preserve your acknowledged writes in later reads |
+| You read version 2, then version 1 | Monotonic-read violation | Never move backward through the history you have seen |
+
+**Read-your-writes** preserves your own completed writes within a session. **Monotonic reads** preserve progress across your reads, including changes written by other people. One request can violate both. A reader who never writes can still experience the third anomaly.
+
+With one ordered log, a follower normally exposes a **prefix**: all committed changes through some position. Prefix 8 includes positions 1 through 8. Switching from prefix 8 to prefix 5 explains a backward read without any server undoing data.
+
+Related records can also look inconsistent across requests. You fetch a newly created comment from a fast follower, then fetch its parent post from a slow one and receive “not found.” The fast follower need not have applied the comment before the post: your two reads used different prefixes. A shared session requirement can prevent this for one log. Independent logs need additional dependency tracking.
+
+### Measure a gap with its unit
+
+A **log position** identifies progress within one log. Our examples use one integer per committed change. The leader's position minus a follower's applied position counts missing changes in this model.
+
+| Measurement | Answers | Does not establish |
+|---|---|---|
+| Position gap, in changes or bytes | How much log remains? | How long replay will take |
+| Visibility delay for a particular write | How long until that write became readable? | A bound for future writes |
+| Age of the last replayed transaction | How old is the last transaction replayed? | Whether newer transactions exist |
+
+If there have been no writes for an hour, that last transaction can be an hour old on a fully caught-up follower. A byte gap also needs context: one expensive change can take longer to replay than many cheap changes. Comparing timestamps from different machines additionally depends on their clock accuracy.
+
+### Replace a guess with a condition
+
+A **session token** records the minimum history a later read must include. For one log, retain the greatest position from the user's acknowledged writes and successful reads. A follower is eligible when its applied position is at least that token.
+
+| Goal | Common wrong way | Better condition |
+|---|---|---|
+| Show a completed edit | Sleep for 100 milliseconds | Wait for the required position, with a deadline |
+| Keep reads monotonic | Send each read to any healthy follower | Keep the session's required position across routing changes |
+| Prove readability | Check the received position | Check application, then use a new read snapshot |
+| Handle a slow follower | Return an old result labeled current | Use an eligible leader or report that the read is pending |
+
+A **snapshot** is the database view a read uses. Even a caught-up server cannot update an already-open old snapshot. Check progress and then begin the read with a sufficiently new snapshot on the same eligible server.
+
+## Diagrams and flows
+
+<Figure caption="A successful write followed by a backward read" alt="The client writes version 2 to the leader, reads version 2 from a fast follower, then version 1 from a slow follower before the slow follower applies version 2.">
+```mermaid alt="Four lanes: client, leader, fast follower, and slow follower. Version 2 reaches the two followers at different times."
+sequenceDiagram
+  participant C as Client
+  participant L as Leader
+  participant F as Fast
+  participant S as Slow
+  C->>L: Write name, version 2
+  L->>L: Commit version 2
+  L-->>C: Saved, token 2
+  L-->>F: Replicate version 2
+  F->>F: Apply version 2
+  C->>F: Read profile
+  F-->>C: Version 2
+  C->>S: Read profile
+  S-->>C: Version 1
+  L-->>S: Replicate version 2
+  S->>S: Apply version 2
+```
+<Fragment slot="guide">
+Read top to bottom: the client receives success from the leader, follows two read routes, and observes a backward result because the slow follower applies the dashed replication message later.
+</Fragment>
+</Figure>
+
+<Figure caption="A follower's freshness can change while it stays healthy" alt="A caught-up follower becomes lagging after a new leader commit, catches up after replay, or becomes disconnected and later resumes copying.">
+```mermaid alt="State diagram with caught up, lagging, and disconnected states; labeled events show how replication progress changes."
+stateDiagram-v2
+  [*] --> CaughtUp: initial copy complete
+  CaughtUp --> Lagging: leader commits new work
+  Lagging --> CaughtUp: replay reaches leader position
+  CaughtUp --> Disconnected: connection lost
+  Lagging --> Disconnected: connection lost
+  Disconnected --> Lagging: reconnect and compare positions
+```
+<Fragment slot="guide">
+Follow each labeled event between follower states: “caught up” describes one observed moment, and a working connection alone does not prove that replay has reached the leader.
+</Fragment>
+</Figure>
+
+The state diagram assumes the missing log remains available after reconnection. A follower missing required history may need a fresh copy. Disconnection also does not immediately erase its readable data.
+
+<Figure caption="Change lag and routing, then inspect every read" alt="Interactive timeline with one client, a leader, two followers, adjustable follower delays, and four read policies.">
+<Explorer id="replication-lag" policy="round-robin" />
+<Fragment slot="guide">
+Step through the client and server lanes, watch each change reach the followers, and compare the returned versions to see how routing trades stale reads for waiting or leader load.
+</Fragment>
+</Figure>
+
+Try “Any follower,” then “Sticky follower,” which keeps a session on one follower. Predict whether stickiness fixes the first stale read before stepping. It preserves progress only while that follower's readable history moves forward; it does not speed up copying.
+
+**Explorer simplification:** its synchronous mode waits for application on both followers before success. Real synchronous policies can wait for fewer followers or for durable storage only. Its leader policy keeps reads on the leader throughout the trace. A fixed period on the leader would need a progress check before safely returning to followers.
+
+## Code laboratory
+
+All five outputs below were produced with **CPython 3.13.1**. These independent cells use a deterministic model, without sockets, a database server, or sleeps. Each integer position represents one committed change in the same log. Run each cell, then change one input and predict the new result.
+
+### 1. Minimal: reproduce the missing edit
+
+Copying the profile creates separate server state. We decide explicitly when replication applies it.
+
+```python run title="missing_edit.py"
+leader = {"name": "Ana"}
+follower = dict(leader)
+leader["name"] = "Ana Silva"
+print("write acknowledged:", leader["name"])
+print("immediate read:", follower["name"])
+follower.update(leader)  # Model the application of the committed update.
+print("after replay:", follower["name"])
+```
+
+```output
+write acknowledged: Ana Silva
+immediate read: Ana
+after replay: Ana Silva
+```
+
+**Execution flow:** acknowledgment precedes follower application. Using `follower = leader` would accidentally share one Python dictionary and hide the distributed delay.
+
+### 2. Intermediate: detect a backward read
+
+Preserve the greatest version seen, including when a bad result arrives. A **watermark** is this highest known progress position.
+
+```python run title="read_history.py"
+watermark = 0
+reads = [("fast", 2), ("slow", 1), ("slow", 2)]
+for server, version in reads:
+    backward = version < watermark
+    print(f"{server}: version={version}, backward={backward}")
+    watermark = max(watermark, version)
+```
+
+```output
+fast: version=2, backward=False
+slow: version=1, backward=True
+slow: version=2, backward=False
+```
+
+**Common mistake:** replacing the watermark with the last returned version would lower it after a violation, allowing another old result to pass undetected.
+
+### 3. Advanced: wait for a token, then fall back
+
+The following function models one progress observation per logical tick. A **deadline** bounds how long the request waits. At the deadline, it uses an eligible leader or returns `pending` without data.
+
+```python run title="bounded_read.py"
+def choose_read(
+    required: int,
+    applied_at_tick: list[int],
+    budget_ticks: int,
+    leader_applied: int | None,
+) -> tuple[str, int]:
+    if budget_ticks < 0 or len(applied_at_tick) <= budget_ticks:
+        raise ValueError("Provide observations from tick 0 through the deadline")
+    for tick in range(budget_ticks + 1):
+        if applied_at_tick[tick] >= required:
+            return "follower", tick
+    if leader_applied is not None and leader_applied >= required:
+        return "leader", budget_ticks
+    return "pending", budget_ticks
+
+own_write = 4
+last_read = 5
+required = max(own_write, last_read)
+print("wait:", choose_read(required, [3, 4, 5], 2, 5))
+print("fallback:", choose_read(required, [3, 4, 4], 2, 5))
+print("unavailable:", choose_read(required, [3, 4, 4], 2, None))
+print("ready:", choose_read(required, [5], 0, 5))
+```
+
+```output
+wait: ('follower', 2)
+fallback: ('leader', 2)
+unavailable: ('pending', 2)
+ready: ('follower', 0)
+```
+
+**Execution flow:** the user's earlier read raises the requirement beyond their own write. Equality is sufficient. A real adapter obtains local replay progress, waits using a monotonic clock that measures elapsed time, and opens a fresh snapshot after eligibility. It must keep the selected server and log history stable through that read.
+
+**Alternative implementations:** reading the leader directly is simpler when traffic allows it. A database-provided consistency token can replace custom position handling. A token from a different log or a replaced leader cannot be compared blindly with these integers.
+
+### 4. Debugging: received does not mean readable
+
+This router checks the wrong milestone. Both branches execute so you can inspect the evidence and the correction together.
+
+```python run title="wrong_milestone.py"
+required = 8
+received = 8
+applied = 6
+buggy_route = "follower" if received >= required else "leader"
+fixed_route = "follower" if applied >= required else "leader"
+print(f"required={required}, received={received}, applied={applied}")
+print("buggy:", buggy_route)
+print("fixed:", fixed_route)
+```
+
+```output
+required=8, received=8, applied=6
+buggy: follower
+fixed: leader
+```
+
+Debug systematically: record the request's required position, identify the server that answered, inspect its application progress, and check when the read snapshot began. Reproduce with receipt caught up but application behind. Then change the eligibility condition and keep that case as a regression test.
+
+### 5. Real world: locate the backlog before changing capacity
+
+This diagnostic uses one coherent sample with ordered positions. **Backlog** means work waiting to be completed. The supplied `lag_probe.py` contains this same program for terminal use.
+
+```python run title="lag_probe.py"
+def describe(leader: int, received: int, applied: int) -> str:
+    if not 0 <= applied <= received <= leader:
+        raise ValueError("Expected ordered positions from the same log")
+    transport = leader - received
+    replay = received - applied
+    return f"transport={transport}, replay={replay}, total={leader - applied}"
+
+samples = [(12, 9, 8), (12, 12, 8), (12, 12, 12)]
+for number, positions in enumerate(samples, start=1):
+    print(f"sample {number}: {describe(*positions)}")
+
+backlog = 600
+incoming_per_second = 80
+apply_per_second = 100
+net_drain = apply_per_second - incoming_per_second
+print(f"catch-up estimate: {backlog / net_drain:.0f} seconds")
+```
+
+```output
+sample 1: transport=3, replay=1, total=4
+sample 2: transport=0, replay=4, total=4
+sample 3: transport=0, replay=0, total=0
+catch-up estimate: 30 seconds
+```
+
+**Execution flow:** transport catches up before replay does. The estimate divides 600 pending changes by a net drain of 20 changes per second: 100 applied minus 80 arriving. Dividing by 100 would incorrectly predict six seconds. With equal rates the backlog persists; with faster arrivals it grows. This estimate assumes steady rates and equal replay cost per change, so use it for reasoning, not as a timeout guarantee.
+
+## Mental model
+
+**A replica is a bookmark in a shared history. A read is safe for your session only when its bookmark has reached yours.**
+
+This simplifies away independent logs, transactions still in progress, and leader replacement. Within one stable ordered history, it tells you why a fast connection, an old timestamp, or a random delay cannot prove that a required change is readable.
+
+## How it works underneath
+
+The leader produces log data while replication workers transmit, store, and replay it. Network interruptions build a transport queue. Slow storage, insufficient processing capacity, paused replay, or heavy competing work can build an application queue. Improving the network cannot remove a replay bottleneck.
+
+**Write-ahead logging (WAL)** records changes before the corresponding database pages must be saved. PostgreSQL's **log sequence number (LSN)** identifies a byte position in that log; it is not a transaction count. The later [replication logs lesson](/learn/8-distributed/replication/replication-logs/) compares the representations used to copy changes.
+
+In PostgreSQL 18, synchronous replication with `synchronous_commit=on` and configured synchronous standbys waits for durable storage on the required standbys. `remote_apply` waits for replay instead. That stronger setting concerns the standbys required by the policy; an arbitrary asynchronous follower can still be behind. See [Synchronous Replication, section 26.2.8](https://www.postgresql.org/docs/18/warm-standby.html).
+
+On a standby, `pg_last_wal_receive_lsn()` reports received and synced streaming progress; `pg_last_wal_replay_lsn()` reports replay progress. `pg_wal_lsn_diff()` measures a byte difference. `pg_last_xact_replay_timestamp()` reports the primary's timestamp for the last replayed transaction, so subtracting it from “now” can count idle time. These definitions are in [System Administration Functions, sections 9.28.3–9.28.4](https://www.postgresql.org/docs/18/functions-admin.html).
+
+Application tokens need a database-supported way to identify a boundary that includes the acknowledged commit. They also need a log identity. Our consecutive integers model those properties; row IDs and unsynchronized wall-clock timestamps do not automatically provide them.
+
+## Misconceptions
+
+<Callout type="misconception" title="Saved means every copy already has my edit">
+Success means the configured acknowledgment condition was met. An asynchronous follower can still lack the update or have it waiting for replay.
+</Callout>
+
+<Callout type="misconception" title="Waiting a little always fixes it">
+A fixed wait succeeds only when actual lag stays below that wait. A pause or overload can exceed it. Wait for a progress condition and define what happens at the deadline.
+</Callout>
+
+<Callout type="misconception" title="One sticky follower gives me read-your-writes">
+Stickiness avoids moving to a slower copy, assuming the chosen follower keeps progressing. It does not make that follower apply your latest write before your first read.
+</Callout>
+
+<Callout type="misconception" title="The average lag is tiny, so every read is safe">
+An average hides occasional long delays and differences between followers. Even a very small delay can intersect the instant after a write. A strict promise requires evidence for the selected read.
+</Callout>
+
+<Callout type="misconception" title="Adding followers makes each follower catch up faster">
+Each full follower must replay the write stream itself. Additional followers can share reads, but they also need replication resources. Fix the measured bottleneck before adding copies.
+</Callout>
+
+<Callout type="still-confused" title="Use numbered cards">
+Put cards 1 through 8 on the leader's desk. Put cards 1 through 6 on a follower's desk, and cards 7 and 8 in its unopened inbox. A request requiring card 8 cannot use that follower yet, even though its inbox contains everything. Opening and applying the cards moves its readable boundary to 8. A second follower at card 5 would move your session backward if you had already read card 6.
+</Callout>
+
+## In practice
+
+Start with the user-visible requirement: a profile reload must include the saved edit; a reporting page might allow a documented delay. Instrument which server served each read and which history boundary it required. Keep sensitive row values out of diagnostic logs.
+
+Run the supplied diagnostic from the repository root on macOS with zsh and Python 3.13:
+
+```bash title="Inspect the supplied lag samples"
+python3 content/stages/8-distributed/replication/replication-lag/lag_probe.py
+```
+
+It prints the exact four lines shown in laboratory example 5. Edit the sample tuples to practice separating transport and replay problems; the command contacts no database.
+
+For a real PostgreSQL 18 deployment, inspect `pg_stat_replication` on the primary. `write_lsn`, `flush_lsn`, and `replay_lsn` distinguish write, durable-storage, and application progress reported by directly connected standbys. `replay_lag` measures a recent visibility delay including acknowledgment reporting; it is not a catch-up forecast. Lag intervals can become `NULL` when an idle standby has caught up. Interpret missing values with connection status and position evidence. See [the replication statistics definition](https://www.postgresql.org/docs/18/monitoring-stats.html).
+
+Measure each follower, sample age, backlog trends, and read latency under bursts. Set explicit routing thresholds and preserve capacity for fallback traffic. A stale monitoring sample cannot serve as a universal freshness certificate. Test with replay paused, one slow follower, and a follower switch after a newer read.
+
+**Security and concurrency:** a stale permission check can temporarily accept a revoked permission. A user's own-write token does not include every administrator's later revocation. Such decisions need an authoritative read and an appropriate transactional authorization protocol. Tokens carry progress requirements, not authorization to access data.
+
+**When not to add this machinery:** if one leader comfortably serves the read load, start there. For reports that tolerate stale results, document the permitted delay and monitor it; do not build strict session routing without a product requirement. Replicas may still serve separate availability needs.
+
+## Design perspective
+
+| Policy | Useful promise | Cost or boundary |
+|---|---|---|
+| Any follower | Old data is acceptable | Copies can disagree and sessions can move backward |
+| Sticky follower | Monotonic progress on one stable follower | First read may miss own write; switching needs care |
+| Leader reads | Includes prior committed writes in a fresh snapshot on the current leader | Concentrates read load; leader must be available |
+| Token plus bounded wait | Includes required session history | Needs progress tracking, a deadline, and fallback capacity |
+| Wait for remote application at commit | Required standbys have applied the write before success | Raises write latency; reads must use eligible standbys |
+
+```mermaid caption="Choose the promise before choosing the read route" alt="Decision flow: allow stale backward results and use any follower; otherwise use the leader if capacity allows, or track a session token and wait, falling back or returning pending at the deadline."
+flowchart TB
+  Q{"Old and backward results allowed?"} -->|yes| A["Any follower"]
+  Q -->|no| C{"Leader can serve these reads?"}
+  C -->|yes| L["Read current leader"]
+  C -->|no| T["Carry required token"]
+  T -->|check applied progress| E{"Follower eligible?"}
+  E -->|yes| R["Open fresh read"]
+  E -->|no| W["Wait until deadline"]
+  W -->|recheck progress| D{"Eligible now?"}
+  D -->|yes| R
+  D -->|no| F["Eligible leader or pending"]
+```
+
+Read downward from the product promise: each decision chooses where to pay for freshness, and the deadline branch makes failure behavior explicit.
+
+For the profile example, return the saved name in the write response and retain its token for reloads. Returning that name improves the immediate display but does not repair later database reads. Preserve the token across the application's request handlers, and update it after newer reads. If another device needs the same guarantee, carry session progress across that boundary too.
+
+The architectural cost is state in read routing. The benefit is a precise promise that survives switching among eligible followers. A deadline limits waiting, but it cannot create an eligible server; “pending” must be an intentional product state.
+
+<Callout type="design" title="The design-review question">
+“Which committed history must this read include, how will we prove the chosen server can show it, and what will the user see when no eligible server responds before the deadline?”
+</Callout>
+
+## Exercises
+
+Predict the histories first. Then implement the routing condition and challenge it with stalled replay and unavailable fallback servers.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology:** lag is a delay or progress gap; replay makes changes readable; a prefix contains every earlier position; a session watermark is the greatest required progress. Always attach a unit and a milestone to a lag measurement.
+
+| Expression in the model | Meaning |
+|---|---|
+| `leader - received` | Transport backlog |
+| `received - applied` | Replay backlog |
+| `applied >= required` | Eligibility for the session's history |
+| `max(own_write, last_read)` | Minimum progress preserving both session promises |
+| `backlog / (apply_rate - incoming_rate)` | Catch-up estimate only when net drain is positive |
+
+**Rules:** never lower a watermark, compare positions only within the same history, and acquire a fresh read snapshot after establishing eligibility. Connection health and freshness are separate observations.
+
+**Interview checks:** Why can a synchronous replica still return old data? Name the acknowledgment milestone and read snapshot. Why can a timestamp age grow on a healthy idle replica? No newer transaction may exist. Why does doubling followers fail to halve write replay work? Each full copy needs the whole stream.
+
+**Connections:** [eventual consistency](/learn/8-distributed/consistency-and-availability/eventual-consistency/) promises convergence under its assumptions, not a fixed delay. Session routing adds constraints on what one user may observe while copies converge.
+
+<KeyPoints />
+
+## Go deeper
+
+The PostgreSQL references describe real server behavior. The profile scenario, numbered positions, and deterministic Python models are original teaching examples.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a saved edit through receipt and replay, and identify both a stale read and a backward read.
+- Implement and test a read decision that checks applied progress and returns an explicit result when its deadline expires.
+- Choose a read policy for a profile edit and a reporting page, explaining the different promises and costs.
+</Checkpoint>
+
+<MasteryChecklist />

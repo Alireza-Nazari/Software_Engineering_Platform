@@ -1,0 +1,905 @@
+---
+id: s2/hash-tables/cpython-dict-internals
+code: "2.05.05"
+title: "Inside CPython's dict: compact layout and insertion order"
+description: "Predict dictionary order through updates, deletions and growth, explain the compact layout that preserves it, and choose an appropriate ordering policy."
+stage: 2
+module: hash-tables
+slug: cpython-dict-internals
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S2-M02-I020]
+prerequisites: [s2/hash-tables/load-factor-and-resizing]
+related:
+  - s1/collections/dict-fundamentals
+  - s1/collections/dict-methods-and-merging
+  - s1/collections/deque-ordereddict-chainmap
+usedLater: [s2/hash-tables/hashability-contract]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [dict, cpython, hash-tables, insertion-order, compact-layout]
+objectives:
+  - "Predict iteration order after inserting, replacing, deleting and reinserting keys."
+  - "Trace lookup through sparse hash slots into ordered entries."
+  - "Explain how deletion markers and rebuilding preserve lookup correctness and iteration order."
+  - "Implement first-seen ordering with latest values and test order explicitly."
+  - "Choose between dict, OrderedDict, sorted output and a list of records."
+mastery:
+  recognize:
+    - "Distinguish a hash-slot number from an entry number in a compact dictionary drawing."
+  explain:
+    - "Explain why replacing a value keeps its position while deletion followed by reinsertion moves it to the end."
+  implement:
+    - "Aggregate repeated names into latest values while preserving each name's first position."
+  debug:
+    - "Repair an order-sensitive test that uses dictionary equality and misses a reordering bug."
+  design:
+    - "Select a representation for first-seen order, access order or a complete event history."
+  evaluate:
+    - "Separate Python's ordering guarantee from CPython layout and memory-size observations."
+references:
+  - title: "Built-in Types: Mapping Types — dict"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/stdtypes.html#mapping-types-dict
+    section: "Mapping Types — dict; Dictionary view objects"
+    version: "Python 3.13"
+    why: "Defines insertion order, replacement and reinsertion behavior, equality, and iteration rules."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "CPython dictionary implementation"
+    author: CPython contributors / Python Software Foundation
+    type: repo
+    url: https://raw.githubusercontent.com/python/cpython/v3.13.1/Objects/dictobject.c
+    section: "Layout comments; do_lookup; insert_combined_dict; dictresize; dictiter_iternextkey_lock_held"
+    version: "CPython v3.13.1, ordinary GIL-enabled build"
+    why: "Connects the two-array model to the actual lookup, append, rebuild and iteration code."
+    free: true
+    offline: true
+    license: "Python Software Foundation License Version 2"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "collections: OrderedDict objects"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/collections.html#ordereddict-objects
+    section: "OrderedDict objects: differences from regular dict; move_to_end; popitem"
+    version: "Python 3.13"
+    why: "Explains when explicit reordering still makes OrderedDict useful."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "PEP 412 — Key-Sharing Dictionary"
+    author: Mark Shannon
+    type: spec
+    url: https://peps.python.org/pep-0412/
+    section: "Motivation; Implementation; Split-Table dictionaries"
+    version: "Accepted for Python 3.3; historical design rationale"
+    why: "Explains the memory-saving purpose of sharing attribute keys; its historical ordering remarks predate today's guarantee."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+Say you total repair minutes by category. The numbers are right, but the categories print in a different order than yesterday. Your test still passes, because dictionary equality ignores order.
+
+The cause is usually one line: a helper deletes a key and adds it back. Replacing a value keeps the key's place. Deleting and re-adding sends it to the end. This lesson shows why, using the layout CPython uses inside `dict`.
+
+## Where it fits
+
+[Load factor and resizing](/learn/2-dsa/hash-tables/load-factor-and-resizing/) explained why hash tables keep empty space and sometimes rebuild. Here we apply that to the `dict` you already use. A hash table scatters keys. So how does a dict still loop in a predictable order?
+
+The next lesson covers the [hashability contract](/learn/2-dsa/hash-tables/hashability-contract/), the rules a key must follow. Here we use plain strings and integers, so layout and order stay the focus.
+
+```mermaid caption="From generic hash tables to Python's ordered mapping" alt="Load factor and resizing lead to compact dict layout, which leads to the hashability contract."
+flowchart TB
+  A["Load factor and resizing"] -->|apply to a real container| B["Compact dict layout"]
+  B -->|ask which keys remain findable| C["Hashability contract"]
+```
+
+Read downward: the earlier lesson supplies the storage constraints, this lesson explains order, and the next establishes the rules for keys.
+
+## Intuitive explanation
+
+Picture a repair shop with two papers. The first is a ledger: one row per job, added at the bottom as jobs arrive. The second is a lookup directory. It tells the clerk which ledger row holds a given job.
+
+To change a job's status, the clerk edits its row. The job keeps its place. To cancel a job, the clerk crosses out its row. If the customer brings the job back, the clerk adds a new row at the bottom and updates the directory to point there.
+
+Try the same operations on a dictionary:
+
+```python run title="job_order.py"
+jobs = {"bike": "waiting", "lamp": "waiting"}
+jobs["bike"] = "ready"
+print(list(jobs.items()))
+del jobs["bike"]
+jobs["bike"] = "returned"
+print(list(jobs.items()))
+```
+
+```output
+[('bike', 'ready'), ('lamp', 'waiting')]
+[('lamp', 'waiting'), ('bike', 'returned')]
+```
+
+`list(jobs.items())` lists the key/value pairs in loop order. In the first line, `bike` keeps its place. In the second, its old place is gone and the new `bike` comes after `lamp`.
+
+The ledger is CPython's entry storage. The directory is its hash-index storage. Both are plain arrays inside the interpreter, not hidden Python lists. We draw them separately because they do different jobs.
+
+## Core explanation
+
+### The promise and the implementation
+
+**Insertion order** means keys come out in the order they were added. A key that is removed and added again counts as new. It is not alphabetical order, update order, or access order. Reading a value never moves its key.
+
+Python has guaranteed this since **3.7**. [The dictionary documentation](https://docs.python.org/3.13/library/stdtypes.html#mapping-types-dict) states the rule. **CPython** is the standard Python implementation, written in C. The drawings in this lesson describe **CPython 3.13.1**, the ordinary build with the global interpreter lock (the **GIL**). Other implementations keep the same promise with different storage.
+
+### Two arrays, two kinds of position
+
+A **slot** is a numbered cell in the hash-index array. An **entry** is one stored key and its value. An **entry number** is the entry's position in the entry array. It is a different number from the slot that points to it.
+
+| Region | What it contains | What it answers |
+|---|---|---|
+| Sparse indices, `dk_indices` | Small entry numbers, or special markers | Where should lookup go next? |
+| Compact entries, `dk_entries` | Key/value references; general entries also store a hash | What items exist, and in what insertion order? |
+
+**Sparse** means many slots are left empty on purpose. **Compact** means entries sit side by side, instead of reserving a full key/value record for every slot. Deletions can leave holes, so compact does not mean hole-free.
+
+For example, slot 6 can hold entry number 1. Lookup follows slot 6 to entry 1. A loop visits entry 0 before entry 1, even though slot 6 is far from slot 0. A new key may land in a low slot and still get the next entry number at the end.
+
+This is the central idea: **the hash decides where to search; the entry position decides the loop order**. No timestamps or sorting are needed.
+
+### What each operation does
+
+A **probe** is one look at a hash slot. As in open addressing from the earlier lessons, a collision means probing another slot.
+
+1. **Search:** hash the key and probe a slot. An occupied slot gives an entry number. Compare that entry's key. If it differs, probe again. If it matches, return the value.
+2. **Replace:** if the key is present, overwrite the value in its entry. The position does not change.
+3. **Insert:** if the key is absent, append an entry and store its number in a free slot. If the entry array is full, rebuild first.
+4. **Delete:** clear the entry's key and value, and mark its slot as deleted. Loops skip the hole.
+
+A **dummy** (also called a **tombstone**) is the deleted-slot marker. It means "keep searching." An **empty** slot means "this slot never held anything," so an unsuccessful search can stop. Deletion must not write empty. A colliding key stored farther along the probe path would become unreachable.
+
+A later insert may reuse a dummy slot. It still appends a new entry. Reusing a directory cell does not bring back the old ledger row. The stepper below shows this.
+
+### Ordering policies you can accidentally confuse
+
+| Goal | Common wrong way | Right way |
+|---|---|---|
+| Update a value without moving its key | Delete, then assign | Assign directly to the existing key |
+| Deduplicate names in first-seen order | Convert to a set and then a list | Use `list(dict.fromkeys(names))` |
+| Check order in a test | Compare two dictionaries with `==` | Compare `list(actual.items())` with an expected list |
+| Produce alphabetical output | Assume insertion order is sorted | Explicitly iterate over `sorted(d)` |
+
+Dictionary `==` compares key/value pairs and ignores order. Two equal dictionaries can loop in different orders. If order matters, test it separately.
+
+## Diagrams and flows
+
+We trace the integer keys `0` and `8` in an eight-slot table. For small nonnegative integers, the hash equals the integer. Both keys start at slot `hash & 7`, which is slot 0. (`&` is bitwise AND. With a table size of 8, it keeps the low three bits.) So `0` and `8` collide.
+
+Each drawing shows the table after one operation. `E` means empty and `D` means dummy. Rows show keys and values inline, though real entries hold references to Python objects. Saved hashes and the dictionary header are left out. The slot numbers follow the probe rule explained later.
+
+Before each step, predict what changes: a value, an entry, a slot, or nothing.
+
+<Stepper title="Separate lookup positions from insertion positions">
+<Step title="1. Insert 0">
+
+After `d[0] = "zero"`:
+
+<Figure caption="Insert 0: state after the operation" alt="Slot 0 holds entry number 0; the first entry holds key 0 and value zero.">
+<svg viewBox="0 0 340 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Slot 0 holds entry number 0; the first entry holds key 0 and value zero.">
+<defs><marker id="dict-trace-arrow-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" /></marker></defs>
+<text x="12" y="20" fill="var(--fg)" font-size="14">Hash indices</text>
+<text x="182" y="20" fill="var(--fg)" font-size="14">Entry rows</text>
+<text x="12" y="42" fill="var(--fg-muted)" font-size="11">slot</text>
+<text x="50" y="42" fill="var(--fg-muted)" font-size="11">entry #</text>
+<text x="182" y="42" fill="var(--fg-muted)" font-size="11">row | key: value</text>
+<text x="18" y="67" fill="var(--fg-muted)" font-size="13">0</text>
+<rect x="48" y="50" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="67" text-anchor="middle" fill="var(--fg)" font-size="13">0</text>
+<text x="18" y="93" fill="var(--fg-muted)" font-size="13">1</text>
+<rect x="48" y="76" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="93" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="119" fill="var(--fg-muted)" font-size="13">2</text>
+<rect x="48" y="102" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="119" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="145" fill="var(--fg-muted)" font-size="13">3</text>
+<rect x="48" y="128" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="145" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="171" fill="var(--fg-muted)" font-size="13">4</text>
+<rect x="48" y="154" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="171" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="197" fill="var(--fg-muted)" font-size="13">5</text>
+<rect x="48" y="180" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="197" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="223" fill="var(--fg-muted)" font-size="13">6</text>
+<rect x="48" y="206" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="223" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="249" fill="var(--fg-muted)" font-size="13">7</text>
+<rect x="48" y="232" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="249" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<rect x="182" y="50" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="72" fill="var(--fg)" font-size="13">0 | 0: zero</text>
+<path d="M 91 63 C 135 63, 145 67, 181 67" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-1)" />
+<text x="12" y="282" fill="var(--fg-muted)" font-size="12">Arrows: index selects entry</text>
+<text x="12" y="302" fill="var(--fg-muted)" font-size="12">E = empty; D = dummy; hole = deleted row</text>
+</svg>
+<Fragment slot="guide">
+Follow slot 0 to entry 0: the first insertion creates one live row and iteration yields `[0]`.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="2. Insert 8 after a collision">
+
+After `d[8] = "eight"`:
+
+<Figure caption="Insert 8 after a collision: state after the operation" alt="Slot 0 points to entry 0 and slot 1 points to entry 1, which holds key 8 and value eight.">
+<svg viewBox="0 0 340 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Slot 0 points to entry 0 and slot 1 points to entry 1, which holds key 8 and value eight.">
+<defs><marker id="dict-trace-arrow-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" /></marker></defs>
+<text x="12" y="20" fill="var(--fg)" font-size="14">Hash indices</text>
+<text x="182" y="20" fill="var(--fg)" font-size="14">Entry rows</text>
+<text x="12" y="42" fill="var(--fg-muted)" font-size="11">slot</text>
+<text x="50" y="42" fill="var(--fg-muted)" font-size="11">entry #</text>
+<text x="182" y="42" fill="var(--fg-muted)" font-size="11">row | key: value</text>
+<text x="18" y="67" fill="var(--fg-muted)" font-size="13">0</text>
+<rect x="48" y="50" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="67" text-anchor="middle" fill="var(--fg)" font-size="13">0</text>
+<text x="18" y="93" fill="var(--fg-muted)" font-size="13">1</text>
+<rect x="48" y="76" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="93" text-anchor="middle" fill="var(--fg)" font-size="13">1</text>
+<text x="18" y="119" fill="var(--fg-muted)" font-size="13">2</text>
+<rect x="48" y="102" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="119" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="145" fill="var(--fg-muted)" font-size="13">3</text>
+<rect x="48" y="128" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="145" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="171" fill="var(--fg-muted)" font-size="13">4</text>
+<rect x="48" y="154" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="171" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="197" fill="var(--fg-muted)" font-size="13">5</text>
+<rect x="48" y="180" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="197" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="223" fill="var(--fg-muted)" font-size="13">6</text>
+<rect x="48" y="206" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="223" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="249" fill="var(--fg-muted)" font-size="13">7</text>
+<rect x="48" y="232" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="249" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<rect x="182" y="50" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="72" fill="var(--fg)" font-size="13">0 | 0: zero</text>
+<rect x="182" y="115" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="137" fill="var(--fg)" font-size="13">1 | 8: eight</text>
+<path d="M 91 63 C 135 63, 145 67, 181 67" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-2)" />
+<path d="M 91 89 C 135 89, 145 132, 181 132" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-2)" />
+<text x="12" y="282" fill="var(--fg-muted)" font-size="12">Arrows: index selects entry</text>
+<text x="12" y="302" fill="var(--fg-muted)" font-size="12">E = empty; D = dummy; hole = deleted row</text>
+</svg>
+<Fragment slot="guide">
+Check slot 0, then slot 1: key 8 gets entry 1 after the collision, and iteration yields `[0, 8]`.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="3. Replace the value for 0">
+
+After `d[0] = "ZERO"`:
+
+<Figure caption="Replace the value for 0: state after the operation" alt="The index array is unchanged; entry 0 now holds value ZERO.">
+<svg viewBox="0 0 340 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The index array is unchanged; entry 0 now holds value ZERO.">
+<defs><marker id="dict-trace-arrow-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" /></marker></defs>
+<text x="12" y="20" fill="var(--fg)" font-size="14">Hash indices</text>
+<text x="182" y="20" fill="var(--fg)" font-size="14">Entry rows</text>
+<text x="12" y="42" fill="var(--fg-muted)" font-size="11">slot</text>
+<text x="50" y="42" fill="var(--fg-muted)" font-size="11">entry #</text>
+<text x="182" y="42" fill="var(--fg-muted)" font-size="11">row | key: value</text>
+<text x="18" y="67" fill="var(--fg-muted)" font-size="13">0</text>
+<rect x="48" y="50" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="67" text-anchor="middle" fill="var(--fg)" font-size="13">0</text>
+<text x="18" y="93" fill="var(--fg-muted)" font-size="13">1</text>
+<rect x="48" y="76" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="93" text-anchor="middle" fill="var(--fg)" font-size="13">1</text>
+<text x="18" y="119" fill="var(--fg-muted)" font-size="13">2</text>
+<rect x="48" y="102" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="119" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="145" fill="var(--fg-muted)" font-size="13">3</text>
+<rect x="48" y="128" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="145" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="171" fill="var(--fg-muted)" font-size="13">4</text>
+<rect x="48" y="154" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="171" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="197" fill="var(--fg-muted)" font-size="13">5</text>
+<rect x="48" y="180" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="197" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="223" fill="var(--fg-muted)" font-size="13">6</text>
+<rect x="48" y="206" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="223" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="249" fill="var(--fg-muted)" font-size="13">7</text>
+<rect x="48" y="232" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="249" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<rect x="182" y="50" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="72" fill="var(--fg)" font-size="13">0 | 0: ZERO</text>
+<rect x="182" y="115" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="137" fill="var(--fg)" font-size="13">1 | 8: eight</text>
+<path d="M 91 63 C 135 63, 145 67, 181 67" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-3)" />
+<path d="M 91 89 C 135 89, 145 132, 181 132" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-3)" />
+<text x="12" y="282" fill="var(--fg-muted)" font-size="12">Arrows: index selects entry</text>
+<text x="12" y="302" fill="var(--fg-muted)" font-size="12">E = empty; D = dummy; hole = deleted row</text>
+</svg>
+<Fragment slot="guide">
+Follow the existing index to edit entry 0: neither entry moves, so iteration still yields `[0, 8]`.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="4. Delete 0">
+
+After `del d[0]`:
+
+<Figure caption="Delete 0: state after the operation" alt="Slot 0 is dummy, entry 0 is a hole, and slot 1 still points to entry 1 for key 8.">
+<svg viewBox="0 0 340 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Slot 0 is dummy, entry 0 is a hole, and slot 1 still points to entry 1 for key 8.">
+<defs><marker id="dict-trace-arrow-4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" /></marker></defs>
+<text x="12" y="20" fill="var(--fg)" font-size="14">Hash indices</text>
+<text x="182" y="20" fill="var(--fg)" font-size="14">Entry rows</text>
+<text x="12" y="42" fill="var(--fg-muted)" font-size="11">slot</text>
+<text x="50" y="42" fill="var(--fg-muted)" font-size="11">entry #</text>
+<text x="182" y="42" fill="var(--fg-muted)" font-size="11">row | key: value</text>
+<text x="18" y="67" fill="var(--fg-muted)" font-size="13">0</text>
+<rect x="48" y="50" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="67" text-anchor="middle" fill="var(--fg)" font-size="13">D</text>
+<text x="18" y="93" fill="var(--fg-muted)" font-size="13">1</text>
+<rect x="48" y="76" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="93" text-anchor="middle" fill="var(--fg)" font-size="13">1</text>
+<text x="18" y="119" fill="var(--fg-muted)" font-size="13">2</text>
+<rect x="48" y="102" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="119" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="145" fill="var(--fg-muted)" font-size="13">3</text>
+<rect x="48" y="128" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="145" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="171" fill="var(--fg-muted)" font-size="13">4</text>
+<rect x="48" y="154" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="171" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="197" fill="var(--fg-muted)" font-size="13">5</text>
+<rect x="48" y="180" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="197" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="223" fill="var(--fg-muted)" font-size="13">6</text>
+<rect x="48" y="206" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="223" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="249" fill="var(--fg-muted)" font-size="13">7</text>
+<rect x="48" y="232" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="249" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<rect x="182" y="50" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="72" fill="var(--fg)" font-size="13">0 | hole</text>
+<rect x="182" y="115" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="137" fill="var(--fg)" font-size="13">1 | 8: eight</text>
+<path d="M 91 89 C 135 89, 145 132, 181 132" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-4)" />
+<text x="12" y="282" fill="var(--fg-muted)" font-size="12">Arrows: index selects entry</text>
+<text x="12" y="302" fill="var(--fg-muted)" font-size="12">E = empty; D = dummy; hole = deleted row</text>
+</svg>
+<Fragment slot="guide">
+Read D as keep searching: deleting key 0 leaves key 8 reachable, and iteration skips the hole to yield `[8]`.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="5. Search for 8 past the dummy">
+
+After `d[8]`:
+
+<Figure caption="Search for 8 past the dummy: state after the operation" alt="The state is unchanged: lookup checks dummy slot 0, continues to slot 1, and reads entry 1.">
+<svg viewBox="0 0 340 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The state is unchanged: lookup checks dummy slot 0, continues to slot 1, and reads entry 1.">
+<defs><marker id="dict-trace-arrow-5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" /></marker></defs>
+<text x="12" y="20" fill="var(--fg)" font-size="14">Hash indices</text>
+<text x="182" y="20" fill="var(--fg)" font-size="14">Entry rows</text>
+<text x="12" y="42" fill="var(--fg-muted)" font-size="11">slot</text>
+<text x="50" y="42" fill="var(--fg-muted)" font-size="11">entry #</text>
+<text x="182" y="42" fill="var(--fg-muted)" font-size="11">row | key: value</text>
+<text x="18" y="67" fill="var(--fg-muted)" font-size="13">0</text>
+<rect x="48" y="50" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="67" text-anchor="middle" fill="var(--fg)" font-size="13">D</text>
+<text x="18" y="93" fill="var(--fg-muted)" font-size="13">1</text>
+<rect x="48" y="76" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="93" text-anchor="middle" fill="var(--fg)" font-size="13">1</text>
+<text x="18" y="119" fill="var(--fg-muted)" font-size="13">2</text>
+<rect x="48" y="102" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="119" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="145" fill="var(--fg-muted)" font-size="13">3</text>
+<rect x="48" y="128" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="145" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="171" fill="var(--fg-muted)" font-size="13">4</text>
+<rect x="48" y="154" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="171" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="197" fill="var(--fg-muted)" font-size="13">5</text>
+<rect x="48" y="180" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="197" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="223" fill="var(--fg-muted)" font-size="13">6</text>
+<rect x="48" y="206" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="223" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="249" fill="var(--fg-muted)" font-size="13">7</text>
+<rect x="48" y="232" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="249" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<rect x="182" y="50" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="72" fill="var(--fg)" font-size="13">0 | hole</text>
+<rect x="182" y="115" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="137" fill="var(--fg)" font-size="13">1 | 8: eight</text>
+<path d="M 91 89 C 135 89, 145 132, 181 132" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-5)" />
+<text x="12" y="282" fill="var(--fg-muted)" font-size="12">Arrows: index selects entry</text>
+<text x="12" y="302" fill="var(--fg-muted)" font-size="12">E = empty; D = dummy; hole = deleted row</text>
+</svg>
+<Fragment slot="guide">
+Probe slot 0 and continue to slot 1: the result is `"eight"`, and a read changes neither storage nor order.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="6. Reinsert 0 at the end">
+
+After `d[0] = "again"`:
+
+<Figure caption="Reinsert 0 at the end: state after the operation" alt="Slot 0 now points to new entry 2; entry 1 still holds key 8 and entry 0 remains a hole.">
+<svg viewBox="0 0 340 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Slot 0 now points to new entry 2; entry 1 still holds key 8 and entry 0 remains a hole.">
+<defs><marker id="dict-trace-arrow-6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" /></marker></defs>
+<text x="12" y="20" fill="var(--fg)" font-size="14">Hash indices</text>
+<text x="182" y="20" fill="var(--fg)" font-size="14">Entry rows</text>
+<text x="12" y="42" fill="var(--fg-muted)" font-size="11">slot</text>
+<text x="50" y="42" fill="var(--fg-muted)" font-size="11">entry #</text>
+<text x="182" y="42" fill="var(--fg-muted)" font-size="11">row | key: value</text>
+<text x="18" y="67" fill="var(--fg-muted)" font-size="13">0</text>
+<rect x="48" y="50" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="67" text-anchor="middle" fill="var(--fg)" font-size="13">2</text>
+<text x="18" y="93" fill="var(--fg-muted)" font-size="13">1</text>
+<rect x="48" y="76" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="93" text-anchor="middle" fill="var(--fg)" font-size="13">1</text>
+<text x="18" y="119" fill="var(--fg-muted)" font-size="13">2</text>
+<rect x="48" y="102" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="119" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="145" fill="var(--fg-muted)" font-size="13">3</text>
+<rect x="48" y="128" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="145" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="171" fill="var(--fg-muted)" font-size="13">4</text>
+<rect x="48" y="154" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="171" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="197" fill="var(--fg-muted)" font-size="13">5</text>
+<rect x="48" y="180" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="197" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="223" fill="var(--fg-muted)" font-size="13">6</text>
+<rect x="48" y="206" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="223" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<text x="18" y="249" fill="var(--fg-muted)" font-size="13">7</text>
+<rect x="48" y="232" width="42" height="26" fill="var(--surface-2)" stroke="var(--border-strong)" />
+<text x="69" y="249" text-anchor="middle" fill="var(--fg)" font-size="13">E</text>
+<rect x="182" y="50" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="72" fill="var(--fg)" font-size="13">0 | hole</text>
+<rect x="182" y="115" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="137" fill="var(--fg)" font-size="13">1 | 8: eight</text>
+<rect x="182" y="180" width="150" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" />
+<text x="190" y="202" fill="var(--fg)" font-size="13">2 | 0: again</text>
+<path d="M 91 63 C 135 63, 145 197, 181 197" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-6)" />
+<path d="M 91 89 C 135 89, 145 132, 181 132" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#dict-trace-arrow-6)" />
+<text x="12" y="282" fill="var(--fg-muted)" font-size="12">Arrows: index selects entry</text>
+<text x="12" y="302" fill="var(--fg-muted)" font-size="12">E = empty; D = dummy; hole = deleted row</text>
+</svg>
+<Fragment slot="guide">
+Follow slot 0 to the appended entry 2: the slot is reused, the old row is not, and iteration yields `[8, 0]`.
+</Fragment>
+</Figure>
+
+</Step>
+</Stepper>
+
+In the final state, slot 0 points to entry 2 and slot 1 points to entry 1. Reading slots in order would give `0, 8`. A dict loop reads live entries in entry order and gives `8, 0`. That one difference is why dict order is insertion order.
+
+### Complexity and the cost of holes
+
+Let `n` be the number of live entries and `h` the number of entry positions scanned, holes included. Assume hashing and comparing a key take constant time. Average-case bounds assume the hashes spread keys well. **Amortized** bounds spread the cost of rebuilding over many operations.
+
+| Operation | Usual time | Caveat |
+|---|---|---|
+| Lookup or replace | O(1) average | O(n) with many colliding keys in a normally sized table |
+| Insert a new key | O(1) average, amortized | A rebuild scans old entries; heavy collisions can add further work |
+| Delete a known key | O(1) average | Must first locate it; leaves a marker and usually an entry hole |
+| Iterate all items | O(h) | O(n) for a compact table; a deletion-heavy table can have `h` much larger than `n` |
+| `len(d)` | O(1) | Reads the stored live-item count |
+| Build a sorted key list | O(n log n) worst case | Assumes constant-cost comparisons and a table with `h` proportional to `n` |
+
+Suppose a table has 100 old entry positions and only three live keys. A loop may scan all 100 positions to yield three keys. Lookup does not scan them. It goes through the hash slots. So ordered iteration does not turn lookup into a linear search.
+
+## Code laboratory
+
+Every example below was run on **CPython 3.13.1** and again on Python 3.14 (the version family the in-browser runner uses), with identical output. Each cell is independent. Only the probe calculator exposes an implementation rule. The other cells use ordinary dictionary operations.
+
+### 1. Minimal: repeated keys keep their first position
+
+`dict(pairs)` reads pairs in order. A repeated key gets its latest value but keeps its first position.
+
+```python run title="duplicate_pairs.py"
+pairs = [("lamp", 2), ("bike", 1), ("lamp", 7)]
+counts = dict(pairs)
+print(list(counts.items()))
+print(counts == {"bike": 1, "lamp": 7})
+```
+
+```output
+[('lamp', 7), ('bike', 1)]
+True
+```
+
+**Execution flow.** `lamp` enters first, `bike` second, and the last pair only replaces `lamp`'s value. The equality check is `True` even though the other dictionary was written in a different order. If every repeated pair is a real event, keep the original list of pairs.
+
+### 2. Intermediate: execute the diagram's operations
+
+Print after each change so that a failure can be tied to a specific operation.
+
+```python run title="trace_order.py"
+d: dict[int, str] = {}
+d[0] = "zero"
+print(list(d.items()))
+d[8] = "eight"
+print(list(d.items()))
+d[0] = "ZERO"
+print(list(d.items()))
+del d[0]
+print(list(d.items()))
+print(d[8])
+d[0] = "again"
+print(list(d.items()))
+```
+
+```output
+[(0, 'zero')]
+[(0, 'zero'), (8, 'eight')]
+[(0, 'ZERO'), (8, 'eight')]
+[(8, 'eight')]
+eight
+[(8, 'eight'), (0, 'again')]
+```
+
+**Common mistake.** Reading slot numbers into this output. Python shows you the order, not the slot array. The drawings come from the CPython source.
+
+### 3. Advanced: growth preserves order
+
+A hundred new entries force this small dictionary to grow. We save the expected order first, so the check compares sequences, not just dictionary equality.
+
+```python run title="growth_order.py"
+d = {8: "eight", 0: "zero", 16: "sixteen"}
+before = list(d)
+for key in range(100, 200):
+    d[key] = str(key)
+expected = before + list(range(100, 200))
+print(list(d) == expected)
+print(list(d)[:3])
+print(len(d))
+```
+
+```output
+True
+[8, 0, 16]
+103
+```
+
+**Execution flow.** Growth rebuilds the hash-index array, so keys land in new slots. The order of live entries stays the same. The order check is portable. The exact resize points are CPython details.
+
+### 4. Real world: totals in first-seen order
+
+A repair report should total minutes by category and list categories in first-seen order. This is a single-pass aggregation: read one record at a time and add it to its category's total.
+
+```python run title="repair_totals.py"
+def summarize(rows: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    totals: dict[str, int] = {}
+    for category, minutes in rows:
+        totals[category] = totals.get(category, 0) + minutes
+    return list(totals.items())
+
+rows = [("electrical", 15), ("mechanical", 20), ("electrical", 10)]
+print(summarize(rows))
+```
+
+```output
+[('electrical', 25), ('mechanical', 20)]
+```
+
+**Execution flow.** The first row for a category creates its entry. Later rows update it. For `m` rows and `k` categories, this takes O(m) expected time and O(k) extra space.
+
+**Alternatives.** A list of names plus a dict of totals also works, but you must keep the two in sync. Sorting the pairs gives a different policy. A set removes duplicates but has no guaranteed order.
+
+### 5. Debugging: correct values, incorrect order
+
+This helper removes a key and then sets it again. The equality test passes, yet the category moves.
+
+```python run title="debug_order.py"
+def replace_buggy(report: dict[str, int], key: str, value: int) -> None:
+    report.pop(key, None)  # BUG: turns a replacement into a new insertion.
+    report[key] = value
+
+def replace_fixed(report: dict[str, int], key: str, value: int) -> None:
+    report[key] = value
+
+expected = [("electrical", 25), ("mechanical", 20)]
+report = {"electrical": 15, "mechanical": 20}
+replace_buggy(report, "electrical", 25)
+print(report == dict(expected))
+print(list(report.items()))
+print(list(report.items()) == expected)
+
+report = {"electrical": 15, "mechanical": 20}
+replace_fixed(report, "electrical", 25)
+print(list(report.items()) == expected)
+```
+
+```output
+True
+[('mechanical', 20), ('electrical', 25)]
+False
+True
+```
+
+Use this debugging procedure:
+
+1. Write the required sequence of pairs explicitly.
+2. Compare it with `list(actual.items())`, not just a dictionary.
+3. Capture the sequence before and after the suspected helper.
+4. Look for `del`, `pop`, or reconstruction from a differently ordered input.
+5. Replace removal-and-insertion with direct assignment when replacement is intended.
+
+The buggy function is valid, correctly typed Python. A type checker cannot know that your report must keep each category's position. Only a test on the item sequence can express that rule.
+
+### 6. Alternative: deliberate access order
+
+An **access-order** policy moves an item to the end each time it is used. `OrderedDict.move_to_end` does that directly. A plain dict lookup does not.
+
+```python run title="access_order.py"
+from collections import OrderedDict
+
+recent = OrderedDict([("bike", 1), ("lamp", 2)])
+print(recent["bike"])
+print(list(recent))
+recent.move_to_end("bike")
+print(list(recent))
+print(recent.popitem(last=False))
+```
+
+```output
+1
+['bike', 'lamp']
+['lamp', 'bike']
+('lamp', 2)
+```
+
+**Common mistake.** Thinking `OrderedDict` tracks access by itself. It does not. You must call `move_to_end`. This is a policy demo, not a full cache with a size limit.
+
+## Mental model
+
+**Search the directory; iterate the ledger. Replacement edits a row, deletion crosses it out, and a new insertion appends a row.**
+
+To predict output, keep a list of live keys and a map of current values. Change the list only when a key is added or removed. Then you cannot confuse a key's value with its position.
+
+The ledger is a simplification. CPython can rebuild and renumber entries, but it keeps their relative order. It does not keep canceled jobs forever.
+
+## How it works underneath
+
+### Read one level below the public behavior
+
+The [CPython v3.13.1 source](https://raw.githubusercontent.com/python/cpython/v3.13.1/Objects/dictobject.c) matches the picture. The dict object counts live items in `ma_used` and points to its key storage through `ma_keys`. That storage holds the index array (`dk_indices`) followed by the entry array (`dk_entries`). A general entry holds a saved hash plus references to a key and a value. An entry in a table with only string keys skips the hash, because each string caches its own.
+
+Index cells are as small as the table allows: one byte each in a small table, wider in a large one. An empty slot costs one small number, not a full key/value record. That is the memory saving of compact storage. It also lets a loop scan consecutive entries instead of every sparse slot.
+
+The cost is one extra step: a slot gives you an entry number, not the value. The gain is that lookup storage and loop storage each do one job. You will see this design again: keep a small locator apart from the larger record it points to.
+
+### The probe rule behind the small trace
+
+When a probe hits an occupied slot, CPython does not just try the next slot. It mixes in more hash bits through a variable called **perturb**. Perturb starts as the full hash. After each failed probe it shifts right by five bits and feeds into the next slot number.
+
+This calculator handles only small nonnegative hashes and power-of-two sizes. It shows the recurrence, not a real dictionary. CPython also handles negative hashes, fixed-width arithmetic and key comparison.
+
+```python run title="probe_prefix.py"
+def probe_prefix(hash_value: int, size: int, count: int) -> list[int]:
+    if hash_value < 0 or size <= 0 or size & (size - 1) or count < 0:
+        raise ValueError("use a nonnegative hash, power-of-two size and nonnegative count")
+    mask = size - 1
+    slot = hash_value & mask
+    perturb = hash_value
+    slots: list[int] = []
+    for _ in range(count):
+        slots.append(slot)
+        perturb >>= 5
+        slot = (5 * slot + 1 + perturb) & mask
+    return slots
+
+print(probe_prefix(8, 8, 4))
+print(probe_prefix(32, 8, 4))
+```
+
+```output
+[0, 1, 6, 7]
+[0, 2, 3, 0]
+```
+
+For hash 8, the first shift makes perturb zero, so a collision at slot 0 leads to slot 1. Hash 32 starts at slot 0 too but goes to slot 2 next. A sequence can revisit a slot, as hash 32 does. These are only the first four probes. Neither sequence affects loop order.
+
+### Rebuild without reordering
+
+An eight-slot table has room for five entries, about two-thirds of its slots. The spare slots keep probe sequences short and let failed searches stop. When the entry array is full, the next insert triggers a rebuild. After deletions, `len(d)` does not tell you how much room is left, because holes still use up entry positions.
+
+A rebuild copies the live entries in their current order into a new entry array and builds fresh indices. Holes disappear. Entry numbers and slots change, but the order of survivors does not. A deletion alone does not shrink the table.
+
+```mermaid caption="Rebuilding removes holes and preserves the order of survivors" alt="Old entry rows A, hole, B become new entry rows A, B. New indices locate the new rows. Iteration still yields A then B."
+flowchart TB
+  OLD["Old entries: A, hole, B"] -->|copy live entries in order| NEW["New entries: A, B"]
+  NEW -->|recompute slot locations| IDX["Fresh hash indices"]
+  NEW -->|scan entries| OUT["Iteration: A then B"]
+```
+
+Follow the labeled arrows: rebuilding changes storage locations, while the live-entry sequence determines the same output before and after.
+
+### A boundary of the model: split tables
+
+The diagrams show a **combined table**, where each entry holds a key and a value. A **split table** shares the keys between many dictionaries and gives each dictionary its own values. Instance attribute dictionaries can use this when many objects have the same attribute names. The keys are shared. The values are not.
+
+CPython 3.13.1 also tracks insertion order for each split dictionary, so two objects can set the same attributes in different orders. [PEP 412](https://peps.python.org/pep-0412/) explains the memory saving. It predates compact ordered dicts, so its remarks about ordering are historical.
+
+<Callout type="deeper" title="Keep the build boundary explicit">
+The stepper's reuse of a dummy slot describes the ordinary GIL build. CPython 3.13 also has an optional free-threaded build, where threads run Python code at the same time. The source comments say that build does not reuse dummy slots, so lock-free lookups stay safe. Insertion order is the same in both builds. Depend on that order, not on slot numbers.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A hash table cannot have predictable order">
+Lookup and iteration can follow different structures. CPython probes indices for lookup and walks ordered entries for iteration. The hash does not have to determine the iteration sequence.
+</Callout>
+
+<Callout type="misconception" title="Updating a key makes it the newest item">
+Replacement preserves the key's position. Deleting and adding it again creates a new insertion position. Reading it changes neither its value nor its position.
+</Callout>
+
+<Callout type="misconception" title="Equal dictionaries must iterate identically">
+Ordinary dictionary equality ignores order. Compare sequences of items when order is part of the requirement, as in the debugging example.
+</Callout>
+
+<Callout type="misconception" title="A reused hash slot means a reused order position">
+A hash slot contains an entry number. Reusing the slot can store a different entry number pointing to the end of the entries. The slot's numerical position does not supply an insertion timestamp.
+</Callout>
+
+<Callout type="misconception" title="An ordered dict makes unordered input reproducible">
+A dictionary preserves the sequence it receives. A set or concurrently arriving input may supply a different sequence on another run. Choose and enforce an input order when reproducibility matters.
+</Callout>
+
+<Callout type="still-confused" title="Keep two answers on paper">
+For `d = {8: "eight", 0: "zero"}`, write “What is the value?” and “Which key comes next?” as separate questions. The first requires a key, such as `0`; the second requires an iteration position, such as first.
+
+Now change `d[8]` to `"EIGHT"`. Only the value answer changes. Delete `8` and insert it again: the sequence changes from `[8, 0]` to `[0, 8]`. Neither question required the numerical order of the hashes. That is the separation the two arrays implement.
+</Callout>
+
+## In practice
+
+**Test the policy.** If a report keeps first-seen order, say so and check it with a list of keys or items. Include a repeated key and a removed-then-re-added key. Input where every key is new cannot tell the policies apart.
+
+**Look at memory, but do not rely on it.** `sys.getsizeof` returns a dictionary's shallow size. It counts the dict's own storage, not the keys and values it references. This command shows a dict with one key that still holds a large allocation:
+
+```bash title="Terminal: shallow allocation after deletion"
+python3 - <<'PY'
+import sys
+
+d = dict.fromkeys(range(1000))
+before = sys.getsizeof(d)
+for key in range(999):
+    del d[key]
+print(len(d))
+print(sys.getsizeof(d) == before)
+print(sys.getsizeof({k: v for k, v in d.items()}) < before)
+PY
+```
+
+```text title="Observed output, CPython 3.13.1 on macOS"
+1
+True
+True
+```
+
+The output prints comparisons instead of byte counts, because sizes differ by platform and version. Treat them as observations from this run, not facts for your tests. The comprehension builds a new dictionary with fresh storage, so other references to the old one do not see it. Rebuild only if measurements justify the time and temporary memory.
+
+**Performance and security.** "Constant-time lookup" does not cover hashing a huge key or comparing an expensive custom object. Limit the size and number of untrusted keys.
+
+**Concurrency.** Remove-then-insert is two operations. If threads share the dict, hold a lock around both, or let one owner do all updates. Do not add or delete keys while looping over a dict. You may get an error. Loop over a snapshot such as `list(d)` instead.
+
+**When to skip the internals.** For everyday use, rely on the documented operations. Do not test exact resize points or store guessed slot numbers. The model earns its keep when you have an order bug or a measured memory problem.
+
+## Design perspective
+
+First decide what "order" means to your users. It could be a key's first appearance, its latest update, the last time it was read, or every incoming record. Each policy needs different operations, and sometimes a different container.
+
+| Representation | Useful ordering policy | Cost or limitation |
+|---|---|---|
+| `dict` | First insertion of each currently present key | Latest value replaces earlier values; no full history |
+| `OrderedDict` | Explicit moves to the front or back | Extra machinery; accesses must request moves |
+| `sorted(d)` for presentation | Key order, independent of arrival | Builds a list and sorts; does not change `d` |
+| List of pairs | Every record in supplied order, including repeated keys | A key lookup usually requires a scan |
+
+```mermaid caption="Choose the container from the meaning of order" alt="If every repeated record matters choose a list. Otherwise choose sorted output for key order, OrderedDict for frequent explicit moves, or dict for first insertion."
+flowchart TB
+  A{"Keep every repeated record?"} -->|yes| L["List of pairs"]
+  A -->|no| B{"Need key-sorted output?"}
+  B -->|yes| S["Sort for presentation"]
+  B -->|no| C{"Frequently move existing keys?"}
+  C -->|yes| O["OrderedDict"]
+  C -->|no| D["dict"]
+```
+
+Read each question as a requirement. Each leaf is a container whose operations match it.
+
+A repair report needs first-seen categories and current totals, so one dict fits. An audit record cannot lose earlier values. Keep a list of events, and build a dict from it if you also need current state.
+
+For sorted display, sort when you print, not after every change. For frequent moves, [OrderedDict](https://docs.python.org/3.13/library/collections.html#ordereddict-objects) states the intent better than repeated delete-and-add. A plain dict can move one key to the end, but it leaves holes behind.
+
+<Callout type="design" title="The review question">
+"What event gives an item its position, and does our test check that policy?" Ask for an example with a repeated key. It shows whether the code keeps first insertion, latest update, access order, or every record.
+</Callout>
+
+## Exercises
+
+Predict the sequence before running code. Then implement the report behavior and use the design exercise to choose an explicit ordering policy.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms to keep separate
+
+A **slot** belongs to hash-index storage; an **entry** belongs to record storage. A **probe** checks a slot. An **empty** slot ends an unsuccessful search; a **dummy** continues it. **Insertion order** describes a public sequence, while **compact layout** describes one implementation. A **combined table** stores values with keys; a **split table** separates values and can share key information.
+
+### Syntax reference
+
+| Expression | Ordering effect |
+|---|---|
+| `d[key] = value` | Preserves position for an existing key; appends a new key |
+| `del d[key]` | Removes the key and its position |
+| `list(d.items())` | Captures the current sequence of pairs |
+| `d.update(other)` | Replaces existing values; adds new keys in the order encountered |
+| `d.popitem()` | Removes the last inserted remaining pair |
+| `sorted(d)` | Returns sorted keys without reordering the dictionary |
+| `od.move_to_end(key)` | Explicitly moves an OrderedDict key to its end |
+
+### Rules, pitfalls and interview questions
+
+Keep the insertion-order guarantee in application tests and implementation measurements in diagnostic experiments. Test sequences when order matters. Do not infer order from hashes or assume that preserving an input sequence makes that sequence deterministic.
+
+1. Why does a resize preserve iteration order? *The surviving entry sequence is preserved while hash indices are rebuilt.*
+2. Why cannot deletion simply mark a slot empty? *A later colliding key could become unreachable along its probe path.*
+3. Does ordered iteration mean fast lookup by numerical position? *No. `d[0]` looks for key `0`; it does not retrieve the first item.*
+4. Why use OrderedDict now? *For operations that explicitly rearrange order, rather than merely remembering insertion.*
+
+The next lesson's [hashability contract](/learn/2-dsa/hash-tables/hashability-contract/) explains why a key must keep consistent hashing and equality behavior. The existing [dictionary methods lesson](/learn/1-python/collections/dict-methods-and-merging/) supplies more syntax for merging mappings; this lesson explains why replacements and new keys affect order differently.
+
+<KeyPoints />
+
+## Go deeper
+
+Read the language reference for promises and the pinned CPython source for mechanisms. Treat PEP 412 as historical motivation for key sharing, not a specification of modern insertion order.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace insert, replace, delete, search and reinsert using separate hash slots and entries.
+- Implement first-seen order with latest values and catch an order bug with a sequence assertion.
+- Choose a representation for first insertion, frequent reordering, sorted output or complete history.
+</Checkpoint>
+
+<MasteryChecklist />

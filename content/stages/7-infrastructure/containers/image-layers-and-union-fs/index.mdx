@@ -1,0 +1,658 @@
+---
+id: s7/containers/image-layers-and-union-fs
+code: "7.01.03"
+title: "Images vs containers, image layers, union file systems and the build cache"
+description: "Predict which files a container sees, explain where its writes go, and arrange image builds so changes invalidate only the work they depend on."
+stage: 7
+module: containers
+slug: image-layers-and-union-fs
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S7-M01-I004, S7-M01-I005, S7-M01-I003]
+prerequisites: [s7/containers/namespaces-and-cgroups]
+related: [s7/containers/containers-vs-vms]
+usedLater: [s7/containers/registries-tags-digests]
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [containers, images, layers, overlayfs, copy-on-write, build-cache]
+objectives:
+  - "Distinguish an image from a running or stopped container and predict what survives each lifecycle operation."
+  - "Resolve a file read through ordered layers, including an override and a deletion marker."
+  - "Explain copy-up and why changing or deleting a lower-layer file does not rewrite the image."
+  - "Predict cache reuse after changing an instruction, an input file, or only its modification time."
+  - "Choose build boundaries and runtime storage for a small application, stating the costs."
+mastery:
+  recognize:
+    - "Identify image layers, a container writable layer, and the merged view in a storage diagram."
+  explain:
+    - "Trace a read, first write, and deletion without changing a shared lower layer."
+  implement:
+    - "Implement file lookup with deletion markers and arrange a build with stable inputs before frequently changing ones."
+  debug:
+    - "Find the first changed build input and fix a lookup that resurrects a deleted file."
+  design:
+    - "Separate packaged application files, disposable writes, and persistent application data."
+  evaluate:
+    - "Explain why a cache hit proves neither dependency freshness nor the absence of secrets in image history."
+references:
+  - title: "Understanding the image layers"
+    author: Docker Inc.
+    type: docs
+    url: https://docs.docker.com/get-started/docker-concepts/building-images/understanding-image-layers/
+    section: "Image layers; stacking the layers"
+    version: "Living Docker documentation, checked 2026-11-10"
+    why: "Connects shared immutable layers to the writable layer added for a container."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Build cache invalidation"
+    author: Docker Inc.
+    type: docs
+    url: https://docs.docker.com/build/cache/invalidation/
+    section: "General rules; RUN instructions; Build secrets"
+    version: "BuildKit documentation, checked 2026-11-10"
+    why: "Specifies cache inputs and the important exceptions for modification times and secret contents."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Overlay Filesystem"
+    author: "Neil Brown and the Linux kernel contributors"
+    type: docs
+    url: https://www.kernel.org/doc/html/v6.12/filesystems/overlayfs.html
+    section: "Upper and Lower; Whiteouts and opaque directories; Non-directories; Metadata only copy up"
+    version: "Linux 6.12"
+    why: "Explains the actual kernel mechanism, including how directories and copy-up differ from a simple dictionary model."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Image Layer Filesystem Changeset"
+    author: Open Container Initiative
+    type: spec
+    url: https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md
+    section: "Representing Changes; Applying Changesets; Whiteouts; Opaque Whiteout"
+    version: "OCI Image Specification 1.1.1"
+    why: "Distinguishes portable archive deletion markers from the storage driver's local representation."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Optimize cache usage in builds"
+    author: Docker Inc.
+    type: docs
+    url: https://docs.docker.com/build/cache/optimize/
+    section: "Order your layers; Keep the context small; Use cache mounts; Use an external cache"
+    version: "BuildKit documentation, checked 2026-11-10"
+    why: "Turns cache dependencies into practical build ordering and context choices."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+You fix a configuration file inside a running container. A week later the container is replaced, and your fix is gone. In another project, someone deletes a 200 MB download at the end of an image build, and the image is still 200 MB bigger than it should be.
+
+Both surprises have the same cause. The files you can see right now are not the same thing as the layers that store them. This lesson separates the two.
+
+## Where it fits
+
+[Namespaces and cgroups](/learn/7-infrastructure/containers/namespaces-and-cgroups/) gave a process its own view of processes, network and resource limits. This lesson covers the other half: the files that process sees. A **filesystem** is the structure that organizes named files and directories.
+
+The next lesson, [registries, tags and digests](/learn/7-infrastructure/containers/registries-tags-digests/), covers how images are named and shared. Here we stay on one machine and look at storage and builds.
+
+```mermaid caption="From isolated processes to reusable application files" alt="Namespaces and cgroups lead to this lesson's filesystem view, which leads to image distribution."
+flowchart TB
+  I["Namespaces and cgroups"] -->|give processes isolation| F["Image layers and writable view"]
+  F -->|produce reusable images| R["Registries, tags and digests"]
+```
+
+Read downward: the boxes are course topics, and each arrow names the capability that the next topic builds on.
+
+## Intuitive explanation
+
+Imagine a printed manual. One page says "port 8000". You lay a transparent sheet over the page and write "port 9000" on it. You now read 9000. A coworker puts a clean sheet over the same manual and still reads 8000. The printed manual did not change.
+
+Map the picture to containers:
+
+- The printed manual is the **image**: shared files that nobody edits.
+- Each transparent sheet is a container's **writable layer**: private changes.
+- The page you actually read, sheet on top of print, is the **merged view**.
+
+Now suppose you want to hide a line instead of changing it. Erasing your own note would only bring the printed line back. So the sheet must say "this line does not exist". A filesystem stores that note as a **deletion marker**. This is the key idea of the lesson: "not visible" and "not stored" are different facts.
+
+This tiny Python model shows the override. It needs no Docker. Strings stand in for file contents.
+
+```python run title="One image, two container views"
+image = {"/port.txt": "8000"}
+alice = {"/port.txt": "9000"}
+bob: dict[str, str] = {}
+print(alice.get("/port.txt", image["/port.txt"]))
+print(bob.get("/port.txt", image["/port.txt"]))
+print(image["/port.txt"])
+```
+
+```output
+9000
+8000
+8000
+```
+
+**What happened.** Each reader checks their own sheet first, then the shared manual. Alice's entry wins, but only for Alice.
+
+Now say you publish a revised manual. You do not reprint every page. You ship a read-only correction sheet to lay over the old pages. That is a new **image layer**. Every container then adds its own writable sheet on top of the whole published stack.
+
+## Core explanation
+
+### Image, container, and layer
+
+An **image** is a packaged set of files plus settings, such as the command to run at start. Nothing edits an image. Using it never changes it.
+
+A **container** is one instance made from an image. It has its own settings and its own writable files. A container can be created, running, or stopped. A stopped container still exists, so "container" does not mean "running process".
+
+A **layer** is a list of file changes: files added, files replaced, files deleted. Stack the layers in order and you get the image's files. Many containers can share the same read-only layers. Each container adds one private writable layer on top. See Docker's [image-layer explanation](https://docs.docker.com/get-started/docker-concepts/building-images/understanding-image-layers/).
+
+| Object | What it contains | Does a normal container write change it? |
+|---|---|---|
+| Image | Ordered layers and startup configuration | No |
+| Image layer | A published filesystem changeset | No |
+| Container writable layer | This container's additions, overrides, and deletions | Yes |
+| Merged view | The paths the process can currently resolve | Its visible result changes |
+| Build cache | Previously computed build results | A build may add or reuse results |
+
+The build cache is separate from all of this. Editing a file inside a container does not change the Dockerfile and does not create a new image. Treat such edits as experiments. If the change is a keeper, put it into the build inputs.
+
+### A union filesystem makes one view
+
+A **union filesystem** shows several directory trees as one. **OverlayFS** is the Linux implementation Docker commonly uses. It stacks read-only "lower" trees under one writable "upper" tree. A **mount** attaches such a view at a directory, so programs open ordinary paths and never notice the stack.
+
+To find a regular file, the lookup in our simplified model goes like this:
+
+1. Start with the highest layer, the container's writable layer.
+2. If it supplies the file, read that version.
+3. If it supplies a deletion marker, report that the file is absent.
+4. Otherwise continue downward; if no layer supplies it, report absence.
+
+Directories merge: if two layers each hold files in `/etc`, you see both sets. Files never merge. If the upper layer has `/settings.txt`, it replaces the lower one as a whole, not line by line. The rules are in the [OverlayFS documentation](https://www.kernel.org/doc/html/v6.12/filesystems/overlayfs.html).
+
+### Writes and deletions
+
+**Copy-on-write** means: do not copy anything until someone writes. Say a container edits `/port.txt`, which lives in a lower layer. OverlayFS first makes a copy of the file in the upper layer. This step is called **copy-up**. The edit then changes only the copy. A brand-new file goes straight into the upper layer, and later writes reuse the upper file.
+
+A **whiteout** is a marker in the upper layer that hides a lower file. When a container deletes a file that exists below, the upper layer needs a whiteout. Without it, the lower file would show up again on the next lookup. The lower bytes stay where they are. Directories have extra rules, covered under the hood. See the [kernel documentation](https://www.kernel.org/doc/html/v6.12/filesystems/overlayfs.html).
+
+Here is the size consequence. A lower layer holds a 100 MiB file (1 MiB is 1,048,576 bytes). A later layer hides it. The merged view shows nothing at that path, yet the earlier layer still contains all 100 MiB. Deleting never rewrites a published layer.
+
+### Building is a dependency problem
+
+A **Dockerfile** is a recipe for building an image, one instruction per line. `FROM` picks the starting image. `COPY` brings files in. `RUN` executes a command during the build. `CMD` only records the command to run when a container starts; it does not run during the build. Settings-only instructions like `CMD` need not add a filesystem layer. See the [Dockerfile reference](https://docs.docker.com/reference/dockerfile/).
+
+The **build context** is the folder of files you hand to the builder. **BuildKit** is Docker's build engine. Its **build cache** saves each step's result. A **cache hit** means a saved result matched, so the step is skipped. A **cache miss** means the step runs again.
+
+For a simple top-to-bottom build, a step's cache entry depends on three things: the result of the step before it, the instruction text, and the files it copies. If an early step changes, every step after it must run again. (Advanced builds with independent branches can still reuse a branch that did not change.)
+
+Three details surprise people, all in the [cache invalidation page](https://docs.docker.com/build/cache/invalidation/):
+
+- `COPY` ignores a file's `mtime` (modification time). Touching a file without changing its content keeps the cache.
+- A plain `RUN` is not re-run when a package server publishes news. The command text did not change, so the cache hits.
+- Changing the contents of a build secret does not invalidate the cache either.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Keep dependency installation cached | Copy all source before installing dependencies | Copy the dependency manifest first, install, then copy source |
+| Remove temporary build files | Delete them in a later layer | Create and remove them within the same build step when practical |
+| Store an uploaded document | Write only into the container's private layer | Use storage whose lifetime outlasts the container |
+| Provide a build credential | Copy it into an image and delete it later | Use a secret mount that exposes it only during the build command |
+
+Each row is a choice about what depends on what, or how long data lives. One giant `RUN` also gives you one giant cache boundary. Split steps whose inputs change at different speeds. Combine steps when a temporary file must never be saved in a layer.
+
+## Diagrams and flows
+
+### Topology: what runs where
+
+```mermaid caption="Two containers share image data and keep separate writes" alt="Inside a Linux host or Docker Desktop Linux virtual machine, process A and process B read separate merged views. Each view draws from a private writable layer and the shared image layers."
+flowchart TB
+  subgraph L["Linux host or Docker Desktop Linux VM"]
+    A(["Process A"]) -->|reads paths| VA["Merged view A"]
+    B(["Process B"]) -->|reads paths| VB["Merged view B"]
+    UA[("Writable A")] ==>|private overrides| VA
+    UB[("Writable B")] ==>|private overrides| VB
+    IM[("Shared image layers")] ==>|unchanged files| VA
+    IM ==>|unchanged files| VB
+  end
+```
+
+Read from each process to its view, then follow the incoming data arrows: the private store differs, while the shared image store is the same. The boundary places OverlayFS in Linux; macOS Docker Desktop runs Linux containers in a Linux virtual machine.
+
+### Pipeline: from inputs to a reusable result
+
+```mermaid caption="Cache reuse follows build dependencies" alt="Build context and Dockerfile feed a step together with its prior result. A matching cache result can be reused; otherwise the step executes. Both paths produce the next result and eventually an image."
+flowchart TB
+  IN["Relevant context files"] -->|file inputs| Q{"Cached step matches?"}
+  DF["Dockerfile instruction"] -->|operation| Q
+  P["Prior build result"] -->|parent input| Q
+  Q -->|yes| HIT["Reuse saved result"]
+  Q -->|no| RUN["Execute and save result"]
+  HIT -->|result| NEXT["Next dependent step"]
+  RUN -->|result| NEXT
+  NEXT -->|final result| IMG["Export image"]
+```
+
+Read downward: three inputs determine whether work can be reused, and both branches rejoin at the next step because caching changes the work performed, not the intended result.
+
+### Lifecycle: process lifetime versus filesystem lifetime
+
+```mermaid caption="Stopping a container retains its private files; removing it discards them" alt="A created container starts running, exits to a stopped state, and can start again. A created or stopped container can be removed, which discards its writable layer."
+stateDiagram-v2
+  Created --> Running: start
+  Running --> Stopped: exit or stop
+  Stopped --> Running: start same container
+  Created --> Removed: remove
+  Stopped --> Removed: remove
+```
+
+Read each arrow as an operation on the same container: starting it again retains its writable state, while reaching Removed ends that state's lifetime. This deliberately omits paused and failure states; it tracks file persistence, not every runtime status.
+
+### Step through the file state
+
+Predict the visible value before advancing. The tables show storage after each operation, so you can distinguish a changed view from changed image data.
+
+<Figure caption="File storage after reading, overriding, hiding, and replacing" alt="Four tables track the shared image, each private writable layer, and the resulting visible file." download={false}>
+<Stepper title="Read, override, hide, replace">
+<Step title="1. Create A and read">
+
+| Store or view | `/port.txt` |
+|---|---|
+| Shared image | `8000` |
+| Writable A | No entry |
+| View A | `8000` |
+
+The empty upper layer contributes nothing, so lookup reaches the image.
+</Step>
+<Step title="2. A writes 9000">
+
+| Store or view | `/port.txt` |
+|---|---|
+| Shared image | `8000` |
+| Writable A | `9000` |
+| View A | `9000` |
+
+Copy-up gives A a private version. A second container still reads `8000`.
+</Step>
+<Step title="3. A deletes the file">
+
+| Store or view | `/port.txt` |
+|---|---|
+| Shared image | `8000` |
+| Writable A | Whiteout |
+| View A | Absent |
+
+The marker stops lookup. Removing only the upper content would incorrectly expose the lower version.
+</Step>
+<Step title="4. Remove A and create B">
+
+| Store or view | `/port.txt` |
+|---|---|
+| Shared image | `8000` |
+| Writable B | No entry |
+| View B | `8000` |
+
+B starts with a new writable layer. Restarting A instead would have kept A's deletion.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Compare each table's storage rows with its view row: operations change the private layer and visible result while preserving the shared image.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The Python outputs below were produced with **CPython 3.14.6** and match the browser's **Pyodide (CPython 3.14.2)**. Each model uses file paths as dictionary keys. They are teaching models, not Docker or the Linux kernel.
+
+The two Docker experiments (sections 5 and 6) target Docker Engine 29.x with BuildKit. They also work through Docker Desktop on macOS. Docker is not installed on the machine that wrote this lesson, so this page shows no Docker transcript. Inventing one would teach you the wrong thing. Run the script yourself: it prints every command it runs, and it asserts the key results, so it fails loudly if your Docker behaves differently from what this lesson says.
+
+### 1. Minimal: resolve a deletion correctly
+
+Here `None` represents a whiteout and an empty string represents an existing empty file. Membership must be checked before reading the value.
+
+```python run title="Resolve the highest applicable entry"
+type Layer = dict[str, str | None]
+
+def read_file(layers: list[Layer], path: str) -> str | None:
+    for layer in reversed(layers):
+        if path in layer:
+            return layer[path]
+    return None
+
+layers: list[Layer] = [
+    {"/port.txt": "8000", "/old.txt": "obsolete"},
+    {"/port.txt": "9000", "/old.txt": None, "/empty.txt": ""},
+]
+print(read_file(layers, "/port.txt"))
+print(read_file(layers, "/old.txt"))
+print(repr(read_file(layers, "/empty.txt")))
+```
+
+```output
+9000
+None
+''
+```
+
+**Common mistake.** Writing `if layer.get(path):` treats an empty file and a whiteout like a missing entry. Lookup then falls through and resurrects a hidden lower file. The debugging exercise has you fix exactly this bug.
+
+### 2. Intermediate: model copy-up without changing the base
+
+An append must start from the visible lower contents if no upper version exists. This example models that rule for strings and counts how often copying happens.
+
+```python run title="The first write copies; later writes reuse"
+lower = {"/log.txt": "seed"}
+upper: dict[str, str] = {}
+copies = 0
+for suffix in ["-A", "-B"]:
+    if "/log.txt" not in upper:
+        upper["/log.txt"] = lower["/log.txt"]
+        copies += 1
+    upper["/log.txt"] += suffix
+print("lower:", lower["/log.txt"])
+print("upper:", upper["/log.txt"])
+print("copies:", copies)
+```
+
+```output
+lower: seed
+upper: seed-A-B
+copies: 1
+```
+
+**What happened.** The first loop pass copies `seed` up, then appends. The second pass finds the private copy and only appends. The lower layer never changes. Real copy-up also copies metadata, and other storage backends copy differently, but the visible result is the same.
+
+### 3. Advanced: make cache dependencies visible
+
+A **fingerprint** is a short code computed from some input bytes: same input, same code. This model gives each step a fingerprint built from the previous step's fingerprint, the instruction name and the file content. BuildKit's real keys are different, but the dependency idea is the same.
+
+```python run title="Changing source preserves the dependency prefix"
+from hashlib import sha256
+import json
+
+def keys(manifest: str, source: str) -> list[str]:
+    parent = "fixed-base"
+    result: list[str] = []
+    steps = [
+        ("copy dependencies", manifest),
+        ("install dependencies", ""),
+        ("copy source", source),
+        ("check application", ""),
+    ]
+    for operation, content in steps:
+        payload = json.dumps([parent, operation, content]).encode()
+        parent = sha256(payload).hexdigest()
+        result.append(parent)
+    return result
+
+original = keys("package=1", "app-v1")
+source_edit = keys("package=1", "app-v2")
+dependency_edit = keys("package=2", "app-v1")
+print([a == b for a, b in zip(original, source_edit)])
+print([a == b for a, b in zip(original, dependency_edit)])
+```
+
+```output
+[True, True, False, False]
+[False, False, False, False]
+```
+
+**What happened.** The source file enters at step 3, so only steps 3 and 4 change. The manifest enters at step 1, so all four steps change. Do not memorize step numbers. Ask which inputs each step reads.
+
+### 4. Debugging demonstration: invisible does not mean erased
+
+A team copies a credential into one layer and deletes it in the next layer. We use the dummy text `DUMMY` so no real secret is involved.
+
+```python run title="Inspect the history as well as the visible files"
+type Layer = dict[str, str | None]
+
+layers: list[Layer] = [
+    {"/app.txt": "release", "/token.txt": "DUMMY"},
+    {"/token.txt": None},
+]
+visible: dict[str, str] = {}
+for layer in layers:
+    for path, content in layer.items():
+        if content is None:
+            visible.pop(path, None)
+        else:
+            visible[path] = content
+print("visible:", sorted(visible))
+print("old bytes:", layers[0]["/token.txt"])
+```
+
+```output
+visible: ['/app.txt']
+old bytes: DUMMY
+```
+
+To debug this, find the step that first added the file. Check whether later steps only hide it. Then rebuild without ever adding it. If the image was already shared, replace the credential. Rebuilding cannot recall copies that exist.
+
+**Better approach.** A build secret mount gives a build command the credential only while that command runs, and nothing is saved in a layer. The command must still not write the secret into its output or logs. See [Build secrets](https://docs.docker.com/build/building/secrets/).
+
+### 5. Real world: inspect container persistence
+
+The script `docker_lab.py` builds a tiny image that contains `/message.txt`. The image's default command prints the file, edits it, and exits. The script then restarts that same container, starts a second fresh container from the same image, and asks Docker which files changed. Run this from the repository root:
+
+```bash title="Linux containers; macOS requires Docker Desktop"
+python3 content/stages/7-infrastructure/containers/image-layers-and-union-fs/docker_lab.py lifecycle
+```
+
+What to look for in the three labeled runs:
+
+1. First start prints `before: original`, then `after: edited`. `docker container diff` lists `C /message.txt`.
+2. Second start of the same container prints `before: edited`. Its writable layer survived the stop.
+3. The fresh container prints `before: original`. A new container gets a new writable layer.
+
+The script asserts all three and stops with an error if one fails. In `docker container diff`, `A` means added, `C` changed and `D` deleted. See the [command reference](https://docs.docker.com/reference/cli/docker/container/diff/).
+
+The script prints every Docker command before running it. It uses unique names and removes its own containers and images afterward. Image IDs and timings vary by machine.
+
+### 6. Real world: observe a cache boundary
+
+The same script builds a small report in two stages. The first stage uppercases a title that rarely changes. The second stage adds a body that changes often. Only the Python standard library is used.
+
+```dockerfile title="Complete Dockerfile generated by the cache demonstration"
+FROM python:3.13-slim
+WORKDIR /report
+COPY title.txt .
+RUN python -c "from pathlib import Path; Path('heading.txt').write_text(Path('title.txt').read_text().upper())"
+COPY body.txt .
+RUN python -c "from pathlib import Path; Path('report.txt').write_text(Path('heading.txt').read_text() + Path('body.txt').read_text())"
+CMD ["python", "-c", "from pathlib import Path; print(Path('report.txt').read_text(), end='')"]
+```
+
+`WORKDIR` sets the working directory for the instructions after it. The script writes both input files, builds twice with no changes, edits only `body.txt`, builds a third time, and runs the image.
+
+```bash title="Compare three builds using the same builder"
+python3 content/stages/7-infrastructure/containers/image-layers-and-union-fs/docker_lab.py cache
+```
+
+What to look for: build 2 should mark every step `CACHED`. In build 3, the steps up to the title `RUN` should still say `CACHED`. The steps from `COPY body.txt` onward should execute. The script ends by checking that the report reads `RELEASE REPORT` then `Body version 2`.
+
+If the title step re-runs in build 3, look for a broad `COPY` that pulled `body.txt` in too early. Do not judge caching by elapsed seconds alone. Read the `CACHED` lines.
+
+`--progress=plain` prints every build step. `--load` puts the image into your local Docker. The script tags the base image locally so a moving `python:3.13-slim` tag cannot change results between its builds.
+
+## Mental model
+
+**Read through the stack, write to your own layer, and rebuild from the first changed dependency.**
+
+Ask three separate questions. What is visible? That explains reads. Where are the bytes stored? That explains size and persistence. Which inputs produced this result? That explains caching.
+
+The stack is a simplification. Directory merging, mounted storage and branching builds need more than one list. It still predicts ordinary file overrides and a top-to-bottom Dockerfile well.
+
+## How it works underneath
+
+### An archive is not a mounted directory
+
+The **Open Container Initiative (OCI)** defines portable image formats. In OCI Image Specification 1.1.1, a layer is a **changeset** (a list of file changes) stored as a tar archive. A tar archive is one file holding many named entries. A separate image description lists the layers in order. At run time, the container engine unpacks and prepares them. A process does not search tar files on every read.
+
+Inside the archive, a deletion is a special entry whose name starts with `.wh.`. For example, `/etc/.wh.old.conf` means "the lower `/etc/old.conf` is gone". An **opaque directory** hides everything the lower layers had in that directory. OCI marks it with `.wh..wh..opq`. Tools that apply layers must read these entries as instructions, not unpack them as normal files. See the [OCI layer specification](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
+
+The archive format and the live mounted format differ. OverlayFS marks a whiteout with a special filesystem object or attribute. So you will not find a `.wh.name` file in a running container, and creating one there does not delete anything.
+
+### Storage backend and first-write cost
+
+A **storage backend** decides how images and container changes sit on disk. A **snapshotter** is the containerd component that prepares a filesystem view (a snapshot) for a container. Fresh installs of Docker Engine 29.0 and later use the containerd image store with snapshotters. Upgraded installs can keep the older storage drivers. So "Docker always keeps layers in `/var/lib/docker/overlay2`" is not safe to assume. See [containerd image storage](https://docs.docker.com/engine/storage/containerd/).
+
+Copy-up has a cost. Changing one byte of a large lower file can copy the whole file first. The bytes you change and the bytes copied are different numbers. (Newer kernels can copy only metadata in some cases.) The [overlay2 driver page](https://docs.docker.com/engine/storage/drivers/overlayfs-driver/) discusses this first-write overhead.
+
+Example: 20 containers each start editing the same 50 MiB packaged file. Under a plain full-copy model that is about 20 x 50 = 1,000 MiB of private copies, on top of the shared original. Treat this as a planning estimate, not a measurement. Compression and the backend change real usage.
+
+### Cache records are not freshness checks
+
+A cache entry answers one question: "Did these exact inputs produce a result before?" It cannot answer "Did a server publish something new?" A perfectly healthy cache can happily reuse outdated dependencies.
+
+So keep fast everyday builds and deliberate refreshes separate. `--no-cache` rebuilds every step. `--pull` re-checks the base image. A **lock file** records the exact dependency versions to install, which makes the inputs explicit. The cache only decides whether work can be skipped. It never decides what should be built.
+
+## Misconceptions
+
+<Callout type="misconception" title="A container is just an image that is running">
+A container also has its own configuration and writable state. A stopped container still exists. Starting it again differs from creating a new container from the image.
+</Callout>
+
+<Callout type="misconception" title="If I edit the file, the other containers see my edit">
+Ordinary writes go to this container's private layer. Sharing an image does not share writable state. Explicitly shared mounted storage is a different situation.
+</Callout>
+
+<Callout type="misconception" title="Deleting a file removes its bytes from the image">
+A later layer can hide an earlier file without erasing the earlier layer. Check which build step first introduced the file and whether its bytes were ever published.
+</Callout>
+
+<Callout type="misconception" title="Restarting the container resets every file">
+Stopping and starting the same container retains its writable layer. Removing it and creating a replacement gives the replacement a fresh layer. Separately mounted data follows its own lifetime.
+</Callout>
+
+<Callout type="misconception" title="A cached install means my dependencies are current">
+A cache hit can skip the install command entirely. Dependency freshness requires an update policy and explicit inputs, not just a successful build.
+</Callout>
+
+<Callout type="misconception" title="Every Dockerfile line creates another filesystem layer">
+Some instructions set image configuration. Comments do not execute. Count filesystem changes and dependencies rather than equating source lines with stored layers.
+</Callout>
+
+<Callout type="still-confused" title="Keep a storage ledger and a visibility ledger">
+Write two lists on paper. The storage list records every layer's entries. The visibility list records the first applicable entry found when scanning from the top.
+
+Start with lower `/a = old` and upper `/a = new`. Storage has both versions; visibility has `new`. Replace the upper entry with a whiteout. Storage still includes lower `old`; visibility now has no `/a`. Discard the upper layer. Visibility returns to `old`.
+
+The two ledgers answer different questions. A deletion changed the visibility answer without removing the lower storage entry.
+</Callout>
+
+## In practice
+
+Teams put code and dependencies in an image, then deploy by replacing containers. If you hot-fix a production container, that helps you debug. But the fix must also go into the build inputs, or the next replacement throws it away.
+
+Data that must outlive a container needs a **volume** (storage Docker manages outside the container's writable layer) or an external data service. A **bind mount** shows a host folder inside the container. A mount at a path hides any image files at that path and skips the layered write path. Docker describes both in [filesystem mounts](https://docs.docker.com/engine/containers/run/).
+
+**Performance and scale.** Shared read-only bases save space. Measure first-write cost for large packaged files. A hundred containers do not need a hundred copies of unchanged files, but their private writes still take space. When disk fills up, check four things separately: image content, container changes, build cache and volumes.
+
+**Concurrency.** Two containers from one image do not fight over one file, because each has a private upper layer. Two processes writing the same mounted data still need coordination. Copy-on-write shares storage. It is not a lock or a transaction.
+
+**Build hygiene.** Put stable, slow steps before steps that change often. A `.dockerignore` file keeps junk and local credentials out of the build context. Narrow `COPY` lines make dependencies easy to see. A **cache mount** keeps a tool's download cache between runs. It is different from a step cache hit, which skips the step entirely. See [cache optimization](https://docs.docker.com/build/cache/optimize/).
+
+**Security.** Keep credentials out of image files and build logs. A secret mount limits exposure, but the command decides what it writes. Deleting a credential in a later layer does not clean earlier layers. Review the inputs to each step, not just the final files.
+
+**When not to bother.** A small local script does not need any of this. Do not hand-mount OverlayFS or move Docker's storage directories to save seconds. Start with a clear Dockerfile and measure the slow steps.
+
+## Design perspective
+
+Take a report service with three kinds of files. Templates change only when you deploy. Render files are temporary and can be recreated. Customer uploads must survive every deployment, and several instances need them. One storage lifetime cannot fit all three.
+
+| Choice | Good fit | Cost or limitation |
+|---|---|---|
+| Image layers | Released application code and templates | Updating them requires a new image |
+| Container writable layer | Small disposable files | Removed with the container; copy-up may cost extra |
+| Volume | Data with an independent local lifetime | Needs backup, access control, and lifecycle management |
+| Bind mount | Local development inputs | Couples the workload to a host path |
+| External data service | Durable data shared across machines | Adds network behavior and service operation |
+
+```mermaid caption="Choose storage by ownership and lifetime" alt="A decision asks whether data is release content. Release content belongs in the image. Other data is split by whether it must survive replacement, then whether it must be shared across machines."
+flowchart TB
+  Q{"Part of the release?"} -->|yes| I["Image layers"]
+  Q -->|no| P{"Survive replacement?"}
+  P -->|no| T["Disposable writable storage"]
+  P -->|yes| S{"Shared across machines?"}
+  S -->|no| V["Managed persistent volume"]
+  S -->|yes| E["External data service"]
+```
+
+Read each branch as a question about the data. The leaves pick a lifetime and a sharing boundary, not a vendor.
+
+For the report service: templates go in the image, render scratch files stay disposable, and uploads go outside the container layer. Backups and shared access are still your job. A volume is not a backup, and a private writable layer is not an upload archive.
+
+For the build, compile templates before copying the page content that changes often, as in the lab. If compilation really reads both, splitting the `COPY` lines will not remove that dependency. Fix the real dependencies, not just the look of the Dockerfile.
+
+<Callout type="design" title="The review question">
+“Which bytes must survive replacing this container, which build inputs can change independently, and where could an old sensitive file still exist?” Answer all three before optimizing image size or build speed.
+</Callout>
+
+## Exercises
+
+Start by predicting which files are visible, then repair the lookup model. Finish by designing storage and build steps for an application. Each hint reveals a little more. Try the tests before opening a solution.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and command reference
+
+An image is reusable packaged content. A container is one instance with its own lifetime. A layer stores changes, and the merged view resolves them. Copy-up makes a private upper copy. A whiteout records absence. The glossary also defines build context, snapshotter, cache hit and opaque directory.
+
+`docker_lab.py` runs concrete versions of these commands with generated names:
+
+| Command or instruction | What to inspect |
+|---|---|
+| `docker version` | Client and server versions; both matter |
+| `docker info` | The actual storage backend |
+| `docker image history IMAGE` | Build history; not a direct list of every recoverable file |
+| `docker container diff CONTAINER` | Added, changed, and deleted paths |
+| `docker start -a CONTAINER` | Start the same container and attach to its output |
+| `docker buildx build --progress=plain --load -t IMAGE CONTEXT` | Step execution versus cache reuse |
+| `COPY` / `RUN` / `CMD` | Import files / execute while building / record a runtime default |
+
+Uppercase words in the table are placeholders. Use the lab script for a complete, self-cleaning experiment.
+
+### Rules, interview prompts, and connections
+
+When something looks wrong, first ask which object owns the odd state: an image, a container, a mount or a cached build result. Then check that object's inputs and lifetime. Wiping every cache hides which one it was.
+
+Practice answering these aloud. Why can a deletion shrink the view but not the layers? Why does a restart keep an edit while a replacement drops it? Why can editing one source file re-run the dependency install? Each answer should name the layer or the dependency responsible.
+
+Two connections to remember. The build cache is memoization, and memoization works only when the key lists every input that matters. And shared read-only files save space while private writable layers stop containers from editing each other's files. The [next lesson](/learn/7-infrastructure/containers/registries-tags-digests/) adds how images are named and verified.
+
+<KeyPoints />
+
+## Go deeper
+
+Start with Docker's layer explanation for the big picture. Use the cache guide when a build is slow. Read the kernel and OCI documents to see the difference between a live mount and a portable layer archive. All links were checked on 2026-11-10.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a read, write, deletion, restart, and replacement while keeping the shared image unchanged.
+- Identify the first changed build input and predict which dependent steps can reuse cached results.
+- Choose storage for packaged code, disposable files, and persistent user data, and explain each lifetime.
+</Checkpoint>
+
+<MasteryChecklist />

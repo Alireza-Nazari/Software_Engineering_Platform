@@ -1,0 +1,529 @@
+---
+id: s5/web-backend/health-checks-and-graceful-shutdown
+code: "5.01.12"
+title: "Health check endpoints and graceful shutdown"
+description: "Build separate readiness and liveness checks and shut down a backend without abandoning accepted requests."
+stage: 5
+module: web-backend
+slug: health-checks-and-graceful-shutdown
+order: 12
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S5-M01-I018, S5-M01-I019]
+prerequisites: [s5/web-backend/reverse-proxy]
+related: [s3/processes/signals]
+usedLater:
+  - s5/web-backend/twelve-factor-app
+  - s5/exports-and-operations/health-readiness-liveness
+  - s7/k8s-scheduling-health/graceful-termination
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [health-checks, readiness, liveness, graceful-shutdown, signals]
+objectives:
+  - "Choose the correct health signal for startup, routing, and restart decisions."
+  - "Implement readiness that becomes false before shutdown admits more work."
+  - "Trace accepted requests through draining, cleanup, and exit."
+  - "Debug a dependency-driven restart loop and an early resource-close bug."
+  - "Evaluate a shutdown deadline against request duration and routing delay."
+mastery:
+  recognize:
+    - "Classify five failure scenarios as readiness, liveness, or startup concerns."
+  explain:
+    - "Explain why a process can be alive and deliberately unready during shutdown."
+  implement:
+    - "Implement a health policy that returns 503 for new work during draining."
+  debug:
+    - "Find a dependency check that incorrectly requests process restarts."
+  design:
+    - "Order traffic withdrawal, request draining, resource cleanup, and exit."
+  evaluate:
+    - "Calculate a shutdown budget and identify a request that cannot finish within it."
+references:
+  - title: "Configure Liveness, Readiness and Startup Probes"
+    author: Kubernetes Authors
+    type: docs
+    url: https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+    section: "Liveness probes; readiness probes; startup probes; configure probes"
+    version: "Kubernetes v1.34 documentation snapshot"
+    why: "Shows a concrete platform that gives these three health signals different consequences."
+    free: true
+    offline: true
+    license: "CC BY 4.0"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Pod Lifecycle"
+    author: Kubernetes Authors
+    type: docs
+    url: https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination
+    section: "Termination of Pods; Pod termination flow"
+    version: "Kubernetes v1.34 documentation snapshot"
+    why: "Explains the overlap between termination signals, routing updates, and the shutdown grace period."
+    free: true
+    offline: true
+    license: "CC BY 4.0"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "signal — Set handlers for asynchronous events"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/signal.html
+    section: "Execution of Python signal handlers; Signals and threads; signal.signal"
+    version: "Python 3.13"
+    why: "Documents main-thread handling, delayed execution, and the danger of taking locks in signal handlers."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "socketserver — A framework for network servers"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/socketserver.html
+    section: "ThreadingMixIn; BaseServer.shutdown; BaseServer.server_close"
+    version: "Python 3.13"
+    why: "Separates stopping the accept loop from waiting for request threads and closing the server."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "http.server — HTTP servers"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/http.server.html
+    section: "ThreadingHTTPServer; BaseHTTPRequestHandler; Security considerations"
+    version: "Python 3.13"
+    why: "Explains the local laboratory server and why it is unsuitable as a production server."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+import healthDemoSource from './health_demo.py?raw';
+
+## Why this matters
+
+Picture a deploy that replaces your backend while it is saving a customer's order. If the old process exits at once, that customer sees an error. If it keeps taking new requests while it exits, the next customer sees one too.
+
+Two tools fix this. A **health endpoint** tells the traffic router whether to send requests to this copy of the app. **Graceful shutdown** lets requests the app already accepted finish before it exits, within a time limit.
+
+## Where it fits
+
+The [previous lesson](/learn/5-backend/web-backend/reverse-proxy/) introduced the reverse proxy: a server that forwards requests to your application. This lesson gives the proxy a signal it can trust, and ties that signal to stopping the application.
+
+```mermaid caption="From request routing to a controlled application exit" alt="A reverse proxy uses readiness to choose an application, which drains accepted requests before exit."
+flowchart TB
+  P("Reverse proxy") -->|checks before routing| R("Readiness")
+  R -->|allows new requests| A("Application")
+  A -->|stop requested| D("Drain accepted work")
+  D -->|finish and clean up| E("Exit")
+```
+
+Read downward. The proxy decides where requests go. The application finishes the work it accepted. Each side needs its own piece of the design.
+
+The [next lesson](/learn/5-backend/web-backend/twelve-factor-app/) introduces twelve-factor application practices, including configuration through the environment. Later, [operational health checks](/learn/5-backend/exports-and-operations/health-readiness-liveness/) develop these checks into service operations.
+
+## Intuitive explanation
+
+Imagine a repair shop with one technician. The technician is present, but the tools are still being unpacked. The shop is alive, yet its sign says “not accepting repairs.” When the tools are ready, the sign changes.
+
+At closing time, the sign changes back before the technician finishes the repair already on the bench. The technician stays until that repair finishes or the closing deadline arrives. Only then are the tools packed away.
+
+The technician is the running application. The sign is **readiness**: permission to send new work. The repair on the bench is an **in-flight request**: one the app accepted and has not finished. Packing the tools is resource cleanup.
+
+Here is the smallest version of closing the sign while keeping the technician present:
+
+```python run title="closing_sign.py"
+alive = True
+draining = True
+ready = alive and not draining
+print("live:", 200 if alive else 503)
+print("ready:", 200 if ready else 503)
+```
+
+```output
+live: 200
+ready: 503
+```
+
+These numbers are HTTP status codes. `200` means success. `503` means "temporarily unavailable." This cell only models the decision. The laboratory later sends real HTTP requests.
+
+## Core explanation
+
+### Three checks, three decisions
+
+Start with a concrete case: your shop app is running, but its database is down. Should the platform restart the app? Should the proxy send it orders? The answers differ, so one "healthy" flag is not enough.
+
+Four terms first. A **health endpoint** is a small HTTP route that reports one fact about the app. A **probe** is a request that checks that route. A **supervisor** starts, stops, and restarts the process. A **load balancer** picks which app instance gets each request.
+
+There are three kinds of check, and each leads to a different action.
+
+| Signal | Question | Typical response to failure |
+|---|---|---|
+| Startup | Has initial preparation finished? | Keep startup protection active; eventually restart if its limit is exceeded |
+| Liveness | Is this instance making enough local progress to keep running? | Supervisor may restart it after repeated failures |
+| Readiness | Should this instance receive new application requests now? | Router withdraws it from eligible destinations |
+
+The endpoint only reports. Its consumer decides what to do. Returning `503` does not restart anything by itself. The names `/livez` and `/readyz` are habits, not part of HTTP.
+
+Back to the shop with a dead database. The app process is fine, so liveness says `200`. Restarting it would not fix the database. But the app cannot take orders, so readiness says `503`. The proxy stops sending orders, and nothing restarts.
+
+Choose which dependencies matter. If the recommendation service is down, checkout still works, so readiness can stay `200`. If every instance needs the same database and it is down, removing all instances creates no capacity. Clients see errors either way. The point is that fixing the database should not also require rebuilding every app process.
+
+Keep checks cheap, fast, and free of writes. A check may reuse a recent result, but give that result a maximum age. Never return `200` with a body that says "unhealthy." Most probes read only the status code.
+
+### Graceful shutdown is an ordered process
+
+**Graceful shutdown** means: stop taking new work, let accepted work finish within a deadline, release resources, then exit. **Draining** is the period when old work may continue but new work is refused. **Admission** is the moment the app commits to handling a request.
+
+The order matters, so here are the steps.
+
+1. Record the stop request and set readiness false.
+2. Withdraw this instance from routing and close application admission. Allow for delayed routing updates.
+3. Track admitted requests until they finish or the drain deadline expires.
+4. After workers have finished or stopped using resources, close those resources and flush bounded diagnostic output.
+5. Exit. If graceful stopping fails, the supervisor's outer deadline may force termination.
+
+The safety rule is simple. After admission closes, the count of active requests must never go up. To guarantee that, "check the flag" and "add one to the count" must happen as one step, under one lock. If they are separate, shutdown can look at the count between them, see zero, and close a database connection that a new request is about to use.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Recover a stuck application | Restart whenever a shared database fails | Use local liveness evidence; assess database availability in readiness |
+| Finish accepted work | Close database connections immediately on stop | Drain users of those connections before closing them |
+| Handle routing delay | Assume one failed probe stops all traffic instantly | Gate admission locally and test late arrivals |
+| Bound exit time | Wait forever for active requests | Give work a deadline and define what happens when it expires |
+
+Once draining starts, a recovering database must not make this instance ready again. Stopping is its own state. It is not just another temporary failure.
+
+## Diagrams and flows
+
+### What runs where
+
+```mermaid caption="Health traffic and customer traffic reach the same application instance" alt="A client reaches a proxy, which forwards to an application on a host. A supervisor on that host probes liveness and sends stop requests. The application accesses a database."
+flowchart TB
+  C["Client"] -->|1. HTTP request| P("Proxy / load balancer")
+  subgraph H["Application host"]
+    S("Supervisor") -->|liveness probe or stop| A("Application instance")
+  end
+  P -->|readiness probe| A
+  P -->|2. eligible request| A
+  A -->|3. application query| DB[("Database")]
+```
+
+Follow the numbered customer path first, then the two probe paths. The proxy uses readiness to route. Only the supervisor restarts.
+
+### Lifecycle and stop sequence
+
+```mermaid caption="Readiness can recover; draining cannot" alt="Starting becomes serving after initialization. Serving and unready alternate as a required dependency fails or recovers. All running states can enter draining, which ends with stopped."
+stateDiagram-v2
+  Starting --> Serving: initialization done
+  Serving --> Unready: required dependency fails
+  Unready --> Serving: dependency recovers
+  Starting --> Draining: stop requested
+  Serving --> Draining: stop requested
+  Unready --> Draining: stop requested
+  Draining --> Stopped: work ends or is stopped, then cleanup
+```
+
+Each arrow is an event. `Unready` can recover. `Draining` can only move toward `Stopped`, so a recovering database cannot reopen the door.
+
+```mermaid caption="A request accepted before shutdown can finish afterward" alt="A client sends work through a proxy to the app. The supervisor requests stop. The app marks itself unready, the proxy observes 503, and the app completes the accepted response before cleanup and exit."
+sequenceDiagram
+  participant C as Client
+  participant P as Proxy
+  participant A as App
+  participant S as Supervisor
+  C->>P: Request
+  P->>A: Admit work
+  S->>A: Stop requested
+  A->>A: Unready; close admission
+  P->>A: Readiness probe
+  A-->>P: 503; withdraw destination
+  A-->>P: Accepted work completes: 200
+  P-->>C: Deliver response
+  A->>A: Cleanup and exit
+```
+
+Read downward as time. The request was admitted before the stop, so the `503` from readiness does not cancel it. This sketch shows one probe and leaves out the delay before the proxy notices.
+
+<Figure caption="Three snapshots of one drain" alt="Three steps show readiness becoming false while the active request count stays at one, then falls to zero before cleanup.">
+<Stepper title="Predict the state after each event">
+<Step title="A request enters">
+
+| Ready | Admission | Active requests | Shared resources |
+|---|---|---|---|
+| true | open | 1 | open |
+
+The count rises when the request is admitted, before it uses shared resources.
+</Step>
+<Step title="Stop is requested">
+
+| Ready | Admission | Active requests | Shared resources |
+|---|---|---|---|
+| false | closed | 1 | open |
+
+The accepted request keeps its resources. A new request cannot increase the count.
+</Step>
+<Step title="The accepted request finishes">
+
+| Ready | Admission | Active requests | Shared resources |
+|---|---|---|---|
+| false | closed | 0 | ready to close |
+
+The last request has released its claim on the resources.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Read one row per event. Readiness turns false first. Cleanup is safe only when the active count reaches zero.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The runnable cells and local program were executed with **CPython 3.13.1 on macOS**. Their outputs are deterministic. Browser cells model policy without sockets; the final program uses local HTTP and a real process signal and must run in a terminal.
+
+### 1. Minimal: make the endpoint contract explicit
+
+This pure function maps application state to a status code. `initialized` means startup work finished; `database_ok` represents a current check of a required dependency.
+
+```python run title="health_policy.py"
+def health_status(
+    path: str, initialized: bool, database_ok: bool, draining: bool
+) -> int:
+    if path == "/livez":
+        return 200
+    if path == "/readyz":
+        return 200 if initialized and database_ok and not draining else 503
+    return 404
+
+print("startup:", health_status("/readyz", False, True, False))
+print("serving:", health_status("/readyz", True, True, False))
+print("database down:", health_status("/readyz", True, False, False))
+print("still live:", health_status("/livez", True, False, False))
+print("draining:", health_status("/readyz", True, True, True))
+```
+
+```output
+startup: 503
+serving: 200
+database down: 503
+still live: 200
+draining: 503
+```
+
+**Execution flow.** The function picks the route first, then applies the readiness rule. A liveness check that always returns `200` is called a **shallow** check. It proves the handler ran. It does not prove every part of the app works. A frozen server cannot answer even this, so the check still catches a hang.
+
+### 2. Intermediate: reproduce a misleading health response
+
+The bug is a successful status paired with a failure message. The simulated consumer ignores the body, just as many probes do.
+
+```python run title="debug_status.py"
+def router_accepts(status: int) -> bool:
+    return status == 200
+
+database_ok = False
+buggy_status = 200
+buggy_body = "ready" if database_ok else "unavailable"
+print("bug:", buggy_body, router_accepts(buggy_status))
+
+fixed_status = 200 if database_ok else 503
+print("fixed:", buggy_body, router_accepts(fixed_status))
+```
+
+```output
+bug: unavailable True
+fixed: unavailable False
+```
+
+**Debugging steps.** First, record the status and the body separately. Second, find out which one the consumer reads. Third, make the database fail and assert that the status is `503`. Fourth, bring the database back and assert `200`. A browser shows you the body, so looking at the page would hide this bug.
+
+### 3. Advanced: make the deadline a decision
+
+This deterministic model uses supplied clock readings instead of sleeping. A real implementation uses a **monotonic clock**, whose elapsed-time readings do not jump when the wall clock is corrected.
+
+```python run title="drain_deadline.py"
+def next_action(active: int, now: float, deadline: float) -> str:
+    if active == 0:
+        return "cleanup"
+    if now >= deadline:
+        return "stop remaining work"
+    return "wait"
+
+for active, now in [(2, 10.0), (1, 14.0), (1, 15.0), (0, 15.0)]:
+    print(active, now, next_action(active, now, deadline=15.0))
+```
+
+```output
+2 10.0 wait
+1 14.0 wait
+1 15.0 stop remaining work
+0 15.0 cleanup
+```
+
+**Common mistake.** The words "stop remaining work" are a decision. They do not mean the work has stopped. Ask workers to stop, then wait until they let go of their resources. Python cannot safely kill a thread from outside, so as a last resort the supervisor ends the whole process.
+
+### 4. Real world: watch an HTTP request survive a stop signal
+
+The full source below is also saved next to this lesson as `health_demo.py`. It listens only on your own machine, on a port the OS picks. It needs no packages, database, or outside service. Event objects order the steps, so the output never depends on lucky timing.
+
+<CodeBlock code={healthDemoSource} lang="python" title="health_demo.py" />
+
+Run this from the repository root on macOS or Linux:
+
+```bash
+python3 -B content/stages/5-backend/web-backend/health-checks-and-graceful-shutdown/health_demo.py
+```
+
+```text title="CPython 3.13.1 terminal output"
+before: ready 200
+draining: ready 503
+draining: live 200
+new work: 503
+accepted work: 200
+closed: active 0
+```
+
+`-B` stops Python from writing cache files. `signal.raise_signal` sends `SIGTERM`, the standard "please stop" signal, to the program itself. The handler only records that the signal arrived. The main flow then closes admission, checks both health routes, and lets the accepted request finish. The `finally` block lowers the count even if sending the response fails.
+
+The demo keeps its listener open on purpose, so you can watch readiness turn `503` and see a late request refused. It shows one successful drain. It does not show cancelling stuck work. The deadline cell above covers that decision.
+
+<Callout type="deeper" title="Deeper dive: real servers">
+A production web server usually handles signals, admission, and draining for you. Your code then handles resource cleanup. Use the server's documented shutdown hooks. Python's [`http.server` documentation](https://docs.python.org/3.13/library/http.server.html) says this teaching server is not for production.
+</Callout>
+
+## Mental model
+
+**Close the sign, finish the bench, pack the tools, leave.** Readiness controls the sign; admission enforces it; draining protects the bench; cleanup packs the tools.
+
+The analogy leaves out two things. Routers learn about the sign late, and some repairs never finish. A local admission gate handles the first gap. A fixed deadline handles the second.
+
+## How it works underneath
+
+A server has one **listening socket** that accepts new connections. Each accepted connection is separate. Stopping the accept loop means no new connections arrive. It does not finish the connections already open, and it does not cancel their handlers.
+
+An open connection can also carry another request later. So the gate belongs at request admission, not only at connection accept.
+
+In Python 3.13, `shutdown()` stops `serve_forever()`. You must call it from a different thread than the one running `serve_forever()`. Waiting for request threads happens in `server_close()`. The lab calls them separately so each job stays visible. See [`socketserver`](https://docs.python.org/3.13/library/socketserver.html).
+
+A **signal** is a message from the operating system to a process, such as `SIGTERM`. Python runs your handler in the main thread, and long native calls can delay it. Keep the handler tiny: set a flag. Taking a lock or cleaning up inside it can deadlock the code it interrupted. See the [Python signal rules](https://docs.python.org/3.13/library/signal.html).
+
+One more fact. "The response was lost" and "the operation did not happen" are different. An order can be saved just before the connection breaks. Graceful shutdown cuts down interruptions, but it cannot tell a client whether the order was saved. Clients that retry need a rule that prevents a duplicate order.
+
+## Misconceptions
+
+<Callout type="misconception" title="If it is alive, it is ready">
+A running instance may still be initializing or draining. Liveness and readiness answer different questions, so `live=200, ready=503` can be exactly right.
+</Callout>
+
+<Callout type="misconception" title="A database outage should restart every app">
+Restarting healthy application processes does not repair a shared database. It can add connection attempts and startup work during recovery. Decide whether the failure makes the request contract unavailable instead.
+</Callout>
+
+<Callout type="misconception" title="Once readiness fails, no more requests can arrive">
+A router may still hold an earlier result, and an existing connection may submit another request. Enforce admission locally and measure late arrivals during deployment.
+</Callout>
+
+<Callout type="misconception" title="Graceful means every request is guaranteed to succeed">
+A request can exceed the deadline, lose its connection, or fail independently. Graceful shutdown provides an opportunity to finish and a defined fallback, not a success guarantee.
+</Callout>
+
+<Callout type="misconception" title="I should close everything as soon as SIGTERM arrives">
+Accepted work may still need the database or outbound clients. Closing those first turns a controlled stop into application errors. Keep the signal handler small and perform ordered cleanup afterward.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate columns">
+Write “may enter?” and “already inside?” on paper. At shutdown, change the first column to no. Leave the second at its current count and reduce it as requests finish. Readiness describes the first column; draining manages the second. Neither requires the other to be zero.
+</Callout>
+
+## In practice
+
+Set up the thing that reads the endpoint as carefully as the endpoint itself. Choose the path, the expected status, a timeout, how often to probe, and how many failures in a row count as real. One slow response should not trigger a restart.
+
+A real example is Kubernetes v1.34, which runs containers in groups called **Pods**. A failed readiness check marks the Pod unready, so it gets no traffic. A failed liveness check can restart the container. A startup probe holds off the other two until the app has started. Kubernetes accepts any HTTP status from 200 to 399 as success, while our demo accepts only 200. Read the [probe documentation](https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) before you copy a policy to another system.
+
+When a Pod stops, routing updates and the app's shutdown happen at the same time. A `preStop` hook is a command that runs first, and its time comes out of the grace period. The later [graceful termination lesson](/learn/7-infrastructure/k8s-scheduling-health/graceful-termination/) covers this. The [Pod lifecycle reference](https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) shows the order.
+
+**Budget example.** Say routing takes up to 3 seconds to withdraw the instance. Accepted work needs up to 12 more. Cleanup needs 2. You keep 3 as a margin. Add them: `3 + 12 + 2 + 3 = 20` seconds. A request that needs 25 seconds cannot fit.
+
+<Callout type="deeper" title="Deeper dive: probes, security, and scale">
+Expensive database queries inside a probe turn probes into load. Keep details in protected logs, and keep credentials and connection strings out of public health bodies. Make sure login middleware does not redirect a probe to a login page that the consumer counts as success. With several worker processes, one worker's flag says nothing about the others, so use a server-level policy. Record when draining began, the active count, how long it took, and any forced stops.
+</Callout>
+
+**When not to add machinery.** A short script with no incoming requests needs no health endpoint. A small service behind one router can start with cheap checks and its server's built-in shutdown. Add a dependency check only when its result changes a routing decision.
+
+## Design perspective
+
+| Approach | Benefit | Cost or failure mode |
+|---|---|---|
+| One always-successful endpoint | Cheap reachability evidence | Cannot distinguish initialization, draining, or dependency failure |
+| Separate local liveness and readiness | Restart and routing policies stay independent | Requires clear state ownership |
+| Required-dependency readiness | Removes an instance that cannot fulfill its contract | Shared outages can withdraw every instance |
+| Full business transaction as a frequent probe | Exercises more behavior | Expensive and may create side effects; better as a separate monitored check |
+
+```mermaid caption="Choose checks by the action their result should trigger" alt="A decision asks whether the process is still initializing, whether a restart would repair a local failure, and whether it can serve new work. The leaves select startup, liveness, readiness, or a separate diagnostic check."
+flowchart TB
+  A{"Still initializing?"} -->|yes| S["Startup policy"]
+  A -->|no| B{"Restart repairs<br/>a local failure?"}
+  B -->|yes| L["Liveness evidence"]
+  B -->|no| C{"Cannot fulfill<br/>new requests?"}
+  C -->|yes| R["Readiness evidence"]
+  C -->|no| D["Separate diagnostics"]
+```
+
+Start at the top and ask what action the result should trigger. Not every warning should cause a restart.
+
+The main design choice is who owns stopping. Let one server component own admission and the drain deadline. Register application cleanup to run after the drain. If several handlers each shut things down on their own, one can close a resource that another still needs.
+
+<Callout type="design" title="The design-review question">
+“After readiness turns false, what can still enter, who is counting accepted work, and what happens when the deadline expires?” Require an observable answer for each part.
+</Callout>
+
+## Exercises
+
+Start with the state classifications, then implement the policy and debug the recovery loop. Finish by designing a deployment budget.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** Readiness controls eligibility for new work. Liveness supplies evidence for process recovery. Admission accepts responsibility for a request. Draining lets accepted work finish. A deadline bounds the opportunity, and cleanup releases resources after their users stop.
+
+| Operation | Meaning in the laboratory |
+|---|---|
+| `signal.signal(signal.SIGTERM, handler)` | Register the main-thread stop notification handler |
+| `state.begin_drain()` | Close admission and readiness under the state lock |
+| `server.shutdown()` | Stop the accept loop running in another thread |
+| `server.server_close()` | Close the server and wait for its non-daemon request threads |
+| `finally` | Release request accounting even when a response fails |
+
+**Rules and pitfalls.** Never derive liveness directly from every remote dependency. Never let dependency recovery undo draining. Test shutdown with active work and late arrivals, not only an idle server. Avoid promising a clean exit if arbitrary worker code can ignore every deadline.
+
+**Interview checks.** Why can liveness succeed during shutdown? The instance is still progressing on accepted work. Why keep database connections open after readiness fails? Those requests may still need them. Does a missing response prove an order was not saved? No; the response and the business change are separate events.
+
+**Connections.** The earlier [signals lesson](/learn/3-systems/processes/signals/) explains process notifications. The reverse proxy and the application now share a contract: the router selects a destination, while that destination controls admission and owns completion.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Run the HTTP lab and explain why readiness is 503 while accepted work finishes with 200.
+- Fix a health policy that confuses dependency failure with a need to restart.
+- Draw a shutdown sequence with an admission boundary, a finite deadline, and cleanup after resource users stop.
+</Checkpoint>
+
+<MasteryChecklist />

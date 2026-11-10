@@ -1,0 +1,625 @@
+---
+id: s8/replication/replication-logs
+code: "8.04.04"
+title: "Replication logs: statement-based, WAL shipping and logical (row-based)"
+description: "Trace what three replication log formats send, diagnose incorrect replay, and choose a format for a standby or a selected-table copy."
+stage: 8
+module: replication
+slug: replication-logs
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I013, S8-M01-I013-01, S8-M01-I013-02, S8-M01-I013-03]
+prerequisites: [s8/replication/failover-and-split-brain]
+related:
+  - s8/replication/single-leader-sync-vs-async
+  - s8/replication/replication-lag
+  - s4/postgres-operations/streaming-replication
+usedLater: [s8/replication/change-data-capture]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [replication, statement-based, wal, logical-replication, replay]
+objectives:
+  - "Classify a replication record as a statement, a physical redo record, or a logical row change."
+  - "Explain which shared assumptions each format needs for correct replay."
+  - "Implement ordered row replay that rejects gaps and preserves transaction boundaries."
+  - "Diagnose duplicate delivery and a crash between applying a change and recording progress."
+  - "Choose a log format using compatibility, data scope, and replay cost."
+mastery:
+  recognize:
+    - "Classify three sample records and identify what each uses to locate its target."
+  explain:
+    - "Explain why identical SQL can diverge and why physical replay needs a compatible storage layout."
+  implement:
+    - "Apply a committed batch by row identity while advancing its progress position only on success."
+  debug:
+    - "Reproduce an old record overwriting a newer value and prevent the regression."
+  design:
+    - "Choose between a whole-instance physical standby and a logical table copy for two stated requirements."
+  evaluate:
+    - "Evaluate a replay design for duplicate delivery, missing history, schema compatibility, and atomic progress."
+references:
+  - title: "Advantages and Disadvantages of Statement-Based and Row-Based Replication"
+    author: Oracle
+    type: docs
+    url: https://dev.mysql.com/doc/refman/8.4/en/replication-sbr-rbr.html
+    section: "19.2.1.1; statement safety and row-based replay costs"
+    version: "MySQL 8.4 Reference Manual"
+    why: "Explains which statements are unsafe to repeat and why sending row effects changes the replay work."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Log-Shipping Standby Servers"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/warm-standby.html
+    section: "26.2.1 Planning; 26.2.2 Standby Server Operation; 26.2.5 Streaming Replication"
+    version: "PostgreSQL 18"
+    why: "Connects physical replay to standby operation, compatibility constraints, file shipping, and streaming."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Write-Ahead Logging (WAL)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/wal-intro.html
+    section: "28.3 Write-Ahead Logging (WAL)"
+    version: "PostgreSQL 18"
+    why: "States the write-ahead ordering rule and explains recovery by redoing logged changes."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Logical Decoding Concepts"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/logicaldecoding-explanation.html
+    section: "47.2.1 Logical Decoding; 47.2.2 Replication Slots; 47.2.5 Exported Snapshots"
+    version: "PostgreSQL 18"
+    why: "Explains how logical changes come from WAL and why consumers must handle replay after a crash."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Logical Replication: Restrictions"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/logical-replication-restrictions.html
+    section: "29.8 Restrictions; schema changes and sequences"
+    version: "PostgreSQL 18"
+    why: "Shows why copying rows alone does not produce a fully interchangeable standby."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+An inventory service changes item 7 from ten units to eight, but its replica changes item 9 instead. Both servers accepted the same request; they interpreted it differently. Choosing what to record in a replication log determines whether a follower repeats a decision, reconstructs storage, or copies the decision's row effects.
+
+## Where it fits
+
+[Failover and split brain](/learn/8-distributed/replication/failover-and-split-brain/) covered who may accept writes after a failure. Here the question is what an authorized writer sends to its followers. Keep the acknowledgment choices from [synchronous versus asynchronous replication](/learn/8-distributed/replication/single-leader-sync-vs-async/) separate from the log's contents.
+
+```mermaid caption="From write authority to the contents of replication" alt="Failover determines the writer. The writer produces replication records. Those records later support change data capture."
+flowchart TB
+  A["Write authority"] -->|writer produces| B["Replication records"]
+  B -->|expose changes to| C["Change data capture"]
+```
+
+Read downward: authority chooses the producer, this lesson chooses the record representation, and the final box uses those records outside the database. **Change data capture** means exposing database changes to other systems; the [next lesson](/learn/8-distributed/replication/change-data-capture/) teaches that integration step.
+
+## Intuitive explanation
+
+Imagine two warehouse clerks keeping separate stock notebooks. Both begin with ten units of item 7. The first clerk reserves two units and must tell the second what happened. There are three possible messages:
+
+1. “Run the reservation procedure again.” The second clerk repeats the work and must make the same choices.
+2. “On this notebook page, replace the quantity at this location with 8.” Both notebooks must use the same layout.
+3. “Item 7 now has quantity 8.” The second clerk finds the item by its identity, wherever it sits.
+
+These correspond to statement, physical, and logical replication. A notebook location represents a storage address; an item number represents a row key. The analogy stops at the message: real databases also track order, transactions, and recovery.
+
+Start with the third message. A Python dictionary represents each stock table; its keys are item identities.
+
+```python run title="one_row.py"
+primary = {7: 10}
+replica = {7: 10}
+primary[7] -= 2
+record = (7, primary[7])
+replica[record[0]] = record[1]
+print("record:", record)
+print("primary:", primary, "replica:", replica)
+```
+
+```output
+record: (7, 8)
+primary: {7: 8} replica: {7: 8}
+```
+
+The primary performed the subtraction. The replica installed its result. That small distinction removes the need for the replica to decide how many units the reservation should consume.
+
+## Core explanation
+
+### The shared contract
+
+A **replication log** is an ordered record of changes that another server can consume to reproduce state. **Replay** means applying those records. A **log position** identifies a place in the stream; it is not a wall-clock timestamp. A **transaction** groups changes that must become visible together or not at all.
+
+Start with a compatible initial copy. Preserve the stream's required ordering. Apply only effects authorized by the source's transaction outcome. Record how far replay safely completed. These requirements apply regardless of the message format.
+
+The examples use positions 1, 2, and 3 for whole committed transactions. Real positions need not be consecutive integers or increase by one per transaction.
+
+### Statement replication: repeat the request
+
+**Statement-based replication** records database commands, together with context needed to repeat them. A follower executes those commands against its own state. For the stock example, the instruction could identify item 7 and subtract two from its quantity.
+
+The trap appears when the instruction leaves a choice to execution time: choose an eligible item, ask an external function for a value, or select a row without a guaranteed order. **Deterministic** execution produces the same result for the same relevant inputs. Identical command text alone does not establish those inputs.
+
+A statement can describe a million-row change compactly. The follower still has to find those rows and execute the work. This trades smaller messages for repeated computation and stronger assumptions about state and execution context.
+
+Real implementations compensate for some hazards. MySQL 8.4 distinguishes safe and unsafe statements; for example, it preserves behavior for `NOW()` but documents hazards for several other functions. Do not generalize that every time-dependent expression diverges. Consult the engine's [statement versus row replication rules](https://dev.mysql.com/doc/refman/8.4/en/replication-sbr-rbr.html).
+
+### WAL shipping: repeat the storage changes
+
+**Write-ahead logging**, or **WAL**, records recovery information before the corresponding changed data pages reach persistent storage. A **page** is a fixed-size storage block containing database data. **Redo** reconstructs a logged change during recovery. PostgreSQL's **log sequence number**, or **LSN**, identifies a byte position in WAL, not a row number or a transaction counter.
+
+The ordering rule concerns durable writes: changing a page in memory may happen before its WAL becomes durable. A successful durable commit must have enough durable log information to recover its transaction. It need not immediately write every changed table page. See PostgreSQL 18's [WAL explanation](https://www.postgresql.org/docs/18/wal-intro.html).
+
+**Physical replication** reuses storage-level recovery records on another instance. **WAL shipping** transports those records. File shipping transfers completed log segments, which are files covering portions of the stream; streaming sends records incrementally. Shipping describes transport, while physical describes what the receiver interprets.
+
+A physical record refers to storage structures. It may describe an operation within a page or include a page image. It is not necessarily a raw byte assignment, and shipping WAL does not mean repeatedly copying every data file.
+
+The receiver must understand those structures and start from the matching database history. PostgreSQL physical standbys generally require the same major version and compatible hardware architecture. [Its standby documentation](https://www.postgresql.org/docs/18/warm-standby.html) explains these constraints. Picking a new destination engine cannot make old storage addresses meaningful.
+
+### Logical row replication: repeat the row effects
+
+**Logical replication** describes data using table and row identities instead of storage locations. **Row-based replication** carries effects on individual rows. An **after-image** is the value after a change; a **before-image** is the prior value. A record might contain a table identity, operation, key, and selected old or new column values.
+
+An insert needs values for the new row. An update needs a way to find the old row plus replacement values. A delete still needs an identity even though it has no new row. A key change may need the old key to locate the row and the new key to replace it.
+
+A **primary key** uniquely identifies a table row. PostgreSQL calls the information used to locate rows for update or delete the **replica identity**. A primary key is its usual choice; full old-row identity is a fallback with restrictions and potentially expensive searches. See [PostgreSQL 18 replica identity](https://www.postgresql.org/docs/18/logical-replication-publication.html).
+
+Logical records let the receiver arrange its own storage. A **schema** defines tables, columns, types, and constraints, which are rules enforced on stored data. Logical replay still needs compatible schemas and column meanings. They do not automatically translate between every pair of database products. PostgreSQL's [logical replication overview](https://www.postgresql.org/docs/18/logical-replication.html) describes selected-table copying and replication across major versions.
+
+### Assumptions made visible
+
+| Goal | Wrong assumption | Correct check |
+|---|---|---|
+| Repeat a statement | Same text implies the same effects | Match relevant inputs, ordering, and execution context |
+| Replay physical WAL | Any database understands the record | Match storage format, base copy, and history |
+| Apply a row update | Row position in a file identifies it | Use the record's row identity and schema |
+| Resume after interruption | Received means safely applied | Resume from recorded completed progress |
+| Choose durability | Physical means synchronous | Choose acknowledgment policy separately |
+
+## Diagrams and flows
+
+### One physical transaction reaches a follower
+
+```mermaid caption="A simplified asynchronous physical replication path" alt="A client writes to the primary. The primary logs a change and commit locally before acknowledging. It streams records to the follower, which stores, replays, and reports progress."
+sequenceDiagram
+  participant C as Client
+  participant P as Primary
+  participant L as Primary WAL
+  participant F as Follower
+  C->>P: Reserve two units of item 7
+  P->>L: Append change and commit records
+  L-->>P: Required WAL is durable
+  P-->>C: Commit succeeded
+  P-->>F: Stream records in log order
+  F->>F: Store WAL and replay it
+  F->>F: Make committed change visible
+  F-->>P: Report replay progress
+```
+
+Read top to bottom: the client submits work, local WAL supplies recovery information, and the follower consumes it. The four lifelines expose the gap between local success and remote visibility. Streaming can overlap local execution; this chosen ordering shows a possible asynchronous run, not a required delay until after acknowledgment.
+
+### State belongs to a transaction, not a packet
+
+```mermaid caption="A simplified logical replay transaction" alt="A receiver moves from idle to collecting changes, then to ready after commit. It applies and records progress atomically, or discards an aborted transaction. An error requires repair and retry."
+stateDiagram-v2
+  Idle --> Collecting: Begin transaction
+  Collecting --> Collecting: Receive row change
+  Collecting --> Ready: Receive commit
+  Collecting --> Idle: Receive abort and discard
+  Ready --> Idle: Apply and record progress atomically
+  Ready --> Stopped: Apply fails
+  Stopped --> Ready: Repair cause and retry
+```
+
+Follow the labels as events: rows accumulate before commit, then the receiver either publishes the transaction with its progress or stops. The states explain why receiving a row is insufficient evidence to expose it. Some protocols send only committed transactions; implementations may stream or stage larger transactions, but their visible outcome must honor commit or abort.
+
+### Step through a two-row change
+
+The following state table is the captioned trace of transaction 1: move two units from item 7 to item 9. Read each step's visible row separately from its pending work; the separation makes partial application visible.
+
+<Stepper title="Publish the transaction and its position together">
+<Step title="1. Begin with a matching base">
+
+| Visible quantities | Pending changes | Applied position |
+|---|---|---|
+| item 7 = 10; item 9 = 20 | none | 0 |
+
+The initial copy and the progress position describe the same history.
+</Step>
+<Step title="2. Receive the first after-image">
+
+| Visible quantities | Pending changes | Applied position |
+|---|---|---|
+| item 7 = 10; item 9 = 20 | item 7 = 8 | 0 |
+
+Do not publish the subtraction alone. A reader would see units disappear before the matching addition.
+</Step>
+<Step title="3. Receive the second after-image and commit">
+
+| Visible quantities | Pending changes | Applied position |
+|---|---|---|
+| item 7 = 10; item 9 = 20 | item 7 = 8; item 9 = 22 | 0 |
+
+Commit authorizes both changes. Validation can still fail at the destination, so receiving commit does not itself advance applied progress.
+</Step>
+<Step title="4. Publish successfully">
+
+| Visible quantities | Pending changes | Applied position |
+|---|---|---|
+| item 7 = 8; item 9 = 22 | none | 1 |
+
+A retry of transaction 1 can now be recognized. The recorded position must never claim that an unapplied transaction completed.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+These original simulations run independently with **CPython 3.13.1**. Outputs were produced locally and matched in **Pyodide, CPython 3.14.2**; the local SQLite example used **SQLite 3.45.3** through Python's standard library. They model record interpretation and replay boundaries, not a database's actual wire format. None needs a network connection.
+
+### Minimal: identical work can make a different choice
+
+Here `chosen` represents a decision supplied by a local environment. Both servers repeat “reserve two units,” but choose different items. Fixed inputs make the divergence reproducible.
+
+```python run title="repeat_request_or_result.py"
+def reserve(stock: dict[int, int], chosen: int) -> None:
+    stock[chosen] -= 2
+
+primary = {7: 10, 9: 10}
+replica = primary.copy()
+reserve(primary, chosen=7)
+reserve(replica, chosen=9)
+print("primary:", primary)
+print("statement replay:", replica)
+
+replica = {7: 10, 9: 10}
+key, after = 7, primary[7]
+replica[key] = after
+print("row replay:", replica)
+```
+
+```output
+primary: {7: 8, 9: 10}
+statement replay: {7: 10, 9: 8}
+row replay: {7: 8, 9: 10}
+```
+
+**Execution flow.** Repeating the procedure repeats the choice; sending the key and result fixes it. Capturing the choice as part of a safe statement's context is another implementation. The failure is missing input, not Python dictionaries or all statement replication.
+
+### Intermediate: an address versus an identity
+
+Pretend each quantity occupies one byte. On the primary, item 7 occupies offset zero. The differently arranged replica puts item 9 there instead.
+
+```python run title="address_or_identity.py"
+primary_page = bytearray([10, 20])
+matching_page = bytearray([10, 20])
+different_page = bytearray([20, 10])
+primary_page[0] = 8
+physical_record = (0, primary_page[0])
+
+for page in (matching_page, different_page):
+    offset, value = physical_record
+    page[offset] = value
+print("matching layout:", list(matching_page))
+print("different layout:", list(different_page))
+
+logical_replica = {9: 20, 7: 10}
+key, after = 7, 8
+logical_replica[key] = after
+print("logical lookup:", sorted(logical_replica.items()))
+```
+
+```output
+matching layout: [8, 20]
+different layout: [8, 10]
+logical lookup: [(7, 8), (9, 20)]
+```
+
+**Common mistake.** Treating this byte assignment as PostgreSQL's WAL format. It only isolates the dependency on shared layout. Logical replay locates item 7 correctly even though the dictionary was constructed in a different order.
+
+### Advanced: validate a complete transaction before publishing
+
+The toy stream contains committed transactions with consecutive positions. Updates target existing keys. A failed batch must change neither the caller's rows nor its progress.
+
+```python run title="transaction_boundary.py"
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class State:
+    rows: dict[int, int]
+    position: int
+
+def apply_transaction(state: State, position: int,
+                      changes: list[tuple[int, int]]) -> State:
+    if position <= state.position:
+        return state
+    if position != state.position + 1:
+        raise ValueError("gap in toy stream")
+    pending = state.rows.copy()
+    for key, after in changes:
+        if key not in pending:
+            raise KeyError(key)
+        pending[key] = after
+    return State(pending, position)
+
+state = State({7: 10, 9: 20}, 0)
+try:
+    state = apply_transaction(state, 1, [(7, 8), (99, 4)])
+except KeyError:
+    print("rejected:", state.rows, state.position)
+
+state = apply_transaction(state, 1, [(7, 8), (9, 22)])
+state = apply_transaction(state, 1, [(7, 8), (9, 22)])
+print("applied:", state.rows, state.position)
+```
+
+```output
+rejected: {7: 10, 9: 20} 0
+applied: {7: 8, 9: 22} 1
+```
+
+**Execution flow.** Copy, validate, then return the new state and position together. Repeating position 1 returns the existing state. `frozen=True` prevents field rebinding, not dictionary mutation; this function owns its working copy and callers must not mutate published rows.
+
+This is exception-safe within one sequential program. It does not survive process loss. Also, never implement an actual LSN gap check with `last + 1`: use the database protocol's continuity rules.
+
+### Real world: store the effect and progress in one transaction
+
+A follower can crash between a row update and a separate progress write. This local SQLite model tests the transaction boundary with an injected exception. SQL `?` placeholders bind values separately from command text.
+
+```python run title="atomic_progress.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL);
+INSERT INTO stock VALUES (7, 10);
+CREATE TABLE progress (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL);
+INSERT INTO progress VALUES (1, 0);
+""")
+
+def replay(position: int, after: int, fail: bool = False) -> None:
+    with db:
+        row = db.execute("SELECT pos FROM progress WHERE id = 1").fetchone()
+        assert row is not None
+        if position <= row[0]:
+            return
+        if position != row[0] + 1:
+            raise ValueError("gap in toy stream")
+        db.execute("UPDATE stock SET qty = ? WHERE id = 7", (after,))
+        if fail:
+            raise RuntimeError("injected failure before progress")
+        db.execute("UPDATE progress SET pos = ? WHERE id = 1", (position,))
+
+def show() -> None:
+    print(db.execute(
+        "SELECT qty, pos FROM stock CROSS JOIN progress"
+    ).fetchone())
+
+try:
+    replay(1, 8, fail=True)
+except RuntimeError:
+    show()
+replay(1, 8)
+replay(1, 8)
+show()
+db.close()
+```
+
+```output
+(10, 0)
+(8, 1)
+```
+
+**Execution flow.** The connection context rolls back the failed update. A successful call commits both writes, and a duplicate has no effect. The in-memory database demonstrates rollback, not disk durability or a real power failure. Production needs durable storage, a single apply owner or concurrency control, and progress scoped to the correct source history.
+
+**Alternative implementations.** Engine-managed replay already tracks progress. A custom receiver can combine data and progress in one destination transaction, as above. If they live in different systems, this local transaction cannot cover both; the recovery design needs an additional coordination or deduplication mechanism.
+
+### Debugging: the old after-image returns
+
+**Idempotent** means repeating an operation has the same effect as applying it once. Assigning 8 twice is idempotent. Assigning 8, then 6, then an old 8 still ends at the wrong value.
+
+```python run title="old_image.py"
+records = [(1, 8), (2, 6), (1, 8)]
+wrong = 10
+for position, after in records:
+    wrong = after
+print("unprotected:", wrong)
+
+correct, applied = 10, 0
+for position, after in records:
+    if position > applied:
+        if position != applied + 1:
+            raise ValueError("gap in toy stream")
+        correct, applied = after, position
+print("ordered:", correct, "position:", applied)
+```
+
+```output
+unprotected: 8
+ordered: 6 position: 2
+```
+
+Debug it in four steps: capture positions alongside values; find the first regression; distinguish a duplicate from a new transaction; check that durable progress and effects share a recovery boundary. Sorting a small captured sample can explain the incident, but silently sorting and accepting live gaps is not a recovery strategy.
+
+## Mental model
+
+**A statement says what to do; physical WAL says how storage changed; a logical record says which row changed.** Each format removes one kind of repeated interpretation while retaining other assumptions.
+
+This is a simplification. Logs also carry metadata and transaction boundaries, and engines can mix record kinds. Ask what the receiver must already know to interpret each record correctly.
+
+## How it works underneath
+
+### A base copy and a suffix of history
+
+A new follower needs both existing data and changes that happen while the copy is being made. A **snapshot** is a consistent view associated with a point in database history. The installation procedure must connect that view to the right continuation of the log.
+
+Suppose a snapshot includes transaction 40. Replaying from 42 loses transaction 41. Replaying 40 again may duplicate an effect. A coordinated snapshot and starting position remove this ambiguity; an arbitrary table export plus “start from now” does not.
+
+A physical base backup can span time rather than represent an instantaneous snapshot. The engine uses the required WAL to make it consistent. Trust the engine's backup and recovery protocol, not a hand-selected file copy. The [WAL introduction](https://www.postgresql.org/docs/18/wal-intro.html) explains why recovery can repair a physical backup this way.
+
+### Physical and logical can share a source
+
+**Logical decoding** translates storage recovery information into logical changes. PostgreSQL 18 derives logical output from WAL; logical and physical replication are therefore not mutually exclusive logging systems. A **replication slot** tracks a consumer's required history and can retain resources it still needs. An abandoned slot can keep consuming storage. These mechanisms are described in [Logical Decoding Concepts](https://www.postgresql.org/docs/18/logicaldecoding-explanation.html).
+
+The important boundary is the representation exposed to the receiver. Its record might name a row even though the source obtained that row change by decoding physical recovery information.
+
+### Progress has several meanings
+
+**Received** means bytes arrived. **Flushed** means the required bytes reached durable storage under the engine's guarantees. **Applied** means replay processed them. Read visibility additionally follows transaction and reader-snapshot rules. A receiver can be far ahead in receipt while an apply worker is stopped on a schema error.
+
+Records from concurrent transactions may interleave in a source log. Transaction identifiers and commit information let the engine reconstruct valid outcomes. Parallel replay is possible, but it must preserve required dependencies and visibility; network arrival order alone cannot supply those guarantees.
+
+## Misconceptions
+
+<Callout type="misconception" title="The same SQL must produce the same rows">
+Only if the relevant state and execution inputs agree. Re-running a choice with different inputs can change a different row. Recording the chosen row and effect removes that particular choice from replay.
+</Callout>
+
+<Callout type="misconception" title="WAL must reach disk before any memory changes">
+The write-ahead requirement orders persistent data-page writes after their WAL. It does not forbid updating a buffer in memory first. Recovery uses durable WAL to reconstruct changes missing from durable pages.
+</Callout>
+
+<Callout type="misconception" title="Logical replication copies the whole database automatically">
+Row changes do not describe every database object. In PostgreSQL 18, ordinary logical replication does not replicate schema commands or sequence state. A sequence is a generator of numeric values, often used for IDs. Copying generated IDs as row values does not advance that generator on the destination. See [the documented restrictions](https://www.postgresql.org/docs/18/logical-replication-restrictions.html).
+</Callout>
+
+<Callout type="misconception" title="An after-image makes ordering irrelevant">
+A repeated assignment can be harmless immediately after itself and harmful after a newer assignment. Keep ordering and progress checks even when each individual operation is idempotent.
+</Callout>
+
+<Callout type="misconception" title="A replica is also my backup">
+Faithful replay can faithfully copy an accidental deletion. Recovery requires an independently retained backup and enough history to restore the intended point. A current replica alone does not provide that history.
+</Callout>
+
+<Callout type="still-confused" title="Track what the receiver has to resolve">
+Use three questions instead of the warehouse analogy. Given a statement, which rows will its execution select? Given a physical record, which storage location does its address mean? Given a logical record, which row matches its identity? Now change the local choice, page layout, or key definition respectively. The first question that stops having the same answer identifies the broken replication assumption.
+</Callout>
+
+## In practice
+
+Treat the format as part of the operational contract. Record the source engine version, destination version, selected tables, initial-copy procedure, resume position, and who owns schema changes. Keep this information next to the recovery procedure so an incident does not become an exercise in guessing the stream's meaning.
+
+For a reproducible local tool, save the complete `atomic_progress.py` cell under that name. Run it from its directory on macOS, Linux, or Windows with Python 3.13:
+
+```bash title="Run the local replay boundary check"
+python3 -I atomic_progress.py
+```
+
+```output
+(10, 0)
+(8, 1)
+```
+
+`-I` isolates Python from user environment settings and user-installed packages. The two rows show rollback followed by successful replay. For a live system, inspect the engine's receive, flush, and apply positions together; a single “connected” indicator cannot establish freshness.
+
+**Performance.** Measure bytes generated per second and bytes consumed per second. If generation is 12 MiB/s and replay is 8 MiB/s, backlog grows by 4 MiB/s: 2,400 MiB over ten minutes. More bandwidth helps only when transport is the bottleneck. Slow row lookup or destination constraints can instead limit apply speed.
+
+**Retention.** Log retention is the policy for keeping old records. Size it for outages and catch-up, with headroom. If necessary history disappears, stop and restore a compatible base; skipping the missing portion silently creates an incorrect replica. Excessive retention has a cost too: a stalled consumer can exhaust the source's storage.
+
+**Security and concurrency.** Records may contain deleted values, credentials, or personal data. Restrict stream access, protect transport and stored logs, and avoid dumping row payloads into ordinary application logs. Independent writes to replicated rows can conflict with incoming effects; decide which writer owns those rows before enabling them.
+
+**When not to add replication.** If a nightly export meets the freshness requirement, it may be easier to operate than a continuous log consumer. If a managed database already provides a suitable standby, prefer its supported recovery path over a custom WAL reader.
+
+## Design perspective
+
+| Format | Receiver repeats | Main coupling | Typical trade-off |
+|---|---|---|---|
+| Statement | Command execution | Execution context and data semantics | Compact bulk instructions; repeated selection work |
+| Physical WAL | Storage redo | Compatible storage and database history | Close standby copy; tight engine compatibility |
+| Logical rows | Identity lookup and row changes | Schema, keys, and supported protocol | Selective copies; per-row volume and schema coordination |
+
+This table compares mechanisms, not a universal speed ranking. One compact statement can replace many row records, while a complicated statement may cost much more to execute than applying its effects. Benchmark the intended workload and failure recovery path.
+
+```mermaid caption="Choose by the destination's job" alt="A whole-instance standby leads to physical replication if compatible. Selected rows or different supported versions lead to logical replication. Statement mode requires a verified deterministic workload and supported engine behavior."
+flowchart TB
+  Q{"Destination's job?"} -->|whole-instance standby| P["Check physical compatibility"]
+  Q -->|selected tables or supported version change| L["Check logical schema and keys"]
+  Q -->|compact command replay required| S["Verify statement safety"]
+  P -->|compatible base and engine| PR["Physical WAL"]
+  L -->|supported mapping and protocol| LR["Logical rows"]
+  S -->|supported deterministic workload| SR["Statement mode"]
+```
+
+Read from the top question to the checks: each branch starts with a requirement, then names a prerequisite before choosing a format. A failed check means revisit the design, not force the selected format to work.
+
+**Public-system case: PostgreSQL 18.** PostgreSQL offers physical standbys and logical subscriptions. A subscription is a receiver's configuration for following published table changes. Its documented logical model supports selected data and cross-major-version replication; its physical standby model stays close to the source's storage. See [logical replication](https://www.postgresql.org/docs/18/logical-replication.html) and [physical standby planning](https://www.postgresql.org/docs/18/warm-standby.html).
+
+For a hypothetical shop, choose a physical standby for a compatible whole-instance replacement, then evaluate logical replication for a separate reporting copy of inventory tables. That is a design inference from the two mechanisms, not a claim about a particular company's deployment. Before making a logical receiver writable, account for schema and sequence state as well as copied rows.
+
+<Callout type="design" title="The design-review question">
+“What does the receiver need to interpret this record, and after which durable event may it claim the record is applied?” Require an answer for the base copy, schema, ordering, duplicates, and crash recovery. A format name alone answers none of those completely.
+</Callout>
+
+## Exercises
+
+Start by identifying records, then trace a failure, repair replay, and choose a design. Try each before opening its progressive hints.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and notation
+
+| Term or example | Meaning |
+|---|---|
+| Statement record | Command plus the context required to repeat it |
+| Physical redo record | Recovery instruction tied to storage structures |
+| Logical row record | Operation and row identity with relevant values |
+| `(position, key, after)` | This lesson's toy row-record notation, not a wire standard |
+| `position <= applied` | Safe to skip only within the established stream history |
+| Snapshot plus continuation | Initial state and the matching suffix of changes |
+
+### Rules and interview checks
+
+Keep effects and progress in the same durable recovery boundary. Preserve transaction outcomes. Diagnose receive lag separately from apply lag. Never assume a real position advances by one per record.
+
+Explain these two interview scenarios aloud: “Why can copying the same command change different data?” and “Why can replaying an idempotent operation still corrupt current state?” Strong answers name missing inputs in the first case and stale ordering in the second.
+
+The next step, [change data capture](/learn/8-distributed/replication/change-data-capture/), uses logged changes as input to other applications. This lesson's identities and progress boundaries explain what such applications must preserve.
+
+<KeyPoints />
+
+## Go deeper
+
+The references distinguish source documentation from the original toy formats and exercises here. Start with statement safety for execution hazards, WAL for physical recovery, and logical restrictions before planning a migration.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Classify three records and state which execution, storage, or schema assumptions their receivers need.
+- Repair replay so a failed transaction advances neither visible state nor progress, and an old duplicate cannot overwrite a newer value.
+- Choose a format for a whole-instance standby and a selected-table copy, including a recovery and compatibility constraint for each.
+</Checkpoint>
+
+<MasteryChecklist />

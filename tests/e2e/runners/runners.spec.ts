@@ -162,3 +162,33 @@ test.describe('playground', () => {
     expect(d.suggestedFilename()).toMatch(/\.zip$/);
   });
 });
+
+test.describe('cross-origin isolated mode', () => {
+  test('input() blocks interactively and Stop interrupts in place', async ({ page }) => {
+    test.setTimeout(120_000);
+    // Simulate a host that sends COOP/COEP (a server or service worker can add them): this
+    // enables SharedArrayBuffer, so the runtime uses blocking input and the interrupt buffer.
+    await page.context().route('**/*', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, headers: { ...response.headers(), 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' } });
+    });
+    await page.goto('/playground/');
+    await page.waitForSelector('[data-playground-ready]');
+    expect(await page.evaluate(() => crossOriginIsolated)).toBe(true);
+    await page.locator('.pg-examples').evaluate((el) => ((el as HTMLDetailsElement).open = true));
+    await page.getByRole('button', { name: /^Hello, Python/ }).click();
+    const editor = page.getByRole('textbox', { name: /Python code, main\.py/ });
+    await editor.fill('name = input("Name: ")\nprint("hi", name)\nwhile True:\n    pass\n');
+    await page.getByRole('button', { name: 'Run', exact: true }).click();
+    const answer = page.getByPlaceholder('Type a line and press Enter');
+    await expect(answer).toBeVisible({ timeout: 90_000 });
+    await answer.fill('Ada');
+    await answer.press('Enter');
+    await expect(page.locator('.rc-out')).toContainText('hi Ada');
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await expect(page.locator('.pg-run-status')).toHaveText('Stopped');
+    // Interrupted in place: Python reports KeyboardInterrupt and no restart was needed.
+    await expect(page.locator('.rc-out')).toContainText('KeyboardInterrupt');
+    await expect(page.locator('.rc-out')).not.toContainText('restarted');
+  });
+});

@@ -10,7 +10,7 @@
  *     line diff on mismatch and a plain-language explanation of errors.
  *   - Edit makes the code editable in place (Ctrl/Cmd+Enter runs); Reset restores it.
  */
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, ExternalLink, Loader2, Pencil, Play, RotateCcw, Square, X } from 'lucide-react';
 import type { RunnableCellIslandProps } from '../../contracts/islands';
 import { outputsMatch } from '../../lib/runners/compare';
@@ -30,6 +30,10 @@ export default function RunnableCell({ lang, code, expected, setup, seed, title,
   const [editing, setEditing] = useState(false);
   const [source, setSource] = useState(code);
   const [showDiff, setShowDiff] = useState(false);
+  // Server-rendered buttons stay disabled until the island hydrates, so an early click is
+  // never silently lost (client:visible hydrates when the cell scrolls into view).
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => setHydrated(true), []);
   const edited = source !== code;
   const file = fileNameFor(title, lang);
   const label = LANG_LABEL[lang];
@@ -91,7 +95,7 @@ export default function RunnableCell({ lang, code, expected, setup, seed, title,
               <RotateCcw size={13} aria-hidden /> <span className="rc-hide-xs">Reset</span>
             </button>
           )}
-          <button type="button" className="btn btn-ghost btn-sm" aria-pressed={editing} onClick={() => setEditing((v) => !v)} title={editing ? 'Stop editing' : 'Edit this code'} aria-label={editing ? 'Done editing' : `Edit ${label} code`}>
+          <button type="button" className="btn btn-ghost btn-sm" aria-pressed={editing} disabled={!hydrated} onClick={() => setEditing((v) => !v)} title={editing ? 'Stop editing' : 'Edit this code'} aria-label={editing ? 'Done editing' : `Edit ${label} code`}>
             {editing ? <Check size={13} aria-hidden /> : <Pencil size={13} aria-hidden />}
             <span className="rc-hide-xs">{editing ? 'Done' : 'Edit'}</span>
           </button>
@@ -103,7 +107,7 @@ export default function RunnableCell({ lang, code, expected, setup, seed, title,
               <Square size={12} aria-hidden /> Stop
             </button>
           ) : (
-            <button type="button" className="btn btn-primary btn-sm rc-run" onClick={start} aria-label={`Run ${label} code${title ? ` (${title})` : ''}`}>
+            <button type="button" className="btn btn-primary btn-sm rc-run" onClick={start} disabled={!hydrated} aria-label={`Run ${label} code${title ? ` (${title})` : ''}`}>
               <Play size={13} aria-hidden /> Run
             </button>
           )}

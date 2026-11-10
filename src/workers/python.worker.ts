@@ -40,6 +40,8 @@ let current = 0;
 const MAX_OUTPUT_CHARS = 1_000_000;
 let pending: OutputChunk | null = null;
 let lastFlush = 0;
+let windowStart = 0;
+let windowWrites = 0;
 let emitted = 0;
 let truncated = false;
 /** Text after the last newline on stdout: the input() prompt shown to the learner. */
@@ -67,14 +69,20 @@ function emit(stream: OutputChunk['stream'], text: string) {
   }
   emitted += text.length;
   if (pending && pending.stream !== stream) flush();
+  // Writes are posted immediately while the program prints at a human pace, so a line printed
+  // right before a long computation or an infinite loop is always visible. Only in a burst
+  // (more than 64 writes within 50 ms, e.g. print() in a tight loop) are writes coalesced into
+  // one message per 16 ms or 8 KB. The worker cannot run timers while learner code runs, so
+  // in that case only the last <16 ms of the burst waits for the next write or the end of the run.
+  const now = Date.now();
+  if (now - windowStart > 50) {
+    windowStart = now;
+    windowWrites = 0;
+  }
+  windowWrites++;
   if (!pending) pending = { stream, text: '' };
   pending.text += text;
-  // Leading-edge batching: a write after a quiet period is posted at once (so a line
-  // printed right before a long computation is visible), bursts are coalesced into at most
-  // one message per 16 ms or 8 KB. The worker cannot run timers while learner code runs, so
-  // only the last <16 ms of a burst can wait until the next write or the end of the run.
-  const now = Date.now();
-  if (pending.text.length > 8192 || now - lastFlush > 16) flush();
+  if (windowWrites <= 64 || pending.text.length > 8192 || now - lastFlush > 16) flush();
 }
 
 const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
@@ -146,6 +154,8 @@ function run(msg: PyRunMessage) {
   truncated = false;
   pending = null;
   lastFlush = 0;
+  windowStart = 0;
+  windowWrites = 0;
   if (!py || !runJson) {
     post({ type: 'done', id: msg.id, result: { status: 'unavailable', durationMs: 0, note: 'The Python runtime is not loaded.' } });
     return;

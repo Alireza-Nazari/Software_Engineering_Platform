@@ -1,0 +1,624 @@
+---
+id: s5/pydantic/pydantic-performance
+code: "5.02.06"
+title: "Pydantic v2 performance: pydantic-core and what makes validation fast or slow"
+description: "Measure Pydantic validation costs, reuse prepared schemas, and improve input handling without weakening its checks."
+stage: 5
+module: pydantic
+slug: pydantic-performance
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S5-M05-I014]
+prerequisites: [s5/pydantic/pydantic-settings]
+related: [s5/pydantic/pydantic-models, s5/pydantic/strict-mode-and-custom-types]
+usedLater: [s5/fastapi/path-operations, s5/fastapi/request-models]
+forwardRefs: []
+estimatedMinutes: 25
+difficulty: intermediate
+tags: [pydantic, validation, performance, benchmarking, pydantic-core]
+objectives:
+  - "Separate schema preparation from per-input validation work."
+  - "Reuse a TypeAdapter and select the entry point that matches the input representation."
+  - "Run a fair benchmark with repeated measurements and explicit units."
+  - "Detect an optimization that silently removes validation."
+mastery:
+  recognize:
+    - "Identify repeated adapter construction and Python callbacks in a validation path."
+  explain:
+    - "Explain which work Pydantic prepares in Python and which work pydantic-core executes."
+  implement:
+    - "Write a JSON ingestion function that preserves positive-quantity and extra-field checks."
+  debug:
+    - "Reproduce invalid data surviving model_construct and restore validation at entry."
+  design:
+    - "Choose where a service prepares schemas and where it validates incoming data."
+  evaluate:
+    - "Reject a benchmark comparison with different starting inputs or different guarantees."
+references:
+  - title: "Pydantic performance tips"
+    author: Pydantic team
+    type: docs
+    url: https://pydantic.dev/docs/validation/latest/concepts/performance/
+    section: "JSON validation, TypeAdapter reuse, concrete containers, tagged unions, and wrap validators"
+    version: "Pydantic v2; examples tested with 2.13.4"
+    why: "Check the official optimization suggestions and their qualifications before changing a measured bottleneck."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Pydantic internals: Architecture"
+    author: Pydantic team
+    type: docs
+    url: https://pydantic.dev/docs/validation/latest/internals/architecture/
+    section: "Model definition; core schema; model validation and serialization"
+    version: "Pydantic v2; inspection tested with 2.13.4 and pydantic-core 2.46.4"
+    why: "Explains the division between Python schema preparation and the Rust validation engine."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Pydantic models: Creating models without validation"
+    author: Pydantic team
+    type: docs
+    url: https://pydantic.dev/docs/validation/latest/concepts/models/#creating-models-without-validation
+    section: "Validating data; creating models without validation"
+    version: "Pydantic v2; examples tested with 2.13.4"
+    why: "Documents the missing guarantees of model_construct and why skipping validation need not be faster."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "timeit — Measure execution time of small code snippets"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/timeit.html
+    section: "Python Interface: repeat and Timer; timing and garbage collection notes"
+    version: "Python 3.13"
+    why: "Explains repetitions, measurement overhead, and the interpretation of the best observed time."
+    free: true
+    offline: true
+    license: "PSF License; code examples additionally Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+A shipment importer validates thousands of records but spends much of its time rebuilding the same validator. A hurried fix skips validation, and a quantity such as `"broken"` reaches business code. Improving this importer means removing repeated work while keeping the checks that make its output usable.
+
+## Where it fits
+
+[Typed configuration](/learn/5-backend/pydantic/pydantic-settings/) used validation to turn external settings into usable values. Here you measure the cost of doing that repeatedly. Next, [FastAPI path operations](/learn/5-backend/fastapi/path-operations/) introduce functions that handle HTTP requests; [request models](/learn/5-backend/fastapi/request-models/) apply these checks to request bodies.
+
+```mermaid caption="From settings to repeated request validation" alt="Settings validation leads to measuring repeated validation, which informs FastAPI request handling."
+flowchart TB
+  S["Typed settings"] -->|same validation tools| P["Measure repeated validation"]
+  P -->|reuse rules at entry| F["FastAPI request handling"]
+```
+
+Read downward: the boxes are learning stages, and the arrows carry an existing validation skill into a more frequently executed path.
+
+## Intuitive explanation
+
+Imagine an inspection station checking boxes of parts. Preparing the checklist takes time. Inspecting each new box also takes time. Reprinting the checklist for every box wastes preparation; reusing yesterday's inspection result skips today's inspection.
+
+A Pydantic **schema** describes the expected structure and rules. A **validator** applies those rules to an input. `TypeAdapter` prepares validation for a Python type, including types such as `list[int]` that are not model classes.
+
+This complete example reuses the checklist but inspects both inputs. Run it with the local setup in the laboratory.
+
+```python title="Two inputs, one adapter"
+from pydantic import TypeAdapter
+
+integers = TypeAdapter(list[int])
+print(integers.validate_python(["2", "5"]))
+print(integers.validate_python(["9"]))
+```
+
+```text title="Verified output"
+[2, 5]
+[9]
+```
+
+The second result contains no values from the first. Reusing validation machinery does not cache validated data.
+
+## Core explanation
+
+### Prepare once, execute repeatedly
+
+**pydantic-core** is Pydantic v2's validation and serialization engine, largely implemented in Rust, a language compiled to native machine code. Python builds a **core schema**, the internal description consumed by that engine. A **callback** is a function that another component calls during its work. Your custom validators are Python callbacks; Pydantic does not compile their bodies into Rust. See the [architecture documentation](https://pydantic.dev/docs/validation/latest/internals/architecture/).
+
+For an ordinary reusable schema, the process is:
+
+1. Define a model class or create a type adapter. Pydantic prepares the rules and validation machinery.
+2. Supply an input. The prepared validator checks fields and performs configured conversions.
+3. Return validated values, or raise `ValidationError` with failure details.
+4. Use the same prepared machinery for the next input.
+
+**Cold cost** includes preparation before useful work begins. **Warm cost** measures repeated work after preparation. A model class defined at module scope can be reused; creating a new model class inside every call repeats preparation too.
+
+For a simple estimate, let preparation cost `B` microseconds and validation cost `V` per payload. Across `N` payloads, rebuilding costs approximately `N × (B + V)`; reuse costs `B + N × V`. The difference is `(N − 1) × B`. This model excludes imports, memory cleanup, and interactions between operations, so use it to form a hypothesis, not predict an exact time.
+
+Try the arithmetic below in the browser. A **payload** is one input passed to validation; a **microsecond** is one millionth of a second. These costs are invented for the calculation, not measured Pydantic timings. Change `payloads` to `1` and predict the saving before running again.
+
+```python run title="cost_model.py"
+preparation_us = 30
+validation_us = 5
+payloads = 100
+rebuilt_us = payloads * (preparation_us + validation_us)
+reused_us = preparation_us + payloads * validation_us
+print("rebuild:", rebuilt_us, "microseconds")
+print("reuse:", reused_us, "microseconds")
+print("saved:", rebuilt_us - reused_us, "microseconds")
+```
+
+```text title="Verified output"
+rebuild: 3500 microseconds
+reuse: 530 microseconds
+saved: 2970 microseconds
+```
+
+With one payload, both routes pay for one preparation and one validation. Reuse pays off across repeated inputs because preparation does not repeat.
+
+### Choose work that matches the contract
+
+A **contract** specifies accepted inputs, conversions, outputs, and failures. An optimization must preserve the contract or explicitly change it.
+
+| Situation | Common wrong approach | Better starting point |
+|---|---|---|
+| Many inputs of one shape | Create an adapter inside every call | Keep one adapter at module scope |
+| Raw JSON bytes | Decode with `json.loads`, then validate by habit | Benchmark direct JSON validation |
+| An existing Python dictionary | Encode it to JSON just to call a JSON method | Use Python-mode validation |
+| Positive integer field | Repeat a custom Python check unnecessarily | Express the rule with `Field(gt=0)` |
+| Untrusted input | Replace validation with `model_construct` | Preserve validation at entry |
+
+If you hold JSON bytes, call `model_validate_json` (or `adapter.validate_json`). It reads the JSON and validates it in one pass.
+
+<Callout type="deeper" title="When JSON and Python validation differ">
+JSON and Python validation can accept different inputs, especially with strict types. Compare what each route accepts and rejects before you switch. Model-level `before` or `wrap` validators can also change which route is faster. The [performance guide](https://pydantic.dev/docs/validation/latest/concepts/performance/) describes these cases.
+</Callout>
+
+Three more ideas change your interface, so use them on purpose:
+
+- A concrete `list` or `dict` annotation skips the extra checks that broader container types need.
+- A **discriminated union** reads one tag field to pick the right variant, instead of trying each one.
+- A `TypedDict` (a dictionary with declared keys and value types) avoids building nested model objects when callers only need dictionaries.
+
+None of these is a reason to replace needed checks with `Any`.
+
+## Diagrams and flows
+
+<Figure caption="One prepared adapter, fresh results" alt="Three states show an adapter first prepared, then reused for two independent output lists.">
+<Stepper title="Preparation is shared; results are separate">
+<Step title="1. Prepare the adapter">
+
+<MemoryDiagram
+  alt="The name integers refers to an adapter containing a list-of-integers validation plan."
+  frames={[{ names: [{ name: 'integers', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'TypeAdapter', value: 'list of integers', state: 'new' }]}
+/>
+
+State: one adapter exists; no input has been validated.
+</Step>
+<Step title="2. Validate the first input">
+
+<MemoryDiagram
+  alt="The same adapter remains, and first refers to a new list containing 2 and 5."
+  frames={[{ names: [{ name: 'integers', ref: 'A' }, { name: 'first', ref: 'L1' }] }]}
+  objects={[{ id: 'A', type: 'TypeAdapter', value: 'list of integers' }, { id: 'L1', type: 'list', items: ['2', '5'], state: 'new' }]}
+/>
+
+State: validating the strings `"2"` and `"5"` produced integers in `first`.
+</Step>
+<Step title="3. Validate the second input">
+
+<MemoryDiagram
+  alt="The adapter is unchanged, first still holds 2 and 5, and second refers to a separate list containing 9."
+  frames={[{ names: [{ name: 'integers', ref: 'A' }, { name: 'first', ref: 'L1' }, { name: 'second', ref: 'L2' }] }]}
+  objects={[{ id: 'A', type: 'TypeAdapter', value: 'list of integers' }, { id: 'L1', type: 'list', items: ['2', '5'] }, { id: 'L2', type: 'list', items: ['9'], state: 'new' }]}
+/>
+
+State: the second call produced a separate result; `first` is unchanged.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Read one step at a time: arrows mean references, the adapter holds reusable rules, and new list boxes show results created by each call. Input objects and internal engine objects are omitted to isolate what is shared.
+</Fragment>
+</Figure>
+
+<Figure caption="Where a custom validator runs" alt="The application calls the core engine, which checks built-in rules, invokes a Python callback, and returns a validated result.">
+
+```mermaid alt="Validation enters the core engine, crosses into a Python callback, and returns to the application."
+sequenceDiagram
+  participant A as Application
+  participant C as Core engine
+  participant P as Python callback
+  A->>C: Validate input with prepared rules
+  C->>C: Check built-in field rules
+  C->>P: Call after validator
+  P-->>C: Return checked value
+  C-->>A: Return validated result
+```
+
+<Fragment slot="guide">
+Follow the labeled messages downward: the engine performs built-in checks before this example's after validator, and the Python call adds work on every invocation. The diagram shows success; a failure instead propagates a validation error.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These outputs were produced on **macOS, CPython 3.13.1, Pydantic 2.13.4, and pydantic-core 2.46.4**. Run the Pydantic examples locally with that dependency installed. The earlier arithmetic cell uses only built-in Python features and runs in the browser. Save each block using its filename; matching `.py` files accompany this lesson.
+
+From the folder containing the example files, create a virtual environment, an isolated set of project dependencies. These commands work in macOS zsh and Linux shells with Python 3.13 installed:
+
+```bash title="Local dependency"
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install 'pydantic==2.13.4'
+```
+
+The first command creates the environment; the second selects its Python for this shell. The last installs the exact Pydantic version used here and its compatible dependencies. After installation, the scripts run without network access.
+
+### Minimal: inspect the reused machinery
+
+The first script extends the introductory example with identity and schema inspection.
+
+```python title="reuse_adapter.py"
+from pydantic import TypeAdapter
+
+integers = TypeAdapter(list[int])
+first = integers.validate_python(["2", "5"])
+second = integers.validate_python(["9"])
+print(first, second)
+print(first is second)
+print(integers.core_schema)
+print(type(integers.validator).__name__)
+```
+
+```text title="Verified output"
+[2, 5] [9]
+False
+{'type': 'list', 'items_schema': {'type': 'int'}}
+SchemaValidator
+```
+
+**Execution flow.** Create the adapter, validate twice, then inspect its prepared description. `False` proves these output lists are separate. Treat the printed core schema as an implementation inspection for the stated version.
+
+### Intermediate: count Python callbacks
+
+Both alternatives below reject zero. One calls our Python function for every item; the other expresses the positive-value rule directly.
+
+```python title="callbacks.py"
+from typing import Annotated
+
+from pydantic import AfterValidator, Field, TypeAdapter, ValidationError
+
+calls = 0
+
+
+def positive(value: int) -> int:
+    global calls
+    calls += 1  # Instrumentation for this experiment, not application state.
+    if value <= 0:
+        raise ValueError("must be positive")
+    return value
+
+
+PythonPositive = Annotated[int, AfterValidator(positive)]
+CorePositive = Annotated[int, Field(gt=0)]
+python_checks = TypeAdapter(list[PythonPositive])
+core_checks = TypeAdapter(list[CorePositive])
+
+print(python_checks.validate_python(["2", 3, 4]))
+print("Python calls:", calls)
+print(core_checks.validate_python(["2", 3, 4]))
+print("Python calls:", calls)
+for adapter in (python_checks, core_checks):
+    try:
+        adapter.validate_python([0])
+    except ValidationError:
+        print("zero rejected")
+```
+
+```text title="Verified output"
+[2, 3, 4]
+Python calls: 3
+[2, 3, 4]
+Python calls: 3
+zero rejected
+zero rejected
+```
+
+**Alternative implementations.** Use a Python callback for business rules the built-in constraints cannot express. Here the accepted values match, but the error types and messages differ. If clients depend on those details, replacing the callback changes their contract. The counter demonstrates calls, not a measured speedup; remove instrumentation before timing.
+
+### Advanced: measure equivalent operations
+
+A **microbenchmark** measures a small operation in isolation. This script compares rebuilding versus reusing with existing Python data, then compares two routes from identical JSON bytes. Payload creation occurs before timing.
+
+```python title="benchmark.py"
+import json
+import platform
+from collections.abc import Callable
+from timeit import repeat
+
+import pydantic
+import pydantic_core
+from pydantic import BaseModel, Field, TypeAdapter
+
+
+class Reading(BaseModel):
+    quantity: int = Field(gt=0)
+    label: str
+
+
+DATA = [{"quantity": "7", "label": "crate"} for _ in range(50)]
+RAW = json.dumps(DATA).encode()
+READINGS = TypeAdapter(list[Reading])
+
+
+def rebuilt_python() -> list[Reading]:
+    return TypeAdapter(list[Reading]).validate_python(DATA)
+
+
+def reused_python() -> list[Reading]:
+    return READINGS.validate_python(DATA)
+
+
+def direct_json() -> list[Reading]:
+    return READINGS.validate_json(RAW)
+
+
+def decoded_json() -> list[Reading]:
+    return READINGS.validate_python(json.loads(RAW))
+
+
+def main() -> None:
+    cases: list[tuple[str, Callable[[], list[Reading]]]] = [
+        ("rebuild / Python", rebuilt_python),
+        ("reuse / Python", reused_python),
+        ("direct / JSON", direct_json),
+        ("decode / JSON", decoded_json),
+    ]
+    expected = reused_python()
+    print("Python", platform.python_version(), "Pydantic", pydantic.__version__,
+          "core", pydantic_core.__version__)
+    print("50 records/payload; microseconds/payload; best..worst of 5")
+    for label, operation in cases:
+        assert operation() == expected  # Check behavior and warm up before timing.
+        seconds = repeat(operation, number=2000, repeat=5)
+        micros = [value / 2000 * 1_000_000 for value in seconds]
+        print(f"{label}: {min(micros):.2f}..{max(micros):.2f}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```text title="Measured timings; values vary by machine and run"
+Python 3.13.1 Pydantic 2.13.4 core 2.46.4
+50 records/payload; microseconds/payload; best..worst of 5
+rebuild / Python: 47.47..54.92
+reuse / Python: 16.73..17.45
+direct / JSON: 19.85..20.22
+decode / JSON: 26.60..30.98
+```
+
+`repeat` returns seconds for each group of 2,000 calls. Dividing by 2,000 and multiplying by one million gives microseconds per payload. These are 50-record payloads, not individual records.
+
+**Common mistake.** Calling the second row the fastest JSON parser. It starts with Python objects, so parsing is outside its task. Compare rows one and two with each other, and rows three and four with each other. The best observed time estimates low-interference cost; the range exposes variation. This experiment does not measure startup or production request latency. Python's [timeit documentation](https://docs.python.org/3.13/library/timeit.html) also notes that cyclic garbage collection is disabled during timing by default.
+
+### Real world: keep the input boundary
+
+A **trust boundary** is where data enters from a source whose guarantees you cannot assume. This ingestion function checks incoming JSON and returns a model for downstream code.
+
+```python title="ingest.py"
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+
+class Shipment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    quantity: int = Field(gt=0)
+    destination: str = Field(min_length=1)
+
+
+def ingest(raw: bytes) -> Shipment:
+    return Shipment.model_validate_json(raw)
+
+
+def main() -> None:
+    shipment = ingest(b'{"quantity":"3","destination":"west"}')
+    print(shipment.model_dump())
+    invalid_inputs = (
+        b'{"quantity":0,"destination":"west"}',
+        b'{"quantity":3,"destination":""}',
+        b'{"quantity":3,"destination":"west","priority":true}',
+    )
+    for raw in invalid_inputs:
+        try:
+            ingest(raw)
+        except ValidationError as error:
+            first = error.errors()[0]
+            print(first["loc"], first["type"])
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```text title="Verified output"
+{'quantity': 3, 'destination': 'west'}
+('quantity',) greater_than
+('destination',) string_too_short
+('priority',) extra_forbidden
+```
+
+**Execution flow.** Reuse the class, validate bytes, then pass the resulting model onward. Zero quantities, empty destinations, and unknown fields are rejected before business work. If the caller already has a dictionary, `Shipment.model_validate` is the corresponding alternative. Avoid dumping a valid model to a dictionary and rebuilding it at every internal function call without a reason.
+
+### Debugging: find the missing check
+
+This intentionally buggy construction leaves a string in an annotated integer field.
+
+```python title="debug_construct.py"
+from pydantic import BaseModel, Field, ValidationError
+
+
+class Shipment(BaseModel):
+    quantity: int = Field(gt=0)
+
+
+data = {"quantity": "broken"}
+unchecked = Shipment.model_construct(quantity=data["quantity"])  # BUG: skips checks.
+print(type(unchecked.quantity).__name__, unchecked.quantity)
+try:
+    Shipment.model_validate(data)
+except ValidationError as error:
+    print(error.errors()[0]["type"])
+```
+
+```text title="Verified output"
+str broken
+int_parsing
+```
+
+Debug it systematically:
+
+1. Reproduce with one invalid quantity, not only a valid example.
+2. Inspect the runtime type immediately after construction.
+3. Trace which entry method created the object: `model_construct` skipped validation.
+4. Restore validation and keep a rejection test alongside the performance measurement.
+
+The [model documentation](https://pydantic.dev/docs/validation/latest/concepts/models/#creating-models-without-validation) also warns that construction without validation can be slower for simple models. It is not a universal shortcut. It does not turn nested dictionaries into model instances either.
+
+## Mental model
+
+**Reuse the checklist; inspect each new delivery.** Prepared schemas are reusable machinery. Validated results belong to particular inputs.
+
+This is a simplification. Some configurations delay preparation until first use. And later code can mutate a validated result, so validity is not guaranteed forever.
+
+## How it works underneath
+
+The first laboratory script exposes two different objects: `core_schema` describes a list whose items are integers; `validator` is a `SchemaValidator` that executes the description. The description is neither JSON Schema documentation nor Rust source code generated from your functions.
+
+An integer check can run inside the native engine. An after validator adds a call back into Python after the inner check succeeds. A wrap validator can surround and control the inner validation call, so it offers more control and adds overhead. Use that control when the rule needs it.
+
+Our cost equation explains the benchmark's direction: adapter preparation is significant relative to validating this small payload. With much larger payloads, per-item work may dominate instead. More fields, nested objects, and collected errors also mean more work. Measure the shape and error frequency your application actually receives.
+
+## Misconceptions
+
+<Callout type="misconception" title="Rust makes my Python validators fast automatically">
+The callback counter increased once per item. Your function still executes in Python, and any expensive work inside it remains expensive.
+</Callout>
+
+<Callout type="misconception" title="Reusing the adapter reuses yesterday's result">
+The first script produced two independent lists. Rules are reused; each input is checked again.
+</Callout>
+
+<Callout type="misconception" title="Skipping validation must be the fastest valid solution">
+Skipping checks changes the guarantee. The debugging script accepted a broken quantity, and even its speed advantage would need measurement.
+</Callout>
+
+<Callout type="misconception" title="One benchmark proves the best method for every service">
+The result covers one schema, payload size, success path, and environment. Different inputs or callbacks can change the ranking.
+</Callout>
+
+<Callout type="still-confused" title="Count preparations separately">
+Draw two columns: preparations and inspections. For three inputs, rebuilding an adapter makes three entries in each column. Reusing one adapter makes one preparation and three inspections. Skipping validation makes zero inspections; it solves a different problem.
+</Callout>
+
+## In practice
+
+First use a **profiler**, a tool that attributes execution time to functions, on your application to find whether validation matters. The following local commands practice profiling on the saved benchmark:
+
+```bash title="Run from the directory containing the laboratory files"
+python3 -B benchmark.py
+python3 -B -m cProfile -s cumulative benchmark.py
+```
+
+`-B` avoids bytecode cache files. `-s cumulative` sorts the profile by time inside each function including its callees. Profile output varies; profiling also adds overhead, so use the unprofiled run for timing. Native-engine internals may appear as one coarse call. Because this script deliberately repeats validation, its profile cannot tell you what dominates your actual application.
+
+Keep representative valid and invalid fixtures. Record versions, payload size, repetitions, units, and the exact timed operation. After changing one thing, rerun correctness checks and the measurement. Measure the full request separately before promising a user-visible gain.
+
+<Callout type="deeper" title="Threads and size limits">
+Reuse schemas, but keep request-specific state out of validator callbacks. Do not assume a Rust engine makes your workload scale across Python threads; measure it. Cap the size of incoming batches too, because validation uses memory and CPU.
+</Callout>
+
+**When not to optimize:** if validation takes 1 ms of a 100 ms request, removing it entirely saves 1%. Improve the biggest cost first. For internal values you fully control, a plain dataclass may be enough. It will not check untrusted input for you.
+
+## Design perspective
+
+| Choice | Benefit | Cost or obligation |
+|---|---|---|
+| Reuse model classes and adapters | Amortize preparation | Keep their definitions available for reuse |
+| Validate raw JSON directly | Avoid a separate decoding pass | Check mode differences and benchmark callbacks |
+| Built-in constraint | Avoid custom Python calls | Preserve required error behavior |
+| Construct without validation | Avoid selected checks | Prove inputs already satisfy every rule; measure anyway |
+
+```mermaid caption="Choose an optimization with evidence" alt="Check whether validation is a measured bottleneck, preserve guarantees, identify the input representation, and measure the appropriate route."
+flowchart TB
+  Q{"Validation is a<br/>measured bottleneck?"} -->|no| K["Keep clear validation"]
+  Q -->|yes| G{"Checks preserved?"}
+  G -->|no| F["Restore the contract"]
+  G -->|yes| I{"Input representation?"}
+  I -->|JSON bytes or text| J["Measure direct JSON"]
+  I -->|Python objects| P["Measure Python validation"]
+  J -->|same fixtures| R["Reuse schemas and compare"]
+  P -->|same fixtures| R
+```
+
+Read from the top: decisions gate each change, and both measurement routes end with schema reuse and comparable fixtures. Correctness comes before choosing a faster route.
+
+Architecturally, place input validation where external data enters, then pass usable values inward. Revalidate at a later boundary if data may have changed or the required rules differ. This makes responsibility visible and avoids accidental repeated conversions.
+
+<Callout type="design" title="The review question">
+Which work disappeared, which checks still run, and what measurement shows that the change matters?
+</Callout>
+
+## Exercises
+
+Work from recall through implementation and design. Run Pydantic coding exercises locally with the pinned dependency; their tests accompany the hidden solutions.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms:** cold cost includes preparation; warm cost measures prepared work; a microbenchmark isolates an operation; a trust boundary marks where guarantees must be established.
+
+| Entry point | Input and guarantee |
+|---|---|
+| `Model.model_validate(data)` | Python input checked against model rules |
+| `Model.model_validate_json(raw)` | JSON input parsed and checked |
+| `adapter.validate_python(data)` | Python input checked against the adapted type |
+| `adapter.validate_json(raw)` | JSON input checked against the adapted type |
+| `Model.model_construct(**data)` | Model built without validation |
+
+**Rules:** preserve invalid-input tests, separate preparation from repeated work, and report units. Never present a timing threshold as a portable correctness test.
+
+**Interview check:** Why can adapter reuse help? Preparation moves outside the repeated path. Why might the smallest time be misleading? The benchmark may start with a different representation or perform fewer checks.
+
+**Connection:** the configuration lesson established usable settings at entry; request models establish usable request data at a more frequent boundary.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain the two columns of cost: preparation and per-input validation.
+- Run the benchmark, compare only matching starting representations, and state its limits.
+- Repair the unchecked-input exercise and prove that malformed data is rejected.
+</Checkpoint>
+
+<MasteryChecklist />

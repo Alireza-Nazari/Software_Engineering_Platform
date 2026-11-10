@@ -1,7 +1,9 @@
 /**
- * Shared main-thread Pyodide loader (foundation minimal version).
- * OWNER: runners — replace with the worker-based runtime client; keep `loadPython` working
- * (or re-export an equivalent) because PyViz's minimal version imports it.
+ * Main-thread Pyodide loader, kept for code that needs synchronous access to the interpreter
+ * on the page (PyViz's sys.settrace stepper, the review team's exercise runner).
+ * Learner code should run in the worker runtime instead — it has timeouts, Stop, input() and
+ * never freezes the page: `getPythonRuntime(runtimeBase).run({...})` from src/lib/runners/python.ts
+ * (mode: 'test' + `tests` runs pytest-style tests against a solution). Owner: runners.
  */
 export interface PyodideLike {
   setStdout(o: { batched: (s: string) => void }): void;

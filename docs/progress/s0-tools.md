@@ -14,6 +14,7 @@ Team: s0-tools (content). Scope: Stage 0 modules `editor`, `git`, `python-enviro
 | 0.03.03 | s0/git/history-and-diffs | Reproducible session; difflib and blame models match Git output |
 | 0.03.04 | s0/git/branches-and-the-commit-graph | Reproducible session incl. detached HEAD warning and rescue |
 | 0.03.05 | s0/git/merging-and-conflicts | Reproducible session: fast-forward, ort merge, real conflict with zdiff3 and index stages, adjacent-line conflict, --ff-only/--no-ff |
+| 0.03.06 | s0/git/rebasing-and-amending | Reproducible session: amend, rebase (ids reproduced in Python), fixup + autosquash (real to-do list via GIT_SEQUENCE_EDITOR=cat), squash, reflog recovery |
 | project | content/projects/stage-0 | Business problem, requirements, architecture, 5 milestones with acceptance criteria, build guide, tests, debugging tasks, rubric, checklist. GitHub-side steps marked as not run (need an account) |
 
 ## Method

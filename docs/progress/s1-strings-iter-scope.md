@@ -18,7 +18,7 @@ Modules: Stage 1 `strings` (9 lessons), `iteration` (4), `scope-and-closures` (4
 ## How every lesson was verified (2026-11-10)
 
 - Every ` ```python run ` cell: stdout compared with its ` ```output ` block on CPython 3.13.1
-  (`python3 -I`) and on Pyodide 0.29 / CPython 3.14.2 from Node; 0 differences.
+  (`python3 -I`) and on Pyodide (npm package 314.0.7, CPython 3.14.2) from Node; 0 differences.
 - Every cell and every exercise solution: `mypy --strict` (mypy 2.4.1) clean; deliberate bugs carry
   a `type: ignore[...]` that the text explains.
 - Exercises with tests: solution passes all tests, starter fails at least one.

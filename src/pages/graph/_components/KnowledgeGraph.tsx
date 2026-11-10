@@ -48,6 +48,8 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [tooltip, setTooltip] = useState<{ x: number; y: number; i: number } | null>(null);
   const [skipKnown, setSkipKnown] = useState(false);
+  const [pathExpanded, setPathExpanded] = useState(false);
+  useEffect(() => setPathExpanded(false), [selected]);
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -102,42 +104,48 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
     const id = graph.nodes[focusIdx]!.id;
     const e = new Uint8Array(graph.nodes.length);
     for (const a of ancestors(adj, id)) e[index.get(a)!] = 1;
-    for (const d of descendants(adj, id)) e[index.get(d)!] = 1;
+    // Descendants are listed in the panel; on the map only direct dependents are lit, or a
+    // long chain would light up a whole stage.
     for (const n of [...(adj.prereqs.get(id) ?? []), ...(adj.dependents.get(id) ?? []), ...(showRelated ? (adj.related.get(id) ?? []) : [])]) e[index.get(n)!] = 2;
     e[focusIdx] = 2;
     return e;
   }, [graph, adj, index, focusIdx, showRelated]);
 
   // ---------------------------------------------------------------- drawing
+  // The latest view state lives in a ref so a frame scheduled earlier never draws stale state.
+  const viewRef = useRef({ graph, edgesIdx, mode, mastery, showRelated, hovered, selected, emphasis, stageFilter });
+  viewRef.current = { graph, edgesIdx, mode, mastery, showRelated, hovered, selected, emphasis, stageFilter };
+
   const requestDraw = useCallback(() => {
     if (frameRef.current) return;
     frameRef.current = requestAnimationFrame(() => {
       frameRef.current = 0;
+      const v = viewRef.current;
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext('2d');
-      if (!canvas || !ctx || !graph) return;
+      if (!canvas || !ctx || !v.graph) return;
       paletteRef.current ??= readPalette();
       draw(ctx, {
-        nodes: graph.nodes,
-        edges: edgesIdx,
-        stages: graph.stages,
+        nodes: v.graph.nodes,
+        edges: v.edgesIdx,
+        stages: v.graph.stages,
         camera: cameraRef.current,
         width: sizeRef.current.w,
         height: sizeRef.current.h,
         dpr: window.devicePixelRatio || 1,
         palette: paletteRef.current,
-        mode,
-        mastery,
-        showRelated,
-        hovered,
-        selected,
-        emphasis,
-        stageFilter,
+        mode: v.mode,
+        mastery: v.mastery,
+        showRelated: v.showRelated,
+        hovered: v.hovered,
+        selected: v.selected,
+        emphasis: v.emphasis,
+        stageFilter: v.stageFilter,
       });
     });
-  }, [graph, edgesIdx, mode, mastery, showRelated, hovered, selected, emphasis, stageFilter]);
+  }, []);
 
-  useEffect(() => requestDraw(), [requestDraw]);
+  useEffect(() => requestDraw(), [requestDraw, graph, edgesIdx, mode, mastery, showRelated, hovered, selected, emphasis, stageFilter]);
 
   const setCamera = useCallback(
     (next: Camera, animate = false) => {
@@ -701,8 +709,13 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
               )}
               {panel.path.length > 1 ? (
                 <ol className="kg-path">
-                  {panel.path.map((n) => (
+                  {(pathExpanded || panel.path.length <= 12 ? panel.path : panel.path.slice(-9)).map((n, i) => (
                     <li key={n.id} data-current={n.id === sel.id || undefined}>
+                      {i === 0 && !pathExpanded && panel.path.length > 12 && (
+                        <button type="button" className="kg-path-more" onClick={() => setPathExpanded(true)}>
+                          Show {panel.path.length - 9} earlier lessons
+                        </button>
+                      )}
                       {n.id === sel.id ? (
                         <span className="kg-node-link" data-stage={n.stage} aria-current="step">
                           <span className="kg-dot" data-hollow={n.status === 'missing' || undefined} aria-hidden="true" />

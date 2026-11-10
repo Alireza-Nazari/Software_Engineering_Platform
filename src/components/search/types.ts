@@ -11,6 +11,20 @@ export interface QuickLink {
   group: string;
   /** Secondary text (description). */
   hint?: string;
+  /** Lesson id (lesson links only), used to resolve note links to lesson URLs. */
+  id?: string;
+  /** Lesson display code ("1.01.15"), shown right-aligned. */
+  code?: string;
+  /** Stage number (stage and lesson links), for the stage color dot. */
+  stage?: number;
+  /** Lesson authoring status: unwritten lessons rank lower and carry a "Planned" badge. */
+  status?: 'missing' | 'draft' | 'complete';
+  /** Extra search words (module title, shortcut). */
+  keywords?: string[];
+  /** Display-only keyboard shortcut ("g d"). */
+  shortcut?: string;
+  /** Route icon (lucide name) for "Go to" links. */
+  icon?: string;
 }
 
 export interface SearchTriggerProps {

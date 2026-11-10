@@ -3,6 +3,7 @@ import { ROUTES } from '../../../src/config/nav';
 
 test.describe('app shell', () => {
   test('every navigation route renders with a heading and no console errors', async ({ page }) => {
+    test.setTimeout(120_000); // visits every route; pages are heavy on a loaded machine
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     for (const r of ROUTES) {
@@ -23,10 +24,10 @@ test.describe('app shell', () => {
   });
 
   test('a planned lesson without MDX shows the "Not yet written" page', async ({ page }) => {
-    await page.goto('/learn/0-environment/shell/unix-filesystem/');
+    await page.goto('/learn/9-practice/team-git-workflow/feature-branches-and-pull-requests/');
     await expect(page.locator('.lesson-header .badge', { hasText: 'Not yet written' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'What this lesson will cover' })).toBeVisible();
-    await expect(page.locator('.syllabus-id').first()).toHaveText('S0-M01-I001');
+    await expect(page.locator('.syllabus-id').first()).toHaveText('S9-M01-I001');
   });
 
   test('mobile drawer opens and closes with Escape', async ({ page, isMobile }) => {

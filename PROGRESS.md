@@ -44,3 +44,36 @@ Open issues:
 - Mermaid diagrams render client-side (ADR-0004); text is small for wide diagrams.
 
 Next session: parallel phase — 16 teams per docs/CONTRACTS.md.
+
+## Phase 4 — Integration of parallel teams (2026-11-10)
+
+Merged with `--no-ff`, no conflicts: platform teams (data, runners, review, pyviz, lab-ds, lab-sys,
+discover, home, offline), plan-s2..s9, and all content branches (s0-shell, s0-shell-2, s0-tools,
+s0-tools-2, s1-basics, s1-strings-iter-scope, s1-collections, s1-functions-decorators, s1-oop,
+s1-datamodel-protocols, s1-exceptions-modules, s1-stdlib, s1-iteration, s1-scope, s2-analysis,
+s2-linear). `team/pilot-*` left alone (in progress elsewhere).
+
+State: plan 2,234 lessons (was 707), 123 complete lessons, 384/4,814 syllabus items covered (7.9%).
+Awareness items 280 (was 386: parser fix, a marker on one sub-item no longer marks the whole item;
+unit test in `tests/unit/foundation/syllabus-parser.test.ts`).
+
+Integration-note items applied: package.json scripts (verify:code, build:sw, build:zip, zip, icons,
+test:e2e:offline, lighthouse via `npx @lhci/cli@0.16.0`), `verify` now includes verify:code, `engines`,
+`.gitignore` additions, `@types/node` (shim deleted), self-hosted fonts (`src/styles/fonts.css`, latin
+subsets only), MemoryDiagram labels on reference cells, MasteryChecklist overflow at 390 px,
+stage overview and project pages now pass `mdxComponents`.
+Not applied (still open): `@lhci/cli` devDependency, CodeMirror editor packages, `@types/sql.js`,
+service-worker COOP/COEP headers, Pagefind filters/noise attributes in LessonLayout, MemoryDiagram
+row wrapping for very long objects, CONTRACTS.md edits requested by data/discover/review/pyviz.
+
+Fixes found while making it green: lesson links to a non-planned lesson (regex-fundamentals);
+verify-code output drift on Python 3.14 (SyntaxWarning lines now shown in four lessons, os-sys-platform
+stderr ordering, symtable lists `__annotate__` scopes in legb-scope); e2e tests that hard-coded the old
+content set or stale selectors (counts, first search result, stage-0 project route, offline Python cell
+output selector, backup export button, two stale `fixme`s now real tests).
+
+Open: offline "core" bundle reports 259.6 MB against the 50 MB budget (build-sw sums all stage
+packages; `app` alone is 28.2 MB); `coverage/plan.json` stays gitignored per ADR-0009; content with
+incomplete drafts left uncommitted in team worktrees (multiple-inheritance-and-mro, object-creation-hooks,
+datetime-and-zoneinfo, processes-and-jobs, late-binding); e2e locally needs a free `E2E_PORT` or the
+running preview on 4321 (Astro 7 daemon).

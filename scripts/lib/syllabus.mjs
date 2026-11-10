@@ -112,7 +112,19 @@ export function parseSyllabus(md) {
   const addItem = (text, ctx) => {
     const n = module.itemIds.length + 1;
     const id = `${module.id}-I${pad(n, 3)}`;
-    const awareness = module.awareness || ctx.labelAware || AWARE_RE.test(text);
+    // Inherited awareness (module/label) applies to the whole item. A marker inside the item's own
+    // text marks the whole item only when it sits outside the exploded sub-items; a marker on one
+    // sub-item marks just that sub-item.
+    const inherited = module.awareness || ctx.labelAware;
+    const exRaw = explodeParenthetical(clean(stripEmphasis(text)));
+    const TRAILING_AWARE_RE = /\*\(awareness[^)]*\)\*\s*$/i;
+    const body = text.replace(TRAILING_AWARE_RE, '');
+    const markerOutsideParts = exRaw
+      ? TRAILING_AWARE_RE.test(text) ||
+        AWARE_RE.test(body.slice(0, body.indexOf('('))) ||
+        AWARE_RE.test(body.slice(body.lastIndexOf(')') + 1))
+      : AWARE_RE.test(text);
+    const awareness = inherited || markerOutsideParts;
     const rec = {
       id,
       stage: stage.number,
@@ -125,6 +137,7 @@ export function parseSyllabus(md) {
       line: ctx.line,
     };
     const ex = explodeParenthetical(rec.text);
+    const rawParts = exRaw && exRaw.parts.length === ex?.parts.length ? exRaw.parts : [];
     if (ex) {
       rec.children = ex.parts.map((p, k) => {
         const cid = `${id}-${pad(k + 1, 2)}`;
@@ -136,7 +149,7 @@ export function parseSyllabus(md) {
           label: rec.label,
           text: `${ex.head}: ${clean(p.replace(AWARE_RE, ''))}`,
           raw: p,
-          awareness: awareness || AWARE_RE.test(p),
+          awareness: awareness || AWARE_RE.test(rawParts[k] ?? p),
           bullet: ctx.bullet,
           line: ctx.line,
         });

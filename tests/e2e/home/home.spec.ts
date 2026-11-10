@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 test.describe('home: dashboard', () => {
   test('a new learner sees "Start here" and start recommendations', async ({ page }) => {
@@ -38,15 +39,17 @@ test.describe('home: dashboard', () => {
 
 test.describe('home: curriculum explorer', () => {
   test('filters by status and search, and syncs the URL', async ({ page }) => {
+    const plan = JSON.parse(readFileSync('coverage/plan.json', 'utf8')) as { lessons: unknown[] };
+    const total = plan.lessons.length;
     await page.goto('/curriculum/');
     await page.locator('[data-cx-f="status"]').selectOption('complete');
-    await expect(page.locator('[data-cx-count]')).toContainText('of 707 lessons');
+    await expect(page.locator('[data-cx-count]')).toContainText(`of ${total} lessons`);
     await expect(page).toHaveURL(/status=complete/);
     await expect(page.locator('[data-cx-lesson]:not([data-cx-hidden])').first()).toBeVisible();
     await page.locator('[data-cx-q]').fill('zzzz-no-such-lesson');
     await expect(page.locator('[data-cx-empty]')).toBeVisible();
     await page.locator('[data-cx-empty] [data-cx-reset]').click();
-    await expect(page.locator('[data-cx-count]')).toHaveText(/^707 lessons/);
+    await expect(page.locator('[data-cx-count]')).toHaveText(new RegExp(`^${total} lessons`));
   });
 });
 
@@ -60,7 +63,7 @@ test.describe('home: other pages', () => {
   });
 
   test('a milestone toggle is saved locally', async ({ page }) => {
-    await page.goto('/projects/capstone-s0/');
+    await page.goto('/projects/stage-0/');
     const box = page.locator('.pj-milestone input').first();
     await expect(box).toBeEnabled();
     await box.check();

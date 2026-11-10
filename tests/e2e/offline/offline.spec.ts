@@ -109,7 +109,7 @@ test.describe('with the network disabled', () => {
   test('full-text search index works offline', async () => {
     await page.goto('/search/');
     const count = await page.evaluate(async () => {
-      const pf = await import(/* @vite-ignore */ '/pagefind/pagefind.js');
+      const pf = await import(/* @vite-ignore */ `${'/pagefind'}/pagefind.js`);
       await pf.init?.();
       const r = await pf.search('python');
       return r.results.length;
@@ -126,8 +126,8 @@ test.describe('with the network disabled', () => {
     await cell.scrollIntoViewIfNeeded();
     await page.waitForSelector('astro-island:has(.runnable):not([ssr])', { timeout: 30_000 });
     await cell.getByRole('button', { name: /Run Python/i }).click();
-    // Real program output (the "Expected output" pane also uses .console, so match streamed lines).
-    await expect(cell.locator('.console[data-stream]').first()).toContainText('[1, 2, 3, 4]', { timeout: 90_000 });
+    // Real program output: streamed spans inside the output pane (the "Expected output" pane is separate).
+    await expect(cell.locator('.rc-out [data-stream="stdout"]').first()).toContainText('[1, 2, 3, 4]', { timeout: 90_000 });
   });
 
   test('takes a quiz', async () => {
@@ -147,28 +147,37 @@ test.describe('with the network disabled', () => {
 
   test('writes a note', async () => {
     await page.goto(GOLDEN);
-    const editor = page.locator('[data-note-editor] textarea, textarea[name="note"], [data-notes] textarea').first();
-    if ((await editor.count()) === 0) test.fixme(true, 'lesson notes editor not merged yet (data team)');
-    await editor.fill('Offline note: b = a binds a second name to the same list.');
-    await page.getByRole('button', { name: /save/i }).first().click();
+    const notes = page.getByRole('button', { name: /^Notes/ });
+    await notes.scrollIntoViewIfNeeded();
+    await page.waitForSelector('astro-island:has(button:text-matches("^Notes")):not([ssr])', { timeout: 30_000, state: 'attached' });
+    await notes.click();
+    await page.getByRole('button', { name: 'New note at this section' }).click();
+    await page.getByLabel('Note title').fill('Offline note');
+    await page.getByLabel('Note (Markdown)').fill('Offline note: b = a binds a second name to the same list.');
+    await expect(page.getByRole('status').filter({ hasText: 'Saved on this device' })).toBeVisible({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Close notebook' }).click();
     await page.goto('/knowledge/');
-    await expect(page.getByText('Offline note: b = a binds')).toBeVisible();
+    await expect(page.getByRole('button', { name: /Offline note/ })).toBeVisible();
   });
 
   test('exports progress', async () => {
-    await page.goto('/settings/');
-    const exportBtn = page.getByRole('button', { name: /export/i }).first();
+    await page.goto('/settings/#backup');
+    const exportBtn = page.getByRole('button', { name: 'Download backup' });
     if ((await exportBtn.count()) === 0) test.fixme(true, 'backup export not merged yet (data team)');
+    // The button lives in an island: clicking before it hydrates does nothing.
+    await exportBtn.scrollIntoViewIfNeeded();
+    await page.waitForSelector('astro-island:has(button:text("Download backup")):not([ssr])', { timeout: 30_000, state: 'attached' });
     const [download] = await Promise.all([page.waitForEvent('download'), exportBtn.click()]);
     expect(download.suggestedFilename()).toMatch(/\.json$/);
   });
 
   test('reviews a card', async () => {
     await page.goto('/review/');
-    const reveal = page.getByRole('button', { name: /show answer|reveal/i }).first();
-    if ((await reveal.count()) === 0) test.fixme(true, 'review queue UI not merged yet (review team)');
-    await reveal.click();
-    await page.getByRole('button', { name: /good/i }).first().click();
+    await page.getByRole('button', { name: 'Start review' }).click();
+    await page.getByRole('button', { name: /Show answer/ }).click();
+    await expect(page.locator('.review-card .review-answer')).toBeVisible();
+    await page.keyboard.press('3');
+    await expect(page.locator('.review-count[data-kind="learning"]')).toContainText('1');
   });
 });
 

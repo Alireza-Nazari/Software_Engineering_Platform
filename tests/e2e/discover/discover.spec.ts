@@ -6,9 +6,13 @@ import { expect, test } from '@playwright/test';
 test.describe('command palette', () => {
   test('opens with the keyboard, finds a lesson by title and full text, and navigates', async ({ page, isMobile }) => {
     await page.goto('/');
-    if (isMobile) await page.getByRole('button', { name: /Search and commands/ }).click();
-    else await page.keyboard.press('ControlOrMeta+k');
     const input = page.getByRole('combobox', { name: 'Search lessons, glossary and commands' });
+    // The shortcut and the button only work once the palette island has hydrated; retry until it has.
+    await expect(async () => {
+      if (isMobile) await page.getByRole('button', { name: /Search and commands/ }).click();
+      else await page.keyboard.press('ControlOrMeta+k');
+      await expect(input).toBeVisible({ timeout: 1000 });
+    }).toPass({ timeout: 15_000 });
     await expect(input).toBeFocused();
     await expect(page.getByRole('option', { name: /Dashboard/ })).toBeVisible();
 
@@ -37,7 +41,7 @@ test.describe('command palette', () => {
 test('search page shows Pagefind results for ?q=', async ({ page }) => {
   await page.goto('/search/?q=mutable');
   await expect(page.locator('.sp-result').first()).toBeVisible({ timeout: 10_000 });
-  await expect(page.locator('.sp-result-title').first()).toContainText(/References, mutability and aliasing|Glossary/);
+  await expect(page.locator('.sp-result-title').first()).toContainText(/mutab|Glossary/i);
   await page.getByRole('button', { name: /^Glossary/ }).click();
   await expect(page).toHaveURL(/kind=glossary/);
 });
@@ -47,15 +51,18 @@ test('glossary filters terms and links to the defining lesson', async ({ page })
   await expect(page.locator('#alias')).toBeVisible();
   await page.getByLabel('Filter terms').fill('rebinding');
   await expect(page.locator('[data-gl-entry]:not([hidden])')).toHaveCount(2); // rebinding + mutation (see also)
-  await expect(page.locator('[data-gl-count]')).toContainText('of 9 terms');
+  const terms = (await (await page.request.get('/glossary/terms.json')).json()) as unknown[];
+  await expect(page.locator('[data-gl-count]')).toContainText(`2 of ${terms.length} terms`);
   await page.getByLabel('Filter terms').fill('zzzz');
   await expect(page.getByText('No terms match')).toBeVisible();
 });
 
 test('resources filter by cost', async ({ page }) => {
   await page.goto('/resources/?cost=paid');
-  await expect(page.locator('[data-rs-item]:not([hidden])')).toHaveCount(1);
-  await expect(page.locator('[data-rs-item]:not([hidden])')).toContainText('Fluent Python');
+  // Every visible item is a paid one; the paid set currently holds two books.
+  await expect(page.locator('[data-rs-item]:not([hidden])')).toHaveCount(2);
+  await expect(page.locator('[data-rs-item]:not([hidden])').first()).toContainText('Fluent Python');
+  await expect(page.locator('[data-rs-item]:not([hidden])[data-free="true"]')).toHaveCount(0);
 });
 
 test('knowledge graph loads, selects from search and shows the learning path', async ({ page }) => {

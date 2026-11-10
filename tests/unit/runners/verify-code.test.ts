@@ -4,10 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-// @ts-expect-error -- plain ESM script without type declarations
 import { extractBlocks, extractFences } from '../../../scripts/verify-code.mjs';
 
-const ROOT = join(__dirname, '../../..');
+const ROOT = process.cwd();
 const FENCE = '```';
 
 const LESSON = [
@@ -80,14 +79,14 @@ describe('verify-code end to end', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sea-vc-test-'));
     try {
       writeFileSync(join(dir, 'index.mdx'), LESSON);
-      const ok = spawnSync(process.execPath, [join(ROOT, 'scripts/verify-code.mjs'), dir, '--json'], { encoding: 'utf8', cwd: ROOT });
+      const ok = spawnSync(process.argv[0]!, [join(ROOT, 'scripts/verify-code.mjs'), dir, '--json'], { encoding: 'utf8', cwd: ROOT });
       if (ok.status === 2) return; // no Python on this machine: nothing to verify
       const report = JSON.parse(ok.stdout);
       expect(report.failed, ok.stdout).toBe(0);
       expect(report.checked).toBe(4);
 
       writeFileSync(join(dir, 'index.mdx'), LESSON.replace('\n4\n', '\n5\n'));
-      const bad = spawnSync(process.execPath, [join(ROOT, 'scripts/verify-code.mjs'), dir, '--json'], { encoding: 'utf8', cwd: ROOT });
+      const bad = spawnSync(process.argv[0]!, [join(ROOT, 'scripts/verify-code.mjs'), dir, '--json'], { encoding: 'utf8', cwd: ROOT });
       expect(bad.status).toBe(1);
       const r2 = JSON.parse(bad.stdout);
       expect(r2.failed).toBe(1);

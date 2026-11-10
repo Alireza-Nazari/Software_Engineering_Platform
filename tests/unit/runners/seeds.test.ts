@@ -6,7 +6,7 @@ import initSqlJs from 'sql.js';
 import { PYTHON_SETUPS, SQL_SEEDS } from '../../../src/lib/runners/seeds';
 import { formatSqlResults } from '../../../src/lib/runners/sqlformat';
 
-const ROOT = join(__dirname, '../../..');
+const ROOT = process.cwd();
 
 describe('seed databases', async () => {
   const SQL = await initSqlJs({ locateFile: (f: string) => join(ROOT, 'node_modules/sql.js/dist', f) });

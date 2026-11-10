@@ -110,7 +110,7 @@ export default function Playground({ runtimeBase, seeds }: Props) {
       let openId: string | undefined;
       let openProject: string | undefined;
       if (snippet) {
-        openProject = 'From lessons';
+        openProject = snippet.from ? 'From lessons' : 'Scratch';
         const taken = [...all, ...created].filter((f) => f.folder === openProject).map((f) => f.name);
         const name = uniqueName(snippet.name && langOfFile(snippet.name) === snippet.lang ? snippet.name : `snippet.${EXT[snippet.lang]}`, taken);
         const content = snippet.lang === 'sql' && snippet.setup ? `-- seed: ${snippet.setup}\n${snippet.code}` : snippet.code;
@@ -129,7 +129,8 @@ export default function Playground({ runtimeBase, seeds }: Props) {
       setFiles(all);
       setProject(proj);
       setActiveId(openId ?? (inProject.find((f) => f.id === last.file) ?? inProject[0])?.id ?? null);
-      if (snippet) setNotice(`Opened ${snippet.name ?? 'the snippet'} from the lesson. It is saved in the project "From lessons".`);
+      const opened = created.find((f) => f.id === openId);
+      if (snippet && opened) setNotice(`Opened ${opened.name}${snippet.from ? ' from the lesson' : ''}. It is saved in the project "${opened.folder}".`);
     })();
     return () => {
       cancelled = true;

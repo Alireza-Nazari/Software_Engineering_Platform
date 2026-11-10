@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { loadPyodide } from 'pyodide';
 
-const ROOT = join(__dirname, '../../..');
+const ROOT = process.cwd();
 const HARNESS = readFileSync(join(ROOT, 'src/lib/runners/harness.py'), 'utf8');
 
 type Py = Awaited<ReturnType<typeof loadPyodide>>;

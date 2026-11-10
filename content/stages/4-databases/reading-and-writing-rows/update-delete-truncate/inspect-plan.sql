@@ -1,0 +1,4 @@
+CREATE TEMP TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL);
+INSERT INTO stock VALUES (1, 8), (2, 5);
+EXPLAIN (COSTS OFF) UPDATE stock SET qty = qty - 2 WHERE id = 2;
+SELECT id, qty FROM stock ORDER BY id;

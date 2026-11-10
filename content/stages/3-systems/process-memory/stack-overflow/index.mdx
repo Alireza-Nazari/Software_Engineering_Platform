@@ -1,0 +1,489 @@
+---
+id: s3/process-memory/stack-overflow
+code: "3.04.03"
+title: "Stack overflow: when the call stack runs out"
+description: "Diagnose excessive call depth, distinguish Python's recursion limit from native stack exhaustion, and replace unsafe recursion with bounded iteration."
+stage: 3
+module: process-memory
+slug: stack-overflow
+order: 3
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S3-M02-I014]
+prerequisites: [s3/process-memory/stack-and-stack-frames]
+related: [s1/functions/recursion]
+usedLater:
+  - s3/process-memory/heap-and-malloc
+  - s3/process-memory/buffer-overflow-and-use-after-free
+forwardRefs: []
+estimatedMinutes: 25
+difficulty: intermediate
+tags: [stack-overflow, recursion, stack-frames, memory, debugging]
+objectives:
+  - "Identify missing progress, excessive valid depth, and large native local arrays as distinct causes of exhaustion."
+  - "Distinguish a Python RecursionError from exhaustion of a native thread stack."
+  - "Trace active frames and explain why total call count differs from maximum call depth."
+  - "Replace a recursive traversal with an explicit worklist and a documented resource limit."
+mastery:
+  recognize:
+    - "Classify a repeated-call traceback and a large C local array as different stack risks."
+  explain:
+    - "Explain why a reachable base case does not guarantee that a deep recursive call will finish."
+  implement:
+    - "Write an iterative traversal that rejects work beyond its node budget."
+  debug:
+    - "Locate the recursive call that fails to reduce its input and verify the repair on boundary inputs."
+  design:
+    - "Choose recursion, a loop, or an explicit worklist for an input whose maximum depth is known or unknown."
+  evaluate:
+    - "Review a proposed recursion-limit increase and identify what evidence would justify it."
+references:
+  - title: "sys — System-specific parameters and functions"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sys.html#sys.setrecursionlimit
+    section: "sys.getrecursionlimit and sys.setrecursionlimit"
+    version: "Python 3.13"
+    why: "Defines the interpreter's depth limit and explains why raising it can be unsafe."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "What's New In Python 3.11"
+    author: "Python Software Foundation; editor Pablo Galindo Salgado"
+    type: docs
+    url: https://docs.python.org/3.13/whatsnew/3.11.html#inlined-python-function-calls
+    section: "Inlined Python function calls"
+    version: "CPython 3.11 changes, documented in Python 3.13"
+    why: "Explains why a Python call no longer implies an additional C interpreter call."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "getrlimit(2) — get/set resource limits"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/getrlimit.2.html
+    section: "DESCRIPTION: RLIMIT_STACK"
+    version: "Linux man-pages 6.19"
+    why: "Specifies Linux's stack-size limit and the signal raised when it is reached."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "pthread_attr_setguardsize(3) — set/get guard size attribute"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man3/pthread_attr_setguardsize.3.html
+    section: "DESCRIPTION and NOTES"
+    version: "Linux man-pages 6.19"
+    why: "Describes the protected area at a thread stack's boundary and its platform-specific limitations."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+A folder scanner works on ten nested folders and fails on a deeply nested upload. Its recursive calls keep earlier calls waiting until a depth or memory limit stops it. Fixing the stopping condition, changing the algorithm, and enlarging a stack solve different problems; choosing the wrong repair leaves the failure waiting for a larger input.
+
+## Where it fits
+
+[Stack frames](/learn/3-systems/process-memory/stack-and-stack-frames/) introduced the saved state of unfinished function calls. This lesson asks how much of that state can remain active. Next, [heap allocation](/learn/3-systems/process-memory/heap-and-malloc/) introduces memory whose allocation and release are managed separately from function entry and return.
+
+```mermaid caption="From call state to memory budgets" alt="Stack frames lead to stack overflow, which leads to heap allocation."
+flowchart TB
+  F["Stack frames"] -->|accumulate while calls wait| S["Stack overflow"]
+  S -->|store growing work explicitly| H["Heap allocation"]
+```
+
+Read downward: saved calls consume resources, and choosing where to store pending work determines which resource you must bound.
+
+## Intuitive explanation
+
+Imagine writing a reminder card whenever you interrupt one task to start another. You cannot discard the first card until the second task finishes. Nested interruptions pile up cards; completing one task before starting the next lets you reuse the space.
+
+Here each unfinished `count` call needs a reminder: “add one when the smaller call returns.” The **base case** is the input that returns without another recursive call. Predict the result before running this complete example.
+
+```python run title="count.py"
+def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n - 1)
+
+print(count(2))
+```
+
+```output
+2
+```
+
+The calls enter with `n` equal to 2, 1, then 0. Only then can the waiting additions finish. Removing `- 1` keeps adding cards without getting closer to the stopping point.
+
+## Core explanation
+
+**Stack overflow** means an execution stack needs more space than it can use. A **native stack** is the memory stack used by compiled machine-code calls. Each active call can contribute a **frame** containing saved execution state and local storage. A **thread** is an execution path within a process; native threads normally have separate stacks.
+
+Three causes deserve separate diagnoses:
+
+1. **No progress:** a call repeats the same input, two functions keep calling each other, or traversal follows a cycle back to an earlier node.
+2. **Excessive valid depth:** the input gets smaller and would eventually reach the base case, but too many calls must remain active first.
+3. **Large frames:** a C function uses a large local array. Even a shallow call chain can need too much native stack memory.
+
+**Call depth** counts simultaneously active calls, not calls made since startup. A loop can call a small function a million times, with each call returning before the next. It does not retain a million frames.
+
+For a simplified native stack, estimate `used bytes = existing usage + depth × bytes per frame`. Suppose 64 KiB remain and each new frame needs 4 KiB. That leaves room for at most 16 such frames in the model. One KiB is 1,024 bytes. Real frames vary, and other calls need space, so this arithmetic is a budget illustration, not a safe recursion setting.
+
+| Tempting repair | Why it misses the cause | Better first move |
+|---|---|---|
+| Add a base case anywhere | The recursive inputs may never reach it | Check that each call makes progress |
+| Raise every limit | Valid inputs can still grow beyond it | Bound input depth or use iteration |
+| Catch every failure and return zero | A failed traversal looks like a valid empty result | Report failure explicitly |
+| Remove recursion from C | Large local arrays can still exhaust the stack | Inspect both depth and local storage |
+
+### Python has a separate depth limit
+
+`RecursionError` is Python's exception for exceeding its supported recursion depth. `sys.getrecursionlimit()` reports the interpreter limit; it does not report bytes of free native stack. Raising that setting does not enlarge an OS-managed stack. See the [Python 3.13 limit documentation](https://docs.python.org/3.13/library/sys.html#sys.setrecursionlimit).
+
+A Python exception is an error the interpreter can propagate through `try`/`except`. Exhausting native stack memory may instead terminate the process. Treat these as different observations when debugging.
+
+## Diagrams and flows
+
+These are **logical Python frames**, not a map of native memory addresses. Each frame box represents one unfinished call; arrows point to integer objects. The integers are drawn separately so you can see that each call has its own `n` binding.
+
+<Stepper title="Count the waiting calls">
+<Step title="1. Enter count(2)">
+<Figure caption="One active count call" alt="count(2) has n bound to integer 2 and waits for count(1).">
+<MemoryDiagram alt="One frame, count(2), refers to integer 2."
+  frames={[{ label: 'count(2): waits for count(1)', names: [{ name: 'n', ref: 'two' }] }]}
+  objects={[{ id: 'two', type: 'int', value: '2' }]} />
+<Fragment slot="guide">
+Read the frame on the left and its reference on the right: `n - 1` will start another call while this call keeps its pending addition.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Enter count(1)">
+<Figure caption="Two calls remain active" alt="count(2) waits while count(1), with a separate n binding, prepares to call count(0).">
+<MemoryDiagram alt="Frames count(2) and count(1) refer to integers 2 and 1."
+  frames={[
+    { label: 'count(2): waiting', names: [{ name: 'n', ref: 'two' }] },
+    { label: 'count(1): current', names: [{ name: 'n', ref: 'one', state: 'new' }] },
+  ]}
+  objects={[{ id: 'two', type: 'int', value: '2' }, { id: 'one', type: 'int', value: '1' }]} />
+<Fragment slot="guide">
+Read frames from oldest to newest: the new `n` binding belongs to a second call, and the first call has not finished.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Reach count(0)">
+<Figure caption="Peak depth includes the base case" alt="Three count frames remain active; count(0) can return without making another call.">
+<MemoryDiagram alt="Frames count(2), count(1), and count(0) refer to integers 2, 1, and 0."
+  frames={[
+    { label: 'count(2): waiting', names: [{ name: 'n', ref: 'two' }] },
+    { label: 'count(1): waiting', names: [{ name: 'n', ref: 'one' }] },
+    { label: 'count(0): base case', names: [{ name: 'n', ref: 'zero', state: 'new' }] },
+  ]}
+  objects={[{ id: 'two', type: 'int', value: '2' }, { id: 'one', type: 'int', value: '1' }, { id: 'zero', type: 'int', value: '0' }]} />
+<Fragment slot="guide">
+Count all three boxes: the base-case call still needs a frame, but it returns zero instead of growing the chain.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. Return from count(0)">
+<Figure caption="Returning releases active call state" alt="count(0) has returned zero; count(1) resumes while count(2) still waits.">
+<MemoryDiagram alt="Only count(2) and count(1) remain active after count(0) returns."
+  frames={[
+    { label: 'count(2): waiting', names: [{ name: 'n', ref: 'two' }] },
+    { label: 'count(1): resumes with 0', names: [{ name: 'n', ref: 'one', state: 'changed' }] },
+  ]}
+  objects={[{ id: 'two', type: 'int', value: '2' }, { id: 'one', type: 'int', value: '1' }]} />
+<Fragment slot="guide">
+Notice the missing third frame: `count(1)` can now return one, then `count(2)` returns two, removing waiting state in reverse order.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+Compare the drawings with the same program in the visualizer; follow calls downward and return values upward. Its frames describe language execution rather than native stack bytes.
+
+<Figure caption="Trace the same three calls" alt="Interactive execution trace of count(2), its recursive calls, and their returns." download={false}>
+<PyViz title="Watch calls become returns" code={`def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n - 1)
+
+print(count(2))
+`} />
+</Figure>
+
+## Code laboratory
+
+Outputs were checked with **CPython 3.13.1** on macOS; all Python cells and exercise solutions also passed on the browser runtime, **Pyodide with CPython 3.14.2**. The C example uses **Apple Clang 16.0.0**, C17, with optimization disabled. Run Python cells independently; no example changes the recursion limit or deliberately exhausts native memory.
+
+### 1. Minimal and debugging: a base case that is never reached
+
+A **traceback** records the chain of calls associated with an exception. This intentionally buggy program prints only its final three function names, avoiding environment-dependent line numbers and depth counts.
+
+```python run title="no_progress.py"
+import traceback
+
+
+def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n)  # BUG: the next input is unchanged.
+
+try:
+    count(2)
+except RecursionError as error:
+    print(type(error).__name__)
+    frames = traceback.extract_tb(error.__traceback__)
+    print([frame.name for frame in frames[-3:]])
+```
+
+```output
+RecursionError
+['count', 'count', 'count']
+```
+
+**Debugging procedure:** identify the repeated function, inspect the recursive argument, and compare it with the base case. Here every call receives 2. Change `count(n)` to `count(n - 1)`, then check inputs 0, 1, and 2. Also decide what negative input means; the original stopping rule does not handle it.
+
+For a valid but deep input, the arguments would decrease. That evidence calls for a depth policy or a different implementation, not another base case.
+
+### 2. Intermediate: reuse one frame
+
+The loop keeps the count in a variable instead of retaining pending additions in recursive callers.
+
+```python run title="count_iterative.py"
+def count_iterative(n: int) -> int:
+    if n < 0:
+        raise ValueError("n must be nonnegative")
+    total = 0
+    while n > 0:
+        total += 1
+        n -= 1
+    return total
+
+print(count_iterative(0))
+print(count_iterative(5000))
+```
+
+```output
+0
+5000
+```
+
+**Execution flow:** each repetition changes two variables and returns to the loop condition. Depth stays constant. The recursive version needs O(n) active frames; this loop uses O(1) variables and both perform O(n) steps. For this particular toy function, simply returning `n` after validation is another implementation; the loop demonstrates the transformation.
+
+### 3. Advanced: local bytes matter too
+
+This complete terminal command compiles a small C program from standard input, runs it, and removes the executable. `-O0` disables optimization, and `-Wall -Wextra` enable warnings. `sizeof` reports the array's size in C bytes; those are eight-bit bytes on this machine.
+
+```sh title="macOS or Linux terminal, in a writable working directory"
+cc -std=c17 -O0 -Wall -Wextra -x c -o frame-demo - <<'C'
+#include <stdio.h>
+
+static void inspect_local(void) {
+    volatile unsigned char scratch[4096] = {0};
+    scratch[4095] = 7;
+    printf("array bytes: %zu\n", sizeof scratch);
+    printf("last element: %u\n", (unsigned int)scratch[4095]);
+}
+
+int main(void) {
+    inspect_local();
+    return 0;
+}
+C
+./frame-demo
+rm frame-demo
+```
+
+```text title="Observed output, Apple Clang 16.0.0"
+array bytes: 4096
+last element: 7
+```
+
+**Common mistake:** calling 4,096 bytes the entire frame size. It is only the array. Saved machine state and alignment can add overhead. Enlarging such an array consumes more local storage without adding recursion. A Python local name referring to a large list does not embed that list's contents in a native frame.
+
+### 4. Real world: an explicit worklist with a budget
+
+A folder index can represent each folder by a number and its children by a list of numbers. An **explicit worklist** stores pending work in a collection. Here `pop()` takes the most recently added folder; this is depth-first traversal, which follows a branch before returning to its siblings.
+
+The input is a finite tree with valid child indices, root 0, and no cycles. `max_nodes` limits how many folders may be scheduled, including the root. Checking before `extend` also bounds the pending list.
+
+```python run title="bounded_folders.py"
+def count_folders(children: list[list[int]], max_nodes: int) -> int:
+    if max_nodes < 1:
+        raise ValueError("max_nodes must be positive")
+    if not children:
+        return 0
+    pending = [0]
+    scheduled = 1
+    visited = 0
+    while pending:
+        node = pending.pop()
+        visited += 1
+        batch = children[node]
+        if len(batch) > max_nodes - scheduled:
+            raise ValueError("folder budget exceeded")
+        scheduled += len(batch)
+        pending.extend(batch)
+    return visited
+
+folders = [[1, 2], [3], [], []]
+print(count_folders(folders, 4))
+try:
+    count_folders(folders, 3)
+except ValueError as error:
+    print(error)
+```
+
+```output
+4
+folder budget exceeded
+```
+
+**Execution flow:** folder 0 schedules 1 and 2; the worklist visits 2, then 1, then 3. The failing run rejects scheduling folder 3. It never returns a partial count as success. The input already occupies memory; this budget bounds additional traversal work, not input loading.
+
+For n folders, traversal takes O(n) time and up to O(n) pending entries. Recursion uses O(h) active frames for tree height h. An explicit list moves storage into ordinary Python objects; it does not make memory unlimited. A generator-based traversal can avoid eagerly storing all siblings, but still needs its own resource policy.
+
+## Mental model
+
+**Budget the work that is waiting, not the work already finished.** Deep recursion retains waiting calls; a loop reuses call state; a worklist makes waiting work explicit. This is a simplification: actual byte usage also depends on the runtime and the contents of each frame.
+
+## How it works underneath
+
+Native code adjusts a **stack pointer**, the machine's current stack-position marker, as it reserves and releases stack storage. The operating system controls which memory regions are accessible. A **guard page** is an inaccessible memory page placed at a stack boundary to detect access beyond usable storage. A page is a fixed-size unit of memory protection.
+
+An access into protected memory produces a fault rather than a normal function return. On Linux, reaching `RLIMIT_STACK` produces `SIGSEGV`, a signal reporting an invalid memory access. That signal can also have other causes, so its name alone does not diagnose stack overflow. See [getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html) and [thread guard areas](https://man7.org/linux/man-pages/man3/pthread_attr_setguardsize.3.html); these details describe Linux, not universal OS behavior.
+
+CPython 3.11 changed many Python-to-Python calls to run inside the existing C evaluation loop. Each still needs Python execution state, but does not necessarily add a native C call. Thus Python frame depth and native stack bytes are different measurements ([CPython implementation notes](https://docs.python.org/3.13/whatsnew/3.11.html#inlined-python-function-calls)). Native extensions can introduce different call paths and limits.
+
+<Callout type="deeper" title="A final call still counts">
+A **tail call** is a function call whose result is returned directly, with no further work. CPython 3.13 does not eliminate recursive Python calls merely because they occur in this position. Some compiled languages and compilers can reuse a frame for a tail call; C optimization choices are not a portable promise of unlimited recursion.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="I have a base case, so recursion is safe">
+It must be reachable, and the calls before reaching it must fit the available budget. A finite chain can still be too deep.
+</Callout>
+
+<Callout type="misconception" title="A million calls means a million stacked frames">
+Only unfinished calls accumulate. Calls that return before the next begins reuse resources.
+</Callout>
+
+<Callout type="misconception" title="`RecursionError` proves the machine ran out of stack bytes">
+It reports an interpreter depth check. Native memory exhaustion is a different failure.
+</Callout>
+
+<Callout type="misconception" title="More RAM fixes every stack overflow">
+A thread's usable stack can be limited while other memory remains available. More RAM also cannot repair a call that never makes progress.
+</Callout>
+
+<Callout type="misconception" title="Stack overflow means writing past an array">
+That is a **buffer overflow**: accessing beyond a buffer's bounds. It can occur in stack storage, but stack exhaustion does not require any invalid array index. [Buffer overflow and use-after-free](/learn/3-systems/process-memory/buffer-overflow-and-use-after-free/) examines those memory-access bugs.
+</Callout>
+
+<Callout type="still-confused" title="Count unfinished promises">
+Write `count(2) = 1 + ?`, then `count(1) = 1 + ?`, then `count(0) = 0`. At the deepest point there are three calls, even though two cannot run yet. Fill the question marks upward. Compare that with a loop: it updates one running total instead of leaving unanswered questions behind.
+</Callout>
+
+## In practice
+
+Reproduce the smallest failing input and retain its nesting depth. Inspect the traceback for repeated functions and whether arguments approach a stopping point. For native failures, inspect the call chain in a debugger and check for large local arrays; compiler optimization can change frame layout.
+
+This read-only terminal command reports the Python setting. Its output can vary by installation and startup configuration; this run printed 1000. It is not a recommended application depth.
+
+```sh title="Inspect the Python depth setting"
+python3 -c 'import sys; print(sys.getrecursionlimit())'
+```
+
+```text title="Observed CPython 3.13.1 setting; may vary"
+1000
+```
+
+Test empty inputs, the accepted boundary, one beyond it, and a long narrow chain. Wide trees test worklist growth; deep trees test recursive depth. Keep both shapes in regression tests.
+
+For user-controlled input, resource exhaustion can cause **denial of service**, making the application unavailable to other users. Bound input size before constructing the tree, then bound traversal work. With concurrent requests, per-request worklists add together; native stacks also consume resources per thread. Increasing stack reservations can therefore reduce how many threads fit.
+
+Keep recursion when depth is small and controlled and it expresses the problem clearly. Do not rewrite a bounded ten-level traversal solely because recursion appears in it. Measure and document the bound instead.
+
+## Design perspective
+
+| Choice | Useful when | Cost or limitation |
+|---|---|---|
+| Bounded recursion | Maximum depth is small and enforced | Retains active frames; reject deeper inputs |
+| Loop | Each step has one next state | Usually constant call depth; branching needs extra state |
+| Explicit worklist | Inputs can be deep or branch | Pending entries need their own memory budget |
+| Larger stack or recursion setting | A measured, finite workload exceeds a known limit | Changes one limit; does not fix nontermination |
+
+```mermaid caption="Choose a repair from the failure's cause" alt="A decision flow checks progress, bounded depth, and branching before choosing a repair."
+flowchart TB
+  P{"Does each call progress?"} -->|no| F["Fix termination or cycles"]
+  P -->|yes| D{"Small enforced depth?"}
+  D -->|yes| R["Keep recursion; check frame size"]
+  D -->|no| B{"Several pending branches?"}
+  B -->|no| L["Use a loop"]
+  B -->|yes| W["Use a bounded worklist"]
+```
+
+Read each question top to bottom: establish progress first, then choose storage according to the input's depth and branching.
+
+The architectural decision is where limits belong. Put an accepted-input limit at the boundary that receives external data, and let traversal report a clear failure. Raising a process-wide setting inside a helper hides a policy change from its callers.
+
+<Callout type="design" title="The review question">
+“What bounds the amount of unfinished work, and what does the caller receive when that bound is exceeded?”
+</Callout>
+
+## Exercises
+
+Trace the small cases first, then repair the bug and build the bounded traversal.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms:** stack overflow is exhaustion of usable stack capacity; call depth counts active calls; a frame stores one call's state; a worklist stores pending tasks explicitly. A recursion limit measures depth, while a native stack budget measures bytes.
+
+| Operation | Meaning |
+|---|---|
+| `sys.getrecursionlimit()` | Read the interpreter depth limit |
+| `except RecursionError` | Handle Python's reported depth failure |
+| `pending.append(item)` / `pending.pop()` | Add work / take the most recently added work |
+| `sizeof scratch` in C | Size of the array here, not the whole frame |
+
+**Rules:** prove progress, test the maximum supported input shape, and check budgets before expanding a worklist. Never substitute a normal result for an incomplete computation.
+
+**Interview checks:** Can finite recursion overflow? Yes, before reaching its base case. Can nonrecursive C code exhaust a stack? Yes, through large local storage or an already deep caller chain. Does iteration eliminate memory costs? No; it changes where pending state lives.
+
+**Connection:** the next lesson's heap allocation gives growing data a different storage lifetime. It still requires limits and ownership decisions.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Explain why `count(2)` has three active `count` calls at its deepest point.
+- Diagnose unchanged recursive input separately from excessive valid depth or large native frames.
+- Implement and test a traversal that handles deep input and rejects work beyond a documented budget.
+
+</Checkpoint>
+
+<MasteryChecklist />

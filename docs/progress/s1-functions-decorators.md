@@ -27,6 +27,6 @@ written in plan order to the golden-lesson standard (docs/golden-lesson.md).
 | 1.05.05 | function-annotations | complete |
 | 1.05.06 | first-class-functions | complete |
 | 1.05.07 | lambda | complete |
-| 1.05.08 | recursion | not started |
-| 1.05.09 | memoization | not started |
+| 1.05.08 | recursion | complete |
+| 1.05.09 | memoization | complete |
 | 1.07.01–06 | decorators module | not started |

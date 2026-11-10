@@ -292,7 +292,7 @@ export function recommend({ index, snapshot, limit = 4 }: RecommendInput): Recom
     push({ kind: 'continue', title: `Continue ${currentLesson.title}`, reason: `You are at ${levelLabel(lvl(currentLesson.id))}. ${nextStepFor(lvl(currentLesson.id))}`, path: currentLesson.path, lessonId: currentLesson.id, code: currentLesson.code });
   }
 
-  const next = nextLesson(index.lessons, lvl, currentLesson);
+  const next = snapshot.progress.length ? nextLesson(index.lessons, lvl, currentLesson) : undefined;
   if (next) {
     const prereqs = next.prerequisites.map((id) => index.byId.get(id)).filter((x): x is IndexLesson => !!x);
     const ready = prereqs.filter((p) => levelRank(lvl(p.id)) >= levelRank('practiced'));

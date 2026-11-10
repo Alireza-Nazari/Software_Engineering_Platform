@@ -39,7 +39,7 @@ export function ActivityFallback() {
                 <span key={i}>{d}</span>
               ))}
             </div>
-            <div className="home-heat" role="img" aria-label={`Study activity over the last 20 weeks: ${sum.activeDays} active days, current streak ${sum.streak} days.`}>
+            <div className="home-heat" style={{ ['--weeks' as string]: sum.weeks.length }} role="img" aria-label={`Study activity over the last 20 weeks: ${sum.activeDays} active days, current streak ${sum.streak} days.`}>
               {sum.weeks.map((col, w) => (
                 <div className="home-heat-col" key={w}>
                   {col.map((c) => (
@@ -76,6 +76,11 @@ export function DueFallback() {
       <PanelHead id="home-due-title" icon={<RotateCcw size={15} />} title="Today's reviews" />
       {!due ? (
         <SkeletonRows rows={2} />
+      ) : snap && snap.flashcards.length === 0 ? (
+        <div className="home-empty">
+          <p className="font-medium text-fg">No cards yet</p>
+          <p>Each lesson's key points become flashcards. Review them here on a spaced schedule so they stick.</p>
+        </div>
       ) : (
         <div className="flex flex-col gap-4">
           <p className="flex items-baseline gap-2">

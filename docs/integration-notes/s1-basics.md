@@ -23,7 +23,7 @@ import { mdxComponents } from '../../../components/mdx';
 
 Until `scripts/verify-code.mjs` (runners team) lands, every lesson was verified the way
 `docs/golden-lesson.md` §4 describes: every ` ```python run ` cell was run with CPython 3.13.1
-(`python3 -I`) and in Pyodide 0.29 / CPython 3.14.2 from Node, stdout compared byte for byte with
+(`python3 -I`) and in Pyodide (npm package 314.0.7, CPython 3.14.2) from Node, stdout compared byte for byte with
 the ` ```output ` block; every exercise's tests pass on `solution` and fail on `starter`; quiz
 `output` questions were executed; cells were type-checked with `mypy --strict` (2.4.1) and linted with
 Ruff 0.17.4. Deliberate exceptions (intentionally buggy demo code, `exec` demos) are explained in the

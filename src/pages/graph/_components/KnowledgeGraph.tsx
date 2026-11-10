@@ -781,6 +781,9 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
                 </div>
               </dl>
             )}
+            {mode === 'mastery' && masteryLoaded && stats?.practiced === 0 && (
+              <p className="kg-empty kg-notice" role="status">No progress recorded on this device yet. Mastery colors appear as you complete quizzes, exercises and reviews.</p>
+            )}
             {graph && (
               <section className="kg-section">
                 <div className="kg-section-head">
@@ -798,9 +801,6 @@ export default function KnowledgeGraph({ dataUrl, curriculumHref }: Props) {
                   ))}
                 </ul>
               </section>
-            )}
-            {mode === 'mastery' && masteryLoaded && stats?.practiced === 0 && (
-              <p className="kg-empty">No progress recorded on this device yet. Mastery colors appear as you complete quizzes, exercises and reviews.</p>
             )}
             <section className="kg-section kg-help">
               <h3>How to use it</h3>

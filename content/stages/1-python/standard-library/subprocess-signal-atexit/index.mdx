@@ -1,0 +1,735 @@
+---
+id: s1/standard-library/subprocess-signal-atexit
+code: "1.14.08"
+title: "subprocess, signal and atexit"
+description: "Run external programs with explicit failure handling, respond to shutdown requests, and place cleanup where it can actually run."
+stage: 1
+module: standard-library
+slug: subprocess-signal-atexit
+order: 8
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S1-M07-I033, S1-M07-I070, S1-M07-I071]
+prerequisites: [s1/standard-library/logging]
+related: [s1/standard-library/os-sys-platform]
+usedLater: [s1/standard-library/networking-modules]
+forwardRefs: [s1/files-and-io/standard-streams, s1/context-managers/context-manager-protocol, s1/testing/pytest-fixtures]
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [subprocess, signal, atexit, processes, cleanup, timeouts]
+objectives:
+  - "Launch a command with an argument list and distinguish its output, diagnostics, and exit status."
+  - "Handle command failure and timeouts without leaving the direct child running."
+  - "Explain how a small signal handler lets ordinary program code perform cleanup."
+  - "Predict exit callback order and identify shutdown paths that skip callbacks."
+  - "Choose between scoped cleanup, signal handling, and exit callbacks for a worker."
+mastery:
+  recognize:
+    - "Identify shell interpretation, unchecked exit status, and undrained pipes in a command wrapper."
+  explain:
+    - "Trace a SIGTERM request through a handler, the work loop, finally, and atexit."
+  implement:
+    - "Write a checked subprocess.run call with separate text streams and a timeout."
+  debug:
+    - "Diagnose a failed child from its return code and stderr, and repair the wrapper."
+  design:
+    - "Specify graceful shutdown, a grace period, forced termination, and status collection for one child."
+  evaluate:
+    - "Reject an atexit-only plan for data that must survive forced termination."
+references:
+  - title: "subprocess — Subprocess management"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/subprocess.html#using-the-subprocess-module
+    section: "Using the subprocess Module; Security Considerations; Popen Objects"
+    version: "Python 3.13"
+    why: "Defines argument handling, stream capture, return codes, and the different timeout responsibilities of run and communicate."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "signal — Set handlers for asynchronous events"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/signal.html#execution-of-python-signal-handlers
+    section: "Execution of Python signal handlers; Signals and threads; signal.signal"
+    version: "Python 3.13"
+    why: "Explains deferred handler execution, main-thread restrictions, and platform differences."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "atexit — Exit handlers"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/atexit.html#atexit.register
+    section: "Module introduction; register; unregister"
+    version: "Python 3.13"
+    why: "Specifies reverse registration order and the shutdown paths that bypass exit handlers."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+A script can announce that a backup succeeded even though the backup command failed. It can also hang while waiting for output, or leave a helper running after its own deadline expires. These three modules let you start another program, ask a running program to stop, and arrange cleanup without confusing those responsibilities.
+
+## Where it fits
+
+[Logging](/learn/1-python/standard-library/logging/) records what happened; this lesson supplies the exit status and diagnostic output worth recording. [The earlier OS lesson](/learn/1-python/standard-library/os-sys-platform/) introduced interpreter paths and process settings. We now use `sys.executable`, the path of the running Python interpreter, to start a second interpreter reliably.
+
+```mermaid caption="From a local script to a managed worker" alt="Logging leads to process control, which leads to network servers. Each edge names the responsibility added."
+flowchart TB
+  L["Logging"] -->|record outcomes| P["Processes and shutdown"]
+  P -->|stop long-running work| N["Network servers"]
+```
+
+Read downward: each box is a course topic, and each arrow adds a responsibility to the program. The [next lesson](/learn/1-python/standard-library/networking-modules/) introduces network servers, programs that wait for requests from other programs; they need a deliberate way to stop too.
+
+## Intuitive explanation
+
+Imagine hiring a print shop. You send an order, receive the printed pages, and separately receive either a success receipt or a failure notice. The shop works independently; a mistake there does not automatically become an exception in your own work.
+
+Here Python hires another Python interpreter to print one line:
+
+```python title="hello_child.py"
+import subprocess
+import sys
+
+result = subprocess.run(
+    [sys.executable, "-c", "print('hello from the child')"],
+    capture_output=True,
+    text=True,
+    check=True,
+    timeout=5,
+)
+print(result.stdout.strip())
+print("status:", result.returncode)
+```
+
+```output
+hello from the child
+status: 0
+```
+
+The first list element names the program. `-c` tells that interpreter to execute the following Python source string. `run` waits for it, and `capture_output=True` brings its printed text back to the caller. The returned object holds the text and the status separately.
+
+The analogy extends to stopping. A signal is like a cancellation bell: the shop must have a policy for responding. An exit callback is a closing checklist, performed only if the shop reaches its closing routine. Cutting the power does not perform the checklist. Those are three different events: requesting work, requesting a stop, and finishing cleanup.
+
+## Core explanation
+
+### Start a process with an explicit contract
+
+A **process** is a running program with its own memory and operating-system identity. The process that starts another is the **parent**; the new one is its **child**. Calling a Python function stays in one process. Calling `subprocess.run` starts a separate program, so ordinary Python variables are not a shared communication channel.
+
+An **argument vector** is the ordered list of arguments passed to a program. Prefer a list of strings with the default `shell=False`. A **shell** is a command interpreter such as zsh; with `shell=True`, command text is interpreted as shell syntax before the intended program runs. Spaces, semicolons, and dollar signs then have meanings beyond ordinary text.
+
+On macOS, `shell=True` normally uses `/bin/sh`, even if your interactive terminal uses zsh. A shell-free list preserves argument boundaries. Do not add quote characters around a filename containing spaces: those quotes would become part of the filename passed to the program.
+
+For a bounded command, choose these policies explicitly:
+
+1. Select the executable and build its argument list.
+2. Decide where input, output, and diagnostics go.
+3. Decide which exit statuses count as success.
+4. Set a deadline and decide how to report timeout.
+5. Consume the result only after checking the outcome.
+
+An **exit status** is the integer a child reports when it ends. Zero means success. Any other number means failure, and each tool picks its own numbers. With `check=True`, `run` raises `CalledProcessError` for a nonzero status. Without it, a failed command still returns a normal `CompletedProcess` object, the same as a success. That is the trap. A missing executable is different: it raises `FileNotFoundError`, because the child never started.
+
+### Three streams, three decisions
+
+A **stream** carries bytes into or out of a process. The standard streams are [input, output, and error](/learn/1-python/files-and-io/standard-streams/): `stdin` supplies input, `stdout` carries results, and `stderr` carries diagnostics. A **pipe** is an operating-system channel connecting a writer to a reader.
+
+| Setting | Effect | Decision it expresses |
+|---|---|---|
+| Defaults | Inherit the parent's streams | Let the user see the tool directly |
+| `capture_output=True` | Capture stdout and stderr separately | Inspect or parse the result |
+| `input="hello"` | Send this text to stdin in text mode | Supply data without a temporary file |
+| `text=True, encoding="utf-8"` | Decode captured bytes into strings | Agree on a text encoding |
+| `stderr=subprocess.STDOUT` | Merge diagnostics into stdout | Keep one combined transcript |
+| `stdout=subprocess.DEVNULL` | Discard output | Intentionally ignore the result text |
+
+Without capture, `result.stdout` is `None`, even if text appeared in the terminal. Without text mode, captured output is `bytes`. Do not combine `capture_output=True` with explicit `stdout` or `stderr` redirection. Also, stderr text alone does not prove failure: tools often put warnings or progress there while returning zero.
+
+### Timeouts and ownership
+
+`run` is the easy owner of a short command. Its `timeout` is in seconds. When the wait times out, `run` kills the child, waits for it, and then raises `TimeoutExpired`. You never have to clean up yourself.
+
+`Popen` exposes the running process so you can control its lifetime. `poll()` checks whether it has ended; `None` means no exit status has been observed. `wait()` waits for status. `communicate()` sends input if supplied, drains captured streams, and waits for status together.
+
+A `communicate(timeout=...)` timeout is different: it leaves the child running. You must decide what happens next. You can keep waiting, ask it to stop, or kill it, and then call `communicate` again. **Reaping** means collecting a finished child's exit status so the operating system can free its process record. On macOS and Linux, a child that has exited but was not reaped is called a **zombie**.
+
+### Signals request a change in behavior
+
+`signal` controls how Python responds to operating-system notifications. A **signal handler** is a function registered for one of those notifications. It receives the signal number and an execution frame, a record of the interrupted Python execution state, which may be `None`.
+
+| Signal on macOS/Linux | Usual meaning | Python behavior |
+|---|---|---|
+| `SIGINT` | Terminal interruption, usually Ctrl-C | Normally raises `KeyboardInterrupt` |
+| `SIGTERM` | Request termination | Default terminates the process; a handler can change this |
+| `SIGKILL` | Force immediate termination | Cannot be caught or ignored |
+
+Install a handler with `signal.signal`. A small handler can set a stop flag; the main loop sees the flag, stops accepting work, and performs cleanup in ordinary control flow. This is **graceful shutdown**: the program cooperates in stopping. Only the main thread of the main interpreter may install handlers, and Python executes them there. A thread is a separate execution path within one process; a signal is not a message to a chosen Python worker thread.
+
+`Popen.terminate()` sends `SIGTERM` on POSIX. `kill()` sends `SIGKILL`. On Windows both use forced termination, so the cooperative POSIX example below is explicitly limited to macOS/Linux. Do not infer portable behavior from method names alone.
+
+### Exit callbacks are a final convenience
+
+`atexit.register(function, arguments)` saves a **callback**, a function to invoke later. At ordinary interpreter shutdown, callbacks run in reverse registration order: the last registered runs first. Passing `close_resource` registers the function; passing `close_resource()` calls it immediately and passes its return value instead.
+
+Use `atexit.unregister(function)` to remove that function's registrations when they are no longer wanted. This does not call the function. Registration also keeps references to the supplied arguments; it does not take snapshots of mutable objects. Use small callbacks with deliberate dependencies.
+
+Prefer `try/finally` or `with` when cleanup belongs to a particular operation. A [context manager](/learn/1-python/context-managers/context-manager-protocol/) is an object whose `with` block defines entry and exit actions. Scoped cleanup happens when that scope ends; `atexit` waits until interpreter shutdown. Returning from a function does not trigger exit callbacks while the interpreter keeps running.
+
+Reaching the end of a script, or calling `sys.exit()`, runs exit callbacks. An uncaught exception does too. Three things skip them: a terminating signal Python does not handle, a fatal interpreter error, and `os._exit()`. Forced termination can also skip `finally` blocks and `with` cleanup. So save important data while the program is running normally, not only at shutdown.
+
+| Goal | Common wrong way | Better way |
+|---|---|---|
+| Pass a filename | Concatenate it into shell text | Pass it as one list element |
+| Detect failure | Look only for stderr text | Check the documented return status |
+| Wait with captured pipes | Wait without reading | Use `run` or `communicate` |
+| Handle a `Popen` timeout | Catch it and forget the child | Stop if needed, then communicate |
+| Close an operation's resource | Register everything with `atexit` | Use `finally` or `with` |
+| Respond to shutdown | Perform all cleanup inside the handler | Set a flag; clean up in normal flow |
+
+## Diagrams and flows
+
+These are process-lifecycle diagrams: the important boundaries are the parent, the operating system, and the independently running child.
+
+```mermaid caption="Two processes connected by byte streams" alt="The parent sends stdin bytes through an OS pipe to the child. The child returns stdout and stderr through another pipe node. The OS delivers the child's exit status to the parent."
+flowchart TB
+  P["Parent Python"] -->|input bytes| I["OS input pipe"]
+  I -->|stdin| C["Child program"]
+  C -->|stdout and stderr| O["OS output pipes"]
+  O -->|captured bytes| P
+  C -->|exit| K["OS process record"]
+  K -->|collected status| P
+```
+
+Read the arrows as transfers: pipe nodes carry data, while the OS record carries status; drawing them separately explains why readable output does not establish success. The two output pipes are grouped to keep the picture compact.
+
+```mermaid caption="A successful graceful shutdown" alt="A parent requests termination. The operating system notifies the child. The child records a stop request, performs scoped cleanup, runs exit callbacks, and returns status to the waiting parent."
+sequenceDiagram
+  participant P as Parent
+  participant O as OS
+  participant C as Child Python
+  P->>O: terminate()
+  O-->>C: SIGTERM
+  C->>C: Handler sets stop flag
+  C->>C: Loop ends, finally runs
+  C->>C: Interpreter runs atexit
+  C-->>O: Process exits
+  P->>O: Collect exit status
+  O-->>P: Status available
+```
+
+Read downward in time: each participant owns one part of shutdown, and the child's separate self-calls show why notification, cleanup, and exit are distinct steps. This path assumes a cooperative handler; it is not what default `SIGTERM` does.
+
+```mermaid caption="A controller's shutdown states for one POSIX child" alt="Running moves to grace-period waiting after SIGTERM. The child either exits cooperatively or is killed after the deadline. Both exit paths lead to collecting status."
+stateDiagram-v2
+  Running --> Grace: send SIGTERM
+  Grace --> Exited: child cooperates
+  Grace --> Forced: grace expires, SIGKILL
+  Forced --> Exited: OS ends child
+  Exited --> Collected: drain pipes and reap
+```
+
+Read each arrow as an event that changes the controller's state; the two routes meet at `Exited` because both still require collection. A forceful stop cannot promise that the child ran cleanup.
+
+<Stepper title="Who owns the remaining work?">
+<Step title="The child is running">
+The parent owns its `Popen` handle and must eventually collect status. The child owns its application resources. Current state: child alive; stop flag false; exit callbacks pending.
+</Step>
+<Step title="The stop request arrives">
+The handler changes the stop flag to true and returns. Current state: child still alive; main loop has cleanup left to do; exit callbacks still pending. A returned handler is not an exited process.
+</Step>
+<Step title="The child leaves its work loop">
+Normal control flow enters `finally`. Current state: application resources released; interpreter still alive; exit callbacks about to run. A callback that needs a closed resource is now too late.
+</Step>
+<Step title="The parent finishes communication">
+The interpreter has run its callbacks and exited. Current state: pipe data drained; status collected; parent can report the outcome. Predict which states a SIGKILL skips before returning to the lifecycle diagram.
+</Step>
+</Stepper>
+
+The stepper tracks responsibilities after each event, rather than implying that one call completes the whole lifecycle.
+
+## Code laboratory
+
+All displayed outputs were produced on **CPython 3.13.1 on macOS**. Each titled block is also supplied as a sibling `.py` file. These examples start real processes or exercise real shutdown, so run them in a local terminal, not the browser's Python runtime. Each example is self-contained; the worker script must be saved as a file because it launches itself.
+
+All nine example files pass `mypy --strict` 2.4.1. Ruff 0.17.4 reports only `PLW1510` for the deliberately unchecked call in the debugging demonstration: it asks for an explicit `check` policy.
+
+### 1. Minimal: preserve one argument
+
+The semicolon below is ordinary data. The child prints it; no second command runs.
+
+```python title="literal_arguments.py"
+import subprocess
+import sys
+
+value = "quarter one; echo SURPRISE"
+result = subprocess.run(
+    [sys.executable, "-c", "import sys; print(sys.argv[1])", value],
+    capture_output=True,
+    text=True,
+    check=True,
+    timeout=5,
+)
+print(result.stdout.strip())
+```
+
+```output
+quarter one; echo SURPRISE
+```
+
+**Execution flow.** Python passes four list elements to the process launcher. The child's `sys.argv[1]` is the entire value, including spaces and semicolon. An argument list prevents shell interpretation; the destination program still decides what each argument means.
+
+### 2. Intermediate: send input and separate results from diagnostics
+
+This child reads two lines, transforms them, and emits a diagnostic on another stream.
+
+```python title="streams.py"
+import subprocess
+import sys
+
+child_code = """import sys
+data = sys.stdin.read()
+print(data.upper(), end='')
+print('read two lines', file=sys.stderr)
+"""
+result = subprocess.run(
+    [sys.executable, "-c", child_code],
+    input="apple\npear\n",
+    capture_output=True,
+    text=True,
+    encoding="utf-8",
+    check=True,
+    timeout=5,
+)
+print("stdout:", repr(result.stdout))
+print("stderr:", repr(result.stderr))
+print("status:", result.returncode)
+```
+
+```output
+stdout: 'APPLE\nPEAR\n'
+stderr: 'read two lines\n'
+status: 0
+```
+
+**Execution flow.** `input` supplies stdin and lets the child see its end, so `read()` finishes. `repr` makes newline characters visible. The status is zero despite the diagnostic. Capturing separate streams preserves their contents, but does not reconstruct the exact ordering between writes to different streams.
+
+### 3. Debugging: the wrapper reports success after failure
+
+The first status message is deliberately wrong. The child always reports an input error and exits with status 4.
+
+```python title="debug_failure.py"
+import subprocess
+import sys
+
+command = [sys.executable, "-c", "import sys; print('bad input', file=sys.stderr); sys.exit(4)"]
+result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+print("buggy wrapper: success")  # BUG: the wrapper ignores the child's status.
+print("observed status:", result.returncode)
+print("observed stderr:", result.stderr.strip())
+
+try:
+    subprocess.run(command, capture_output=True, text=True, check=True, timeout=5)
+except subprocess.CalledProcessError as error:
+    print("fixed wrapper: failed with", error.returncode)
+```
+
+```output
+buggy wrapper: success
+observed status: 4
+observed stderr: bad input
+fixed wrapper: failed with 4
+```
+
+**Debugging procedure.** First inspect the actual argument list. Then inspect `returncode` and captured stderr. Finally find where the wrapper turned that result into success. Adding `check=True` moves failure into an exception path; the caller must still report or handle that exception. When a tool intentionally uses a nonzero status for an ordinary outcome, inspect that status explicitly instead.
+
+### 4. Intermediate: let `run` own timeout cleanup
+
+This command sleeps much longer than the waiting deadline. It does not print timing measurements, which would vary by machine.
+
+```python title="run_timeout.py"
+import subprocess
+import sys
+
+try:
+    subprocess.run(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        check=True,
+        timeout=0.1,
+    )
+except subprocess.TimeoutExpired:
+    print("deadline exceeded; run() killed and waited for its child")
+```
+
+```output
+deadline exceeded; run() killed and waited for its child
+```
+
+**Common mistake.** Catching only `CalledProcessError` misses `TimeoutExpired`. A failure status and failure to finish on time are separate outcomes. Timeout does not roll back files or other changes the child already made.
+
+### 5. Advanced: own cleanup when using `Popen`
+
+The same long sleep now has an explicit owner. No descendant processes are created.
+
+```python title="communicate_timeout.py"
+import subprocess
+import sys
+
+with subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+) as process:
+    try:
+        process.communicate(timeout=0.1)
+    except subprocess.TimeoutExpired:
+        print("still running:", process.poll() is None)
+        process.kill()
+        process.communicate()  # Drain both streams and collect the exit status.
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    print("status collected:", process.returncode is not None)
+```
+
+```output
+still running: True
+status collected: True
+```
+
+**Execution flow.** After timeout, `poll()` shows the child is still running. `kill()` requests forced termination; the second `communicate()` drains the pipes and waits. The `finally` block covers other exceptions in the parent. A `Popen` context manager closes its streams and waits on exit, but by itself does not kill a child that never finishes.
+
+**Alternative implementations.** Use `run` for this simple task. Keep `Popen` for cases needing control while the child runs. If the child should finish cleanup, try `terminate()`, communicate with a grace-period timeout, and then kill if necessary, as in the real-world example.
+
+### 6. Advanced: a signal handler records intent
+
+Run this macOS/Linux example as its own script. `raise_signal` sends the notification to this same process, so no PID copying or external timing is needed.
+
+```python title="signal_flag.py"
+import signal
+from types import FrameType
+
+stopping = False
+
+
+def request_stop(signum: int, frame: FrameType | None) -> None:
+    global stopping
+    stopping = True
+
+
+previous = signal.getsignal(signal.SIGTERM)
+assert previous is not None
+signal.signal(signal.SIGTERM, request_stop)
+try:
+    print("before:", stopping)
+    signal.raise_signal(signal.SIGTERM)
+    print("after:", stopping)
+finally:
+    signal.signal(signal.SIGTERM, previous)
+```
+
+```output
+before: False
+after: True
+```
+
+**Execution flow.** Save the old handler, install a new one, send the signal, and restore the old handler in `finally`. The handler only changes a Boolean. It does not print, acquire a lock, or close a resource midway through another operation. The unused `frame` parameter is required by the handler interface.
+
+### 7. Advanced: observe actual interpreter exit
+
+Run this file in a fresh interpreter. A browser cell finishing is not the browser interpreter shutting down, so it would be the wrong place to observe `atexit`.
+
+```python title="exit_order.py"
+import atexit
+import sys
+
+
+def close_resource() -> None:
+    print("atexit: close resource")
+
+
+def report() -> None:
+    print("atexit: report while resource is open")
+
+
+def canceled() -> None:
+    print("this callback was removed")
+
+
+atexit.register(close_resource)
+atexit.register(report)
+atexit.register(canceled)
+atexit.unregister(canceled)
+try:
+    print("body")
+    sys.exit(0)
+finally:
+    print("finally: leave the current scope")
+```
+
+```output
+body
+finally: leave the current scope
+atexit: report while resource is open
+atexit: close resource
+```
+
+**Execution flow.** `sys.exit(0)` raises `SystemExit`. Unwinding the current scope runs `finally`, then interpreter shutdown invokes the remaining callbacks in reverse order. `unregister` removed `canceled`, so it prints nothing. The resource here is represented by messages; a real callback must respect the same dependency order.
+
+### 8. Real world: a controller stops its worker
+
+This macOS/Linux script launches itself with `--child`. The child announces readiness only after installing its handler. The parent waits for that announcement before requesting termination, eliminating a race where the default handler could stop the child first.
+
+```python title="worker_shutdown.py"
+"""A finite controller demonstration for macOS and Linux; no grandchildren."""
+
+import atexit
+import select
+import signal
+import subprocess
+import sys
+import time
+from types import FrameType
+
+
+def worker() -> None:
+    stopping = False
+
+    def request_stop(signum: int, frame: FrameType | None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    atexit.register(print, "atexit: goodbye")
+    try:
+        print("ready", flush=True)  # The handler is installed before this message.
+        while not stopping:
+            time.sleep(0.01)
+    finally:
+        print("cleanup: work released")
+
+
+def controller() -> None:
+    with subprocess.Popen(
+        [sys.executable, __file__, "--child"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as process:
+        assert process.stdout is not None
+        try:
+            readable, _, _ = select.select([process.stdout], [], [], 5)
+            if not readable or process.stdout.readline().strip() != "ready":
+                raise RuntimeError("worker did not become ready")
+            print("ready")
+            process.terminate()
+            try:
+                output, _ = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                output, _ = process.communicate()
+            print(output, end="")
+            print("status:", process.returncode)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--child"]:
+        worker()
+    else:
+        controller()
+```
+
+```output
+ready
+cleanup: work released
+atexit: goodbye
+status: 0
+```
+
+`select.select` waits until a pipe can be read, with a startup deadline. This use of `select` with pipes is POSIX-specific. The child sends one short, flushed readiness line; the parent then switches to `communicate` for the rest. An arbitrary child could send only part of a line, so this startup protocol is suitable for this known worker, not a general launcher for untrusted programs.
+
+**Execution flow.** The signal sets `stopping`, the loop ends, scoped cleanup prints, and the exit callback runs. The parent drains output and collects status zero. If the grace period expires, the parent kills instead; cleanup output and status then differ. The last `finally` also stops a still-running child if the controller's startup checks fail.
+
+## Mental model
+
+**The parent owns the child process; the child owns its resources; a signal asks, and exit callbacks follow only if Python reaches shutdown.**
+
+This is a simplification: operating-system supervisors can manage whole families of processes. For one child, it gives a practical review rule. Trace every successful launch to a place that collects status, and every important resource to a cleanup scope. A signal handler or callback registration does not replace either trace.
+
+## How it works underneath
+
+The operating system, not the `Popen` object, runs the child. CPython uses platform process-launch facilities; on POSIX the exact path may use `posix_spawn` or a fork/exec path. Do not assume that every `Popen` duplicates the parent in the same way. The stable interface is arguments, inherited or redirected streams, and eventual status.
+
+A pipe has finite buffering. Suppose the parent calls `wait()` while the child writes more than a stdout pipe can hold. The child blocks until someone reads; the parent blocks until the child exits. That circular wait is a **deadlock**. Reading stdout completely before reading stderr can create a similar problem when stderr fills first. `communicate` coordinates the streams, but stores captured output in memory; it does not provide unlimited storage. See the [Popen method contracts](https://docs.python.org/3.13/library/subprocess.html#subprocess.Popen.communicate).
+
+Signal delivery has two steps. First, CPython's low-level handler notes that a signal arrived. Later, the interpreter runs your Python handler in the main thread. A long operation written in C can delay that second step. So a stop flag states intent, not a deadline. Blocking work needs short waits so the loop can notice the flag. The [signal execution rules](https://docs.python.org/3.13/library/signal.html#execution-of-python-signal-handlers) explain that separation.
+
+Exit callbacks form a registry belonging to the interpreter. Reverse registration order helps undo dependencies: if reporting needs an open resource, register resource closure first and reporting second. Registration order is still something the application must design; `atexit` cannot discover dependencies. Since Python 3.12, starting a thread or calling `os.fork()` inside an exit callback raises `RuntimeError`. Keep shutdown callbacks short and self-contained, as the [atexit contract](https://docs.python.org/3.13/library/atexit.html#atexit.register) requires.
+
+## Misconceptions
+
+<Callout type="misconception" title="If `run` returned, the command succeeded">
+Returning means the wait finished. Unless you used `check=True`, inspect `returncode` before treating the output as a successful result. Diagnostics and status answer different questions.
+</Callout>
+
+<Callout type="misconception" title="A timeout always kills the child">
+`run` handles that cleanup; `Popen.communicate` and `Popen.wait` do not. Catching a timeout exception only changes the parent's control flow unless the API explicitly does more.
+</Callout>
+
+<Callout type="misconception" title="SIGTERM gives every Python program a chance to clean up">
+Default SIGTERM termination skips Python cleanup. A handler must arrange a cooperative path. SIGKILL cannot be handled at all.
+</Callout>
+
+<Callout type="misconception" title="My signal handler runs in a background thread">
+Python runs it in the main thread of the main interpreter. Doing slow work there delays ordinary work, and acquiring a lock can deadlock if interrupted code already holds it.
+</Callout>
+
+<Callout type="misconception" title="`atexit` is guaranteed, even after a crash">
+It is a convenience for interpreter shutdown. It cannot save a file after forced termination, power loss, or `os._exit()`. Save essential progress while the program is healthy.
+</Callout>
+
+<Callout type="still-confused" title="Follow two separate checklists">
+Write a parent checklist: start child, drain streams, collect status. Write a child checklist: finish work, release resources, exit interpreter. Now put SIGTERM beside the child's work loop. A handler may redirect that loop toward cleanup; it does not complete the parent's checklist. Put SIGKILL across the child's remaining steps: those steps disappear, but the parent still has to collect status. This explains why killing and waiting are separate operations.
+</Callout>
+
+## In practice
+
+Keep process launching in one small adapter, a function that translates application requests into command arguments and results. Log the executable, outcome, and elapsed time, with secrets removed. Pass `cwd=` for the child's working directory rather than changing the parent's directory. `env=` supplies the child's environment instead of inheriting it; use an intentional mapping, or extend a copy of `os.environ` when inheritance is appropriate.
+
+These commands run the supplied examples from this lesson folder. `-B` avoids writing bytecode caches; `-I` ignores Python-specific environment variables and user site packages for the top-level interpreter.
+
+```bash title="Terminal: macOS, zsh; also usable on Linux"
+python3 -I -B hello_child.py
+python3 -I -B exit_order.py
+python3 -I -B worker_shutdown.py
+```
+
+```text title="Combined output, CPython 3.13.1 on macOS"
+hello from the child
+status: 0
+body
+finally: leave the current scope
+atexit: report while resource is open
+atexit: close resource
+ready
+cleanup: work released
+atexit: goodbye
+status: 0
+```
+
+The first command checks launching and capture, the second checks exit order, and the third checks cooperative shutdown. For tests, substitute a fake launcher to verify arguments and failures without starting a process; then keep a small local integration test that starts a real child. A fake is a controlled replacement used only during testing, introduced further in [testing fixtures](/learn/1-python/testing/pytest-fixtures/).
+
+**Performance and concurrency.** Starting an interpreter has overhead, so do not launch one per tiny calculation. Limit how many children run at once. Large or unlimited output belongs in files or a deliberately managed streaming design, not `capture_output`. Shutdown latency includes the child's longest unchecked work interval; setting a flag cannot shorten an unbounded wait.
+
+**Security.** Keep untrusted text out of shell programs and Python `-c` source. The examples use fixed source and pass changing data as arguments or stdin. A list prevents shell interpretation but does not prevent option injection: a tool may interpret a filename beginning with `-` as an option. Follow that tool's documented end-of-options convention, often `--`. Executable selection also matters; prefer a known path. Windows batch files have special shell behavior even with `shell=False`; consult the [platform caveat](https://docs.python.org/3.13/library/subprocess.html#security-considerations).
+
+**Scope of stopping.** Killing a direct child does not promise to kill its descendants. A grandchild can also keep an inherited pipe open after the direct child exits. The demonstrations create no grandchildren. Tools that spawn process trees need an OS-specific grouping and supervision policy, including who drains output and what happens when the parent itself is killed.
+
+**When not to bother.** Use Python string or file APIs for work they already perform. Do not install signal handlers in a small imported library that does not own application shutdown. Do not add `atexit` when `with` already expresses the resource lifetime. Save exit callbacks for optional final reporting or other best-effort work.
+
+## Design perspective
+
+Choose the owner and deadline before selecting a function:
+
+| Mechanism | Appropriate lifetime | Cost or limitation |
+|---|---|---|
+| Direct Python call | One in-process operation | Simplest; cannot invoke an external executable |
+| `subprocess.run` | One bounded external command | Easy ownership; caller waits |
+| `Popen` | Work controlled while it runs | Requires stream and shutdown management |
+| `with` / `finally` | One resource-owning scope | Prompt cleanup; forced death still bypasses it |
+| Signal handler plus loop policy | Application shutdown | Cooperative; response can be delayed |
+| `atexit` | Interpreter shutdown | Convenient fallback; no crash guarantee |
+
+```mermaid caption="Choose a process API and a cleanup owner" alt="If no external executable is needed, use Python. Otherwise choose run for a single bounded wait or Popen for active control. Both process choices require scoped resource cleanup; optional final reporting may use atexit."
+flowchart TB
+  A{"External program?"} -->|no| B["Call Python code"]
+  A -->|yes| C{"Control while running?"}
+  C -->|no| D["run with deadline"]
+  C -->|yes| E["Popen with owner"]
+  D -->|release resources| F["with or finally"]
+  E -->|release resources| F
+  F -->|optional exit reporting| G["atexit"]
+```
+
+Read each branch as a requirement, not a ranking of sophistication: `Popen` buys control at the cost of more obligations, and cleanup remains a separate decision. Signal handling belongs to the application that decides when this work should stop.
+
+A graceful stop trades bounded extra waiting for a chance to preserve progress. A forceful stop enforces a stronger deadline at the cost of unfinished cleanup. Capture trades simpler parsing for memory use. Keeping streams separate preserves their roles; merging them makes one transcript but loses that distinction.
+
+Put command execution at the application's boundary. Let the main entry point own signal handlers, pass stop requests into work loops, and keep ordinary business decisions independent of process objects. If cleanup can run both explicitly and through a fallback, make it **idempotent**: repeating it has no further effect after the first successful cleanup. An idempotent function is still not guaranteed to run.
+
+<Callout type="design" title="The design-review question">
+Who owns this child until its status is collected, how long may shutdown take, and which data must already be safe if cleanup never runs?
+</Callout>
+
+## Exercises
+
+The exercises move from identifying responsibilities to designing shutdown. Coding tests use controlled substitutes, so they can run in the browser without OS processes. Their solutions pass on both CPython 3.13.1 and Pyodide's CPython 3.14.2; their starters fail on both. Use the local laboratory scripts to check the real operating-system behavior too.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology and syntax
+
+A process runs independently; a pipe transports bytes; an exit status reports an outcome. A signal notifies a process; a handler chooses a response. An exit callback belongs to interpreter shutdown. A grace period is the time allowed for cooperative shutdown before escalating to force.
+
+| Task | API |
+|---|---|
+| Start and wait | `subprocess.run(args, check=True, timeout=5)` |
+| Check a returned result later | `result.check_returncode()` |
+| Inspect a running child | `process.poll()` |
+| Exchange data and collect status | `process.communicate(input=data, timeout=5)` |
+| Request or force a POSIX stop | `process.terminate()` / `process.kill()` |
+| Install or inspect a handler | `signal.signal(signum, handler)` / `signal.getsignal(signum)` |
+| Add or remove exit work | `atexit.register(function)` / `atexit.unregister(function)` |
+
+### Rules and pitfalls
+
+On POSIX, a `subprocess` return code of `-N` means termination by signal number `N`; this differs from shell conventions that often report `128 + N`. `TimeoutExpired.output` may be bytes even when text mode was requested; handle that diagnostic separately from successful string output. Do not concatenate exception partial output with a retried `communicate` result: the retry preserves previously collected output.
+
+### Interview questions and connections
+
+1. Why can waiting for a child deadlock? The child may need the parent to drain a full pipe before it can exit.
+2. Why can SIGTERM produce status zero? A handler can turn it into an ordinary successful exit; the application chooses that policy.
+3. Why is saving only in `atexit` insufficient? Several termination paths bypass Python shutdown entirely.
+
+These questions connect exception handling to process boundaries and resource scopes to application lifetime. Network servers extend the same ownership problem: incoming work must stop before the resources it uses are released.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Launch a command safely, handle its three failure categories, and explain who collects status after timeout.
+- Trace cooperative SIGTERM shutdown and identify the steps skipped by forced termination.
+- Choose scoped cleanup and optional exit callbacks for a worker, including a plan for data that must survive missing cleanup.
+</Checkpoint>
+
+<MasteryChecklist />

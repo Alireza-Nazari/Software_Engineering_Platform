@@ -1,0 +1,498 @@
+---
+id: s3/program-execution/jit-compilation
+code: "3.03.03"
+title: "Just-in-time compilation (JVM, V8, PyPy)"
+description: "Explain how a JIT turns repeated work into guarded machine code, diagnose warmup mistakes, and decide whether compilation costs fit a workload."
+stage: 3
+module: program-execution
+slug: jit-compilation
+order: 3
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S3-M02-I004]
+prerequisites: [s3/program-execution/interpreters-and-bytecode-vms]
+related: [s3/program-execution/compile-and-link-pipeline, s1/internals/cpython-and-bytecode]
+usedLater: [s3/program-execution/static-and-dynamic-linking]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [jit, warmup, specialization, deoptimization, jvm, v8, pypy]
+objectives:
+  - "Trace a computation from initial execution through profiling, compilation, and a failed guard."
+  - "Distinguish bytecode compilation, JIT compilation, and caching a result."
+  - "Compare the JIT approaches of HotSpot, V8, and PyPy without assuming identical tiers."
+  - "Calculate a simplified compilation break-even point and separate startup from warmed measurements."
+  - "Repair a specialization that changes program behavior on an unexpected input."
+mastery:
+  recognize:
+    - "Identify profiling, generated code, and fallback in a runtime diagram."
+  explain:
+    - "Explain why a failed guard must preserve results and previously completed side effects."
+  implement:
+    - "Implement the minimum number of future calls needed to repay a modeled compilation cost."
+  debug:
+    - "Find a counterexample to an integer-only shortcut and restore correct fallback behavior."
+  design:
+    - "Design separate cold-start and warmed measurements for a short command and a persistent worker."
+  evaluate:
+    - "Use lifetime, compatibility, memory, and measured latency to justify a runtime choice."
+references:
+  - title: "Java HotSpot Virtual Machine Performance Enhancements"
+    author: Oracle
+    type: docs
+    url: https://docs.oracle.com/en/java/javase/21/vm/java-hotspot-virtual-machine-performance-enhancements.html
+    section: "Tiered Compilation; Segmented Code Cache"
+    version: "Java SE 21"
+    why: "Explains how profiling and compiled execution coexist in HotSpot and where generated code is stored."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Maglev - V8’s Fastest Optimizing JIT"
+    author: "Toon Verwaest, Leszek Swirski, Victor Gomes, Olivier Flückiger, Darius Mercadier, and Camillo Bruni (V8)"
+    type: article
+    url: https://v8.dev/blog/maglev
+    section: "Background; Known Node Information; Deoptimization"
+    version: "December 5, 2023; Chrome M117 architecture"
+    why: "Shows why V8 uses several compilation tiers and how optimized state can return to interpretation."
+    free: true
+    offline: true
+    license: "CC BY 3.0 for article text; V8 BSD-style license for code samples"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Goals and Architecture Overview"
+    author: PyPy project
+    type: docs
+    url: https://doc.pypy.org/architecture.html
+    section: "PyPy Python Interpreter; JIT Compiler"
+    version: "Documentation labeled 8.0, accessed November 10, 2026"
+    why: "Distinguishes PyPy's bytecode interpreter from its tracing JIT infrastructure."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "PyPy’s assembler backends"
+    author: RPython project
+    type: docs
+    url: https://rpython.readthedocs.io/en/latest/jit/backend.html
+    section: "Draft notes about the organization of assembler backends in the PyPy JIT, in 2016"
+    version: "2016 implementation notes, hosted in documentation labeled 8.0"
+    why: "Explains the relationship between traces, failed guards, and compiled bridges; read it as an implementation sketch."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Frequently Asked Questions"
+    author: PyPy project
+    type: docs
+    url: https://doc.pypy.org/faq.html
+    section: "How fast is PyPy?; I wrote a 3-lines benchmark and it’s not faster than CPython. Why?"
+    version: "Documentation labeled 8.0, accessed November 10, 2026"
+    why: "Explains warmup costs and why small tests may mostly measure work outside the JIT."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+{/* Content, examples, exercise tests, and type checks are verified. Visual review at 390 px and 1440 px in both themes remains pending because Chrome aborted during launch; retain draft status until that golden-lesson checklist item is checked. */}
+
+## Why this matters
+
+A restarted service can answer its first requests more slowly than later ones, even with identical inputs. If you measure only the warmed process, you can miss the delay users experience after every restart. Just-in-time compilation explains one source of that difference and why changing an input can change speed without changing correctness.
+
+## Where it fits
+
+[Interpreters and bytecode virtual machines](/learn/3-systems/program-execution/interpreters-and-bytecode-vms/) explained how an execution engine carries out bytecode, instructions for a software machine. Here the engine also generates instructions for the physical CPU while the application runs. The next lesson covers [linking](/learn/3-systems/program-execution/static-and-dynamic-linking/): connecting references in compiled code to implementations in other code or libraries.
+
+```mermaid caption="Two routes from bytecode to results" alt="Bytecode goes to an interpreter for immediate execution. Runtime observations also guide a JIT compiler, which generates machine code for later execution."
+flowchart TB
+  B["Bytecode"] -->|execute now| I["Interpreter"]
+  I -->|record behavior| P["Runtime observations"]
+  B -->|supply operations| J["JIT compiler"]
+  P -->|guide choices| J
+  J -->|emit instructions| M["Machine code"]
+  I -->|compute| R["Program results"]
+  M -->|execute on CPU| R
+```
+
+Read downward from bytecode: the two execution routes compute the same required results, while the observation branch helps choose where compilation is worthwhile.
+
+## Intuitive explanation
+
+Imagine a workshop that cuts one piece by measuring each edge. After many identical orders, the worker spends time making a cutting jig. Future pieces need less measuring, but the jig only fits the dimensions it was built for. A different order goes through a fit check and returns to the general procedure.
+
+The general procedure corresponds to ordinary execution. Making the jig corresponds to compilation. The fit check corresponds to a **guard**, a check that an optimization's assumption still holds.
+
+Consider a function that doubles a value. Multiplication by two doubles a number or repeats a string:
+
+```python run title="The behavior every execution path must preserve"
+def twice(value: int | str) -> int | str:
+    return value * 2
+
+print(twice(7))
+print(twice("ha"))
+```
+
+```output
+14
+haha
+```
+
+If thousands of calls contain integers, a runtime might prepare an integer-specific path. It must still handle the string correctly later. The shortcut changes the procedure, not what the function means. The workshop analogy is simplified: runtimes can create several shortcuts and replace them as workloads change.
+
+## Core explanation
+
+### Compilation during execution
+
+**Just-in-time compilation (JIT)** translates program operations into machine code during execution. **Ahead-of-time compilation (AOT)** performs that translation before execution. Both involve a compiler; timing and available information differ.
+
+A **runtime** is the execution engine and supporting machinery around the program. **Profiling** records observations such as execution counts, input types, and branch choices. A **hot** region executes often enough to become a candidate for compilation. A region might be a whole function or a repeatedly executed path through a loop.
+
+A common optimizing JIT works in these steps:
+
+1. Execute through an interpreter or inexpensive compiled code.
+2. Record which regions repeat and which inputs they receive.
+3. Compile selected regions, using observations to guide optimizations.
+4. Reuse the generated instructions on later executions.
+5. Check assumptions and take a correct fallback when necessary.
+
+**Specialization** makes code suited to a narrower case. **Speculative optimization** uses an assumption that may later stop being true. A guard protects such an assumption. **Deoptimization** transfers execution from optimized code to a less specialized representation while preserving program state.
+
+Not every JIT uses profiling or speculation. A simple JIT can translate bytecode directly without either. **Tiered compilation** uses multiple execution levels with different compilation costs and optimization effort. **Warmup** is the early period while the runtime gathers information and prepares code; it has no universal duration.
+
+| Question | Common wrong conclusion | Better interpretation |
+|---|---|---|
+| A bytecode file exists | It already contains CPU instructions | Bytecode compilation and native-code generation are separate steps |
+| A call repeats | The JIT remembers its answer | Generated instructions can handle new inputs; result caching is different |
+| A guard fails | The input is invalid | It may be valid input outside this particular shortcut |
+| Later calls are faster | JIT compilation is proved | Caches and other initialization can also explain it |
+
+### Three concrete runtimes
+
+**JVM** means Java Virtual Machine; **HotSpot** is one implementation. Java SE 21 HotSpot combines interpretation with compiled methods that gather profiles and more heavily optimized methods. Its **code cache** is memory holding generated native code. These are implementation choices, not requirements of the Java language. [Oracle's HotSpot guide](https://docs.oracle.com/en/java/javase/21/vm/java-hotspot-virtual-machine-performance-enhancements.html) describes the tiers and their memory cost.
+
+**V8** executes JavaScript, including in Node.js. The Chrome M117 architecture described in the [Maglev article](https://v8.dev/blog/maglev) includes Ignition interpretation, Sparkplug baseline compilation, Maglev fast optimization, and TurboFan further optimization. These names describe a versioned design, not a promise that every function visits every tier.
+
+**PyPy** is a Python implementation with a **tracing JIT**: it records a sequence of operations along an executed path and compiles that trace. Its **meta-tracing** machinery traces the interpreter as it runs user code, allowing interpreter overhead to be optimized away. See [PyPy's architecture](https://doc.pypy.org/architecture.html). PyPy and CPython implement Python with different execution machinery; a Python version number alone does not identify the runtime.
+
+## Diagrams and flows
+
+This is a model of speculative optimization, not a fixed schedule shared by all engines.
+
+```mermaid caption="A region can move into and out of optimized execution" alt="General execution supplies a profile to compilation. Installed optimized code runs while guards pass. A failed guard restores general execution, which may later supply a new profile."
+stateDiagram-v2
+  General: General execution
+  Compile: Compilation
+  Optimized: Optimized execution
+  General --> Compile: selected from profile
+  Compile --> Optimized: code installed
+  Optimized --> Optimized: assumptions hold
+  Optimized --> General: guard fails; restore state
+```
+
+Read the labeled transitions as events affecting one code region: the backward transition preserves correctness, and the runtime may execute general code while compilation proceeds.
+
+The next stepper shows a guard failure inside an imaginary `total(values)` loop. A **frame** stores one active function call's local state. The drawings show logical values, not physical registers or separate integer allocations; `i = 1` means the next element to consume is at index 1.
+
+<Stepper title="Resume the loop without repeating completed work">
+<Step title="1. A general frame enters the loop">
+<Figure caption="The list has not been consumed" alt="The total call has i zero and total zero; values refers to the list containing 2 and 3.5.">
+<MemoryDiagram
+  alt="General frame: values refers to list L, i refers to zero, total refers to zero. L contains 2 and 3.5."
+  frames={[{ label: 'General frame', names: [{ name: 'values', ref: 'L' }, { name: 'i', ref: 'I' }, { name: 'total', ref: 'T' }] }]}
+  objects={[{ id: 'L', type: 'list', items: ['2', '3.5'] }, { id: 'I', type: 'int', value: '0' }, { id: 'T', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">Follow each name to its current value: the next operation reads element zero, and separate boxes distinguish the input from the loop's progress.</Fragment>
+</Figure>
+</Step>
+<Step title="2. An integer shortcut consumes the first element">
+<Figure caption="Optimized execution has completed one addition" alt="The logical optimized frame still refers to the same list; i is one and total is two.">
+<MemoryDiagram
+  alt="Logical optimized frame: values still refers to list L, i is 1, and total is 2."
+  frames={[{ label: 'Logical optimized frame', names: [{ name: 'values', ref: 'L' }, { name: 'i', ref: 'I', state: 'changed' }, { name: 'total', ref: 'T', state: 'changed' }] }]}
+  objects={[{ id: 'L', type: 'list', items: ['2', '3.5'] }, { id: 'I', type: 'int', value: '1', state: 'new' }, { id: 'T', type: 'int', value: '2', state: 'new' }]}
+/>
+<Fragment slot="guide">Read the changed progress values: element zero has contributed two, so a later fallback must retain that work rather than add it again.</Fragment>
+</Figure>
+</Step>
+<Step title="3. A float fails the integer guard">
+<Figure caption="Fallback restores the point before the unsupported addition" alt="The restored general frame contains i one, total two, and a reference to the unchanged input list.">
+<MemoryDiagram
+  alt="Restored general frame: values refers to list L, i is 1, and total is 2; the next input is 3.5."
+  frames={[{ label: 'Restored general frame', names: [{ name: 'values', ref: 'L' }, { name: 'i', ref: 'I' }, { name: 'total', ref: 'T' }] }]}
+  objects={[{ id: 'L', type: 'list', items: ['2', '3.5'] }, { id: 'I', type: 'int', value: '1' }, { id: 'T', type: 'int', value: '2' }]}
+/>
+<Fragment slot="guide">Compare with step two: the same list and progress survive the transfer, letting general addition produce 5.5 without repeating the first element.</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Python outputs, including the opening example, were checked with **CPython 3.13.1** and the browser runtime, **Pyodide with CPython 3.14.2**. These Python cells model decisions; they do not emit machine code or measure JIT speed. The final terminal example observes actual V8 compilation.
+
+### Minimal: make the hotness policy visible
+
+An invented threshold of three keeps the sequence short. Change it and predict which call first uses the prepared path.
+
+```python run title="A counter model, not a compiler"
+threshold = 3
+ready = False
+for call in range(1, 6):
+    path = "prepared" if ready else "general"
+    print(f"call {call}: {path}")
+    if call == threshold:
+        ready = True
+        print("prepare after call 3")
+```
+
+```output
+call 1: general
+call 2: general
+call 3: general
+prepare after call 3
+call 4: prepared
+call 5: prepared
+```
+
+**Execution flow.** The third call completes before preparation. Real engines use richer policies; neither five calls nor this counter proves that a real function was compiled.
+
+### Intermediate: repay the compilation cost
+
+Suppose compilation costs 60 time units, general execution costs 8 per call, and compiled execution costs 2. These are invented costs. Each future call saves 6, so ten calls recover 60; the eleventh creates a net saving.
+
+```python run title="Compare future execution costs"
+compile_cost = 60
+general_cost = 8
+compiled_cost = 2
+for calls in (5, 10, 11):
+    general = calls * general_cost
+    compiled = compile_cost + calls * compiled_cost
+    print(calls, general, compiled, compiled < general)
+```
+
+```output
+5 40 70 False
+10 80 80 False
+11 88 82 True
+```
+
+**Common mistake.** Counting already completed calls as future savings. Earlier profiling work cannot repay a compilation that happens now. The model also excludes guard failures and CPU contention.
+
+### Advanced debugging: an invalid shortcut
+
+The contract allows integers and floats. The deliberately buggy shortcut converts every value to an integer, silently changing fractional inputs.
+
+```python run title="Find a counterexample, then add a correct fallback"
+def reference(value: int | float) -> int | float:
+    return value + value
+
+def broken(value: int | float) -> int:
+    return int(value) * 2  # BUG: conversion changes valid inputs.
+
+def guarded(value: int | float) -> tuple[int | float, str]:
+    if type(value) is int:
+        return value * 2, "integer path"
+    return reference(value), "general path"
+
+for value in (3, 1.5):
+    result, path = guarded(value)
+    print(value, reference(value), broken(value), result, path)
+```
+
+```output
+3 6 6 6 integer path
+1.5 3.0 2 3.0 general path
+```
+
+**Debugging procedure.** Compare the shortcut with the reference, find the smallest input where they disagree, identify the assumption, and guard it before the specialized operation. Test both paths. A real optimizing compiler must also preserve overflow behavior, exceptions, and side effects.
+
+**Alternative implementation.** Calling `reference` for every input is simpler and correct. The Python guard above teaches correctness; it is not a speed improvement or a complete deoptimizer.
+
+### Real world: observe the installed engine
+
+Save this complete program as `hot-loop.ts` in an empty working directory, or use the companion file. TypeScript's `: number` annotations describe types; this Node version removes them before V8 executes JavaScript. Each batch computes a result that is included in the printed checksum.
+
+```ts title="hot-loop.ts — terminal example"
+function double(value: number): number {
+  return value + value;
+}
+
+function batch(size: number): number {
+  let total = 0;
+  for (let i = 0; i < size; i += 1) {
+    total += double(i);
+  }
+  return total;
+}
+
+let checksum = 0;
+for (let pass = 0; pass < 200; pass += 1) {
+  checksum += batch(10000);
+}
+console.log("checksum:", checksum);
+console.log("fraction:", double(1.5));
+```
+
+Run it with **Node.js 26.8.1**, the version checked here on macOS:
+
+```sh
+node hot-loop.ts
+```
+
+```output
+checksum: 19998000000
+fraction: 3
+```
+
+Then inspect compilation. `--trace-opt` reports optimization activity; `--trace-deopt` reports transfers out of optimized code.
+
+```sh
+node --trace-opt --trace-deopt hot-loop.ts
+```
+
+In the verified run with **V8 14.6.202.34-node.28**, the trace reported `double` compiled for `MAGLEV` and `batch` for `TURBOFAN_JS`. The fractional call produced a `not a Smi` deoptimization reason: **Smi** is V8's compact small-integer representation. The result remained `3`.
+
+**Execution flow.** Repeated integer work creates optimization opportunities; the fractional input tests a different numeric representation. Trace order, addresses, timings, tier choices, and whether this deoptimization appears can vary. The two application output lines stay the same. A trace establishes that compilation occurred, not how much faster the program became.
+
+## Mental model
+
+**Pay to prepare a reusable shortcut, check that it still fits, and preserve a correct way out.**
+
+This simplifies engines with many tiers and multiple versions of one function. It does not mean every repeated computation deserves compilation or every failed guard discards all compiled code.
+
+## How it works underneath
+
+An interpreter repeatedly selects the handler for the next bytecode instruction; this selection is **dispatch**. Native code can execute a sequence directly without that per-instruction selection. Compilation itself needs CPU time, and generated code needs memory.
+
+A compiler commonly builds an **intermediate representation (IR)**, its internal description of operations. It optimizes that representation, assigns values to CPU registers or memory, and emits native instructions. **Inlining** substitutes a called function's operations into its caller, making more work visible to optimization. It can also enlarge generated code.
+
+An optimized execution need not retain the interpreter's physical frame layout. A runtime therefore keeps information for reconstructing the logical locals and continuation point when deoptimizing. It must avoid repeating observable work such as a completed write. The stepper's preserved `i` and `total` illustrate that requirement. [V8's deoptimization description](https://v8.dev/blog/maglev) explains the mapping between representations.
+
+For a tracing JIT, an alternative path may become hot too. PyPy's machinery can compile a **bridge**, a trace connected to a failed guard, so later executions follow compiled code for that alternative. A guard failure therefore need not mean permanent interpretation. See [RPython's assembler-backend notes](https://rpython.readthedocs.io/en/latest/jit/backend.html).
+
+## Misconceptions
+
+<Callout type="misconception" title="An interpreted language cannot have a compiler">
+Interpretation and compilation are implementation strategies that can coexist. The language defines behavior; the runtime chooses how to produce it.
+</Callout>
+
+<Callout type="misconception" title="Once the function is hot, the JIT remembers its result">
+A compiled function still computes results for its inputs. Remembering answers is memoization, which has separate rules about keys, storage, and invalidation.
+</Callout>
+
+<Callout type="misconception" title="A failed guard means my program should crash">
+The guard protects a particular optimization. Valid inputs outside that optimization must still receive the language's defined behavior.
+</Callout>
+
+<Callout type="misconception" title="JIT compilation always makes the whole program faster">
+Compilation and warmup consume resources. A short process may exit before saving enough execution time, and waiting for a remote service offers little local computation to optimize.
+</Callout>
+
+<Callout type="misconception" title="Faster second runs prove the JIT helped">
+Filesystem caches, application caches, and initialization can also change timings. Use runtime evidence and controlled measurements to distinguish causes.
+</Callout>
+
+<Callout type="still-confused" title="Track two separate ledgers">
+One ledger records the answer each input requires. The other records the execution strategy: general or specialized. For input 1.5, the answer stays 3.0 even if the strategy changes. If changing strategies changes that answer, you have found a correctness bug, not an acceptable optimization trade-off.
+</Callout>
+
+## In practice
+
+First identify the runtime and version. This command prints Node's version and its embedded V8 version:
+
+```sh
+node -p 'process.version + " / V8 " + process.versions.v8'
+```
+
+```output
+v26.8.1 / V8 14.6.202.34-node.28
+```
+
+Measure **latency**, the time for one operation, separately from **throughput**, operations completed per unit time. For startup, launch fresh processes and include initialization. For warmed behavior, repeat representative work within each process and preserve the sequence of samples. Do not choose an arbitrary warmup count and assume all later samples are stable.
+
+Keep outputs observable and compare equal work. Repeat the experiment across independent processes. Use optimization traces to investigate behavior, then remove tracing overhead when measuring normal performance. PyPy's [performance FAQ](https://doc.pypy.org/faq.html) also explains why short tests or time spent in external libraries can obscure JIT effects.
+
+**Capacity and concurrency.** Compilation can compete with request handling for CPU time. Each new worker can incur its own warmup and code-memory cost. Test the same worker count and restart pattern you expect to operate.
+
+**Security.** Treat the runtime as part of the code you maintain and update. JIT compilation is not an isolation boundary for untrusted programs; generating native instructions does not make their effects safe.
+
+**When not to bother.** If profiling shows that most elapsed time is waiting for storage or another service, start with that bottleneck. For a tiny command, simple execution with reliable startup may matter more than peak warmed speed.
+
+## Design perspective
+
+Consider a tool that processes one small file and exits, alongside a worker that processes millions of records over hours. This is an illustrative design scenario. The first workload prioritizes startup; the second offers more opportunities to repay compilation, provided its dependencies and input mix fit the runtime.
+
+| Strategy | Cost paid where? | Useful property | Trade-off to measure |
+|---|---|---|---|
+| Interpretation | During execution | Avoids runtime native compilation work | Repeated dispatch and general operations |
+| AOT compilation | Before deployment | Native code is ready at launch | Build and target-platform requirements |
+| JIT compilation | During execution | Can use observations from this run | Warmup, compiler CPU, code memory |
+
+These are strategies, not mutually exclusive product categories. A runtime can combine them, and AOT code can also use profiles collected in earlier runs.
+
+```mermaid caption="Choose an experiment before choosing a runtime" alt="If startup dominates, measure fresh process latency. Otherwise check whether repeated CPU work dominates; if so compare warmed candidates, and if not address waiting first. All paths require correctness and dependency checks."
+flowchart TB
+  S{"Startup dominates?"} -->|yes| C["Measure fresh processes"]
+  S -->|no| H{"Repeated CPU work?"}
+  H -->|yes| W["Compare warmed candidates"]
+  H -->|no| I["Investigate waiting"]
+  C -->|validate| V["Check results and dependencies"]
+  W -->|validate| V
+  I -->|validate| V
+```
+
+Follow the questions from top to bottom: workload lifetime selects the measurement, and every route ends with correctness and compatibility checks before a deployment choice.
+
+Keeping workers alive can spread warmup over more requests, but it adds lifecycle management and retained memory. Recycling them frequently reverses that trade. Measure both fresh-worker behavior and sustained load before changing that architecture.
+
+<Callout type="design" title="The review question">
+How many useful operations will this process perform after compilation, and what happens to latency and memory when every worker restarts together?
+</Callout>
+
+## Exercises
+
+Start with vocabulary, then calculate costs, repair a shortcut, analyze a fallback, and design a measurement. The coding exercises model JIT decisions; they do not build a compiler.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep distinct.** A profile is evidence, a specialization is a narrower implementation, a guard checks its assumption, and deoptimization restores a more general execution state. The glossary also defines trace, bridge, code cache, and warmup.
+
+| Notation or command | Meaning |
+|---|---|
+| `C + n * J` | Compilation cost plus future compiled execution cost |
+| `n * I` | Cost of the same future calls through the general path |
+| `node --trace-opt --trace-deopt hot-loop.ts` | Observe optimization events in the checked Node build |
+| `type(value) is int` | The teaching model's exact-type guard, not a universal JIT guard |
+
+**Rules.** Keep correctness tests independent of speed measurements. Record versions and input distributions. Distinguish cold latency, warmed throughput, and memory. Do not tune hotness thresholds based on one tiny benchmark.
+
+**Interview practice.** Why can compiled code need a fallback? What state must survive it? Why can an interpreted short program finish sooner than a JIT-based alternative? Answer with assumptions, continuation state, and total lifetime cost.
+
+**Connection.** JIT generation supplies machine instructions during execution; the following linking lesson explains how compiled code reaches other implementations. Generating code and resolving references solve different parts of running a program.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the path from general execution to optimized execution and back, preserving the next operation and its inputs.
+- Repair the invalid numeric shortcut and make both integer and fractional tests pass.
+- Justify a cold and warmed measurement plan using process lifetime and compilation cost.
+</Checkpoint>
+
+<MasteryChecklist />

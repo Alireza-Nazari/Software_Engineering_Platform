@@ -1,0 +1,581 @@
+---
+id: s8/replication/leaderless-quorums
+code: "8.04.06"
+title: "Leaderless replication: quorums and W + R > N"
+description: "Choose read and write quorums, prove their overlap, and identify the failures that quorum arithmetic alone cannot prevent."
+stage: 8
+module: replication
+slug: leaderless-quorums
+order: 6
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I012-01, S8-M01-I012-02]
+prerequisites: [s8/replication/change-data-capture]
+related:
+  - s8/replication/single-leader-sync-vs-async
+  - s8/consistency-and-availability/eventual-consistency
+usedLater:
+  - s8/replication/read-repair-and-hinted-handoff
+  - s8/replication/consistency-in-practice
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [replication, leaderless, quorums, consistency, availability]
+objectives:
+  - "Trace a leaderless write and read across three replicas, identifying which replies count."
+  - "Prove why W + R > N forces overlap and construct a counterexample at equality."
+  - "Calculate read and write failure budgets for a fixed replica set."
+  - "Debug duplicate acknowledgments and explain the uncertain outcome of a timed-out write."
+  - "Choose quorum thresholds for a workload without claiming that overlap guarantees linearizability."
+mastery:
+  recognize:
+    - "Identify N, W, R, a coordinator, and the actual responding replica sets in a request trace."
+  explain:
+    - "Derive the lower bound W + R - N on read/write intersection size."
+  implement:
+    - "Implement a validated quorum policy and count distinct eligible replica acknowledgments."
+  debug:
+    - "Find an incorrect success decision caused by counting duplicate or foreign replies."
+  design:
+    - "Choose a configuration for five replicas and explain which network partitions can serve requests."
+  evaluate:
+    - "Reject a linearizability claim using a concrete trace of two reads after a partial write."
+references:
+  - title: "Dynamo: Amazon's Highly Available Key-value Store"
+    author: "Giuseppe DeCandia, Deniz Hastorun, Madan Jampani, Gunavardhan Kakulapati, Avinash Lakshman, Alex Pilchin, Swaminathan Sivasubramanian, Peter Vosshall, and Werner Vogels"
+    type: paper
+    url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    section: "4.4 Data Versioning; 4.5 Execution of get() and put() operations; 4.6 Handling Failures: Hinted Handoff; 6.3 Divergent Versions: When and How Many?"
+    version: "SOSP 2007"
+    why: "The original production design connects quorum thresholds to request coordination and application conflict handling."
+    free: true
+    offline: false
+    license: "ACM copyright; personal/classroom copying permitted with notice, broader redistribution requires permission. Linked only."
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Apache Cassandra documentation: Dynamo"
+    author: Apache Software Foundation
+    type: docs
+    url: https://cassandra.apache.org/doc/stable/cassandra/architecture/dynamo.html
+    section: "Tunable Consistency; Consistent Hashing"
+    version: "5.0 documentation, stable URL checked 2026-11-10"
+    why: "Maps the abstract replica set and quorum idea to Cassandra's architecture and consistency settings."
+    free: true
+    offline: true
+    license: "Apache License 2.0"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Apache Cassandra documentation: Guarantees"
+    author: Apache Software Foundation
+    type: docs
+    url: https://cassandra.apache.org/doc/stable/cassandra/architecture/guarantees.html
+    section: "Eventual Consistency; Lightweight transactions with linearizable consistency"
+    version: "5.0 documentation, stable URL checked 2026-11-10"
+    why: "Distinguishes ordinary replicated operations from the stronger protocol used for conditional transactions."
+    free: true
+    offline: true
+    license: "Apache License 2.0"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+A customer changes a delivery note to “use the side door,” sees success, then refreshes and sees the old note. The service stored three copies but read from the one copy that missed the update. Read and write quorums let you reason about which copies must participate, and which failures a successful response actually rules out.
+
+## Where it fits
+
+The [previous lesson](/learn/8-distributed/replication/change-data-capture/) followed changes through a replication log and introduced resolving conflicting updates. Here, multiple storage servers accept writes without routing every write through one permanent leader. We keep one key and a fixed set of replicas so that the overlap argument stays visible.
+
+```mermaid caption="From replication paths to quorum guarantees" alt="Replication logs lead to counting participating replicas, which leads to repairing missed updates."
+flowchart TB
+  Logs["Replication logs"] -->|choose another write path| Quorums["Leaderless quorums"]
+  Quorums -->|find missed updates| Repair["Repair and handoff"]
+```
+
+Read downward: each box is a lesson topic, and each labeled arrow names the next problem to solve.
+
+**Read repair** means updating stale replicas after comparing their read responses. The [next lesson](/learn/8-distributed/replication/read-repair-and-hinted-handoff/) explains that process and other ways to deliver missed writes. This lesson establishes what a read can discover before repair happens.
+
+## Intuitive explanation
+
+Imagine three reception desks, A, B, and C, each keeping a copy of a delivery notebook. You send revision 7 of a note to all three. A and B confirm they have recorded it; C has not replied. You decide that two confirmations are enough to tell the customer “saved.”
+
+Later, you ask two desks for the note. They might be A and B, A and C, or B and C. Every pair contains at least one desk that recorded revision 7. Compare revision numbers and choose the newer entry. Asking just C could return the old note.
+
+The desks map to **replicas**, separate servers that store copies of the same data. A confirmation maps to an **acknowledgment**, a reply saying that a particular write was accepted under the server's storage contract. The notebook entry maps to a **key**, the identifier of the value being read or written.
+
+Here is the smallest version of the example. A set contains distinct names; `&` finds names that appear in both sets.
+
+```python run title="shared_replica.py"
+written: set[str] = {"A", "B"}
+read_from: set[str] = {"B", "C"}
+print("shared:", sorted(written & read_from))
+print("C alone overlaps:", bool(written & {"C"}))
+```
+
+```output
+shared: ['B']
+C alone overlaps: False
+```
+
+**Execution flow.** The first read includes B, which knows the update. The second read has no such witness. The notebooks do not vote on which text appears most often: revision information determines what the reader can safely choose.
+
+For now, one writer assigns increasing revision numbers, every confirmed copy retains its data, and no newer write occurs during the read. These assumptions make “newer” unambiguous. We will deliberately remove them later.
+
+## Core explanation
+
+### Who coordinates a leaderless operation?
+
+**Leaderless replication** allows writes without a permanent leader that orders all writes for a key. A **coordinator** is the client or server that manages one request: it sends messages, collects replies, and returns a result. Another request may use another coordinator. Having a coordinator does not make the system single-leader.
+
+A **quorum** is a set of eligible, distinct replicas large enough to satisfy an operation's response rule. A **strict quorum**, in this lesson, counts only the fixed replicas assigned to the key. Quorum sizes need not both be majorities.
+
+| Symbol | Meaning | Three-replica example |
+|---|---|---|
+| `N` | Number of assigned replicas for this key | A, B, C: `N = 3` |
+| `W` | Distinct successful write acknowledgments required | `W = 2` |
+| `R` | Distinct read responses required and reconciled | `R = 2` |
+
+Each threshold is an integer from 1 through `N`. `N` is not the number of servers in the entire cluster. A cluster could have 100 servers while this key has only three assigned replicas.
+
+One simplified write follows four steps:
+
+1. Find the key's assigned replicas and attach a version to the value.
+2. Send the write to all `N` replicas.
+3. Count successful acknowledgments from distinct assigned replicas for this request.
+4. Report success when at least `W` count, or report an uncertain outcome if the deadline expires first.
+
+Sending to `N` and waiting for `W` are different decisions. The other messages may still be traveling when the client sees success. A timeout means the wait ended; it does not undo writes already accepted.
+
+A read contacts replicas, waits for at least `R` eligible responses, and **reconciles** them: it compares versions and either selects a value or preserves conflicts according to a defined rule. Reconciliation is not the same as repair. Comparing two replies need not change either stored copy.
+
+### Deriving the overlap condition
+
+Let `S` be the set of replicas acknowledging a completed write, with size `W`. Let `T` be a later read's responding set, with size `R`. Both sets are drawn from the same `N` replicas.
+
+The union of the sets cannot contain more than `N` names. Adding their sizes counts a shared name twice. Therefore:
+
+```text title="Counting distinct replica names"
+|S union T| = |S| + |T| - |S intersection T| <= N
+|S intersection T| >= W + R - N
+```
+
+If `W + R > N`, the right side is positive. At least one replica must appear in both sets. With `N = 3, W = 2, R = 2`, the minimum overlap is one. With `N = 5, W = 4, R = 3`, it is two.
+
+The inequality is strict. At `N = 4, W = 2, R = 2`, a write can use A and B while a read uses C and D. Equality leaves room for disjoint sets. Smaller totals can also overlap by luck, but cannot guarantee it for every possible pair of sets.
+
+### What the proof gives you
+
+Under our notebook assumptions, the shared replica retains the completed write. The read includes that version and chooses it over older versions. This explains why the construction avoids the opening stale read.
+
+The proof itself says only that two sets intersect. To turn intersection into a statement about data, check all of these conditions:
+
+- Both operations count members of the same assigned replica set.
+- Acknowledgments mean the replicas stored the relevant version, and those copies retain it.
+- The read starts after the write has completed.
+- Version comparison correctly identifies the relevant newer value, or exposes conflicting versions.
+
+**Concurrent writes** are writes whose execution overlaps. They may carry incompatible changes that have no agreed order. Two write sets intersect if `2W > N`, but their shared replica is not automatically an arbiter that prevents conflicts. It may accept both writes. Set arithmetic supplies contact; a protocol supplies ordering.
+
+**Linearizability** means that operations behave like instantaneous actions on one copy, in an order that respects completed operations in real time. Ordinary quorum counting does not by itself establish that guarantee. The advanced laboratory gives a complete counterexample.
+
+### Choosing thresholds changes availability
+
+If `f` replicas cannot respond, there are `N - f` available. A read can meet its threshold when `R <= N - f`; a write can meet its threshold when `W <= N - f`. Supporting both requires `f <= N - max(W, R)`. This assumes the remaining replicas can communicate with the coordinator before the deadline.
+
+| `N = 3` configuration | Guaranteed read/write overlap? | Unavailable replicas tolerated: reads / writes |
+|---|---|---|
+| `W = 1, R = 1` | No | 2 / 2 |
+| `W = 2, R = 2` | Yes | 1 / 1 |
+| `W = 3, R = 1` | Yes | 2 / 0 |
+| `W = 1, R = 3` | Yes | 0 / 2 |
+
+The last row shows why “both must be majorities” is too strong. One write acknowledgment intersects an all-replica read. The trade-off is that reads now depend on every replica responding.
+
+| Common wrong approach | Correct reasoning |
+|---|---|
+| Count packets until `W` is reached. | Count distinct eligible replica identities for this request. |
+| Return the first read reply after sending `R` requests. | Wait for `R` distinct responses and reconcile them. |
+| Return the most common value. | Apply the version/conflict rule; newer need not mean more frequent. |
+| Treat a write timeout as “nothing changed.” | Keep the outcome uncertain and use a deliberate retry policy. |
+
+## Diagrams and flows
+
+<Figure caption="A completed write and a later overlapping read" alt="The client writes through a coordinator to A, B, and C. A and B acknowledge. A later read receives revision 7 from B and revision 6 from C and returns revision 7.">
+
+```mermaid alt="Sequence with client, coordinator, and all three replicas. C's write is delayed; B supplies the updated value during the later read."
+%%{init: {"sequence": {"actorMargin": 10, "width": 58, "diagramMarginX": 4, "messageMargin": 22, "noteMargin": 6, "boxMargin": 4}}}%%
+sequenceDiagram
+  participant U as Client
+  participant K as Coord.
+  participant A as A
+  participant B as B
+  participant C as C
+  U->>K: Write 7
+  K->>A: Store 7
+  K->>B: Store 7
+  K->>C: Store 7 (delayed)
+  A-->>K: Ack 7
+  B-->>K: Ack 7
+  K-->>U: W = 2, OK
+  U->>K: Read
+  K->>B: Read
+  K->>C: Read
+  B-->>K: Version 7
+  C-->>K: Version 6
+  Note over K: R = 2<br/>compare
+  K-->>U: Version 7
+```
+
+<Fragment slot="guide">
+Read downward in time: “Coord.” is the coordinator, solid arrows send requests, and dashed arrows return replies; B bridges the completed write and the later read while C's write remains delayed.
+</Fragment>
+</Figure>
+
+<Figure caption="The coordinator's write outcome is separate from replica state" alt="A write waits for acknowledgments and transitions either to success after W distinct acknowledgments or to unknown when its deadline expires.">
+
+```mermaid alt="State diagram from prepared to waiting, then acknowledged or outcome unknown. Duplicate replies keep the operation waiting."
+stateDiagram-v2
+  Prepared --> Waiting: send to N replicas
+  Waiting --> Waiting: duplicate or insufficient replies
+  Waiting --> Acknowledged: W distinct eligible acknowledgments
+  Waiting --> Unknown: deadline before W acknowledgments
+```
+
+<Fragment slot="guide">
+Follow the labeled transitions: these boxes describe the coordinator's knowledge, so the deadline ends its wait without asserting that replicas reverted their data.
+</Fragment>
+</Figure>
+
+Step through the same write before reading the code. Predict the state of C before revealing the final step.
+
+<Stepper title="Track the stored values and the client's evidence">
+<Step title="Before the write">
+
+| A | B | C | Client knows |
+|---|---|---|---|
+| revision 6 | revision 6 | revision 6 | No new write issued |
+
+All three copies agree. Agreement here is an initial condition, not a promise that each update reaches all three at once.
+</Step>
+<Step title="Two acknowledgments arrive">
+
+| A | B | C | Client knows |
+|---|---|---|---|
+| revision 7 | revision 7 | revision 6 | `W = 2` succeeded |
+
+The stored values differ even though the write succeeded. This is allowed: success establishes a threshold, not complete synchronization.
+</Step>
+<Step title="Read B and C">
+
+| A | B | C | Read result |
+|---|---|---|---|
+| revision 7 | revision 7 | revision 6 | revision 7 |
+
+The read compares revisions from B and C. C stays at revision 6 because this trace performs no repair.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All runnable outputs in this lesson were produced with **CPython 3.13.1** and matched in the browser runtime, **Pyodide with Python 3.14.2**. The cells and exercise solutions pass **mypy 2.4.1** with `--strict`. These are deterministic models of messages and stored versions, not database drivers. Each cell is independent and works without network access. Integer versions represent one writer's increasing revision counter unless the example says otherwise.
+
+### Minimal: enumerate the possible read sets
+
+`itertools.combinations` lists every selection of a given size without repeating names. Use it to test the proof against small configurations.
+
+```python run title="enumerate_reads.py"
+from itertools import combinations
+
+replicas: tuple[str, str, str] = ("A", "B", "C")
+written: set[str] = {"A", "B"}
+for readers in combinations(replicas, 2):
+    shared = written.intersection(readers)
+    print("".join(readers), "shares", "".join(sorted(shared)))
+print("equality counterexample:", bool({"A", "B"} & {"C", "D"}))
+```
+
+```output
+AB shares AB
+AC shares A
+BC shares B
+equality counterexample: False
+```
+
+**Execution flow.** Fix the acknowledged write set, then enumerate every two-replica read. Change the read size to one and predict which case loses its witness. Exhaustive enumeration illustrates the rule; the counting proof covers every valid `N`.
+
+### Intermediate: reconcile replies, not arrival order
+
+We represent a stored entry as `(revision, text)`. The older reply deliberately arrives first.
+
+```python run title="reconcile_read.py"
+type Entry = tuple[int, str]
+
+def read_note(replies: dict[str, Entry], required: int) -> Entry:
+    if required < 1:
+        raise ValueError("R must be positive")
+    if len(replies) < required:
+        raise TimeoutError("not enough distinct read replies")
+    return max(replies.values(), key=lambda entry: entry[0])
+
+replies: dict[str, Entry] = {
+    "C": (6, "front door"),
+    "B": (7, "side door"),
+}
+print("first reply:", next(iter(replies.values())))
+print("reconciled:", read_note(replies, 2))
+try:
+    read_note({"C": replies["C"]}, 2)
+except TimeoutError as error:
+    print(type(error).__name__ + ":", error)
+```
+
+```output
+first reply: (6, 'front door')
+reconciled: (7, 'side door')
+TimeoutError: not enough distinct read replies
+```
+
+**Common mistake.** Returning the first value wastes the overlap guarantee even if enough requests were sent. This helper assumes identities were already validated and equal revision numbers identify the same value. It is not a conflict resolver for independent writers.
+
+**Alternative implementations.** A coordinator can store the best version seen so far instead of retaining all reply values. It must still track distinct identities and wait for the threshold. If versions can conflict, it needs a collection of unresolved versions rather than one maximum.
+
+### Advanced: a partial write defeats a stronger claim
+
+A new write reaches only A. Its client times out before two acknowledgments, and delayed messages never arrive. Now perform two reads, one after the other. Both meet `R = 2`, and neither repairs anything.
+
+```python run title="partial_write.py"
+versions: dict[str, int] = {"A": 0, "B": 0, "C": 0}
+versions["A"] = 1
+acknowledged: set[str] = {"A"}
+print("write threshold met:", len(acknowledged) >= 2)
+
+first_read = max(versions[node] for node in ("A", "B"))
+second_read = max(versions[node] for node in ("B", "C"))
+print("first read:", first_read)
+print("later read:", second_read)
+```
+
+```output
+write threshold met: False
+first read: 1
+later read: 0
+```
+
+**Execution flow.** The first read exposes revision 1 from a partial write. The later read misses it. To explain the first result as a single-copy history, that write would have to precede the first read. With no intervening write of 0, the later read cannot then return 0. This trace violates linearizability even though `W + R > N` is configured.
+
+The overlap proof remains correct: it covered writes acknowledged by `W` replicas. This write reached only one. More complete protocols can impose additional read and write steps; a threshold alone cannot supply them.
+
+### Real world: model the waiting cost
+
+These reply delays are invented inputs, not measured database performance. A `None` value means no response before the deadline. We assume parallel requests start together and ignore coordinator overhead.
+
+```python run title="reply_budget.py"
+def threshold_delay(delays: list[int | None], required: int) -> int | None:
+    if not 1 <= required <= len(delays):
+        raise ValueError("invalid threshold")
+    arrived = sorted(delay for delay in delays if delay is not None)
+    return arrived[required - 1] if len(arrived) >= required else None
+
+delays: list[int | None] = [4, 9, None]
+for required in (1, 2, 3):
+    delay = threshold_delay(delays, required)
+    result = "unavailable" if delay is None else f"{delay} ms"
+    print(f"threshold {required}: {result}")
+```
+
+```output
+threshold 1: 4 ms
+threshold 2: 9 ms
+threshold 3: unavailable
+```
+
+**Execution flow.** Sort the replies that arrived, then select the threshold's position. Waiting for two uses the second fastest eligible reply. Raising a threshold can increase the wait or prevent success altogether. It does not necessarily increase the number of outgoing requests.
+
+### Debugging: two packets from one replica
+
+A retransmitted reply makes a broken coordinator report success. Print both the raw reply count and the identity set before changing anything.
+
+```python run title="duplicate_ack.py"
+members: set[str] = {"A", "B", "C"}
+packets: list[str] = ["A", "A", "X"]
+required = 2
+eligible = set(packets) & members
+print("buggy success:", len(packets) >= required)
+print("eligible replicas:", sorted(eligible))
+print("fixed success:", len(eligible) >= required)
+```
+
+```output
+buggy success: True
+eligible replicas: ['A']
+fixed success: False
+```
+
+The code is intentionally wrong at the first success check. Diagnose it in four steps: identify the request, list its assigned replicas, group successful replies by replica identity, then compare the distinct eligible count with `W`. In production, also reject replies belonging to an earlier request or membership configuration. The exercise tests both duplicates and outsiders.
+
+## Mental model
+
+**A completed write leaves witnesses; a read quorum must meet at least one witness.** `W + R > N` prevents the read from fitting entirely among replicas that missed that write.
+
+This is a simplification. A witness must retain the version and answer truthfully. Meeting a witness also does not settle conflicting testimony from simultaneous writers. Keep the set proof separate from the rules for comparing values.
+
+## How it works underneath
+
+### What a reply represents
+
+The coordinator needs more than a counter. It tracks the request identifier, assigned replica identities, received acknowledgments, and deadline. Replica responses usually travel independently, so receiving B's reply before A's says nothing about which stored the value first.
+
+An acknowledgment's durability meaning comes from the storage protocol and configuration. “Copied into memory” and “flushed to durable storage” promise different survival properties. Our models assume acknowledged copies retain their data. If a replica loses an acknowledged update and rejoins with an old value, counting its identity does not recover the lost information.
+
+**Durability** is retention of acknowledged data through the specified failures. It differs from **availability**, the ability to complete requests under the stated failure conditions. Raising `W` can increase the number of confirmed copies while reducing write availability. Replica placement matters too: three machines sharing one power supply can fail together.
+
+### Membership is part of the proof
+
+**Membership** is the set of servers assigned to hold this key's replicas. The proof assumes both operations use the same membership. Replacing A, B, C with D, E, F cannot preserve overlap merely by keeping `N = 3`. Moving ownership requires a protocol that transfers data and coordinates which configurations may answer.
+
+A **sloppy quorum** may count substitute nodes outside the usual assigned replica set when those replicas are unavailable. Two replies from substitutes and two replies from normal replicas can be disjoint even with nominal `N = 3`. [Repair and handoff](/learn/8-distributed/replication/read-repair-and-hinted-handoff/) explains the recovery machinery; here, remember that changing the eligible set changes the proof's premise.
+
+### Versions carry meaning
+
+A revision counter from one writer is easy to compare. Multiple writers may independently produce “revision 8” with different contents. A system needs a defined way to represent that conflict or impose an order.
+
+**Last-write-wins** selects the value with the greatest timestamp under its comparison rule. A timestamp is a stored time label, not proof of real-time order across machines. If one machine's clock runs ahead, its earlier update can outrank a later update. Raising `R` can reveal both values without making their timestamp order correct.
+
+Quorums also do not make a read followed by a write indivisible. Two clients can both read an available seat, then both write “reserved.” An **atomic conditional update** checks a condition and changes the value as one operation. Use a protocol offering that operation when correctness depends on one client winning.
+
+## Misconceptions
+
+<Callout type="misconception" title="Leaderless means nobody coordinates anything">
+A request still needs routing, response collection, and reconciliation. The coordinator's role is temporary; it does not establish a permanent ordering authority for all writes.
+</Callout>
+
+<Callout type="misconception" title="A quorum always means more than half for both operations">
+Majorities are a convenient symmetric choice. With three replicas, `W = 1, R = 3` also guarantees read/write intersection, but loses read availability when any replica cannot respond.
+</Callout>
+
+<Callout type="misconception" title="`W + R > N` means every read is linearizable">
+The inequality proves set overlap. Partial writes, version rules, and concurrent operations still need protocol rules. The two-read laboratory trace shows a result going backward without violating the set proof.
+</Callout>
+
+<Callout type="misconception" title="The value on most replicas must be newest">
+With five replicas and `W = 3, R = 3`, a read can contain one updated copy and two stale copies. Use version comparison, not a majority vote over payloads.
+</Callout>
+
+<Callout type="misconception" title="If a write times out, I can safely assume it never happened">
+The coordinator may have received too few acknowledgments even though some or all replicas stored the write. Treat the result as uncertain. Retrying an increment blindly can apply the business action twice.
+</Callout>
+
+<Callout type="still-confused" title="Count the places that can hide the update">
+After exactly `W` replicas record the write, at most `N - W` replicas can lack it. A read of at most that many replicas might hide entirely among the old copies. A read of more than `N - W` must leave that group and meet an updated copy. Rearranging `R > N - W` gives `W + R > N`. For five replicas and three acknowledgments, only two places can hide the update; any three-replica read must find it under the model's assumptions.
+</Callout>
+
+## In practice
+
+Start with the behavior the application needs, then choose response thresholds. A delivery-note service may accept occasional conflict resolution. Selling the last seat needs a conditional operation with a stronger guarantee than ordinary read/write quorum overlap.
+
+In **Apache Cassandra 5.0**, the documented `QUORUM` consistency level uses a majority of replicas. The **replication factor** is the configured number of copies. With replication factor three, choosing `QUORUM` for both reads and writes gives the familiar two-and-two configuration. Datacenter-scoped levels such as `LOCAL_QUORUM` count within a datacenter; local quorums in different datacenters do not acquire global overlap merely from their names. Check the scope alongside the number. See [Cassandra's tunable consistency documentation](https://cassandra.apache.org/doc/stable/cassandra/architecture/dynamo.html).
+
+For a local investigation, copy `reply_budget.py` from the laboratory into a file with that name. From its directory, this command executes the complete model:
+
+```bash title="Run the response-budget model on macOS or Linux"
+python3 reply_budget.py
+```
+
+Its output is the three threshold lines shown in the laboratory. Change one delay at a time to distinguish slower success from insufficient responses. A real database test should additionally record replica identities, consistency settings, timeouts, and observed versions.
+
+**Performance and scale.** Increasing `N` adds stored copies and replication traffic. Raising `R` or `W` changes how many replies are needed; the slowest required reply can dominate latency. One heavily accessed key still burdens its assigned replicas even if unrelated cluster machines are idle.
+
+**Retries and security.** An operation is **idempotent** if repeating it has the same effect as performing it once. Use an appropriate idempotent operation or a deduplication identifier for uncertain retries. Quorum counting assumes authenticated, trustworthy replica identities; it does not prevent a forged reply or grant a caller permission to write a key.
+
+**When not to bother.** If one database already meets the application's scale and failure requirements, adding leaderless replication creates version, retry, and repair responsibilities without an automatic benefit. Use existing database guarantees before implementing your own coordinator.
+
+## Design perspective
+
+Consider a service with five fixed replicas in one region. Compare these policies under the lesson's version and retention assumptions. “Failure budget” means unavailable replicas, not lost data.
+
+| Policy | `W, R` | Failure budget: writes / reads | Main trade-off |
+|---|---|---|---|
+| Balanced overlap | 3, 3 | 2 / 2 | Both paths wait for three replies |
+| Favor cheap reads | 5, 1 | 0 / 4 | Any missing replica prevents write success |
+| Favor cheap writes | 1, 5 | 4 / 0 | Reads require every replica |
+| Small thresholds | 1, 1 | 4 / 4 | Reads can miss completed writes |
+
+Suppose a **network partition**, a communication failure separating groups of servers, divides the five replicas into groups of three and two. With `W = R = 3`, a coordinator that can reach only the larger group can meet both thresholds. One confined to the smaller group cannot. The configuration tolerates two unavailable replicas only from the viewpoint of a coordinator that can reach the other three.
+
+```mermaid caption="Choose the required behavior before the threshold" alt="A decision flow first asks whether a conditional winner is required, then whether stale reads are acceptable, then chooses thresholds and checks failure budgets."
+flowchart TB
+  Need{"Must one conditional<br/>update win?"} -->|yes| Atomic["Use an atomic<br/>conditional protocol"]
+  Need -->|no| Stale{"May reads miss<br/>completed writes?"}
+  Stale -->|yes| Small["Consider smaller thresholds<br/>and a recovery policy"]
+  Stale -->|no| Overlap["Require overlap and<br/>check version assumptions"]
+  Overlap -->|evaluate failures| Budget["Test read and write<br/>budgets separately"]
+```
+
+Read each question from top to bottom: the arrows separate application requirements, and the leaves name the guarantee or budget that must be checked before choosing settings.
+
+### Public-system case study: Amazon Dynamo
+
+The original Dynamo design supported shopping carts during infrastructure failures. Its application could reconcile conflicting cart versions instead of requiring every update to pass through one permanent leader. The paper describes a consequence: merging versions can restore an item that a customer removed. That is a product behavior, not merely a storage detail. See [Dynamo, sections 4.4–4.6 and 6.3](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf). This historical system is not a specification of today's DynamoDB service.
+
+For a seat reservation, that same willingness to merge conflicts would be the wrong contract. Cassandra's documentation separately describes lightweight transactions, conditional operations implemented with a consensus protocol that makes replicas agree on a decision. Ordinary quorum reads and writes do not substitute for that protocol. See [Cassandra 5.0 guarantees](https://cassandra.apache.org/doc/stable/cassandra/architecture/guarantees.html).
+
+<Callout type="design" title="The design-review question">
+“Which exact replicas count, what does their acknowledgment promise, and what can a client observe after a timeout?” Require a trace of the proposed failure case, not just three configuration numbers.
+</Callout>
+
+## Exercises
+
+Start by naming the sets, then implement the checks. Finish by defending a design under a partition. The hints become more specific one step at a time.
+
+<Exercises />
+
+## Quiz
+
+Predict the output before running any code. For questions about guarantees, state which assumptions make the answer hold.
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology and notation
+
+A replica stores a copy; a coordinator manages one request; a quorum supplies enough distinct eligible replies. Reconciliation compares returned versions, while repair updates stored copies. A timeout describes missing evidence at a deadline, not a rollback.
+
+| Expression | Read it as |
+|---|---|
+| `W + R > N` | Every eligible write/read set pair intersects |
+| `max(0, W + R - N)` | Minimum possible intersection size |
+| `2W > N` | Every pair of write acknowledgment sets intersects |
+| `N - W` | Write unavailability budget in the fixed-set model |
+| `N - R` | Read unavailability budget in the fixed-set model |
+
+### Rules, interview checks, and connections
+
+Count distinct identities, compare versions, and keep uncertain writes uncertain. Never silently lower a threshold after a timeout while continuing to advertise the original guarantee.
+
+An interviewer asks: “Can `N = 5, W = 2, R = 3` return an old value?” Yes: write A/B and read C/D/E. Then: “Does `W = 3, R = 3` prevent two clients reserving one seat?” No: intersection does not make the read-and-update action atomic.
+
+The [next lesson](/learn/8-distributed/replication/read-repair-and-hinted-handoff/) explains how missed updates travel to stale replicas. [Consistency in practice](/learn/8-distributed/replication/consistency-in-practice/) maps these ideas to concrete database guarantees. Keep both questions separate: what can this read discover, and how will the copies eventually agree?
+
+<KeyPoints />
+
+## Go deeper
+
+Use the paper for the historical design and the version-labeled documentation for product behavior. The proof, message traces, and Python models here are original teaching examples, not implementations of either database.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Prove overlap for a proposed `N, W, R` and draw disjoint sets when the inequality fails.
+- Fix a coordinator that counts duplicate replies, and explain why a timed-out write might still appear in a read.
+- Choose thresholds for a five-replica workload, state both failure budgets, and identify any stronger protocol the application needs.
+</Checkpoint>
+
+<MasteryChecklist />

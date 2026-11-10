@@ -1,6 +1,7 @@
 /** Commands contributed by discover. Contract: src/contracts/commands.ts. Keep this file tiny. */
 import type { CommandSpec } from '../../contracts/commands';
 import { href } from '../../lib/paths';
+import { clearRecent } from '../../lib/search/recent';
 
 export const commands: CommandSpec[] = [
   { id: 'discover.full-search', label: 'Search all lesson text', group: 'Help', icon: 'TextSearch', keywords: ['find', 'full text', 'pagefind'], href: href('/search/') },
@@ -13,9 +14,6 @@ export const commands: CommandSpec[] = [
     group: 'Data',
     icon: 'History',
     keywords: ['history', 'palette', 'privacy'],
-    run: async () => {
-      const { clearRecent } = await import('../../lib/search/recent');
-      clearRecent();
-    },
+    run: () => clearRecent(),
   },
 ];

@@ -45,7 +45,7 @@ export function layoutGraph(graph: KnowledgeGraph, opts: LayoutOptions = {}): Kn
   const rowHeight = Math.max(...stageNums.map(radius)) * 2 + unit * 8;
   const centers = new Map<number, { x: number; y: number; r: number }>();
   // Column widths are shared by both rows so the two halves line up vertically.
-  const colWidth = Array.from({ length: perRow }, (_, c) => Math.max(...rows.map((r) => (r[c] !== undefined ? radius(r[c]) * 2 : 0))) + unit * 6);
+  const colWidth = Array.from({ length: perRow }, (_, c) => Math.max(...rows.map((r) => (r[c] !== undefined ? radius(r[c]) * 2 : 0))) + unit * 9);
   rows.forEach((row, ri) => {
     let x = 0;
     for (let c = 0; c < perRow; c++) {

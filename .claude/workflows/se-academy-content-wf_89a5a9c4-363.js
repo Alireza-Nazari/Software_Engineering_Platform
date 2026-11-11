@@ -10,19 +10,11 @@ export const meta = {
   ],
 }
 const REPO = '/Users/alireza/Coding/Software_Engineering'
-const STAGES = (args && args.stages) || []
+const STAGES = (args && args.stages) || [0,1,2,3,4,5,6,7,8,9]
+const MAX = (args && args.max) || 3        // lessons in flight at once (RAM: 16 GB machine)
+const BATCH = (args && args.batch) || 12   // merge into master after every BATCH lessons
 const RUN = (args && args.run) || 'x'
 const SIGN = 'Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>'
-
-phase('Select')
-const sel = await agent(`In ${REPO}: run \`npm run syllabus:quiet\` if coverage/plan.json is missing. Load coverage/plan.json. A lesson is WRITTEN only if content/stages/<stageDir>/<module>/<slug>/index.mdx exists on master (\`git ls-tree -r --name-only master content\`). Lessons that exist only on an unmerged team/l-* branch are NOT written: include them (they will be finished, reviewed and merged). Return, in plan order, every UNWRITTEN lesson whose stage is in ${JSON.stringify(STAGES)}: id (s<stage>/<module>/<slug>), stage, stageDir, module, slug, title, minutes. Order them so lessons whose branch team/l-<id with / replaced by -> already has a commit whose message starts with "Lesson " come FIRST (they only need review), then the rest in plan order. Do not modify anything.`, {
-  phase: 'Select', model: 'sonnet', label: 'select',
-  schema: { type: 'object', properties: { lessons: { type: 'array', items: { type: 'object', properties: {
-    id: { type: 'string' }, stage: { type: 'number' }, stageDir: { type: 'string' }, module: { type: 'string' }, slug: { type: 'string' }, title: { type: 'string' }, minutes: { type: 'number' } },
-    required: ['id', 'stageDir', 'module', 'slug', 'title'] } } }, required: ['lessons'] },
-})
-const lessons = (sel && sel.lessons) || []
-log(`Run ${RUN}: ${lessons.length} unwritten lessons in stages ${STAGES.join(',')}`)
 
 const DRAFT_SCHEMA = { type: 'object', properties: {
   id: { type: 'string' }, branch: { type: 'string' }, worktree: { type: 'string' }, folder: { type: 'string' },
@@ -47,8 +39,16 @@ const WAIT = `python3 -c "import os,time; t=time.time()
 while not os.path.exists('codex.done') and time.time()-t<570: time.sleep(10)
 print('DONE' if os.path.exists('codex.done') else 'STILL RUNNING'); print(open('codex.log').read()[-500:])"`
 
-const results = await pipeline(
-  lessons,
+
+// Concurrency limiter: at most MAX lessons in flight (each lesson runs Codex + Python checks).
+let active = 0
+const waiting = []
+async function limit(fn) {
+  while (active >= MAX) await new Promise((r) => waiting.push(r))
+  active++
+  try { return await fn() } finally { active--; const n = waiting.shift(); if (n) n() }
+}
+const STAGE_FNS = [
   // 1. Codex draft + Sonnet verify
   (L) => {
     const br = `team/l-${L.id.replace(/\//g, '-')}`
@@ -56,6 +56,7 @@ const results = await pipeline(
     return tryAgent(`draft:${L.id}`, `You are a Sonnet engineer on SE Academy (${REPO}). You are in an isolated git worktree (your cwd). Lesson: ${L.id} "${L.title}".
 SETUP: \`ln -s ${REPO}/node_modules node_modules\`; \`npm run syllabus:quiet\` (plan.json is generated, never commit it); branch \`${br}\` (create; if it exists and is free check it out and continue; if checked out elsewhere, cd to that worktree path from \`git worktree list\` and continue there).
 0. ALREADY DRAFTED? If the branch already has a commit whose message starts with "Lesson ${L.id}" (a finished, verified draft from an earlier session) and no later "WIP:" commit, do NOT redraft: if the tracked tree contains scratch folders (.verify, .checks, .preview, .venv, __pycache__) under ${folder}, remove them with \`git rm -r --cached\` and commit; run \`node scripts/lint-content.mjs\`, fix any errors for this lesson, then return (codexFinished: true, draftProblemsFound: []). If the last commit is "WIP: partial lesson draft (paused)", the draft was interrupted: keep what exists, remove any scratch folders from the index, and continue from step 1 only if the lesson is clearly incomplete (otherwise go to step 2).
+RAM IS LIMITED: never start a dev server, astro build, preview, Playwright or browser; never leave background processes running (except the single Codex job you wait for). Use \`node scripts/lint-content.mjs\` and \`node scripts/verify-code.mjs\` with a filter for this lesson only.
 NEVER commit scratch folders (.verify, .checks, .preview, .venv, __pycache__, node_modules) or codex.* files: always \`git add ${folder}\` after checking \`git status\` shows only lesson files.
 1. DRAFT WITH CODEX (best model). Launch detached:
 \`nohup sh -c 'codex exec -m gpt-6-astra -c model_reasoning_effort="\\"xhigh\\"" -c sandbox_workspace_write.network_access=true -s workspace-write -C "$PWD" -o codex-last.txt "Follow docs/codex-brief.md exactly. Your lesson is ${L.id}. Write only inside ${folder}/." > codex.log 2>&1; echo $? > codex.done' > /dev/null 2>&1 &\`
@@ -88,19 +89,48 @@ REQUIRED FIXES: ${JSON.stringify(review.requiredFixes)}
 Return a short report of what you changed and anything you could not fix.`, { phase: 'Revise', model: 'sonnet' }, 3)
     return { ...r, revised: true, fix }
   },
-)
-
-phase('Merge')
-const ok = results.filter((r) => r && r.d && r.d.lintPassed)
-const merge = await tryAgent('merge', `You are a Sonnet integrator in ${REPO} (master). Merge these lesson branches into master with \`git merge --no-ff --no-edit\` (other runs may be merging at the same time). FIRST take the merge lock: run \`python3 -c "import os,time\nwhile True:\n  try: os.mkdir('${REPO}/.git/sea-merge-lock'); break\n  except FileExistsError: time.sleep(20)"\` (if the lock directory is older than 3 hours, a crashed run left it: remove it and retry). Hold it for the whole merge, checks and commit, and ALWAYS remove it at the end with \`rmdir ${REPO}/.git/sea-merge-lock\`, even on failure. If you still hit index.lock or a moving HEAD, wait a minute and retry; never force anything:
-${ok.map((r) => r.d.branch).join('\n')}
+]
+async function processLesson(L) {
+  let r = await STAGE_FNS[0](L)
+  r = await STAGE_FNS[1](r, L)
+  return STAGE_FNS[2](r, L)
+}
+async function mergeBranches(branches, tag) {
+  if (!branches.length) return 'nothing to merge'
+  return tryAgent(`merge:${tag}`, `You are a Sonnet integrator in ${REPO} (master). Merge these lesson branches into master with \`git merge --no-ff --no-edit\` (other runs may be merging at the same time). FIRST take the merge lock: run \`python3 -c "import os,time\nwhile True:\n  try: os.mkdir('${REPO}/.git/sea-merge-lock'); break\n  except FileExistsError: time.sleep(20)"\` (if the lock directory is older than 3 hours, a crashed run left it: remove it and retry). Hold it for the whole merge, checks and commit, and ALWAYS remove it at the end with \`rmdir ${REPO}/.git/sea-merge-lock\`, even on failure. If you still hit index.lock or a moving HEAD, wait a minute and retry; never force anything:
+${branches.join('\n')}
 Each branch should only add its lesson folder; if one touches other files, keep only its lesson folder. If a branch's history contains scratch folders (.verify, .checks, .preview, .venv, __pycache__) or binaries, do NOT merge it: instead copy only the lesson files with \`git checkout <branch> -- <lesson folder>\`, remove any scratch folders from the index, and commit that as "Lesson <id>" (so large junk never enters master history). Then run \`npm run syllabus:quiet\`, \`node scripts/lint-content.mjs\`, \`node scripts/check-coverage.mjs\`, and \`node scripts/verify-code.mjs\` for the merged lessons; fix lesson-level failures in the lessons (not by weakening checks). Run \`npm run build\` once; if it fails because of a merged lesson, fix it. Update PROGRESS.md (lessons now written per stage, next step). Commit (message ends with "${SIGN}"). Then remove the merged lessons' worktrees (\`git worktree remove\` on each worktree whose branch is merged and clean) and \`git worktree prune\`.
 Return: merged count, failures, check results.`, { phase: 'Merge', model: 'sonnet' }, 3)
+}
+
+const all = []
+const merges = []
+for (const stage of STAGES) {
+  phase('Select')
+  const sel = await agent(`In ${REPO}: run \`npm run syllabus:quiet\` if coverage/plan.json is missing. Load coverage/plan.json. A lesson is WRITTEN only if content/stages/<stageDir>/<module>/<slug>/index.mdx exists on master (\`git ls-tree -r --name-only master content\`). Lessons that exist only on an unmerged team/l-* branch are NOT written: include them (they will be finished, reviewed and merged). Return, in plan order, every UNWRITTEN lesson whose stage is in [${stage}]: id (s<stage>/<module>/<slug>), stage, stageDir, module, slug, title, minutes. Order them so lessons whose branch team/l-<id with / replaced by -> already has a commit whose message starts with "Lesson " come FIRST (they only need review), then the rest in plan order. Do not modify anything.`, {
+  phase: 'Select', model: 'sonnet', label: `select:s${stage}`,
+  schema: { type: 'object', properties: { lessons: { type: 'array', items: { type: 'object', properties: {
+    id: { type: 'string' }, stage: { type: 'number' }, stageDir: { type: 'string' }, module: { type: 'string' }, slug: { type: 'string' }, title: { type: 'string' }, minutes: { type: 'number' } },
+    required: ['id', 'stageDir', 'module', 'slug', 'title'] } } }, required: ['lessons'] },
+})
+  const lessons = (sel && sel.lessons) || []
+  log(`Run ${RUN}: stage ${stage}: ${lessons.length} lessons to finish`)
+  for (let i = 0; i < lessons.length; i += BATCH) {
+    const chunk = lessons.slice(i, i + BATCH)
+    const res = await parallel(chunk.map((L) => () => limit(() => processLesson(L))))
+    all.push(...res)
+    const ok = res.filter((r) => r && r.d && r.d.lintPassed)
+    merges.push(await mergeBranches(ok.map((r) => r.d.branch), `s${stage}-${i / BATCH + 1}`))
+    log(`stage ${stage}: ${Math.min(i + BATCH, lessons.length)}/${lessons.length} processed, ${ok.length} merged in this batch`)
+  }
+}
+const results = all
+const merge = merges
 
 const scored = results.filter((r) => r && r.review)
 const avg = (f) => scored.length ? Math.round((scored.reduce((s, r) => s + r.review[f], 0) / scored.length) * 10) / 10 : null
 return {
-  run: RUN, stages: STAGES, selected: lessons.length, drafted: ok.length,
+  run: RUN, stages: STAGES, selected: all.length, drafted: ok.length,
   failed: results.filter((r) => !r || !r.d || !r.d.lintPassed).map((r, i) => (r && r.L ? r.L.id : `#${i}`)),
   revised: results.filter((r) => r && r.revised).length,
   firstPassAverages: { overall: avg('overall'), accuracy: avg('accuracy'), pedagogy: avg('pedagogy'), depth: avg('depth') },

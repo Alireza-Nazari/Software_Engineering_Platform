@@ -1,0 +1,582 @@
+---
+id: s3/process-memory/null-and-dangling-pointers
+code: "3.04.07"
+title: "Null pointers and dangling pointers"
+description: "Distinguish missing objects from expired objects, trace pointer lifetimes, and design C functions that keep borrowed pointers valid."
+stage: 3
+module: process-memory
+slug: null-and-dangling-pointers
+order: 7
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-11
+syllabusItems: [S3-M02-I020, S3-M02-I021]
+prerequisites: [s3/process-memory/pointers-and-addresses]
+related: [s3/process-memory/heap-and-malloc, s3/process-memory/stack-and-stack-frames]
+usedLater: [s3/process-memory/buffer-overflow-and-use-after-free, s3/process-memory/reference-counting-gc]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [c, pointers, "null", lifetime, ownership, memory-safety]
+objectives:
+  - "Distinguish null, live, dangling, and uninitialized pointers from their histories."
+  - "Trace what happens to every alias when an allocated object is freed or a local object's block ends."
+  - "Write a null-aware function and a cleanup function with an explicit ownership contract."
+  - "Use a sanitizer report to locate an invalid access and the earlier lifetime-ending operation."
+  - "Choose between borrowing, returning a value, and transferring ownership at a function boundary."
+mastery:
+  recognize:
+    - "Classify four pointer histories without treating a non-null value as proof of validity."
+  explain:
+    - "Explain why freeing an object invalidates its aliases without assigning NULL to them."
+  implement:
+    - "Handle a missing optional input before dereferencing it and reset the owner's slot after cleanup."
+  debug:
+    - "Identify allocation, deallocation, and invalid access in the sanitizer demonstration."
+  design:
+    - "Specify who owns a returned object and the event that ends each borrow."
+  evaluate:
+    - "Reject a null-check-only repair for an expired object and justify a lifetime repair."
+references:
+  - title: "Programming languages — C: committee draft N1570"
+    author: "ISO/IEC JTC 1/SC 22/WG 14"
+    type: spec
+    url: https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf
+    section: "6.2.4 storage durations; 6.3.2.3 pointers; 6.5.3.2 indirection; 7.22.3.3 free"
+    version: "C11 committee draft, April 12, 2011; these rules also apply to the C17 examples"
+    why: "Check the precise distinction between a null pointer and a pointer whose target's lifetime has ended."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "DCL30-C. Declare objects with appropriate storage durations"
+    author: "Carnegie Mellon University Software Engineering Institute"
+    type: docs
+    url: https://cmu-sei.github.io/secure-coding-standards/sei-cert-c-coding-standard/rules/declarations-and-initialization-dcl/dcl30-c/
+    section: "Noncompliant Code Example (Return Values); Compliant Solution (Return Values)"
+    version: "SEI CERT C Coding Standard, online edition accessed November 11, 2026"
+    why: "Compare returning a local address with alternatives that keep storage alive for the caller."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "AddressSanitizer"
+    author: "LLVM Project"
+    type: docs
+    url: https://releases.llvm.org/16.0.0/tools/clang/docs/AddressSanitizer.html
+    section: "Introduction; Usage; Symbolizing the Reports; Limitations"
+    version: "Clang 16.0.0 documentation; commands tested with Apple Clang 16.0.0"
+    why: "Explain the instrumentation flags and the allocation, free, and access records in a memory-error report."
+    free: true
+    offline: true
+    license: "Apache License 2.0 with LLVM Exceptions"
+    verified: true
+    verifiedAt: "2026-11-11"
+---
+
+## Why this matters
+
+A settings loader can return no settings, or it can return an address for settings that have already disappeared. Those failures need different repairs: checking for absence handles the first, while keeping the object alive handles the second. Confusing them lets a program pass its tests and later read unrelated data or crash during cleanup.
+
+## Where it fits
+
+[Addresses, pointers and dereferencing](/learn/3-systems/process-memory/pointers-and-addresses/) explained how a pointer identifies storage and how `*p` accesses its object. This lesson adds time: **is that object still alive when you use it?** We reuse allocation from [heap and malloc](/learn/3-systems/process-memory/heap-and-malloc/) without revisiting allocator implementation.
+
+The next lesson studies [buffer overflows and use-after-free](/learn/3-systems/process-memory/buffer-overflow-and-use-after-free/): access beyond an object's bounds, and access after it has been freed. Here, the goal is to recognize the invalid pointer before using it.
+
+```mermaid caption="Add lifetime to the address model" alt="Addresses lead to null and lifetime checks, which lead to understanding memory-safety bugs."
+flowchart TB
+  A["Address and dereference"] -->|add absence and time| B["Null or expired target?"]
+  B -->|prevent invalid access| C["Memory-safety bugs"]
+```
+
+Read downward: the boxes are learning steps, and each labeled arrow adds a question that an address alone cannot answer.
+
+## Intuitive explanation
+
+Imagine a coat-check ticket. An empty ticket slot means you did not check a coat. A ticket for a coat already collected is different: it remembers a claim that has expired. Copying that ticket does not keep the coat at the counter.
+
+A null pointer is the empty slot. A dangling pointer is the expired claim. Assigning an empty value to your ticket slot does not erase a friend's copy. The analogy concerns permission to use an object, not whether memory bytes visibly vanish.
+
+Here is an empty slot in C. `NULL` is a standard macro, a name the preprocessor replaces, available through `<stdio.h>` here. `puts` prints a string followed by a newline.
+
+```c title="empty_slot.c"
+#include <stdio.h>
+
+int main(void) {
+    int *score = NULL;
+    if (score == NULL) {
+        puts("no score");
+    }
+    return 0;
+}
+```
+
+```output
+no score
+```
+
+The comparison reads the pointer value; it does not access an integer through it. That distinction makes checking for absence safe. There is no integer here whose value happens to be zero.
+
+## Core explanation
+
+### Four histories, four different situations
+
+An **object** is a region of storage holding a value. Its **lifetime** is the interval during execution in which that storage is reserved for that object. A **dereference** accesses the object designated by a pointer, as in reading `*p`.
+
+| Situation | How it arises | What you may conclude |
+|---|---|---|
+| Null pointer | Initialize or assign `p = NULL` | It designates no object; you may compare it with `NULL`. |
+| Pointer to a live integer | Set `p = &value` while `value` lives | It can access that integer if the access otherwise obeys C's rules. |
+| Dangling pointer | Its former target's lifetime ends | You must stop using its old value. |
+| Uninitialized local pointer | Declare `int *p;` without initialization | You have established no usable value, including for a null check. |
+
+A **null pointer** is a special pointer value that compares unequal to a pointer to any object or function. `NULL` expresses that value in pointer contexts. An uninitialized automatic local pointer does not default to null. Initialize it explicitly.
+
+A **dangling pointer** formerly designated an object whose lifetime has ended. Two common causes are freeing allocated storage and letting an ordinary local variable's block finish. The pointer variable may remain accessible even though its target no longer exists.
+
+**Undefined behavior** means C imposes no requirements on what the program does. Dereferencing a null pointer or accessing an object after its lifetime ends has undefined behavior. “It must crash” and “it must print the old value” are both incorrect predictions.
+
+### Null checks and lifetime checks solve different problems
+
+For an optional input, first establish a contract: the pointer is either null or points to a live object of the required type. Under that contract, test for null before accessing the object. A null check cannot establish the contract by itself.
+
+An **alias** is another pointer to the same object. An **owner** is the part of the program responsible for keeping an object alive and eventually releasing it. A **borrow** allows temporary access while someone else retains ownership. These are design rules for our C functions; raw C pointers do not enforce them.
+
+The safe order is:
+
+1. Create the object and check whether allocation succeeded.
+2. Give borrowers access for a stated interval.
+3. Finish every borrow before ending the object's lifetime.
+4. Release the object once and reset any pointer slots that remain part of the interface.
+
+| Intent | Wrong approach | Correct approach |
+|---|---|---|
+| Optional input | Dereference and then check for null | Check before the first access. |
+| Use a borrowed object | Assume non-null means alive | Ensure the owner keeps it alive through the last access. |
+| Clean up aliases | Clear only the owner's variable and keep using aliases | End all borrows; overwrite retained slots without reading their expired values. |
+| Return a small result | Return an ordinary local variable's address | Return its value, or write into storage owned by the caller. |
+
+`free(NULL)` is permitted and does nothing. Freeing the same allocation twice is not permitted. Resetting an owner slot lets a later cleanup see `NULL`; it does not make another alias safe to free.
+
+<Callout type="deeper" title="An expired value is not a testable state">
+In C11/C17, a pointer's value becomes **indeterminate** when its target's lifetime ends: the language no longer guarantees a usable pointer value. Do not print, compare, copy, or dereference that old value to diagnose whether it is dangling. Assigning `NULL` to the pointer variable is different: assignment replaces the old value without reading it. The diagrams track history for the reader; C offers no portable `is_dangling(p)` test. See [N1570, §6.2.4](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf).
+</Callout>
+
+## Diagrams and flows
+
+Follow the successful-allocation path of `lifetime.c` in the laboratory. The left frame contains local pointer variables; the right box represents allocated storage. An arrow means “points to.” A label saying “expired” records history without drawing a usable reference to a dead object.
+
+<Stepper title="One allocation, two pointer variables">
+<Step title="1. Initialize the owner">
+<Figure caption="The owner starts empty" alt="The main frame has owner equal to NULL and no allocated object.">
+<MemoryDiagram alt="owner is NULL; there is no target." frames={[{ label: 'main frame', names: [{ name: 'owner = NULL' }] }]} objects={[]} />
+<Fragment slot="guide">
+Read the frame first: `owner = NULL` establishes absence, so there is no arrow and no object to access.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Allocate and initialize">
+<Figure caption="A live allocation holds 12" alt="The owner pointer points to one allocated integer containing 12.">
+<MemoryDiagram alt="owner points to live integer 12." frames={[{ label: 'main frame', names: [{ name: 'owner', ref: 'A' }] }]} objects={[{ id: 'A', type: 'int', value: '12', state: 'new' }]} />
+<Fragment slot="guide">
+Follow the arrow to the new box: successful allocation supplies storage, and `*owner = 12` initializes its value.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Borrow and read">
+<Figure caption="Two pointers share one lifetime" alt="owner and borrow point to the same live integer containing 12.">
+<MemoryDiagram alt="owner and borrow both point to integer 12." frames={[{ label: 'main frame', names: [{ name: 'owner', ref: 'A' }, { name: 'borrow', ref: 'A', state: 'new' }] }]} objects={[{ id: 'A', type: 'int', value: '12' }]} />
+<Fragment slot="guide">
+Count the arrowheads: copying `owner` into `borrow` adds a pointer, so reading through `borrow` still accesses the single live allocation.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. Free after the last borrow">
+<Figure caption="The allocation's lifetime ends" alt="Both local pointer values are expired; a separate faded box records the former allocation.">
+<MemoryDiagram alt="owner and borrow have expired values; allocation A is no longer live." frames={[{ label: 'main frame', names: [{ name: 'owner: expired' }, { name: 'borrow: expired' }] }]} objects={[{ id: 'A', type: 'former int', value: 'lifetime ended', state: 'garbage' }]} />
+<Fragment slot="guide">
+Notice the missing arrows: `free(owner)` ends the target's lifetime for both aliases, and the faded box is historical storage rather than a readable integer.
+</Fragment>
+</Figure>
+</Step>
+<Step title="5. Reset the owner slot">
+<Figure caption="Clearing one slot changes only that slot" alt="owner is NULL while borrow still has an expired value.">
+<MemoryDiagram alt="owner is NULL; borrow remains expired." frames={[{ label: 'main frame', names: [{ name: 'owner = NULL', state: 'changed' }, { name: 'borrow: expired' }] }]} objects={[]} />
+<Fragment slot="guide">
+Compare the two rows: assigning `NULL` to `owner` changes that variable alone, leaving the separate `borrow` slot untouched.
+</Fragment>
+</Figure>
+</Step>
+<Step title="6. Reset the retained borrow slot">
+<Figure caption="Both slots now express absence" alt="owner and borrow are both NULL and no live allocation remains.">
+<MemoryDiagram alt="owner and borrow are NULL." frames={[{ label: 'main frame', names: [{ name: 'owner = NULL' }, { name: 'borrow = NULL', state: 'changed' }] }]} objects={[]} />
+<Fragment slot="guide">
+Read the changed second row: `borrow = NULL` overwrites its expired value without inspecting it, so neither slot now carries the expired claim.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+Before advancing from step 4, predict whether clearing `owner` changes `borrow`. If you predict yes, redraw the two separate pointer variables.
+
+## Code laboratory
+
+These examples use **C17**, tested with **Apple Clang 16.0.0 (clang-1600.0.26.4)** on macOS. Save each C fence under its displayed filename. For example, compile and run the introductory program from the directory where you saved it:
+
+```sh
+cc -std=c17 -Wall -Wextra -Wpedantic empty_slot.c -o empty_slot
+./empty_slot
+```
+
+Compilation succeeds silently; execution prints the `no score` output above. Use the same command pattern for the next four programs. Their output blocks come from actual runs; the allocated examples show the successful-allocation path and handle failure by returning `EXIT_FAILURE`.
+
+### Minimal: absence has an explicit meaning
+
+This function treats a missing limit as 30. `const int *` prevents writing the integer through this parameter; it does not keep that integer alive.
+
+```c title="optional_limit.c"
+#include <stdio.h>
+
+static int limit_or_default(const int *limit) {
+    if (limit == NULL) {
+        return 30;
+    }
+    return *limit;
+}
+
+int main(void) {
+    int custom = 7;
+    printf("%d\n", limit_or_default(NULL));
+    printf("%d\n", limit_or_default(&custom));
+    return 0;
+}
+```
+
+```output
+30
+7
+```
+
+**Execution flow.** The first call returns before dereferencing. The second borrows `custom`, which remains alive in `main`. A default is appropriate only because this function's contract explicitly chooses one.
+
+### Intermediate: finish borrowing before freeing
+
+`malloc(sizeof *owner)` requests enough storage for the pointed-to integer. Here `sizeof` determines the integer's size without evaluating `*owner`, so it does not dereference the initial null pointer.
+
+```c title="lifetime.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int *owner = NULL;
+    owner = malloc(sizeof *owner);
+    if (owner == NULL) {
+        return EXIT_FAILURE;
+    }
+    *owner = 12;
+    int *borrow = owner;
+    printf("borrowed: %d\n", *borrow);
+    free(owner);
+    owner = NULL;
+    borrow = NULL;
+    printf("cleared: %d\n", owner == NULL && borrow == NULL);
+    return EXIT_SUCCESS;
+}
+```
+
+```output
+borrowed: 12
+cleared: 1
+```
+
+**Common mistake.** Moving the first `printf` below `free` invalidates the access. The repair is to place the access within the lifetime, not to add a null comparison around it.
+
+### Advanced: cleanup must change the caller's slot
+
+C passes arguments by value. A cleanup function receiving `int *p` gets its own pointer copy. To replace the caller's pointer, this function receives `int **slot`, a pointer to that pointer variable. Its contract requires `slot` to point to a live owner slot containing either `NULL` or a releasable allocation, with all borrows finished.
+
+```c title="release_slot.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+static void release_int(int **slot) {
+    free(*slot);
+    *slot = NULL;
+}
+
+int main(void) {
+    int *limit = malloc(sizeof *limit);
+    if (limit == NULL) {
+        return EXIT_FAILURE;
+    }
+    *limit = 25;
+    printf("limit: %d\n", *limit);
+    release_int(&limit);
+    release_int(&limit);
+    printf("empty: %d\n", limit == NULL);
+    return EXIT_SUCCESS;
+}
+```
+
+```output
+limit: 25
+empty: 1
+```
+
+**Execution flow.** The first call frees the allocation and changes `main`'s slot. The second calls `free(NULL)`. This supports repeated cleanup through that slot; the helper cannot discover or clear arbitrary aliases elsewhere.
+
+### Real world: return a settings snapshot by value
+
+A **structure** groups named fields into one C value. For this small settings record, returning the structure copies the result into the caller's value. No address of the function's ordinary local variable escapes.
+
+```c title="snapshot.c"
+#include <stdio.h>
+
+struct Settings {
+    int limit;
+};
+
+static struct Settings load_settings(int limit) {
+    struct Settings local = { .limit = limit };
+    return local;
+}
+
+int main(void) {
+    struct Settings first = load_settings(30);
+    struct Settings second = load_settings(60);
+    printf("%d %d\n", first.limit, second.limit);
+    return 0;
+}
+```
+
+```output
+30 60
+```
+
+**Alternative implementations.** A caller-provided output object also avoids allocation. Returning a heap allocation can support larger results, but the interface must say who frees it. Returning a pointer to `static` storage extends lifetime to the program's duration, but creates shared state that later calls may overwrite. For this tiny snapshot, a value return is simpler.
+
+### Debugging demonstration: find the expired borrow
+
+This complete program is **intentionally invalid**. Run it only with the sanitizer command below. AddressSanitizer adds checks to compiled code and reports certain invalid accesses when they execute.
+
+```c title="expired_borrow.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int *owner = malloc(sizeof *owner);
+    if (owner == NULL) {
+        return EXIT_FAILURE;
+    }
+    *owner = 12;
+    int *borrow = owner;
+    free(owner);
+    owner = NULL;
+    printf("%d\n", *borrow); /* Intentional access after lifetime ends. */
+    return EXIT_SUCCESS;
+}
+```
+
+```sh
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer expired_borrow.c -o expired_borrow
+./expired_borrow
+```
+
+First run it as an ordinary build, with no sanitizer:
+
+```sh
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g expired_borrow.c -o expired_borrow
+./expired_borrow
+```
+
+```output
+4
+```
+
+The program freed the integer 12, yet it printed `4` and exited normally. The value you see can differ on another machine or run. Nothing crashed, and the compiler said nothing. That is why this bug is dangerous: an invalid read can look like a working program.
+
+Now build the instrumented version:
+
+```sh
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer expired_borrow.c -o expired_borrow_asan
+./expired_borrow_asan
+```
+
+On a working AddressSanitizer install, the instrumented program stops at the `printf` line with a `heap-use-after-free` report, and the report also lists where the block was freed and where it was allocated. The AddressSanitizer runtime on the machine used to write this lesson (Apple Clang 16.0.0) aborted at startup for every program, even `empty_slot.c`, so we could not capture a real report here. Run the command on your machine and compare it with the timeline below. Addresses and stack frames vary.
+
+Use the report as a timeline:
+
+1. Locate the invalid read: the dereference in `printf`.
+2. Locate the earlier free: `free(owner)` ended the allocation's lifetime.
+3. Locate the allocation and alias: `malloc` created storage and `borrow = owner` copied access to it.
+4. Move the read before `free`, as in `lifetime.c`, and rerun under the same sanitizer flags.
+
+This separates the symptom from the cause. Clearing `owner` was not the cause and cannot repair the borrowed pointer. A clean sanitizer run checks executed paths, not every possible path.
+
+The ordinary build of `lifetime.c` produced the output shown earlier. The same `-fsanitize=address` flags on `lifetime.c` should run without a report, because every access happens before `free`.
+
+### Browser experiment: model the missing lifetime information
+
+The browser runs Python, not C. This **teaching model**, checked on CPython 3.13.1 and Pyodide's Python 3.14.2, uses integer tokens as pretend pointers and a dictionary as the set of live objects; ordinary Python references do not dangle this way. Tokens are never reused here. The explicit table provides lifetime information that a raw C pointer does not carry.
+
+```python run title="lifetime_model.py"
+def describe(token: int | None, live: dict[int, int]) -> str:
+    if token is None:
+        return "null"
+    if token not in live:
+        return "dangling"
+    return f"live: {live[token]}"
+
+live = {1: 12}
+owner: int | None = 1
+borrow = owner
+print(describe(None, live))
+print(describe(borrow, live))
+del live[1]
+owner = None
+print(describe(owner, live))
+print(describe(borrow, live))
+```
+
+```output
+null
+live: 12
+null
+dangling
+```
+
+**Execution flow.** Removing token 1's object changes the table. Assigning `None` changes only `owner`. The remaining integer token can be inspected safely in this Python simulation; doing the equivalent with an expired C pointer value is not portable.
+
+## Mental model
+
+**A pointer needs both a destination and a valid time to use it. Null says “no destination”; dangling says “the time has expired.”**
+
+This is a simplification: lifetime alone does not establish correct type, alignment, bounds, or permission to write. Those requirements still apply. Keep the two questions separate: “May this input be absent?” and “What keeps its target alive through this access?”
+
+## How it works underneath
+
+An ordinary machine pointer does not carry an automatically checked expiration date. Copying it normally copies an address representation. The allocator manages which storage can be reused; it does not maintain a list of every pointer variable you copied. That is why `free` cannot reset all aliases.
+
+Releasing an allocation need not erase its bytes or immediately remove the memory mapping. The CPU may still be able to read that location. Its access checks do not establish that the old C object remains alive. Later allocation can reuse the location for another object, making an old access corrupt unrelated work.
+
+Ordinary local variables are often stored in stack frames. Returning from a function ends their lifetimes even if old bytes remain on the stack. Returning a value, as the snapshot does, preserves the data in a different object; returning the local address preserves no lifetime. The [CERT storage-duration rule](https://cmu-sei.github.io/secure-coding-standards/sei-cert-c-coding-standard/rules/declarations-and-initialization-dcl/dcl30-c/) gives additional examples.
+
+C defines a null pointer by its meaning, not by a universal sequence of zero bytes. Use pointer initialization or assignment with `NULL`; do not infer pointer validity from a printed address. Compilers may optimize assuming a defined execution never performs an invalid dereference. Checking afterward is therefore too late, even if a particular machine usually faults on null access.
+
+AddressSanitizer uses additional bookkeeping, often called **shadow memory**, to describe accessible and inaccessible storage. Instrumented reads and writes consult this bookkeeping. That explains how it catches the demonstrated freed allocation even when the underlying address still maps to memory. Its [documentation](https://releases.llvm.org/16.0.0/tools/clang/docs/AddressSanitizer.html) describes supported checks and platform limits.
+
+## Misconceptions
+
+<Callout type="misconception" title="If it is not NULL, I can dereference it">
+A non-null pointer may still be expired or otherwise invalid. A null check handles absence only within a contract that already guarantees the lifetime of non-null inputs.
+</Callout>
+
+<Callout type="misconception" title="free sets my pointer to NULL">
+`free` releases storage. It receives a pointer value, not access to your pointer variable. Assign `NULL` to retained slots yourself after their final use.
+</Callout>
+
+<Callout type="misconception" title="Clearing the owner fixes every alias">
+Each alias occupies a separate slot. Ending the object's lifetime affects them all, but assigning to one slot changes only that slot. The stepper makes the difference visible.
+</Callout>
+
+<Callout type="misconception" title="The old value printed correctly, so the pointer is valid">
+Unchanged bytes are not evidence of a live object. A successful-looking run after an invalid access offers no correctness guarantee.
+</Callout>
+
+<Callout type="misconception" title="Only heap pointers can dangle">
+A pointer to an ordinary local object can outlive the object's block. No call to `free` is necessary for that lifetime to end.
+</Callout>
+
+<Callout type="still-confused" title="Track events in two columns">
+Write pointer assignments in one column and object birth/death events in another. `borrow = owner` adds an assignment but no birth. `free(owner)` adds a death but no assignment. `owner = NULL` adds an assignment but no resurrection. Before each dereference, connect its assignment to the object's birth and check that no death occurred in between. This is reasoning from execution history, not a runtime check of an expired value.
+</Callout>
+
+## In practice
+
+Teams document nullable parameters, allocation failure, ownership transfer, and borrow duration at API boundaries. Include cleanup on error paths in reviews: a borrowed pointer must not survive an early release any more than a normal release.
+
+Keep compiler warnings enabled. For local diagnosis, compile a reproducer with the `-fsanitize=address` command above. `-g` supplies debugging information; `-fno-omit-frame-pointer` helps stack traces; `-O0` keeps this small demonstration unoptimized. Production testing can use an instrumented optimized build too.
+
+**Performance and security.** Sanitizer checks cost memory and execution time, so use a separate diagnostic build. Undefined accesses can expose stale data or corrupt another object's state; a crash is only one outcome. Copying a small value can remove an ownership problem cheaply. Copying a large buffer on every access may be wasteful.
+
+**Concurrency.** Another thread can release an object between your check and use. A lock, which excludes competing operations, must protect the whole relevant lifetime interval, including release. Checking or clearing a shared pointer alone is not synchronization.
+
+**When not to add machinery.** An ordinary local integer used only within its block needs no heap allocation or cleanup helper. Prefer the value return for small results. Ordinary Python references keep their objects reachable; raw pointer hazards mainly reappear at native-code boundaries. Later, [reference counting](/learn/3-systems/process-memory/reference-counting-gc/) explains how runtimes track references to manage object lifetime.
+
+## Design perspective
+
+Choose how data crosses a function boundary before deciding where to put `NULL` checks.
+
+| Interface | Lifetime rule | Cost or limitation |
+|---|---|---|
+| Return a value | Caller receives its own result | Copy cost grows with result size. |
+| Fill caller-owned storage | Caller keeps output storage alive | Caller must supply adequate writable storage. |
+| Return a borrowed pointer | Owner outlives every promised access | Cheap sharing, but lifetime couples components. |
+| Return an owned allocation | Caller assumes responsibility for release | Allocation, failure handling, and cleanup obligations. |
+
+```mermaid caption="Choose a result's lifetime contract" alt="A decision flow chooses value return for small results, caller storage when available, borrowing with a guaranteed owner lifetime, and owned allocation otherwise."
+flowchart TB
+  A{"Small independent result?"} -->|yes| V["Return a value"]
+  A -->|no| B{"Caller has suitable storage?"}
+  B -->|yes| O["Fill caller storage"]
+  B -->|no| C{"Owner can outlive all uses?"}
+  C -->|yes| R["Document a borrow"]
+  C -->|no| H["Transfer an owned allocation"]
+```
+
+Start at the top question and follow one labeled branch at each decision; the leaves name contracts, so the lifetime obligation stays visible alongside the storage choice.
+
+Consider a settings service that reloads its stored object. A borrowed pointer might promise validity only until the next reload. A consumer that saves it for later would violate that promise. Returning the small snapshot decouples consumer lifetime from reload timing; an independently owned copy does the same for a larger result at greater cost.
+
+<Callout type="design" title="The review question">
+“Who keeps this object alive until the last use, and what event ends that promise?” Ask separately whether absence is allowed. An answer of “we check for NULL” resolves neither ownership nor expiration.
+</Callout>
+
+## Exercises
+
+The tested Python exercises use explicit lifetime models so invalid histories have deterministic results. They do not imply that Python integers are C pointers or that ordinary Python references dangle. For the C reading exercise, identify the invalid access instead of inventing an output.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep separate:** null is absence; dangling is an expired target; uninitialized means no usable value was established. Ownership assigns responsibility; borrowing limits access to someone else's lifetime promise.
+
+| C spelling | Meaning or constraint |
+|---|---|
+| `p = NULL` | Overwrite this pointer slot with absence. |
+| `p == NULL` | Test absence, provided `p` already has a usable value. |
+| `*p` | Access a target; requires a live object and a valid access. |
+| `free(p)` | Release an eligible allocation, or do nothing for null. |
+| `&p` passed to `int **slot` | Let a helper change the caller's pointer slot. |
+
+**Review rules.** Check optional inputs before access. End borrows before release. Never return an ordinary local object's address. Keep allocation failure and early cleanup in the same lifetime analysis as the successful path.
+
+**Interview checks.** Why does clearing `p` not clear a copied `q`? They are separate variables. Why can a local address expire without `free`? Its object's lifetime ends on leaving the block. Why is a successful read after `free` unconvincing? Readable bytes do not establish a live object.
+
+The connection to the next lesson is direct: dangling describes the pointer's history; use-after-free describes an invalid access through it after deallocation.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the language draft for precise rules, CERT for return-value repairs, and the sanitizer documentation while reading a real report. The prose, examples, and diagrams here are original teaching material.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Classify null, dangling, live, and uninitialized pointer histories without dereferencing invalid pointers.
+- Explain every step of the two-alias diagram, then repair the sanitizer example by changing access order.
+- Choose a lifetime contract for a returned settings object and state who keeps it alive through the final use.
+</Checkpoint>
+
+<MasteryChecklist />

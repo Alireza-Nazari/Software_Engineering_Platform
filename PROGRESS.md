@@ -83,3 +83,10 @@ Merged python-environments/uv-and-pyproject and learning-habits (reading-docs-an
 reading-stack-traces, learning-journal). Lessons written per stage: Stage 0 29/32 (173/189 items),
 Stage 1 95/194, Stage 2 7/180, Stages 3-9 none. Fixed an MDX-invalid HTML comment in uv-and-pyproject.
 Next: finish remaining Stage 0 lessons (markdown-and-readmes branch pending), then continue Stage 1/2 content.
+
+## Merge update (Stage 1 wave)
+Merged 17 Stage 1 lesson branches (pattern-matching, main-guard, functools cache/ordering/dispatch, late-binding,
+MRO, ABCs, mixins, composition-vs-inheritance, object-creation-hooks, protocols/dataclasses/options/enums/
+descriptors/metaclasses, tracebacks, import-system). Lessons complete: Stage 1 109/194, Stage 2 7/180, Stage 0 29/32.
+Checks: lint 0 errors (1 warning: metaclasses awareness flag), coverage ok, verify-code 1607/1607 blocks pass, build ok.
+Next: remaining Stage 1 lessons (85), finish Stage 0, then Stage 2 content.

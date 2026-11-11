@@ -69,17 +69,21 @@ def cors_headers(origin: str | None) -> dict[str, str]:
 
 
 def preflight(origin: str | None, method: str, requested: str) -> tuple[int, dict[str, str]]:
-    """Validate this demo's one CORS policy; HTTP header names ignore case."""
-    headers = cors_headers(origin)
+    """Validate this demo's one CORS policy; HTTP header names ignore case.
+
+    A denied preflight carries no permission headers at all, only Vary.
+    Expose-Headers is not sent here: it matters only on actual responses.
+    """
     names = {name.strip().lower() for name in requested.split(",") if name.strip()}
     if origin not in ALLOWED_ORIGINS or method not in ALLOWED_METHODS or not names <= ALLOWED_HEADERS:
-        return 403, headers
-    headers.update({
+        return 403, {"Vary": "Origin"}
+    return 204, {
+        "Vary": "Origin",
+        "Access-Control-Allow-Origin": str(origin),
         "Access-Control-Allow-Methods": "GET, POST",
         "Access-Control-Allow-Headers": "Content-Type",
         "Access-Control-Max-Age": "0",
-    })
-    return 204, headers
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -130,7 +134,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         # Keep timestamps and source ports out of the teaching output.
-        print(f"{self.command} {self.path} -> {args[1]}", flush=True)
+        # Normal access lines are ("GET /x HTTP/1.1", "200", "-"); error lines
+        # such as an unsupported method pass (code, message) instead.
+        if len(args) > 1 and isinstance(args[1], str) and args[1].isdigit():
+            print(f"{self.command} {self.path} -> {args[1]}", flush=True)
+        else:
+            print(f"{self.command} {self.path} -> {format % args}", flush=True)
 
 
 def main() -> None:

@@ -33,3 +33,11 @@ print(change.validated_data)
 updated = change.save()
 print(updated is booking)
 print(dict(change.data))
+
+early = BookingSerializer(data={"guest": "Lin", "seats": 1})
+early.is_valid(raise_exception=True)
+early.data
+try:
+    early.save()
+except AssertionError as error:
+    print(str(error).split(".If")[0] + ".")

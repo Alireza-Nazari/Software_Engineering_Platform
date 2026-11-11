@@ -71,3 +71,17 @@ with CaptureQueriesContext(connection) as joined:
 print("queries:", len(plain), len(joined))
 print("same output:", plain_data == joined_data)
 print("internal note exposed:", "internal_note" in joined_data[0])
+
+class NestedWriteSerializer(serializers.ModelSerializer):
+    owner = OwnerSerializer()
+
+    class Meta:
+        model = Booking
+        fields = ["guest", "seats", "owner"]
+
+nested = NestedWriteSerializer(data={"guest": "Zed", "seats": 1, "owner": {"name": "New"}})
+nested.is_valid(raise_exception=True)
+try:
+    nested.save()
+except AssertionError as error:
+    print(str(error).splitlines()[0])

@@ -27,13 +27,14 @@ class WindowSerializer(serializers.Serializer):
         try:
             check_window(attrs, self.instance or {})
         except ValueError as error:
-            raise serializers.ValidationError(str(error)) from error
+            raise serializers.ValidationError(str(error), code="window") from error
         return attrs
 
 current = {"guest": "Ada", "start_hour": 9, "end_hour": 11}
 bad = WindowSerializer(instance=current, data={"end_hour": 8}, partial=True)
 print(bad.is_valid())
 print({key: [str(error) for error in values] for key, values in bad.errors.items()})
+print(bad.errors["non_field_errors"][0].code)
 good = WindowSerializer(instance=current, data={"end_hour": 12}, partial=True)
 good.is_valid(raise_exception=True)
 print(good.validated_data)

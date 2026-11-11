@@ -1,0 +1,611 @@
+---
+id: s3/process-memory/buffer-overflow-and-use-after-free
+code: "3.04.08"
+title: "Buffer overflows and use-after-free: memory-safety bugs"
+description: "Diagnose invalid memory accesses by checking buffer bounds and allocation lifetime, then repair the size or ownership rule that allowed them."
+stage: 3
+module: process-memory
+slug: buffer-overflow-and-use-after-free
+order: 8
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-11
+syllabusItems: [S3-M02-I022, S3-M02-I023]
+prerequisites: [s3/process-memory/null-and-dangling-pointers]
+related: [s3/process-memory/heap-and-malloc, s3/process-memory/pointers-and-addresses]
+usedLater: [s3/process-memory/memory-leaks, s3/process-memory/reference-counting-gc]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [memory-safety, buffer-overflow, use-after-free, bounds, ownership, address-sanitizer]
+objectives:
+  - "Distinguish an access outside a buffer from an access after an allocation's lifetime ends."
+  - "Calculate valid byte offsets, including the extra byte required by a C string terminator."
+  - "Read an AddressSanitizer report and identify the invalid access, allocation, and release."
+  - "Repair a copy operation and an ownership sequence without hiding their errors."
+  - "Choose between borrowing, copying, and transferring ownership at a component boundary."
+mastery:
+  recognize:
+    - "Classify a write at index capacity as out of bounds and a read after free as use-after-free."
+  explain:
+    - "Explain why a mapped address and unchanged bytes do not prove that an access is valid."
+  implement:
+    - "Implement a byte-range check that rejects negative offsets and avoids offset-plus-count overflow."
+  debug:
+    - "Trace an invalid read back through the release and allocation, then repair the lifetime ordering."
+  design:
+    - "Specify who owns a queued buffer, when borrowing ends, and who releases it."
+  evaluate:
+    - "Explain why a clean sanitizer run and a null check are insufficient proofs of memory safety."
+references:
+  - title: "AddressSanitizer"
+    author: LLVM Project
+    type: docs
+    url: https://releases.llvm.org/16.0.0/tools/clang/docs/AddressSanitizer.html
+    section: "Introduction; Usage; Symbolizing the Reports; Limitations"
+    version: "Clang 16.0.0 documentation; examples tested with Apple Clang 16.0.0"
+    why: "Explains the instrumentation flags and how to read reports for bounds and lifetime violations."
+    free: true
+    offline: true
+    license: "Apache License 2.0 with LLVM exceptions"
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Programming languages — C, committee draft N1570"
+    author: "ISO/IEC JTC1/SC22/WG14"
+    type: spec
+    url: https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf
+    section: "3.4.3 undefined behavior; 6.2.4 object lifetime; 6.5.6 pointer arithmetic; 7.22.3 memory management"
+    version: "C11 committee draft, April 12, 2011; not the published C17 standard"
+    why: "Provides the precise language rules behind bounds, one-past pointers, and ended lifetimes."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Built-in Exceptions: IndexError"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/exceptions.html#IndexError
+    section: "IndexError"
+    version: "Python 3.13"
+    why: "Distinguishes Python's checked sequence indexing from unchecked native memory access."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Hardware-assisted AddressSanitizer Design Documentation"
+    author: LLVM Project
+    type: docs
+    url: https://clang.llvm.org/docs/HardwareAssistedAddressSanitizerDesign.html
+    section: "Introduction, comparison with ordinary AddressSanitizer"
+    version: "Living documentation, accessed November 11, 2026"
+    why: "Its introduction explains ordinary ASan's shadow memory, redzones, and quarantine; hardware tagging is optional further reading."
+    free: true
+    offline: true
+    license: "Apache License 2.0 with LLVM exceptions"
+    verified: true
+    verifiedAt: "2026-11-11"
+---
+
+## Why this matters
+
+A program reserves four bytes for a name, then writes five bytes into it. Another program releases a request buffer while a worker still needs to read it. Both can corrupt data or crash far from the original mistake, and neither has to fail on the first test. Finding the broken boundary or lifetime rule is more reliable than patching the line where the crash finally appears.
+
+## Where it fits
+
+[Null pointers and dangling pointers](/learn/3-systems/process-memory/null-and-dangling-pointers/) introduced pointers that refer to no object or to an object whose lifetime has ended. Here, you will track the actual read or write that crosses a boundary, reproduce it, and repair the surrounding contract.
+
+The next lesson covers [memory leaks](/learn/3-systems/process-memory/memory-leaks/): allocations retained longer than needed. Later, [reference counting](/learn/3-systems/process-memory/reference-counting-gc/) explains how counting live references can manage object lifetimes.
+
+```mermaid caption="Bounds and lifetime are separate checks on an access" alt="Pointers lead to two access checks, bounds and lifetime; both feed a decision about whether to access memory."
+flowchart TB
+  P["Pointer and intended access"] -->|which bytes?| B["Bounds check"]
+  P -->|which live allocation?| L["Lifetime check"]
+  B -->|inside the buffer| A["Continue checking access validity"]
+  L -->|allocation still alive| A
+```
+
+Read downward: a pointer supplies a location, but the two branches ask independent questions; both must pass before accessing memory.
+
+## Intuitive explanation
+
+Imagine renting a row of four storage lockers. You can place one box in each of your four lockers. A fifth box does not fit merely because there is another locker next door. Writing outside your rented row resembles a **buffer overflow**: writing beyond the storage reserved for a sequence of values.
+
+Now imagine returning the rental key while keeping a duplicate. Using the duplicate later resembles **use-after-free**: accessing storage after its allocation has been released. The lockers may look unchanged. They may even be rented to someone else. Neither situation extends your old rental.
+
+The mapping is precise: the rented row is the buffer, the rental period is its lifetime, and the duplicate key is an alias, another pointer to the same storage. An overflow breaks the spatial boundary, meaning *where*. Use-after-free breaks the temporal boundary, meaning *when*.
+
+Python already guards ordinary sequence indexing. This complete example tries to write a fifth byte into a four-byte `bytearray`, a mutable sequence of bytes:
+
+```python run title="a_checked_boundary.py"
+buffer = bytearray(b"ABCD")
+try:
+    buffer[4] = ord("!")
+except IndexError:
+    print("blocked: index 4 is outside four bytes")
+print(buffer)
+```
+
+```output
+blocked: index 4 is outside four bytes
+bytearray(b'ABCD')
+```
+
+The valid indexes are 0, 1, 2, and 3. Python raises an exception before changing the buffer. C's ordinary array indexing does not provide that Python guarantee; the native examples below make this difference observable.
+
+## Core explanation
+
+### Check the whole access, not just its starting address
+
+A **buffer** is a contiguous region used to store data. Its **capacity** is how many bytes or elements it can hold; always state which unit you mean. Its **length** is how much data is currently stored. A four-byte buffer may hold a two-byte message.
+
+For a buffer with byte capacity `capacity`, a one-byte access at `offset` needs `0 <= offset < capacity`. For an access of `count` bytes, check:
+
+1. The offset and count are nonnegative.
+2. The offset is at most the capacity.
+3. The count is at most `capacity - offset`.
+
+For example, a four-byte access starting at byte 6 does not fit an eight-byte buffer. The starting byte is inside, but only two bytes remain. Check the destination range when writing and the source range when reading.
+
+Why subtraction? In C, `size_t` is an unsigned integer type used for sizes. Unsigned addition wraps when a result exceeds its representable range. Checking `offset + count <= capacity` can therefore accept an enormous request. Check `offset <= capacity` first, then use `count <= capacity - offset`. Python integers do not have this fixed-width wraparound, but the same formulation makes the intended rule clear.
+
+Keep byte counts separate from element counts. Suppose an array contains four elements and each element occupies two bytes. Its element capacity is four, while its byte capacity is eight. Passing “four” to a function expecting bytes copies only half the storage; passing “eight” to a function expecting elements requests too much. Name the units in parameter names or documentation before writing the check.
+
+An input length can also be correct for one side of a copy and wrong for the other. A twelve-byte message may exist completely in a source buffer while the destination holds only eight bytes. Checking that the message arrived intact establishes readable source data. It does not establish writable destination capacity. Draw both ranges when reviewing a copy.
+
+An out-of-bounds **write** is a buffer overflow; an out-of-bounds **read** is often called a buffer overread. Either can violate memory safety. A write can damage other data; a read can expose data the caller should never receive. These bugs can affect local arrays, dynamically allocated buffers, or global arrays. “Buffer overflow” does not mean “the function-call stack grew too large.”
+
+### Strings add a byte you cannot see
+
+A C string ends with a zero byte, written `\0`, called its **null terminator**. It is data in the buffer, not a null pointer. The text `"CAT"` requires four bytes: three letters and the terminator. Four letters require five bytes if they must be represented as a C string.
+
+For `n` data bytes plus a terminator, require `capacity > n` before copying. This comparison avoids calculating `n + 1` in a size check. A function that accepts arbitrary bytes may also reject embedded zero bytes, because string readers would treat the first zero as the end.
+
+Do not rely on the word “bounded” in a function description. A copy can obey the supplied limit and still overflow if that limit exceeds the actual destination capacity. A length value is useful only when it describes the storage that accompanies it.
+
+### Lifetime belongs to the allocation
+
+An **allocation** is storage obtained for an object or buffer. Its **lifetime** is the interval during which that object exists. In the C heap examples here, successful `malloc` starts that interval and `free` ends it.
+
+An **owner** is the component responsible for releasing the allocation. A **borrower** may temporarily access it under an agreement that the owner keeps it alive. A raw C pointer does not record or enforce that agreement.
+
+Follow this sequence:
+
+1. An owner allocates a buffer and checks for allocation failure.
+2. A borrower receives an alias and reads the buffer while it is alive.
+3. The borrower finishes and stops using that alias.
+4. The owner releases the buffer exactly once.
+
+Swap steps 3 and 4, and a later borrowed read becomes use-after-free. Setting the owner's pointer to `NULL` afterward changes only that pointer variable. It cannot update copies elsewhere. Do not dereference, compare, or copy a stale C pointer to “check whether it still works.”
+
+The last use can be hidden behind a function boundary. Consider a handler that hands a pointer to a queue, then releases the request storage. Queue insertion may finish immediately, while the consumer runs much later. The handler's final source line is not the allocation's final use. The ownership agreement must include the future consumer, including what happens if its job is canceled.
+
+This also explains why a length check cannot repair use-after-free. You could store the original capacity beside every alias and check every index correctly. If the owner ends the allocation first, every later access through those aliases still fails the lifetime requirement. Size metadata and lifetime management solve different parts of the problem.
+
+| Task | Wrong approach | Repair |
+|---|---|---|
+| Fill `capacity` bytes | Loop while `i <= capacity` | Loop while `i < capacity` |
+| Store `n` bytes as a C string | Reserve exactly `n` bytes | Reserve space for the terminator too |
+| Copy into caller storage | Trust an unrelated input length | Validate against the actual destination capacity |
+| Use a borrowed buffer | Release it before the borrower finishes | End all borrowed uses before release |
+| Diagnose a stale alias | Check whether the owner is null | Trace which allocation the alias borrowed and when it ended |
+
+### Why there is no promised crash
+
+C calls these invalid accesses **undefined behavior**: the language gives no required result. A program may crash, print plausible data, corrupt another value, or behave differently after optimization. A successful-looking run proves none of the necessary access rules.
+
+Bounds and lifetime are two essential checks, not a complete definition of all C correctness. Reads must also use initialized values, writes must target writable storage, and types and alignment must satisfy the language rules. Here we isolate bounds and lifetime so that each failure has one clear cause.
+
+## Diagrams and flows
+
+<Figure caption="Four reserved byte slots have no slot numbered four" alt="A pointer buf refers to an allocation with byte offsets 0 through 3; a separate marker states that offset 4 is outside the allocation.">
+<MemoryDiagram
+  alt="buf points to four live bytes, labeled 0 A, 1 B, 2 C, and 3 D. Offset 4 is outside this buffer."
+  frames={[{ label: 'Local pointer', names: [{ name: 'buf', ref: 'B' }] }]}
+  objects={[
+    { id: 'B', type: '4-byte allocation', note: 'alive', items: ['0: A', '1: B', '2: C', '3: D'] },
+    { id: 'OUT', type: 'Boundary marker', value: 'offset 4: outside this buffer' },
+  ]}
+/>
+<Fragment slot="guide">
+Read the pointer arrow as “refers to”: the four numbered cells are the whole buffer, and the separate boundary marker explains why a fifth write cannot belong to it. The marker is not a real neighboring object or a promised memory layout.
+</Fragment>
+</Figure>
+
+The next pictures track conceptual C pointer relationships. The crossed-out allocation is a historical record, not an object that remains valid to access. Predict which pointer variables change when the owner is cleared.
+
+<Stepper title="One allocation, two aliases, one lifetime">
+<Step title="1. Allocate and initialize">
+<Figure caption="The owner points to one live allocation" alt="Local pointer owner points to a live allocation containing A.">
+<MemoryDiagram
+  alt="owner refers to allocation A, whose first byte is A."
+  frames={[{ label: 'Local pointers', names: [{ name: 'owner', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'allocation', note: 'alive', items: ['A'], state: 'new' }]}
+/>
+<Fragment slot="guide">
+Start at `owner` and follow its arrow to the live box; successful allocation created this lifetime, and initialization supplied the byte a borrower will read.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Give a borrower an alias">
+<Figure caption="Copying the pointer creates no second allocation" alt="owner and borrowed both point to the same live allocation.">
+<MemoryDiagram
+  alt="owner and borrowed both refer to allocation A."
+  frames={[{ label: 'Local pointers', names: [{ name: 'owner', ref: 'A' }, { name: 'borrowed', ref: 'A', state: 'new' }] }]}
+  objects={[{ id: 'A', type: 'allocation', note: 'alive', items: ['A'] }]}
+/>
+<Fragment slot="guide">
+Follow either arrow to the same box: copying the pointer creates a second way to access the allocation, without creating a second lifetime or extending the first one.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Release too early and clear the owner">
+<Figure caption="The borrower still holds a stale pointer after release" alt="owner has been set to null; borrowed has a stale relationship to the ended allocation.">
+<MemoryDiagram
+  alt="owner is NULL; borrowed is stale, and allocation A is marked as ended."
+  frames={[{ label: 'Local pointers', names: [{ name: 'owner = NULL', state: 'changed' }, { name: 'borrowed (stale)', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'former allocation', note: 'lifetime ENDED; do not access', state: 'garbage' }]}
+/>
+<Fragment slot="guide">
+Read the remaining arrow as a stale relationship, not permission: release ended the box's lifetime, while assigning null changed only the owner's variable.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. Attempt the borrowed read">
+<Figure caption="The read fails the lifetime requirement even at offset zero" alt="borrowed at offset zero targets the former allocation, whose lifetime has ended.">
+<MemoryDiagram
+  alt="borrowed[0] attempts to read the ended allocation; no valid read result is shown."
+  frames={[{ label: 'Attempted access', names: [{ name: 'borrowed[0]: invalid', ref: 'A', state: 'changed' }] }]}
+  objects={[{ id: 'A', type: 'former allocation', note: 'no valid value to read', state: 'garbage' }]}
+/>
+<Fragment slot="guide">
+Follow the attempted read to the ended box: index zero would fit the old size, but the time of access makes the operation invalid, so the diagram deliberately supplies no result.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Python outputs were checked with **CPython 3.13.1**. Native programs use **C17**, compiled with **Apple Clang 16.0.0 on macOS arm64**. The corrected C outputs shown here came from ordinary builds without sanitizer instrumentation. C blocks run in a terminal, not in the browser: save each under its displayed filename in one working directory. The Python cells are safe models or ordinary checked operations; they do not corrupt native memory.
+
+{/* Author verification: all three ASan builds compiled, but the installed runtime failed during initialization, including for the valid copy program. The RUN-OUTSIDE markers below reserve space for real diagnostics; no sanitizer error report or successful sanitizer rerun is claimed as observed here. */}
+
+**AddressSanitizer (ASan)** adds checks to a compiled program to detect certain invalid accesses. The examples use `-fsanitize=address` at compilation and linking, `-g` for debug information, and `-fno-omit-frame-pointer` to help produce call traces. `-O0` keeps these tiny teaching examples easy to follow; it is not a required production setting. Warnings flag suspicious source code but do not replace runtime checks.
+
+### 1. Minimal: reproduce one extra write
+
+The loop below allocates four bytes and tries to write five. `size_t` is the size type introduced above; `malloc` returns `NULL` if allocation fails. `EXIT_FAILURE` reports unsuccessful termination to the shell.
+
+```c title="overflow.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    const size_t capacity = 4;
+    char *buffer = malloc(capacity);
+    if (buffer == NULL) {
+        return EXIT_FAILURE;
+    }
+    for (size_t i = 0; i <= capacity; ++i) {  // BUG: includes index 4.
+        buffer[i] = 'A';
+    }
+    puts("filled four bytes");
+    free(buffer);
+    return EXIT_SUCCESS;
+}
+```
+
+```bash title="Compile and run the intentional overflow"
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer overflow.c -o overflow
+./overflow
+```
+
+{/* <!-- RUN-OUTSIDE: cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer overflow.c -o overflow && ./overflow --> */}
+
+**Execution flow.** Writes at indexes 0 through 3 succeed. ASan stops the program at index 4, before `puts`. A **call trace** lists the functions active when the operation occurred. The error report identifies the write and the allocation whose boundary it crossed.
+
+**Repair.** Replace `i <= capacity` with `i < capacity` and save as `overflow_fixed.c`. This ordinary build of the repaired program produced the output below:
+
+```bash title="Run the repaired loop"
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g overflow_fixed.c -o overflow_fixed
+./overflow_fixed
+```
+
+```output
+filled four bytes
+```
+
+This buffer holds four bytes, not a terminated string. Passing it to a string-printing function would introduce a different bug. Fix the intended representation, not just the observed exception.
+
+Also rerun the repair with ASan enabled; the ordinary build's output alone does not establish the absence of invalid accesses.
+
+{/* <!-- RUN-OUTSIDE: cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer overflow_fixed.c -o overflow_fixed && ./overflow_fixed --> */}
+
+### 2. Intermediate: enforce a byte-range contract
+
+This browser cell models the check a native copying function needs. We accept an empty range at the end because it touches no byte; the native operation must still satisfy its own pointer requirements.
+
+```python run title="range_check.py"
+def fits(capacity: int, offset: int, count: int) -> bool:
+    return (
+        capacity >= 0
+        and 0 <= offset <= capacity
+        and 0 <= count <= capacity - offset
+    )
+
+for offset, count in [(0, 4), (4, 0), (4, 1), (3, 2), (-1, 1)]:
+    print(offset, count, fits(4, offset, count))
+```
+
+```output
+0 4 True
+4 0 True
+4 1 False
+3 2 False
+-1 1 False
+```
+
+**Common mistake.** Python accepts some negative indexes as positions counted from the end. This API describes forward byte offsets, so it rejects negatives explicitly. Translate the contract, not Python's indexing convenience, into C.
+
+### 3. Advanced debugging: a read through a stale alias
+
+This program initializes the byte before releasing it. Its failure is therefore about lifetime, not uninitialized data. `putchar` prints one character; evaluating its argument already performs the invalid read.
+
+```c title="use_after_free.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    char *owner = malloc(4);
+    if (owner == NULL) {
+        return EXIT_FAILURE;
+    }
+    owner[0] = 'A';
+    char *borrowed = owner;
+    free(owner);
+    owner = NULL;
+    putchar(borrowed[0]);  // BUG: the borrowed allocation has ended.
+    putchar('\n');
+    return EXIT_SUCCESS;
+}
+```
+
+```bash title="Compile and run the intentional stale read"
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer use_after_free.c -o use_after_free
+./use_after_free
+```
+
+{/* <!-- RUN-OUTSIDE: cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer use_after_free.c -o use_after_free && ./use_after_free --> */}
+
+Use the report as a three-event investigation:
+
+1. Find the invalid operation: here a one-byte **read**, not a write.
+2. Find where that allocation was freed, then where it was allocated. A UAF report normally includes these separate traces.
+3. Trace the alias assignment between those events. Clearing `owner` never changes `borrowed`.
+4. Move both `putchar` calls before `free(owner)` and save as `use_after_free_fixed.c`. Verify the resulting output, then rerun with ASan to check the repair.
+
+```bash title="Run the repaired lifetime sequence"
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g use_after_free_fixed.c -o use_after_free_fixed
+./use_after_free_fixed
+```
+
+```output
+A
+```
+
+The instrumented rerun is recorded separately from the ordinary build above:
+
+{/* <!-- RUN-OUTSIDE: cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer use_after_free_fixed.c -o use_after_free_fixed && ./use_after_free_fixed --> */}
+
+In this synchronous example, changing the order fixes the lifetime. If a queued worker will use the buffer later, moving two nearby lines may not suffice. The worker needs an independent copy or ownership that lasts until it finishes.
+
+### 4. Real world: accept a short label without truncation
+
+Suppose a native interface receives a label as bytes and a byte count. Silently shortening a label could change which account or setting it names. This implementation rejects an oversized label and leaves the destination unchanged on failure.
+
+The caller promises that `src` has `length` readable bytes and `dst` has `capacity` writable bytes, both alive throughout the call. Their regions must not overlap. A function cannot prove those promises from two raw pointers. `const` prohibits changing source bytes through `src`; it does not keep them alive.
+
+```c title="copy_label.c"
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+static bool copy_label(char *dst, size_t capacity,
+                       const char *src, size_t length) {
+    if (dst == NULL || src == NULL || capacity == 0 || length >= capacity) {
+        return false;
+    }
+    if (memchr(src, '\0', length) != NULL) {
+        return false;  // Embedded zero would shorten the visible label.
+    }
+    memcpy(dst, src, length);
+    dst[length] = '\0';
+    return true;
+}
+
+int main(void) {
+    char label[4] = "old";
+    bool accepted = copy_label(label, sizeof label, "CAT", 3);
+    printf("accepted=%d label=%s\n", (int)accepted, label);
+    accepted = copy_label(label, sizeof label, "BIRD", 4);
+    printf("accepted=%d label=%s\n", (int)accepted, label);
+    return 0;
+}
+```
+
+```bash title="Compile and run the checked copy"
+cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g copy_label.c -o copy_label
+./copy_label
+```
+
+```output
+accepted=1 label=CAT
+accepted=0 label=CAT
+```
+
+Check the same accepted and rejected inputs in an instrumented build as well:
+
+{/* <!-- RUN-OUTSIDE: cc -std=c17 -Wall -Wextra -Wpedantic -O0 -g -fsanitize=address -fno-omit-frame-pointer copy_label.c -o copy_label && ./copy_label --> */}
+
+**Execution flow.** `memchr` searches for an embedded zero. `memcpy` copies exactly the validated data length; it does not append a terminator. The final assignment writes the terminator into the reserved slot. Rejection happens before any destination write.
+
+**Alternative implementations.** For a formatted string, `snprintf` can limit writes, but its result still needs a truncation check. For arbitrary binary data, keep an explicit length and omit string termination entirely. When a managed `bytes` value is enough, use it instead of introducing a native allocation.
+
+## Mental model
+
+**Before touching memory, ask: does the whole access fit, and does the original object still exist?**
+
+Draw a rectangle for the buffer's byte range and a timeline for its lifetime. An access needs a valid position on both. This simplifies C's full rules: passing these two checks does not establish initialization, correct type, alignment, or thread safety.
+
+## How it works underneath
+
+### The operating system does not know your array length
+
+The processor performs loads and stores at addresses. The operating system maps pages, fixed-size regions of virtual memory, and assigns access permissions to them. A small array usually occupies only part of a page. Writing just past that array can remain inside a writable page, so hardware page protection may permit the instruction.
+
+A **segmentation fault** is a failure caused by certain invalid memory accesses, such as accessing an unmapped or protected region. It is not the inevitable outcome of violating a C array boundary. The language boundary can be much smaller than the boundary the hardware checks.
+
+Similarly, an **allocator**, the library machinery behind operations such as `malloc` and `free`, can retain freed storage for reuse. Releasing an object does not necessarily unmap its page or erase its bytes. Reuse can turn an old pointer into a route toward unrelated data. A coincidentally reused address does not restore the old pointer's lifetime; obtain and use the new allocation's pointer instead.
+
+### The sanitizer adds information ordinary pointers lack
+
+ASan uses **shadow memory**, separate bookkeeping that describes which application bytes may be accessed. **Redzones** are inaccessible regions around protected allocations. Released allocations can spend time in a **quarantine**, a delayed-reuse area that helps expose stale accesses. Instrumented accesses check this bookkeeping and report a violation. These mechanisms are described in LLVM's [comparison of ASan and hardware-assisted ASan](https://clang.llvm.org/docs/HardwareAssistedAddressSanitizerDesign.html).
+
+This is diagnostic machinery, not a proof over all executions. Unexecuted paths remain untested. An overflow between fields inside one allocation may escape the checks, and a sufficiently late stale access may reach storage that has become addressable again. Avoid turning “ASan did not report it” into “the access is valid.”
+
+<Callout type="deeper" title="One past the end is a boundary, not an element">
+C allows forming a pointer one past an array's last element for operations such as loop termination, but not dereferencing it. With four elements, the end boundary follows element 3; it is not element 4. This is distinct from forming a pointer arbitrarily far beyond an array, which is not generally allowed. See N1570 §6.5.6 in the references.
+</Callout>
+
+### Why the Python model behaves differently
+
+Ordinary Python objects retain storage while live strong references keep them reachable, and built-in sequences check indexes. `del owner` removes one binding; another binding can keep the same object alive. It is not equivalent to freeing storage under every alias.
+
+Native extensions and foreign-function interfaces, which call machine-code libraries from Python, can still contain these C bugs. Use the safe Python exercises to reason about contracts, while using native diagnostics when investigating the underlying library.
+
+## Misconceptions
+
+<Callout type="misconception" title="If it did not crash, that byte belongs to me">
+A writable page can contain several objects. Hardware permission to access the page does not grant permission to access every object in it. Test the buffer contract rather than the absence of a crash.
+</Callout>
+
+<Callout type="misconception" title="I set the pointer to null, so every alias is safe">
+Assigning `NULL` changes one variable. Copies in other variables remain stale after release. The repair is to end their use before release or give their users independent storage.
+</Callout>
+
+<Callout type="misconception" title="Reading freed memory is harmless because I am not writing">
+The read itself violates lifetime rules. It can expose another object's data, feed a false length into a later copy, or fail immediately. Reading is not a safe validity test.
+</Callout>
+
+<Callout type="misconception" title="Four letters fit in a four-byte C string buffer">
+Four letters fit as four raw bytes. A C string needs a fifth byte for its terminator. Specify which representation the interface accepts.
+</Callout>
+
+<Callout type="misconception" title="A passing sanitizer run proves memory safety">
+A run examines particular executed accesses with particular instrumentation. It does not examine every input, every schedule, or every possible boundary inside an allocation. Keep the checks and ownership rules even when the tests pass.
+</Callout>
+
+<Callout type="still-confused" title="Use two columns on paper">
+Write “range” in one column and “lifetime” in the other. For a four-byte allocation, reading offset 3 before release passes both. Writing offset 4 before release fails range. Reading offset 0 after release fails lifetime. Notice that a correct index cannot repair an ended lifetime, and keeping storage alive cannot create an extra slot.
+</Callout>
+
+## In practice
+
+Start with the smallest input that reproduces the problem under ASan. Retain the report, including the first invalid operation and the allocation and release traces. Fix the earliest broken contract, then rerun the reproducer and add boundary tests. Do not merely move the symptom out of view by changing unrelated allocation sizes.
+
+The lab's ordinary builds ran on the tested macOS toolchain; the sanitizer diagnostics still require the marked verification runs. On a Linux system with a Clang installation and its ASan runtime, use `clang` in place of `cc`; this Linux variant was not executed here. LLVM's [ASan usage and symbolization documentation](https://releases.llvm.org/16.0.0/tools/clang/docs/AddressSanitizer.html) explains the flags and how to obtain source lines in reports. Addresses, process identifiers, paths, and call-trace formatting vary between runs.
+
+Teams put instrumented native builds in continuous integration, meaning automated checks for proposed changes. Boundary tests include empty input, exact fit, one byte too many, and the largest supported size. **Fuzzing** generates many inputs to search for failures; combining it with sanitizer builds helps detect errors that a normal output comparison might miss.
+
+For the label example, “exact fit” means three data bytes in a four-byte destination, because the terminator consumes the final byte. Test four data bytes as a separate rejection case. Compare the destination with its original value after rejection; otherwise a test can miss a function that reports failure only after partially overwriting useful data.
+
+For a lifetime repair, keep the scheduling condition that exposed the bug. A queued job test should allow the request to finish before running the worker. If the test always runs the worker immediately, it can accidentally keep the source alive and conceal the very behavior the ownership contract must prevent.
+
+**Performance.** Sanitizer instrumentation consumes time and extra memory. Measure its cost separately from the ordinary build. Copying a buffer also costs time and memory proportional to its length, so frequent large copies deserve measurement. Neither overhead justifies leaving a known lifetime violation in place.
+
+**Security.** An invalid write can change data that controls later program behavior. An invalid read can disclose data. Address randomization and other exploit mitigations can reduce some attack opportunities, but they do not repair the invalid access.
+
+**Concurrency.** With threads, another thread can release storage after a “still alive” check and before the access. Protection must cover the access itself and coordinate with release. A lifetime model that works in a single-threaded exercise is not automatically a safe shared-memory design.
+
+**When not to add this machinery.** Ordinary Python sequence code usually needs input validation and Python tests, not a hand-built allocator or an ASan build. Use native diagnostics when native code is involved. Avoid raw pointers when a managed byte sequence satisfies the requirement.
+
+## Design perspective
+
+Bounds belong in the interface: pair a buffer with its actual capacity and define whether lengths include terminators. Lifetime belongs there too: say whether a parameter is borrowed for the call or retained afterward. A pointer-and-length pair helps with bounds reasoning but does not extend lifetime.
+
+| Approach | Who keeps the data alive? | Cost and limitation |
+|---|---|---|
+| Borrow during one call | Caller | Avoids a copy; the callee must not retain the pointer |
+| Copy into owned storage | Receiver | Costs a copy proportional to size; source must survive the copy |
+| Transfer ownership | Receiver after transfer | Avoids copying; sender must stop using its old aliases |
+| Managed shared object | Runtime or managed ownership mechanism | Adds bookkeeping; mutation still needs coordination |
+
+```mermaid caption="Choose ownership by how long the receiver needs the bytes" alt="If the receiver needs bytes only during the call, borrow. If it retains them and the sender can surrender ownership, transfer. Otherwise copy or use managed shared ownership."
+flowchart TB
+  Q{"Needed after return?"} -->|no| B["Borrow during the call"]
+  Q -->|yes| T{"Can sender give up ownership?"}
+  T -->|yes| O["Transfer ownership explicitly"]
+  T -->|no| C["Copy or use managed sharing"]
+```
+
+Read each labeled branch as an interface promise: the receiver's last use determines the lifetime it needs, and the sender's future use determines whether transfer is possible.
+
+For a queued image-processing job, copying a small label is often straightforward. Copying a large image for every stage can be expensive. Transferring ownership lets the queue keep one buffer alive until processing ends, provided cancellation and failure paths also release it correctly. Managed sharing can support multiple consumers, but sharing writable data creates a separate coordination problem.
+
+These choices change component boundaries. A parser that returns a borrowed view ties its result to the input's lifetime. A parser that returns an owned value lets callers store the result independently. Document that difference where callers decide whether to queue, cache, or return the result.
+
+<Callout type="design" title="The review question">
+“Where does this capacity come from, who keeps this allocation alive through the last access, and who releases it?” If any answer depends on an undocumented caller habit, make that habit an explicit contract or change the interface.
+</Callout>
+
+## Exercises
+
+Work from classification to implementation and design. The Python exercises model native contracts without performing unsafe native accesses; each coding exercise includes automatic tests.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to retain
+
+**Spatial safety** concerns access bounds. **Temporal safety** concerns object lifetimes. A dangling pointer describes a stale pointer; use-after-free describes accessing released storage through one. An overread reads outside a buffer; an overflow writes outside it.
+
+| Expression or operation | What it establishes |
+|---|---|
+| `i < capacity` | An upper bound for a one-element access; units and lower bounds still matter |
+| `count <= capacity - offset` | A range fits after checking `offset <= capacity` |
+| `length < capacity` | Space exists for data plus a one-byte terminator |
+| `sizeof array` | Byte size of that actual array; `sizeof pointer` is just the pointer's size |
+| `free(owner)` | Ends that allocation's lifetime; does not clear all aliases |
+| `owner = NULL` | Clears one pointer variable; creates no new lifetime guarantee |
+
+### Rules and interview checks
+
+Validate before accessing, preserve units, and handle rejection before modifying the destination. Test the last valid byte and the first invalid byte. Review the final borrower as carefully as the first owner.
+
+Explain these aloud: Why can an overflow occur without a crash? Why can a correct index still be invalid? Why does an allocation need five bytes for four letters as a C string? A good answer names the page boundary, the ended lifetime, and the terminator respectively.
+
+The next lesson's [memory leak](/learn/3-systems/process-memory/memory-leaks/) retains storage too long; use-after-free releases it before its last use. “Never free anything” trades one bug for another rather than designing a valid lifetime.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Diagnose a buffer access with both a byte-range calculation and an allocation timeline.
+- Reproduce each native failure under ASan, repair it, and explain why the repaired access is valid.
+- Choose and document ownership for a buffer that crosses a call or queue boundary.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -58,3 +58,6 @@ Write only `content/stages/<stageDir>/<module>/<slug>/`, containing `index.mdx`,
 
 ## Finish
 Run `node scripts/lint-content.mjs` and fix your lesson until it reports zero errors. Errors in other lessons are not yours to fix. Then stop and summarize what you wrote and which commands still need `RUN-OUTSIDE`.
+
+## Billing rule
+Never use an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY) or any per-token paid API. Codex must stay logged in with ChatGPT. If a usage cap is hit, wait for the reset.

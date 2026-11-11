@@ -1,3 +1,4 @@
 - [SE Academy build style](se-academy-build-style.md) — many parallel agents, auto-resume after limits
 - [SE Academy project state](se-academy-project.md) — spec in SPEC.md, workflow run IDs, where to resume
 - [Model roles](model-roles.md) — Sonnet workers, Opus checkers, Codex CLI for bulk drafting; wait for user's go
+- [No paid APIs](no-paid-api.md) — only subscription logins (Claude Code, Codex via ChatGPT); never API keys

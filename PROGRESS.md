@@ -98,3 +98,10 @@ subprocess-signal-atexit, networking-modules, text-and-functional-helpers, sqlit
 files-and-io: opening-files, reading-and-writing). Fixed duplicate_name.py output (warning captured) in archives-zipfile-gzip.
 Lessons complete: Stage 0 29/32, Stage 1 120/194, Stage 2 7/180, Stages 3-9 none.
 Next: remaining Stage 1 lessons (74), finish Stage 0, then Stage 2 content.
+
+## Merge update (Stage 1 protocols/exceptions/modules/stdlib wave)
+Merged 15 Stage 1 lesson branches (metaclasses, tracebacks, import-system, packages, relative-and-absolute-imports,
+circular-imports, project-layout, datetime-and-zoneinfo, numbers-math-decimal, random-secrets-uuid, hashing-hashlib-hmac,
+binary-data-pickle-struct, logging, subprocess-signal-atexit, networking-modules). verify-code 1805/1805 pass, build ok.
+Lessons complete: Stage 0 29/32, Stage 1 124/194, Stage 2 7/180, Stages 3-9 none.
+Next: remaining Stage 1 lessons (70), finish Stage 0, then Stage 2 content.

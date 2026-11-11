@@ -46,6 +46,7 @@ def demonstrate() -> None:
                 print("css:", css.status_code, css.mimetype)
                 print(css.get_data(as_text=True).strip())
                 etag = css.headers["ETag"]
+                print("cache-control:", css.headers["Cache-Control"])
             with client.get(
                 "/static/site.css", headers={"If-None-Match": etag}
             ) as cached:

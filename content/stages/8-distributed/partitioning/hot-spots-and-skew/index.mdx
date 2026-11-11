@@ -1,0 +1,478 @@
+---
+id: s8/partitioning/hot-spots-and-skew
+code: "8.05.03"
+title: "Hot spots and skewed workloads"
+description: "Diagnose uneven partition workloads and choose a remedy that preserves the application's read and write guarantees."
+stage: 8
+module: partitioning
+slug: hot-spots-and-skew
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-11
+syllabusItems: [S8-M01-I017]
+prerequisites: [s8/partitioning/consistent-hashing]
+related: [s8/partitioning/key-range-vs-hash]
+usedLater: [s8/partitioning/rebalancing, s8/partitioning/choosing-a-shard-key]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [partitioning, sharding, hot-spots, skew, capacity, salting]
+objectives:
+  - "Distinguish storage skew, access skew, and unequal work per request."
+  - "Calculate per-partition demand and identify overload hidden by a cluster average."
+  - "Implement deterministic write buckets and explain their read cost."
+  - "Choose between caching, splitting work, moving partitions, and limiting demand."
+mastery:
+  recognize:
+    - "Identify a hot key or hot range from partition and key-level measurements."
+  explain:
+    - "Explain why consistent hashing cannot divide repeated requests for one unchanged key."
+  implement:
+    - "Compute partition work totals and route independent events into stable buckets."
+  debug:
+    - "Find a routing function whose suffix never varies within the hot key."
+  design:
+    - "Propose a mitigation with an explicit read path, retry policy, and consistency requirement."
+  evaluate:
+    - "Compare peak utilization before and after a remedy without relying on average load."
+references:
+  - title: "Designing partition keys to distribute your workload in DynamoDB"
+    author: Amazon Web Services
+    type: docs
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-uniform-load.html
+    section: "Partition key design and the uniformity comparison table"
+    version: "DynamoDB Developer Guide, rolling documentation checked 2026-11-11"
+    why: "Shows how key choice and access frequency combine to produce hot partitions."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Using write sharding to distribute workloads evenly in your DynamoDB table"
+    author: Amazon Web Services
+    type: docs
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-sharding.html
+    section: "Sharding using random suffixes; Sharding using calculated suffixes"
+    version: "DynamoDB Developer Guide, rolling documentation checked 2026-11-11"
+    why: "Explains the read costs of random and calculated write suffixes."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Schema design best practices"
+    author: Google Cloud
+    type: docs
+    url: https://docs.cloud.google.com/bigtable/docs/schema-design
+    section: "Row keys to avoid; Time-based data"
+    version: "Bigtable documentation, rolling documentation checked 2026-11-11"
+    why: "Connects timestamp-leading keys to hot ranges and explains the range-query trade-off."
+    free: true
+    offline: true
+    license: "CC BY 4.0 for documentation, except as otherwise noted"
+    verified: true
+    verifiedAt: "2026-11-11"
+---
+
+## Why this matters
+
+A launch page lives on one **partition**, a separately managed subset of data, and receives 90 reads per second while three other partitions receive 10 each. Each partition can handle 40, so the cluster looks comfortably below its combined capacity of 160 even as launch-page requests pile up. Adding machines helps only if the overloaded work can reach their capacity.
+
+## Where it fits
+
+A **shard** is another name for a partition. The previous lesson, [consistent hashing and virtual nodes](/learn/8-distributed/partitioning/consistent-hashing/), explained how keys get owners; virtual nodes are multiple positions assigned to one machine on the hash ring. Here we ask how much work those owners receive.
+
+```mermaid caption="Placement comes before measuring workload" alt="Consistent hashing leads to workload diagnosis, which leads to rebalancing."
+flowchart TB
+  H["Consistent hashing"] -->|assigns owners| W["Hot spots and skew"]
+  W -->|identifies overloaded owners| R["Rebalancing"]
+```
+
+Read downward: placement assigns data, measurement finds concentrated work, and the next lesson on [rebalancing](/learn/8-distributed/partitioning/rebalancing/) explains moving or splitting partitions to change their owners.
+
+## Intuitive explanation
+
+Imagine four service desks, each responsible for particular customer accounts. Each desk stores ten account folders. One account suddenly brings 80 extra visitors, all sent to the same desk.
+
+The folders represent stored records. Visitors represent requests. The desk assignment represents routing by key. Equal folder counts say nothing about queue lengths, because visitors do not choose accounts uniformly.
+
+Opening a fifth desk will not help until some visitors can use it. Moving the popular account's folder moves its entire queue. Letting several desks answer questions from copies can help reads; letting them independently spend the same account balance requires coordination.
+
+Here is the arithmetic for the launch example. Predict both values before running it.
+
+```python run title="average_vs_peak.py"
+requests = [90, 10, 10, 10]
+print("average:", sum(requests) / len(requests))
+print("hottest:", max(requests))
+```
+
+```output
+average: 30.0
+hottest: 90
+```
+
+The average fits beneath 40. The busiest partition does not.
+
+## Core explanation
+
+**Skew** means an uneven distribution. A **hot spot** is a key, range, partition, or machine receiving disproportionately heavy work. A **hot key** concentrates access on one key; a **hot range** concentrates access on neighboring keys. Hotness describes concentration; overload occurs when demand exceeds the capacity serving it.
+
+| Kind of imbalance | What to measure | Example |
+|---|---|---|
+| Storage skew | Stored bytes per partition | One customer stores most attachments |
+| Access skew | Requests per key and partition | One product becomes popular |
+| Work skew | Processing time or bytes per request | One report scans far more records |
+
+A **node** is a machine or process hosting partitions. Several partitions can share a node, so distinct partition labels do not prove independent capacity. Conversely, equally busy partitions can overload a smaller node first.
+
+### Measure demand against the matching capacity
+
+For partition `i`, let `lambda_i` be incoming requests per second and `mu_i` its sustainable requests per second for that request mix. **Utilization** is the ratio `rho_i = lambda_i / mu_i`. For the launch partition, `90 / 40 = 2.25`: demand is 225% of capacity.
+
+Under a simple queue model, each second ends with `max(0, old_queue + arrivals - capacity)` waiting requests. With constant arrivals, the launch queue grows by 50 per second. Other partitions cannot drain it because routing keeps sending those requests to its owner.
+
+For equal-capacity partitions, **peak-to-mean ratio** is maximum load divided by average load. Here it is `90 / 30 = 3`. This describes imbalance, not safety: four partitions each receiving 90 have ratio 1 and are all overloaded. An all-zero window has no traffic; report that explicitly instead of dividing by zero.
+
+### Find what is concentrated
+
+1. Compare partitions over the same time window, separating reads and writes.
+2. Compare request rates, work per request, and measured capacity.
+3. Inspect the hottest partition's keys or key ranges.
+4. Determine whether one indivisible operation dominates, or many independent operations happen to share an owner.
+
+Hashing spreads *distinct keys*. Repeating one key repeats its destination. More virtual nodes improve placement flexibility, but do not create new routing choices for the same key. AWS documents that even many device IDs can distribute work poorly when one device dominates. [DynamoDB partition-key guidance](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-uniform-load.html).
+
+| Tempting fix | Better response |
+|---|---|
+| Check only record counts | Measure requests and work as well as stored bytes |
+| Add nodes for one hot write key | Identify independent work that can use other nodes |
+| Hash the same account again | Introduce a varying event identifier if writes are separable |
+| Split a timestamp range repeatedly | Check whether new writes still follow its newest edge |
+
+## Diagrams and flows
+
+<Figure caption="Application containers and the hot partition's owner" alt="A client calls an application router, which sends launch reads to partition P0 on node A and other reads to P1 on node B.">
+
+```mermaid alt="Client, application router, and two storage nodes; P0 receives 90 reads per second while P1 receives 10."
+flowchart TB
+  C["Client"] -->|read key| R("Application service<br/>key router")
+  subgraph A["Storage node A"]
+    P0[("P0: launch<br/>90 reads/s")]
+  end
+  subgraph B["Storage node B"]
+    P1[("P1: other keys<br/>10 reads/s")]
+  end
+  R -->|launch key| P0
+  R -->|other keys| P1
+```
+
+<Fragment slot="guide">
+Follow the client through the application container to its storage owner: labeled arrows show routing, cylinders hold data, and node boundaries explain why P1's spare capacity cannot serve P0 automatically; P2 and P3 are omitted.
+</Fragment>
+</Figure>
+
+**Write sharding**, or **salting**, adds a varying bucket identifier to a logical key so independent writes can use different partition keys. A **bucket** is one such application-defined subdivision. For example, events for `launch` can become `launch#0` and `launch#1`.
+
+<Figure caption="Numbered request flow for a sharded event count" alt="An application routes an event to one bucket, acknowledges its write, then reads both buckets to produce a total.">
+
+```mermaid alt="Sequence of six numbered messages between client, application, and two count buckets."
+sequenceDiagram
+  participant C as Client
+  participant A as Application
+  participant B0 as Bucket 0
+  participant B1 as Bucket 1
+  C->>A: 1. Submit event ID
+  A->>B1: 2. Write chosen bucket
+  B1-->>A: 3. Write acknowledged
+  A-->>C: 4. Event accepted
+  C->>A: 5. Request total
+  A->>B0: 6a. Read partial count
+  B0-->>A: Partial count
+  A->>B1: 6b. Read partial count
+  B1-->>A: Partial count
+  A-->>C: Sum of partial counts
+```
+
+<Fragment slot="guide">
+Follow the numbered messages across client, application, and bucket participants: a write selects one bucket, a total reads both, and separate read replies expose the extra work and absence of a shared snapshot; reads are drawn sequentially for clarity.
+</Fragment>
+</Figure>
+
+**Fan-out** means issuing several downstream requests for one user request. Splitting writes introduces read fan-out when the application needs the whole logical key.
+
+<Stepper title="Watch one hot queue grow">
+<Step title="Start: no waiting requests">
+
+All four queues begin at `[0, 0, 0, 0]`. Predict the first queue after a second with 90 arrivals and room for 40 completions.
+</Step>
+<Step title="After one second: 50 waiting">
+
+The queues are `[50, 0, 0, 0]`. The other partitions each complete their 10 requests and leave capacity unused.
+</Step>
+<Step title="After two seconds: 100 waiting">
+
+The queues are `[100, 0, 0, 0]`. Another second adds 50. The laboratory computes these states; this simplified model has unlimited queues and no rejected requests.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+These independent examples were run with **CPython 3.13.1** and **Pyodide's CPython 3.14.2**, with identical output. They model request routing and work accounting, not a live database. All capacities and work measurements below are synthetic.
+
+### Minimal: compute the waiting work
+
+The model serves up to 40 requests per partition each second.
+
+```python run title="queues.py"
+arrivals = [90, 10, 10, 10]
+queues = [0, 0, 0, 0]
+for second in range(1, 4):
+    queues = [max(0, q + a - 40) for q, a in zip(queues, arrivals)]
+    print(second, queues)
+```
+
+```output
+1 [50, 0, 0, 0]
+2 [100, 0, 0, 0]
+3 [150, 0, 0, 0]
+```
+
+**Execution flow.** Add arrivals, subtract available service, and retain the remainder. A real system may reject excess requests instead of storing an unlimited queue.
+
+### Intermediate: debug a misleading dashboard
+
+An engineer counted distinct keys and declared the system balanced. Reproduce the mistake, then count requests. Integer remainder routing keeps the example easy to inspect.
+
+```python run title="count_work.py"
+requests = list(range(40)) + [0] * 80
+distinct = [0] * 4
+traffic = [0] * 4
+for key in set(requests):
+    distinct[key % 4] += 1
+for key in requests:
+    traffic[key % 4] += 1
+print("distinct keys:", distinct)
+print("requests:", traffic)
+```
+
+```output
+distinct keys: [10, 10, 10, 10]
+requests: [90, 10, 10, 10]
+```
+
+**Debugging procedure.** First identify what the dashboard counts. Then preserve repeated observations, group them by destination, and inspect the busiest key. Here key 0 appears 81 times: one original request plus 80 repeats. Replacing the routing hash would still send those 81 requests together.
+
+### Advanced: split independent events
+
+A popularity counter can use partial counts if the product accepts totals that may lag during updates. Use a stable hash of the *event ID*, which differs between events, rather than the product name alone.
+
+```python run title="write_buckets.py"
+from hashlib import sha256
+
+def bucket(event_id: str, count: int) -> int:
+    if count <= 0:
+        raise ValueError("count must be positive")
+    digest = sha256(event_id.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % count
+
+partials = [0] * 4
+for number in range(90):
+    partials[bucket(f"event-{number}", 4)] += 1
+
+# Model one bucket on each independent partition.
+background = [0, 10, 10, 10]
+loads = [part + other for part, other in zip(partials, background)]
+print("partial counts:", partials)
+print("partition loads:", loads)
+print("total:", sum(partials))
+print("retry bucket:", bucket("event-17", 4))
+```
+
+```output
+partial counts: [21, 23, 21, 25]
+partition loads: [21, 33, 31, 35]
+total: 90
+retry bucket: 0
+```
+
+**Execution flow.** Hash the event, select its bucket, update one partial, then sum all four for a total. The busiest modeled partition now receives 35 requests, below 40. Real bucket keys may share a physical partition; confirm placement and load rather than assuming four buckets mean four machines.
+
+Stable routing sends a retry to the same bucket; it does **not** prevent counting that retry twice. Production writes need **idempotency**: repeating one event must have the same effect as applying it once. Store event identity with the update using an appropriate atomic operation.
+
+**Alternative implementations.** Random suffixes require remembering a record's destination or searching buckets. Calculated suffixes let a reader with the event ID reproduce it. Both require reading all buckets for a full total. [AWS write-sharding guidance](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-sharding.html).
+
+### Real world: account for expensive requests
+
+This one-second telemetry sample records requests and total service work, measured in milliseconds of a single modeled resource. Compare work with a budget of 100 milliseconds per partition per window.
+
+```python run title="diagnose.py"
+import csv
+from io import StringIO
+
+SAMPLE = """key,partition,operation,requests,work_ms
+launch,0,read,90,90
+guide,1,read,10,10
+sale,2,write,10,80
+help,3,read,10,10
+"""
+
+def report(sample: str) -> list[str]:
+    requests = [0] * 4
+    work = [0] * 4
+    for row in csv.DictReader(StringIO(sample)):
+        partition = int(row["partition"])
+        requests[partition] += int(row["requests"])
+        work[partition] += int(row["work_ms"])
+    return [
+        f"P{i}: requests={requests[i]} work_ms={work[i]} utilization={work[i] / 100:.2f}"
+        for i in range(4)
+    ]
+
+for line in report(SAMPLE):
+    print(line)
+```
+
+```output
+P0: requests=90 work_ms=90 utilization=0.90
+P1: requests=10 work_ms=10 utilization=0.10
+P2: requests=10 work_ms=80 utilization=0.80
+P3: requests=10 work_ms=10 utilization=0.10
+```
+
+**Common mistake.** Treating P2's ten writes as equivalent to P1's ten reads. This sample measures service work, excluding queue wait; summing end-to-end latency would count waiting as resource use. Production budgets must match the resource being measured.
+
+## Mental model
+
+**Balance the work that must share an owner, not just the number of keys.** Ask whether the busiest operation can be served elsewhere without changing its meaning.
+
+This simplifies systems with replicas and shared resources. A replica is another copy of data, and it may serve reads; several partitions may still compete for the same disk or processor.
+
+## How it works underneath
+
+The router chooses a partition from the key, then finds its owner. An owner may queue work behind disk operations, processor time, or a lock that allows one update at a time. A hot key can therefore saturate a narrow resource while machine-wide averages remain low.
+
+If a single key accounts for fraction `f` of all requests, its destination receives at least that fraction under single-owner routing. With `N` equal-capacity owners, its peak-to-mean ratio is at least `N * f`. Adding owners lowers the mean without lowering that key's demand.
+
+Range partitioning has another failure mode: timestamps increase, so fresh writes can chase the newest range. Splitting the range leaves historical records behind while fresh traffic keeps concentrating at the edge. Bigtable's schema guidance warns against timestamp-leading row keys; hashing everything also sacrifices useful ordering for range reads. [Bigtable schema design](https://docs.cloud.google.com/bigtable/docs/schema-design).
+
+At high utilization, bursts and variable request costs can create queues even when average demand fits. **Tail latency** describes the slow end of response times; p99 is the value at or below which 99% of measured requests finish. Measure it with queue depth and errors, since rejected requests can otherwise make latency appear better.
+
+## Misconceptions
+
+<Callout type="misconception" title="Equal data sizes mean equal load">
+A small popular record can dominate traffic. Check stored bytes and request work separately.
+</Callout>
+
+<Callout type="misconception" title="Consistent hashing fixes a celebrity key">
+It assigns the key an owner. Every request for the unchanged key still selects that owner.
+</Callout>
+
+<Callout type="misconception" title="More replicas divide every write">
+In a leader-based system, the leader still coordinates writes and replicas must apply them. Read copies help only when reads can use them under the required freshness guarantees.
+</Callout>
+
+<Callout type="misconception" title="Any random suffix is a safe fix">
+Splitting an inventory balance into independently checked copies can oversell it. Split independent events or explicitly allocated inventory, not an unchecked global constraint.
+</Callout>
+
+<Callout type="misconception" title="A stable bucket makes retries safe">
+A stable bucket preserves destination. You still need to recognize an already-applied event to avoid a duplicate effect.
+</Callout>
+
+<Callout type="still-confused" title="Count the work on paper">
+Write four columns labeled P0 through P3. Place 90 marks in P0 and ten in each other column. Cross out at most 40 marks per column: 50 remain in P0. Moving its label does not remove marks; distributing independent marks across columns does. Now ask which marks represent operations that must share one authoritative value.
+</Callout>
+
+## In practice
+
+Build dashboards by partition and node. Compare read rates, write rates, service work, queue depth, errors, and p99 over matching windows. Record the keys contributing the most work using sampled logs or a bounded list; recording every key as a separate metric can exhaust monitoring storage.
+
+Replay a representative workload before changing routing. Include a popular key, a growing timestamp range, unequal record sizes, and a sudden burst. A benchmark that chooses every key equally often cannot test access skew.
+
+Run the included telemetry example from this lesson directory:
+
+```bash title="Terminal, macOS or Linux"
+python3 diagnose.py
+```
+
+It prints the four lines shown in the real-world cell. The file is self-contained and makes no network requests.
+
+For immediate relief, **admission control** limits accepted work to protect capacity. Bound queues, limit retries, and delay repeated attempts so timeouts do not amplify overload. Apply limits to authenticated customers as well as individual keys; otherwise a caller can rotate keys to escape a limit.
+
+For hot reads, a **cache** stores reusable results near readers. Choose an acceptable age for results and prevent many simultaneous misses from fetching the same value independently. A **tenant** is a customer with a separate data boundary in a shared service. Keep authorization checks and tenant identity in the cache design so cached responses cannot cross user boundaries.
+
+Do not introduce write buckets merely because traffic is uneven. If measured peak demand fits with room for bursts and growth, monitoring and a simple key scheme may suffice. Buckets add persistent read and operational costs.
+
+## Design perspective
+
+| Remedy | Fits | Cost or limitation |
+|---|---|---|
+| Cache or read replicas | Repeated reads | Freshness, invalidation, and miss bursts |
+| Move or split partitions | Many independent hot keys share an owner | Data movement; one hot key may remain |
+| Salt independent writes | Events or mergeable partial counts | Fan-out, retry handling, and no automatic shared snapshot |
+| Isolate or enlarge an owner | One tenant or indivisible operation | Higher cost and a remaining capacity ceiling |
+| Admission control | Demand exceeds safe capacity | Some requests wait or are rejected |
+
+```mermaid caption="Choose a remedy from the overloaded work" alt="Decision flow: repeated reads lead to caching; separable writes lead to buckets; other writes lead to moving independent keys or preserving one authority."
+flowchart TB
+  Q{"Repeated reads?"} -->|yes| C["Cache or eligible replicas"]
+  Q -->|no| W{"Can writes be separated?"}
+  W -->|yes| S["Buckets and a defined read path"]
+  W -->|no| K{"Many independent keys?"}
+  K -->|yes| M["Move or split partitions"]
+  K -->|no| A["Preserve authority;<br/>isolate or limit demand"]
+```
+
+Follow each labeled branch from the workload question to a remedy: the leaves expose which work can move, while admission control can protect every path during overload.
+
+**Public-system case study.** DynamoDB's documented date-key example spreads a day's records across suffixed keys. Calculating the suffix from an order ID enables a direct lookup when that ID is known; a whole-day query still visits every suffix. The design consequence is an application-owned routing and merge contract. [AWS example](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-sharding.html).
+
+Specify how partial read failures behave: a missing bucket must not silently count as zero. Concurrent bucket reads also do not automatically form one snapshot. Changing bucket count changes destinations, so preserve a routing version or define how readers find older records.
+
+<Callout type="design" title="The review question">
+Which operation can move independently, and what must a reader or retry do after we split it?
+</Callout>
+
+## Exercises
+
+Start with classification, then repair routing, measure work, and defend a design.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+Hot keys concentrate access; hot ranges concentrate neighboring keys. Storage skew describes bytes, access skew describes requests, and work skew accounts for their unequal cost.
+
+| Expression | Meaning or rule |
+|---|---|
+| `max(loads) / mean` | Imbalance; handle a zero mean separately |
+| `demand / capacity` | Utilization in matching units and windows |
+| `hash(event_id) % buckets` | Conceptual stable routing; the lab uses SHA-256 explicitly |
+| `sum(partials)` | Requires all intended buckets and a defined consistency contract |
+
+Interview check: why can adding nodes increase peak-to-mean ratio? The mean falls while one key's demand stays fixed. Why can a split counter suit page views but fail for seat reservations? A popularity total may tolerate independent partial updates; reservations must enforce the available-seat constraint.
+
+The next lesson explains [rebalancing](/learn/8-distributed/partitioning/rebalancing/). Later, [choosing a shard key](/learn/8-distributed/partitioning/choosing-a-shard-key/) combines distribution with query requirements: a shard key is the field or fields used to select a partition.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Diagnose the overloaded partition from request rates, work costs, and capacity.
+- Explain why a new hash or another machine cannot divide one unchanged hot key.
+- Propose a remedy and specify its read behavior, retry handling, and consistency cost.
+
+</Checkpoint>
+
+<MasteryChecklist />

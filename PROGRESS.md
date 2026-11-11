@@ -148,3 +148,12 @@ context-managers/contextlib; concurrency: threading, multiprocessing, asyncio-fu
 async-context-managers-and-iterators). Lessons complete: Stage 0 31/32, Stage 1 133/194, Stage 2 7/180, Stage 5 16/300, others none.
 lint 0 errors (1 metaclasses warning), verify-code 85/85 blocks pass for the merged lessons, build ok.
 Next: last Stage 0 lesson, remaining Stage 1 lessons (61), then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 django and flask wave)
+Merged 9 Stage 5 lesson branches (django: django-templates, django-auth, django-middleware-and-signals,
+commands-and-static-media, drf-serializers, drf-viewsets-and-routers, drf-auth-permissions-throttling,
+drf-pagination-filtering; other-frameworks: flask-in-brief). lint 0 errors (1 metaclasses warning), build ok.
+verify-code needs django, djangorestframework, flask, pydantic installed; the django-auth exercises also need
+auth_lab.py importable (the runner does not copy sibling helper files). With those present all merged lessons pass.
+Lessons complete: Stage 0 31/32, Stage 1 133/194, Stage 2 7/180, Stage 5 20/300, others none (191 complete total).
+Next: last Stage 0 lesson, remaining Stage 1 lessons (61), then Stage 2 and the rest of Stage 5.

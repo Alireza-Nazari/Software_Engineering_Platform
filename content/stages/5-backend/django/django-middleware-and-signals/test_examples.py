@@ -153,6 +153,45 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(calls, ["later"])
         self.assertIsInstance(results[0][1], ValueError)
 
+    def test_class_middleware_sets_header_and_keeps_no_request_state(self):
+        with override_settings(
+            MIDDLEWARE=["class_middleware_demo.TimingMiddleware"]
+        ):
+            response = Client().get("/open/")
+        self.assertIn("X-Elapsed-Ms", response)
+        from class_middleware_demo import TimingMiddleware
+
+        self.assertEqual(set(vars(TimingMiddleware(lambda r: r))), {"get_response"})
+
+    def test_view_exception_becomes_500_before_outer_middleware_sees_it(self):
+        output = io.StringIO()
+        with override_settings(
+            MIDDLEWARE=["exception_demo.watcher"],
+            ROOT_URLCONF="exception_demo",
+        ), contextlib.redirect_stdout(output), self.assertLogs(
+            "django.request", level="ERROR"
+        ):
+            response = Client(raise_request_exception=False).get("/broken/")
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("got a response with status 500", output.getvalue())
+        self.assertNotIn("caught", output.getvalue())
+
+    def test_two_module_names_need_dispatch_uid(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        out = subprocess.run(
+            [sys.executable, "two_names_demo.py"],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("same function object: False", out)
+        self.assertIn("uid: None | receiver calls for one send: 2", out)
+        self.assertIn("uid: demo.on_ping | receiver calls for one send: 1", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

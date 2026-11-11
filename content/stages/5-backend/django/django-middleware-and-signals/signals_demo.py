@@ -17,7 +17,8 @@ def main() -> None:
     from notice_app.models import Note
     from notice_app.signals import delivered
 
-    # Startup can repeat in tests. Registration must remain safe.
+    # Startup can repeat in tests. Reconnecting the same module-level function
+    # to the same sender is a no-op; dispatch_uid is extra protection.
     apps.get_app_config("notice_app").ready()
     with connection.schema_editor() as editor:
         editor.create_model(Note)

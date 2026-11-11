@@ -1,0 +1,1022 @@
+---
+id: s5/django/django-middleware-and-signals
+code: "5.04.08"
+title: "Django middleware and signals (and when signals hurt)"
+description: "Trace middleware order, register signal receivers safely, and choose explicit calls when a workflow needs visible guarantees."
+stage: 5
+module: django
+slug: django-middleware-and-signals
+order: 8
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M04-I010, S5-M04-I011]
+prerequisites: [s5/django/django-auth]
+related: []
+usedLater: [s5/django/commands-and-static-media]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [django, middleware, signals, transactions, debugging]
+objectives:
+  - "Predict request and response order, including an early middleware response."
+  - "Implement and test middleware without storing request data in shared state."
+  - "Register a sender-specific receiver through AppConfig.ready without duplicate connections."
+  - "Explain why post_save does not guarantee a committed row or background execution."
+  - "Choose middleware, a signal, or an explicit function for a concrete requirement."
+mastery:
+  recognize:
+    - "Distinguish a request-wide concern from a model lifecycle notification in three examples."
+  explain:
+    - "Trace three middleware layers in both directions and identify layers skipped by an early return."
+    - "Explain the difference between post_save and a callback registered with on_commit."
+  implement:
+    - "Write a middleware wrapper that calls the next handler once and returns its response."
+    - "Register a receiver for one model with a stable dispatch_uid."
+  debug:
+    - "Find whether duplicate effects come from duplicate connections or repeated sends."
+  design:
+    - "Place a required database update in an explicit transactional workflow and justify any optional receiver."
+  evaluate:
+    - "Assess a receiver for rollback behavior, bulk-write gaps, shared state, and failure propagation."
+references:
+  - title: "Middleware"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/topics/http/middleware/
+    section: "Writing your own middleware; Middleware order and layering; Exception handling"
+    version: "Django 5.2"
+    why: "Defines the callable contract, ordering, early responses, and extra hooks."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the Django copyright and license notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Signals"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/topics/signals/
+    section: "Listening to signals; Preventing duplicate signals; Sending signals"
+    version: "Django 5.2"
+    why: "Explains registration, weak references, dispatch_uid, and the case for direct calls."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the Django copyright and license notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Signals reference"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/ref/signals/#post-save
+    section: "Model signals: pre_save and post_save"
+    version: "Django 5.2"
+    why: "Specifies the sender, instance, created, raw, and using arguments."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the Django copyright and license notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Database transactions"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/topics/db/transactions/#performing-actions-after-commit
+    section: "Performing actions after commit; Savepoints; Timing of execution; Use in tests"
+    version: "Django 5.2"
+    why: "Explains commit callbacks, rollback, immediate execution, and testing callbacks."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the Django copyright and license notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "QuerySet API reference"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/ref/models/querysets/#bulk-create
+    section: "bulk_create; bulk_update; update"
+    version: "Django 5.2"
+    why: "Documents which bulk operations bypass model save methods and save signals."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the Django copyright and license notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A maintenance response can miss a header because it never reached the middleware that adds it. A notification can announce a new row even though the transaction later rolls back. Both bugs are easy to predict once you know two things. Who calls your code? And when does that call return?
+
+## Where it fits
+
+[Django authentication](/learn/5-backend/django/django-auth/) introduced the user associated with a request. That user is attached to each request by `AuthenticationMiddleware`, one of the default middleware layers listed later in this lesson. Here you learn how those layers work. Then you learn a second way to extend Django: signals. The examples use **Django 5.2.19 and CPython 3.13.1**; the linked documentation describes the Django 5.2 series.
+
+<Figure caption="Two places to extend a Django application" alt="Requests pass through middleware to a view, while a model save can call registered receivers.">
+<Mermaid code={`flowchart TB
+  R["HTTP request"] -->|wraps processing| M["Middleware"]
+  M -->|calls next| V["View"]
+  V -->|may call| S["Model save"]
+  S -->|notifies| H["Signal receivers"]
+`} />
+<Fragment slot="guide">
+**Components.** The HTTP request, the middleware that wraps request handling, the view, a model save, and the signal receivers.
+
+**How information moves.** Read downward. The request enters the middleware, which calls the view. The view may save a model, and that save notifies receivers.
+
+**What each step means.** "Wraps processing" means the middleware code runs before and after the view. "Notifies" means the save calls each registered receiver function.
+
+**Why it is drawn this way.** Middleware and signals sit at different points on one path. They are two separate extension points, and the rest of the lesson keeps them apart.
+</Fragment>
+</Figure>
+
+The next lesson covers [management commands and static and media files](/learn/5-backend/django/commands-and-static-media/). A **management command** is a program launched through Django's command-line interface. It can save models and trigger signals without handling any HTTP request.
+
+## Intuitive explanation
+
+Imagine a service desk with an outer receptionist and an inner clerk. A visitor reaches the receptionist first, then the clerk, then the person doing the work. The reply comes back through the clerk and then the receptionist. If the receptionist answers immediately, the clerk never sees that visit or its reply.
+
+Middleware works like those desks. Each layer holds a function named `get_response`, which is the next step inward. Calling it sends the request deeper. The code after that call handles the reply on the way out. Here is the smallest version in code, one layer with a print before and after:
+
+```python
+def outer(get_response):
+    def handle(request):
+        print("outer: before")
+        response = get_response(request)
+        print("outer: after")
+        return response
+    return handle
+```
+
+Stack two of these as `A(B(view))` and the request enters A before B, but the reply leaves B before A.
+
+Now imagine that completing a form also calls everyone on a notification list. That list is a signal. Signals run right now, inside the save call, not later. The save phones everyone on the list and waits for each call to end.
+
+The distinction is practical. Add a common response header around request handling. Notify an independent extension when a model is saved. For an ordered business operation such as “create an invoice, then create its required lines,” write an explicit function that visibly performs both steps.
+
+## Core explanation
+
+### Middleware wraps the next handler
+
+A **middleware factory** accepts the next handler and returns a callable that accepts an `HttpRequest` and returns an `HttpResponse`. A **handler** is simply a function or callable object that handles a request. A class can use `__init__` for the factory step and `__call__` for request handling. This class form is what the Django docs and most real projects use:
+
+```python
+class TimingMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response      # runs once, when the chain is built
+
+    def __call__(self, request):
+        started = time.perf_counter()         # runs for every request, kept in a local
+        response = self.get_response(request)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        response["X-Elapsed-Ms"] = f"{elapsed_ms:.1f}"
+        return response
+```
+
+The complete runnable file is `class_middleware_demo.py` in the Code laboratory.
+
+The factory runs when Django builds that handler's chain. Request handling runs repeatedly. Keep configuration in the factory; keep the current request's values in local variables or on the request itself. Saving `self.current_user` on a shared middleware instance can mix data from overlapping requests.
+
+For `MIDDLEWARE = [A, B, C]`, the normal path is:
+
+1. A runs its code before calling the next handler.
+2. B and then C do the same; the view produces a response.
+3. C resumes after its call, then B, then A.
+4. Each layer returns the response to its caller.
+
+An **early response**, also called a short circuit, is a response returned without calling the next handler. If B returns early, C and the view do not run. A still receives B's response. Consequently, placing a response header inside C cannot cover responses generated by B.
+
+Use full Python import paths in the settings list. This is the `MIDDLEWARE` list that `django-admin startproject` writes into a new Django 5.2 project:
+
+```python title="settings.py (new Django 5.2 project)"
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",         # adds request.session
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",      # needs request.session, adds request.user
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+```
+
+Order reflects dependencies: `SessionMiddleware` makes `request.session` available, then `AuthenticationMiddleware` reads that session and makes `request.user` available. Swap them and `AuthenticationMiddleware` has no session to read, so the user lookup fails. Put middleware that reads `request.user` after authentication. Keep the project's existing security middleware when adding your own. [Django middleware guide](https://docs.djangoproject.com/en/5.2/topics/http/middleware/).
+
+### Signals notify registered receivers
+
+A **signal** is an in-process notification dispatcher. A **sender** identifies the source of a notification; for `post_save`, it is the model class. A **receiver** is a registered callback function. The **instance** argument is the particular model object being saved.
+
+Registration and delivery happen at different times:
+
+1. During app initialization, `AppConfig.ready()` connects a receiver.
+2. Later, some operation sends the signal.
+3. The dispatcher selects receivers matching that sender and calls them.
+4. The sending operation continues when delivery finishes, unless an exception escapes.
+
+You can register with `signal.connect(receiver, sender=Model)` or the `@receiver` decorator. The decorator connects the function when its module is imported. A file named `signals.py` has no automatic discovery behavior: import it from `ready()`, or call a registration function there as the laboratory does. Do not query the database during `ready()`.
+
+Receivers accept `**kwargs` so that extra signal arguments cannot break them. `post_save` provides `created` for whether this save inserted a row, `raw` for a raw fixture save, and `using` for the database alias, such as `"default"`. A **fixture** is serialized data loaded into the database. Skip relationship-dependent work for raw saves because related rows may not yet be consistent.
+
+A **weak reference** does not keep a function alive. Django stores receivers this way by default. A function defined at module level lives as long as its module, so it is safe. A function created inside another function can be garbage-collected, and its connection silently vanishes. Pass `weak=False` when the dispatcher must keep such a function alive.
+
+Use a signal when you want to react to another app's model, such as `django.contrib.auth`'s `User`, and you cannot edit that app's code. A classic receiver creates a `Profile` row whenever a `User` is created. It works, but it is often better to call an explicit `create_user_with_profile()` function: the profile is then required, visible at the call site, and not skipped by `bulk_create`.
+
+A stable `dispatch_uid` identifies a connection for a particular sender. Django normally recognizes a connection by the receiver function object plus the sender, so connecting the same module-level function twice already counts once. The case that creates two connections is two different function objects with the same code, for example one file imported under two module names. A `dispatch_uid` makes both count as one. It does not remember which business events have already happened. Two legitimate saves still send two notifications. [Django signal guide](https://docs.djangoproject.com/en/5.2/topics/signals/).
+
+### A saved row is not necessarily committed
+
+A **transaction** groups database work that commits together or rolls back together. **Commit** makes its changes persistent; **rollback** discards them. `post_save` runs after the save operation, which can still be inside an unfinished `transaction.atomic()` block. The `post_` prefix describes the model method's lifecycle, not the surrounding transaction. In plain words: the row was written, but the database may still change its mind.
+
+`transaction.on_commit(callback, using=using)` registers a function to run after a successful commit on that connection. A rollback discards the callback. Outside a transaction, with Django's normal **autocommit** enabled (each query commits unless a transaction is active), it runs immediately. Bind the needed values when registering; the laboratory uses `partial`, which makes a callable with an argument already supplied. [Commit callback documentation](https://docs.djangoproject.com/en/5.2/topics/db/transactions/#performing-actions-after-commit).
+
+### Wrong way and right way
+
+| Goal | Common wrong way | Better choice |
+|---|---|---|
+| Add a header to early responses | Put the header layer inside the early-returning layer | Place it outside every layer whose responses need the header |
+| Store the current user | Assign request data to the middleware instance | Use a request attribute or a local variable |
+| Activate a receiver | Create `signals.py` and hope Django finds it | Register from the installed app's `ready()` |
+| Avoid repeated registrations | Assume startup always runs once, or that two imports share one function | Connect module-level functions, and add a stable `dispatch_uid` so a duplicate function object still connects once |
+| Notify after persistence | Send an external notification in `post_save` immediately | Register an `on_commit` callback |
+| Guarantee required related data | Hide creation in a signal | Call an explicit transactional function |
+
+## Diagrams and flows
+
+<Figure caption="How the wrappers hold each other" alt="Wrapper A holds wrapper B as its next handler; B holds the view handler.">
+<Mermaid code={`flowchart TB
+  A["Wrapper A"] -->|holds get_response| B["Wrapper B"]
+  B -->|holds get_response| V["View handler"]
+`} />
+<Fragment slot="guide">
+**Components.** Two wrappers and the view handler. Each wrapper is a function that remembers the next handler.
+
+**How information moves.** Read downward. Nothing runs yet: each arrow is a stored reference, created when Django builds the chain.
+
+**What each step means.** "Holds get_response" means the wrapper keeps the next handler in a variable so it can call it later.
+
+**Why it is drawn this way.** The chain is built from the inside out, so A can only be created after B exists. The next figure shows the same structure when a request runs.
+</Fragment>
+</Figure>
+
+<Figure caption="Normal path: the request goes in and the response comes back out" alt="The caller sends a request to A, A calls B, B calls the view. The response returns through B then A to the caller.">
+<Mermaid code={`sequenceDiagram
+  participant Caller
+  participant A
+  participant B
+  participant View
+  Caller->>A: 1. request
+  A->>B: 2. get_response(request)
+  B->>View: 3. get_response(request)
+  View->>B: 4. response
+  B->>A: 5. modified response
+  A->>Caller: 6. final response
+`} />
+<Fragment slot="guide">
+**Components.** The caller (Django's server), wrappers A and B, and the view.
+
+**How information moves.** Top to bottom in time. Arrows 1 to 3 carry the request inward. Arrows 4 to 6 carry the response outward.
+
+**What each step means.** Arrow 5 is B's code running after its `get_response` call returned; it may change the response before passing it on. Arrow 6 is the same for A.
+
+**Why it is drawn this way.** The response path is the request path in reverse because each wrapper is waiting inside its own call. This is ordinary Python call and return.
+</Fragment>
+</Figure>
+
+<Figure caption="Early response: the gate answers and the inner layers never run" alt="The caller sends a request to trace, trace calls maintenance, maintenance returns a 503 response, and trace returns it to the caller. stamp and the view are never called.">
+<Mermaid code={`sequenceDiagram
+  participant Caller
+  participant Trace
+  participant Maintenance
+  participant Stamp
+  participant View
+  Caller->>Trace: 1. GET /closed/
+  Trace->>Maintenance: 2. get_response(request)
+  Maintenance-->>Trace: 3. 503 response, returned early
+  Trace->>Caller: 4. final response
+  Note over Stamp,View: Never called, so no X-Lesson header
+`} />
+<Fragment slot="guide">
+**Components.** The same chain as `middleware_demo.py`: `trace`, `maintenance`, `stamp`, then the view. The note marks the two that never run.
+
+**How information moves.** The request goes in as far as `maintenance`. Its dashed arrow is a response created without calling the next handler. Then the response goes straight back out through `trace`.
+
+**What each step means.** Arrow 3 is the early response, also called a short circuit. `stamp` never saw the request, so it could not add its header.
+
+**Why it is drawn this way.** It shows the lesson's central idea: a layer can end the trip early, and only layers outside it (here `trace`) still see the response. To cover `/closed/` with the header, move `stamp` outside `maintenance`.
+</Fragment>
+</Figure>
+
+Predict the delivery list before opening each step. This trace explains why a successful `save()` and a successful transaction are separate events.
+
+<Figure caption="Notification state across a transaction" alt="A receiver schedules a callback during a save. Commit runs it; rollback discards it.">
+<Stepper title="Save, register, then decide">
+<Step title="1. Enter the transaction">
+
+```python {1}
+with transaction.atomic():
+    note = Note.objects.create(text="keep")
+    print("inside:", delivered)
+```
+
+| Database row | Pending on_commit callbacks | `delivered` list |
+|---|---|---|
+| none | none | `[]` |
+
+The transaction is open and nothing has happened yet.
+
+</Step>
+<Step title="2. Save a new note">
+
+```python {2,3}
+with transaction.atomic():
+    note = Note.objects.create(text="keep")
+    print("inside:", delivered)
+```
+
+| Database row | Pending on_commit callbacks | `delivered` list |
+|---|---|---|
+| `keep` (not final yet) | 1: append `keep` | `[]` |
+
+`post_save` calls the receiver with `created=True`. The receiver only registers a commit callback. The print shows `inside: []`.
+
+</Step>
+<Step title="3a. Commit (the block ends normally)">
+
+```python {4}
+with transaction.atomic():
+    note = Note.objects.create(text="keep")
+    print("inside:", delivered)
+# leaving the block without an error commits
+print("committed:", delivered)
+```
+
+| Database row | Pending on_commit callbacks | `delivered` list |
+|---|---|---|
+| `keep` (permanent) | 0 (it just ran) | `['keep']` |
+
+Predict, then check: the commit makes the row permanent and runs the pending callback.
+
+</Step>
+<Step title="3b. Rollback (an exception leaves the block instead)">
+
+```python {3}
+with transaction.atomic():
+    Note.objects.create(text="discard")
+    raise ValueError("cancel this transaction")   # leaving by exception rolls back
+```
+
+| Database row | Pending on_commit callbacks | `delivered` list |
+|---|---|---|
+| none (discarded) | 0 (thrown away, never run) | `[]` |
+
+Predict, then check: the rollback removes the row and discards the callback, so nothing is announced for a note that does not exist.
+
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Three columns track the database row, the pending `on_commit` callbacks, and the `delivered` list. The code beside each table highlights the current line.
+
+**How information moves.** Steps 1 and 2 are shared. Steps 3a and 3b are two separate endings of step 2: one runs after the other would, not both in the same run.
+
+**What each step means.** A save registers work; only a commit releases it. The pending column is the middle state between "saved" and "delivered".
+
+**Why it is drawn this way.** Work done during a save can happen before the database makes its final decision. Separate tables for commit and rollback let you predict each outcome on its own.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were produced with **CPython 3.13.1 and Django 5.2.19**. The first cell and the coding exercises use only Python and run in the browser; they also passed on Pyodide's CPython 3.14.2. Django examples run locally. Save the files with the shown names, preserving the `notice_app` subdirectory; copies also live beside this lesson's MDX source.
+
+### 1. Minimal: see the nesting
+
+This model uses strings instead of HTTP objects. Predict the order, run it, then swap A and B.
+
+```python run title="trace_model.py"
+"""A small Python model of middleware nesting, runnable without Django."""
+from collections.abc import Callable
+
+Handler = Callable[[str], str]
+
+
+def layer(name: str, get_response: Handler) -> Handler:
+    def handle(request: str) -> str:
+        print(name, "before")
+        response = get_response(request)
+        print(name, "after")
+        return response
+
+    return handle
+
+
+def view(request: str) -> str:
+    print("view", request)
+    return "OK"
+
+
+handler = layer("A", layer("B", view))
+print(handler("/notes/"))
+```
+
+```output
+A before
+B before
+view /notes/
+B after
+A after
+OK
+```
+
+**Execution flow.** Constructing B returns a function; constructing A stores that function as its next handler. Calling A suspends it while B runs. The reverse return order follows ordinary Python function calls, with no separate reverse loop in this model.
+
+### 2. Intermediate: a real early response
+
+Run the following setup from the lesson directory in a macOS or Linux shell. The virtual environment keeps dependencies local. Installation requires internet access once; the examples themselves do not.
+
+```bash title="Terminal: install the tested Django version"
+python3 -m venv .venv
+.venv/bin/python -m pip install --no-cache-dir "Django==5.2.19"
+```
+
+`Client` is Django's test client: it exercises request processing without opening a listening network socket. This small configuration is a test fixture for middleware order, not a production settings file.
+
+```python title="middleware_demo.py"
+"""Run with Python 3.13 and Django 5.2; no server or database needed."""
+
+from collections.abc import Callable
+
+import django
+from django.conf import settings
+from django.http import HttpRequest, HttpResponse
+from django.test import Client
+from django.urls import path
+
+Handler = Callable[[HttpRequest], HttpResponse]
+
+
+def trace(get_response: Handler) -> Handler:
+    def middleware(request: HttpRequest) -> HttpResponse:
+        print("outer: before")
+        response = get_response(request)
+        print("outer: after")
+        return response
+
+    return middleware
+
+
+def maintenance(get_response: Handler) -> Handler:
+    def middleware(request: HttpRequest) -> HttpResponse:
+        if request.path == "/closed/":
+            print("gate: stop")
+            return HttpResponse("Maintenance", status=503)
+        return get_response(request)
+
+    return middleware
+
+
+def stamp(get_response: Handler) -> Handler:
+    def middleware(request: HttpRequest) -> HttpResponse:
+        print("stamp: before")
+        response = get_response(request)
+        response["X-Lesson"] = "middleware"
+        print("stamp: after")
+        return response
+
+    return middleware
+
+
+def page(request: HttpRequest) -> HttpResponse:
+    print("view")
+    return HttpResponse("Hello")
+
+
+urlpatterns = [path("open/", page), path("closed/", page)]
+
+
+def main() -> None:
+    settings.configure(
+        SECRET_KEY="local-lesson-only",
+        ROOT_URLCONF=__name__,
+        ALLOWED_HOSTS=["testserver"],
+        MIDDLEWARE=[f"{__name__}.{name}" for name in ("trace", "maintenance", "stamp")],
+    )
+    django.setup()
+    client = Client()
+    for url in ("/open/", "/closed/"):
+        print(url)
+        response = client.get(url)
+        print(response.status_code, response.get("X-Lesson", "missing"))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash title="Terminal: run the HTTP example"
+.venv/bin/python middleware_demo.py
+```
+
+```text title="Django 5.2.19 output"
+/open/
+outer: before
+stamp: before
+view
+stamp: after
+outer: after
+200 middleware
+/closed/
+outer: before
+gate: stop
+outer: after
+503 missing
+```
+
+**Common mistake.** Expecting the `stamp` layer to run on `/closed/`. The gate returns before entering it. Move `stamp` before `maintenance` in `MIDDLEWARE` and rerun: the 503 response now has the header. Outer `trace` executes on both paths in either configuration.
+
+The same contract also works as a class. `class_middleware_demo.py` (beside this lesson) is the `TimingMiddleware` from the Core explanation inside a runnable configuration; run it with `.venv/bin/python class_middleware_demo.py`. It prints `200 True`, meaning the response carries `X-Elapsed-Ms`. The class stores only `get_response`; the start time is a local variable, so overlapping requests cannot mix.
+
+### 3. Advanced and debugging: two callbacks for one send
+
+This program creates a fresh receiver function each time `install` runs. The first scenario deliberately omits a registration identifier. The second fixes that same defect.
+
+```python title="dispatch_demo.py"
+"""Demonstrate duplicate registrations with real Django Signal objects."""
+
+from django.dispatch import Signal
+
+
+def install(signal: Signal, calls: list[str], uid: str | None) -> None:
+    def receiver(sender: object, **kwargs: object) -> None:
+        calls.append("receiver")
+
+    # This local function needs a strong reference to survive install().
+    signal.connect(receiver, weak=False, dispatch_uid=uid)
+
+
+def main() -> None:
+    for uid in (None, "lesson.receiver"):
+        signal = Signal()
+        calls: list[str] = []
+        install(signal, calls, uid)
+        install(signal, calls, uid)
+        signal.send(sender=main)
+        print("uid:", uid, "calls:", len(calls))
+        signal.send(sender=main)
+        print("after another send:", len(calls))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash title="Terminal: reproduce duplicate registration"
+.venv/bin/python dispatch_demo.py
+```
+
+```text title="Django 5.2.19 output"
+uid: None calls: 2
+after another send: 4
+uid: lesson.receiver calls: 1
+after another send: 2
+```
+
+**Debugging procedure.** Count sends first. Then count receiver entries for one send. If there is one send but two entries, inspect startup paths and connection keys. If there are two sends, investigate repeated saves or retries; changing the registration key cannot merge them. Connecting the same function object repeatedly already avoids duplicates in the ordinary case; this example specifically creates different function objects.
+
+The loop above reuses one function per run, so it does not show the realistic cause. The next program loads the same `hooks.py` file under two module names, `hooks_a` and `hooks_b`. That produces two different function objects that both do the same job.
+
+```python title="hooks.py"
+"""A module-level receiver, used to load the same file under two names."""
+
+from django.dispatch import Signal
+
+
+def on_ping(sender: object, **kwargs: object) -> None:
+    CALLS.append("on_ping")
+
+
+CALLS: list[str] = []
+
+
+def register(signal: Signal, uid: str | None) -> None:
+    signal.connect(on_ping, dispatch_uid=uid)
+```
+
+```python title="two_names_demo.py"
+"""The same file imported under two names makes two function objects."""
+
+import importlib.util
+from types import ModuleType
+
+from django.dispatch import Signal
+
+
+def load_as(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, "hooks.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main() -> None:
+    first, second = load_as("hooks_a"), load_as("hooks_b")
+    print("same function object:", first.on_ping is second.on_ping)
+    for uid in (None, "demo.on_ping"):
+        signal = Signal()
+        calls: list[str] = []
+        first.CALLS, second.CALLS = calls, calls  # one shared list to count
+        first.register(signal, uid)
+        first.register(signal, uid)  # same function again
+        print("uid:", uid, "| connections after same function twice:", len(signal.receivers))
+        second.register(signal, uid)  # equal function from another module object
+        signal.send(sender=main)
+        print("uid:", uid, "| receiver calls for one send:", len(calls))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash title="Terminal: two module names"
+.venv/bin/python two_names_demo.py
+```
+
+```text title="Django 5.2.19 output"
+same function object: False
+uid: None | connections after same function twice: 1
+uid: None | receiver calls for one send: 2
+uid: demo.on_ping | connections after same function twice: 1
+uid: demo.on_ping | receiver calls for one send: 1
+```
+
+Read the output in two parts. Connecting the same function twice gives one connection even with `uid: None`, because Django recognizes the same function object. Connecting the second module's function adds a second connection unless a `dispatch_uid` makes both count as one. This is the real job of `dispatch_uid`.
+
+**Alternative implementations.** A decorator is convenient for a module-level receiver. Explicit `connect` makes the registration step visible and easy to repeat in a test. Neither spelling changes delivery into a background task.
+
+### 4. Real world: optional notifications after commit
+
+A note app wants an optional notification when a note is first created. Required note data lives in the model; notification is an independent extension. `delivered` is a test recorder, not a persistent queue or production shared state.
+
+Create the app package and configuration. `ready()` imports after model loading and registers without querying the database.
+
+```python title="notice_app/__init__.py"
+"""A tiny app for the middleware and signals lesson."""
+```
+
+```python title="notice_app/apps.py"
+from django.apps import AppConfig
+
+
+class NoticeConfig(AppConfig):
+    name = "notice_app"
+    default_auto_field = "django.db.models.BigAutoField"
+
+    def ready(self) -> None:
+        from .signals import register_receivers
+
+        register_receivers()
+```
+
+```python title="notice_app/models.py"
+from django.db import models
+
+
+class Note(models.Model):
+    text = models.CharField(max_length=80)
+```
+
+The receiver skips raw saves and updates, and uses the saving connection for its callback. `partial` captures the text now; later edits to the instance cannot change that captured string.
+
+```python title="notice_app/signals.py"
+from functools import partial
+
+from django.db import transaction
+from django.db.models.signals import post_save
+
+from .models import Note
+
+# A test recorder standing in for an optional external notification.
+delivered: list[str] = []
+
+
+def note_saved(
+    sender: type[Note],
+    instance: Note,
+    created: bool,
+    raw: bool,
+    using: str,
+    **kwargs: object,
+) -> None:
+    if raw or not created:
+        return
+    transaction.on_commit(partial(delivered.append, instance.text), using=using)
+
+
+def register_receivers() -> None:
+    post_save.connect(
+        note_saved,
+        sender=Note,
+        dispatch_uid="notice_app.note_saved",
+    )
+```
+
+The driver installs the app, builds its table in memory, and exercises success, update, rollback, and bulk writes. Creating the table with `schema_editor` keeps this isolated demonstration short; a normal project manages its schema through migrations.
+
+```python title="signals_demo.py"
+"""Exercise app startup, commits, rollbacks, and bulk writes in memory."""
+
+import django
+from django.conf import settings
+
+
+def main() -> None:
+    settings.configure(
+        INSTALLED_APPS=["notice_app.apps.NoticeConfig"],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    )
+    django.setup()
+
+    from django.apps import apps
+    from django.db import connection, transaction
+
+    from notice_app.models import Note
+    from notice_app.signals import delivered
+
+    # Startup can repeat in tests. Registration must remain safe.
+    apps.get_app_config("notice_app").ready()
+    with connection.schema_editor() as editor:
+        editor.create_model(Note)
+
+    with transaction.atomic():
+        note = Note.objects.create(text="keep")
+        print("inside:", delivered)
+    print("committed:", delivered)
+
+    note.text = "edited"
+    note.save()
+    print("after update:", delivered)
+
+    try:
+        with transaction.atomic():
+            Note.objects.create(text="discard")
+            raise ValueError("cancel this transaction")
+    except ValueError:
+        print("rolled back:", delivered)
+
+    Note.objects.bulk_create([Note(text="bulk")])
+    Note.objects.filter(pk=note.pk).update(text="changed directly")
+    print("after bulk writes:", delivered)
+    print("rows:", Note.objects.count())
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash title="Terminal: test persistence boundaries"
+.venv/bin/python signals_demo.py
+```
+
+```text title="Django 5.2.19 output"
+inside: []
+committed: ['keep']
+after update: ['keep']
+rolled back: ['keep']
+after bulk writes: ['keep']
+rows: 2
+```
+
+**Execution flow.** The first `post_save` registers a callback while the delivery list is empty. Commit appends `keep`. Updating that row has `created=False`; rolling back a different insert discards its pending callback. The bulk operations change rows without calling the save receiver. Calling `ready()` a second time does not double registration here for two reasons: `note_saved` is one module-level function that reconnects to the same sender, and `dispatch_uid` adds protection in case a second function object ever appears, as in the two-module-names demo.
+
+**Decorator form.** This registers the same receiver when the module is imported, so `ready()` must still import `signals.py`:
+
+```python title="notice_app/signals.py (decorator alternative)"
+from django.dispatch import receiver
+
+@receiver(post_save, sender=Note, dispatch_uid="notice_app.note_saved")
+def note_saved(sender, instance, created, raw, using, **kwargs):
+    if raw or not created:
+        return
+    transaction.on_commit(partial(delivered.append, instance.text), using=using)
+```
+
+**Alternative implementation.** When your own code owns both creation and notification, put the explicit `on_commit` registration next to creation inside a service function. A **service function** names one application operation and coordinates its steps. This removes the hidden registration dependency while preserving the same transaction boundary.
+
+## Mental model
+
+**Middleware wraps a request. A signal calls subscribers at an event. A commit callback waits for the database decision.**
+
+This is a simplification: middleware has extra hooks, and Django can adapt async callbacks. The questions remain useful: who calls this code, what must already exist, and what happens if the caller fails afterward?
+
+## How it works underneath
+
+Django builds nested handlers from the middleware list, starting from the inside. The innermost handler also resolves the view and handles framework hooks. That is why the pure-Python model predicts ordinary entry and exit order without reproducing all of Django.
+
+Django normally converts exceptions to HTTP responses between middleware layers. This is visible in the Django 5.2.19 source, in `django/core/handlers/base.py`, where `load_middleware` wraps every layer:
+
+```python title="Django 5.2.19 source: BaseHandler.load_middleware (excerpt)"
+handler = convert_exception_to_response(get_response)
+for middleware_path in reversed(settings.MIDDLEWARE):
+    ...
+    mw_instance = middleware(adapted_handler)
+    ...
+    handler = convert_exception_to_response(mw_instance)
+```
+
+The loop runs over the list in reverse, which is the "built from the inside" order. The docstring of `convert_exception_to_response` in `django/core/handlers/exception.py` says it is "automatically applied to all middleware to ensure that no middleware leaks an exception and that the next middleware in the stack can rely on getting a response instead of an exception." You can see the effect yourself:
+
+```python title="exception_demo.py"
+"""A view raises; the outer try/except around get_response never fires."""
+
+import logging
+from collections.abc import Callable
+
+import django
+from django.conf import settings
+from django.http import HttpRequest, HttpResponse
+from django.test import Client
+from django.urls import path
+
+Handler = Callable[[HttpRequest], HttpResponse]
+
+
+def watcher(get_response: Handler) -> Handler:
+    def middleware(request: HttpRequest) -> HttpResponse:
+        try:
+            response = get_response(request)
+        except Exception:
+            print("watcher: caught the exception")
+            raise
+        print("watcher: got a response with status", response.status_code)
+        return response
+
+    return middleware
+
+
+def broken(request: HttpRequest) -> HttpResponse:
+    raise RuntimeError("view failed")
+
+
+urlpatterns = [path("broken/", broken)]
+
+
+def main() -> None:
+    logging.disable(logging.CRITICAL)  # keep Django's error log out of this demo
+    settings.configure(
+        SECRET_KEY="local-lesson-only",
+        ROOT_URLCONF=__name__,
+        ALLOWED_HOSTS=["testserver"],
+        MIDDLEWARE=[f"{__name__}.watcher"],
+    )
+    django.setup()
+    client = Client(raise_request_exception=False)
+    print("client got", client.get("/broken/").status_code)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```text title="Django 5.2.19 output"
+watcher: got a response with status 500
+client got 500
+```
+
+The view raised, yet `watcher` never reached its `except` branch: it received a 500 response instead. A `try/except` around `get_response` therefore does not reliably catch exceptions raised by the view. Class-based `process_exception(request, exception)` handles exceptions from the view; it is not a universal handler for errors in other middleware. `process_view` runs before the selected view, and `process_template_response` can adjust an unrendered template response. Use these hooks only when the simpler callable contract cannot express the requirement.
+
+The signal dispatcher maintains connections in the current Python process. It filters by sender, resolves live receiver references, and calls them. With synchronous receivers and `send`, a receiver exception propagates to the sender and prevents later receivers from running. `send_robust` catches ordinary exceptions and returns them with receiver results; the caller must inspect those results. It supplies neither rollback nor retries. Async receivers exist too, but they are still called as part of dispatch; they do not give you a durable job queue.
+
+Saving the same instance unconditionally inside its `post_save` receiver creates a cycle: save, notify, save again. A connection UID cannot break that cycle. Compute required derived data before saving, or guard a justified follow-up update so it stops once the desired state is reached.
+
+There is no stored event log behind `post_save`. In a separate process, another dispatcher has another set of connections. `update()`, `bulk_update()`, and `bulk_create()` bypass model `save()` and its save signals. A database writer outside Django cannot trigger a Python callback at all. These boundaries make a signal unsuitable as the only enforcement of a required data invariant—a rule that must hold for every valid record. [Bulk operation reference](https://docs.djangoproject.com/en/5.2/ref/models/querysets/#bulk-create).
+
+An `on_commit` callback is also process memory. A crash after commit but before callback execution can lose the notification. A callback failure cannot undo the completed commit. For an optional effect, `on_commit(callback, using=using, robust=True)` catches and logs ordinary callback exceptions so later callbacks can proceed; it still does not retry the failed effect. For effects that must survive crashes, the design needs persistent work records and retry handling; moving code to a signal does not supply either.
+
+## Misconceptions
+
+<Callout type="misconception" title="The response visits every middleware">
+Only layers entered by the request can process its returning response. An inner layer cannot decorate a response that an outer layer returned early.
+</Callout>
+
+<Callout type="misconception" title="Signals run in the background">
+The synchronous examples call receivers before returning from the send. An async receiver still participates in dispatch; it does not create a durable background job.
+</Callout>
+
+<Callout type="misconception" title="`post_save` means the transaction succeeded">
+It means this model save reached its notification point. An enclosing transaction may still roll back. Use a commit callback when an effect must wait for that decision.
+</Callout>
+
+<Callout type="misconception" title="`dispatch_uid` guarantees one notification per row">
+It identifies a registration. Saving a row twice can still notify the same receiver twice. Repeated delivery needs a separate rule for recognizing an already processed operation.
+</Callout>
+
+<Callout type="misconception" title="Every database change sends a model signal">
+Bulk writes and external database writers can bypass save signals. Test the actual write path, not just a direct call to the receiver.
+</Callout>
+
+<Callout type="still-confused" title="Track three separate checkboxes">
+After `save()` inside `atomic()`, mark “save ran” and “receiver ran.” Leave “transaction committed” unchecked. The receiver may add a pending callback, but it cannot mark the third box. On rollback, cross out the database change and discard that pending callback. This bookkeeping explains the empty delivery list inside the laboratory transaction.
+</Callout>
+
+## In practice
+
+Teams use middleware for request-wide behavior such as response headers and request identifiers. A **request identifier** is a value used to correlate log entries for one request. Keep it in request-local state. Do not log passwords, session cookies, or entire request bodies just because middleware can see them.
+
+Before changing middleware order, list the inputs each layer needs and the responses it must cover. Keep authentication and session dependencies explicit. Preserve CSRF protection—the check that helps prevent another site from making unauthorized state-changing requests with a user's browser credentials. A demonstration maintenance gate is not an authentication or authorization system.
+
+Use a signal when you want to react to another app's model (for example, `django.contrib.auth`'s `User`) and you cannot edit its code. Keep receivers small and document their sender and failure behavior. A slow receiver increases the sending operation's latency. Repeated receiver queries can turn a batch of saves into many extra database operations.
+
+The laboratory scripts are useful regression probes: rerun the middleware script after an ordering change and the transaction script after a registration change. In application tests, assert the effects and absence of effects: ordinary response, early response, one save, update, rollback, and bulk operation. `RequestFactory` creates request objects but does not run the middleware chain automatically; use `Client` when testing the configured chain.
+
+Django `TestCase` wraps tests in transactions that do not normally commit. Use `captureOnCommitCallbacks(execute=True)` when a test needs to execute registered callbacks, or use `TransactionTestCase` for real transaction boundaries. An apparently silent receiver may actually have a callback waiting for a commit that the test never performs.
+
+**Concurrency and performance.** Request-local variables avoid cross-request state leaks. They do not make database updates safe from competing transactions; required uniqueness still belongs in database constraints. These examples are synchronous. Under an async server, Django can adapt synchronous middleware, but adaptation has a cost. Do not label a middleware async-capable unless its implementation handles that calling convention.
+
+**When not to bother.** For behavior used by one view, call a helper from that view. For a required sequence inside one application, use a service function. An extra global hook makes local behavior harder to locate and test.
+
+## Design perspective
+
+| Choice | Good fit | Cost or limitation |
+|---|---|---|
+| Middleware | Common request and response behavior | Runs broadly; ordering and early responses matter |
+| Signal receiver | A small independent reaction to a documented event | Registration hides the call site; some write paths bypass it |
+| Explicit service function | Required, ordered application steps | Callers must consistently use the entry point |
+| Commit callback | An effect that should follow a successful transaction | Runs locally; no crash recovery or delivery guarantee |
+
+<Figure caption="Choose by the responsibility and timing" alt="Request-wide work uses middleware. Required application work uses an explicit function. Independent event reactions may use signals; effects depending on commit wait for commit.">
+<Mermaid code={`flowchart TB
+  Q{"Wrap HTTP processing?"} -->|yes| M["Middleware"]
+  Q -->|no| R{"Required workflow step?"}
+  R -->|yes| F["Explicit service function"]
+  R -->|no| E["Consider a signal receiver"]
+  F -->|external effect| T{"Must wait for commit?"}
+  E -->|external effect| T
+  T -->|yes| C["Register on_commit"]
+  T -->|no| D["Call directly"]
+`} />
+<Fragment slot="guide">
+**Components.** Three questions (diamonds) and the outcomes they lead to (boxes): middleware, explicit service function, signal receiver, `on_commit`, or a direct call.
+
+**How information moves.** Start at the top question and follow the yes or no arrows downward. Arrows labeled "external effect" lead to the timing question.
+
+**What each step means.** The first two questions pick who owns the behavior. The last question picks when an outside effect may run.
+
+**Why it is drawn this way.** The timing question applies to both explicit functions and receivers, because neither one implies a successful commit.
+</Fragment>
+</Figure>
+
+Consider an order with required line items and an optional analytics notification. Create the order and its lines together in an explicit transaction. Place suitable constraints in the database. If the notification belongs to an independent extension, a receiver can register an after-commit effect. Document that missing analytics does not invalidate the order.
+
+If notification delivery becomes a business requirement, persist a pending work record in the same transaction as the order and arrange processing with retries. This changes the reliability design; renaming a receiver or adding `dispatch_uid` does not. An **idempotent effect** has the same intended result when repeated, which helps make retries safe.
+
+<Callout type="design" title="The review question">
+“Can I identify every caller, and what happens if this hook runs twice, never runs, or raises?” If a missing receiver leaves invalid core data, move that responsibility into an explicit operation and enforce what you can in the database.
+</Callout>
+
+## Exercises
+
+Start with the trace, then implement the wrapper and repair the notification rule. The Python-only exercises model contracts from the Django examples so they also run offline in the browser.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain.** A middleware factory wraps a handler. A receiver subscribes to a signal from a sender. Registration creates a connection; dispatch delivers a notification. A commit callback waits for a successful transaction. None of these terms implies persistent delivery.
+
+| Syntax | Meaning |
+|---|---|
+| `get_response(request)` | Invoke the next handler and obtain its response |
+| `signal.connect(fn, sender=Model, dispatch_uid="app.fn")` | Register one connection under a stable sender-specific key |
+| `@receiver(post_save, sender=Model)` | Connect the decorated function when its module loads |
+| `if raw or not created: return` | Skip raw saves and existing-row updates in a create-only receiver |
+| `transaction.on_commit(callback, using=using)` | Run after commit on the saving connection, or immediately in normal autocommit |
+
+**Rules.** Return the response. Keep request data local. Register through the installed app configuration. Capture stable callback arguments. Test both execution and non-execution paths.
+
+**Interview checks.** Why is response order reversed? Each wrapper resumes after its nested call returns. Why can a notification outlive a rolled-back save? External work performed immediately is outside the database rollback. Why can a UID fix duplicate callbacks but not duplicate events? It identifies the connection, not the event.
+
+**Connections.** Middleware reuses Python function composition. Receiver registration resembles a callback registry. A transaction is a third boundary, separate from an HTTP request and from a single model method: it decides when database work becomes final. A command can use the same explicit service function as a view, preserving required behavior across entry points.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the middleware guide to check ordering and hook behavior, and the model-signal reference to check exact receiver arguments. The transaction reference explains commit callbacks; the queryset reference shows the paths that skip save signals.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace normal and early-response middleware paths, and place a header layer to cover both.
+- Register a receiver safely and demonstrate the different outcomes of commit, rollback, and bulk writes.
+- Choose an explicit function when a required operation needs visible ordering, and explain what signals cannot guarantee.
+
+</Checkpoint>
+
+<MasteryChecklist />

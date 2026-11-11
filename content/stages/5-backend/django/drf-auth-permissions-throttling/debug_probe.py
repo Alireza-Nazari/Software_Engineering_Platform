@@ -29,11 +29,11 @@ class CheckedDetail(UncheckedDetail):
 
 
 factory = APIRequestFactory()
-for label, view in [("leaky list", LeakyList), ("scoped list", lab.NoteViewSet)]:
+for label, list_view in [("leaky list", LeakyList), ("scoped list", lab.NoteViewSet)]:
     request = factory.get("/notes/", HTTP_AUTHORIZATION=f"Token {lab.ALICE_TOKEN}")
-    response = view.as_view({"get": "list"})(request)
+    response = list_view.as_view({"get": "list"})(request)
     print(label + ":", [row["id"] for row in response.data])
-for label, view in [("unchecked detail", UncheckedDetail), ("checked detail", CheckedDetail)]:
+for label, detail_view in [("unchecked detail", UncheckedDetail), ("checked detail", CheckedDetail)]:
     request = factory.get("/notes/2/", HTTP_AUTHORIZATION=f"Token {lab.ALICE_TOKEN}")
-    response = view.as_view()(request, pk=2)
+    response = detail_view.as_view()(request, pk=2)
     print(label + ":", response.status_code)

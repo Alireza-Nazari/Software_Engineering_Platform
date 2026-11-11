@@ -58,7 +58,7 @@ class Note(models.Model):
         app_label = "lesson"
 
 
-class NoteSerializer(serializers.ModelSerializer):
+class NoteSerializer(serializers.ModelSerializer[Note]):
     class Meta:
         model = Note
         fields = ["id", "owner", "title"]
@@ -70,7 +70,7 @@ class IsOwner(BasePermission):
         return bool(request.user.is_authenticated and obj.owner_id == request.user.pk)
 
 
-class NoteViewSet(viewsets.ModelViewSet):
+class NoteViewSet(viewsets.ModelViewSet[Note]):
     serializer_class = NoteSerializer
     permission_classes = [IsAuthenticated, IsOwner]
     throttle_scope = "notes"
@@ -78,7 +78,7 @@ class NoteViewSet(viewsets.ModelViewSet):
     def get_queryset(self) -> QuerySet[Note]:
         return Note.objects.filter(owner=self.request.user).order_by("id")
 
-    def perform_create(self, serializer: NoteSerializer) -> None:
+    def perform_create(self, serializer: serializers.BaseSerializer[Note]) -> None:
         serializer.save(owner=self.request.user)
 
 

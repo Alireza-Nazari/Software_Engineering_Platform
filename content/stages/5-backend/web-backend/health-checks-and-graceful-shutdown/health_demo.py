@@ -173,4 +173,7 @@ def serve(port: int = 8765) -> None:
 
 
 if __name__ == "__main__":
-    serve(*map(int, sys.argv[2:3])) if sys.argv[1:2] == ["serve"] else demo()
+    if sys.argv[1:2] == ["serve"]:
+        serve(*map(int, sys.argv[2:3]))
+    else:
+        demo()

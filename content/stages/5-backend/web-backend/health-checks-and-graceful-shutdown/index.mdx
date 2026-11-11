@@ -20,7 +20,7 @@ usedLater:
   - s5/exports-and-operations/health-readiness-liveness
   - s7/k8s-scheduling-health/graceful-termination
 forwardRefs: []
-estimatedMinutes: 35
+estimatedMinutes: 45
 difficulty: intermediate
 tags: [health-checks, readiness, liveness, graceful-shutdown, signals]
 objectives:
@@ -31,7 +31,7 @@ objectives:
   - "Evaluate a shutdown deadline against request duration and routing delay."
 mastery:
   recognize:
-    - "Classify five failure scenarios as readiness, liveness, or startup concerns."
+    - "Classify five failure scenarios as startup, readiness, liveness, or startup concerns."
   explain:
     - "Explain why a process can be alive and deliberately unready during shutdown."
   implement:
@@ -174,7 +174,7 @@ The endpoint only reports. Its consumer decides what to do. Returning `503` does
 
 Back to the shop with a dead database. The app process is fine, so liveness says `200`. Restarting it would not fix the database. But the app cannot take orders, so readiness says `503`. The proxy stops sending orders, and nothing restarts.
 
-Choose which dependencies matter. If the recommendation service is down, checkout still works, so readiness can stay `200`. If every instance needs the same database and it is down, removing all instances creates no capacity. Clients see errors either way. The point is that fixing the database should not also require rebuilding every app process.
+Choose which dependencies matter. If the recommendation service is down, checkout still works, so readiness can stay `200`. Suppose all four instances need the same database and it goes down. Before the fix, liveness also checked the database, so the supervisor restarted all four, and each restart added startup work and new connection attempts while the database tried to recover. After the fix, all four report `ready 503` and stay running. Clients get errors in both cases, but with the fix the apps resume the moment the database returns.
 
 Keep checks cheap, fast, and free of writes. A check may reuse a recent result, but give that result a maximum age. Never return `200` with a body that says "unhealthy." Most probes read only the status code.
 
@@ -188,7 +188,7 @@ The order matters, so here are the steps.
 2. Keep admitting and serving new requests for the measured routing-withdrawal delay. Routers notice late, so requests still arrive. A `preStop` sleep or an in-app delay does this.
 3. Then close admission and start the drain deadline.
 4. Track admitted requests until they finish or the deadline expires.
-5. After workers have finished or stopped using resources, close those resources and write out the last log lines, with a size limit.
+5. After workers have finished or stopped using resources, close those resources and flush buffered logs with a time limit, so a slow log sink cannot block the exit.
 6. Exit. If graceful stopping fails, the supervisor's outer deadline arrives and it sends `SIGKILL`. That signal cannot be caught, so no cleanup code runs. That is what makes the deadline real.
 
 Closing admission at the same moment readiness turns false is a common mistake. Any request routed during the delay would get a `503`, and the client would see an error. Refusing late arrivals is safe only if the proxy retries them on another instance.
@@ -219,7 +219,7 @@ flowchart TB
   A -->|3. application query| DB[("Database")]
 ```
 
-Follow the numbered customer path first, then the two probe paths. The proxy uses readiness to route. Only the supervisor restarts.
+Follow the numbered customer path first, then the two probe paths. The proxy uses readiness to route. Only the supervisor restarts. This is the generic picture, and it matches an external load balancer that health-checks each instance. Kubernetes differs in who probes and who removes the instance; see "In practice".
 
 ### Lifecycle and stop sequence
 
@@ -250,6 +250,7 @@ sequenceDiagram
   C->>P: Late request 2
   P->>A: Routed before the proxy noticed
   A-->>P: 200 (served)
+  P-->>C: 200
   P->>A: Readiness probe
   A-->>P: 503
   P->>P: Stop routing here
@@ -334,7 +335,17 @@ still live: 200
 draining: 503
 ```
 
-**Execution flow.** The function picks the route first, then applies the readiness rule. A liveness check that always returns `200` is called a **shallow** check. It proves the handler ran. It does not prove every part of the app works. In a threaded server, `/livez` keeps answering even when some request threads are deadlocked, because each new request gets a new thread. So a shallow check catches only a frozen accept loop or event loop, or a worker pool that is completely used up. Deeper local evidence looks like a heartbeat timestamp that the worker loop updates, with the check comparing its age to a maximum, for example `time.monotonic() - last_beat < 30`.
+**Execution flow.** The function picks the route first, then applies the readiness rule. A liveness check that always returns `200` is called a **shallow** check. It proves the handler ran. It does not prove every part of the app works.
+
+In a threaded server, `/livez` keeps answering even when some request threads are deadlocked, because each new request gets a new thread. So a shallow check catches only a frozen accept loop or event loop, or a worker pool that is completely used up.
+
+Deeper local evidence is a **heartbeat**: a timestamp that the worker loop updates, and the check compares its age to a maximum.
+
+```python
+last_beat = time.monotonic()                 # the worker loop runs this every cycle
+def alive() -> bool:                         # /livez calls this
+    return time.monotonic() - last_beat < 30
+```
 
 ### 2. Intermediate: reproduce a misleading health response
 
@@ -431,22 +442,76 @@ curl -i http://127.0.0.1:8765/quick     # within 3 seconds: still 200, a late ar
 
 #### Alternative implementations
 
-The shutdown order is the same in an async server: fail readiness, keep serving for the delay, close admission, drain, clean up. Here is a sketch with an `asyncio.Event` gate. It is not run in this lesson.
+The shutdown order is the same in an async server: fail readiness, keep serving for the delay, close admission, drain, clean up. Here is a complete asyncio version with an `Event` gate and a bounded drain. It ran on CPython 3.13.1 and passes `mypy --strict`. `except TimeoutError` needs Python 3.11 or later.
 
-```python
+```python run title="async_shutdown.py"
 import asyncio
 
-unready = asyncio.Event()   # set => readiness answers 503
-closed = asyncio.Event()    # set => new requests are refused
+unready = asyncio.Event()  # set => readiness answers 503
+closed = asyncio.Event()   # set => new requests are refused
+active = 0
+idle = asyncio.Event()     # set => no request is active
+idle.set()
+
+
+def admit() -> bool:
+    global active
+    if closed.is_set():
+        return False
+    active += 1
+    idle.clear()
+    return True
+
+
+def finish() -> None:
+    global active
+    active -= 1
+    if active == 0:
+        idle.set()
+
+
+async def request(name: str, seconds: float) -> None:
+    if not admit():
+        print(name, "refused")
+        return
+    try:
+        await asyncio.sleep(seconds)
+        print(name, "done")
+    finally:
+        finish()
+
 
 async def shutdown(withdraw_seconds: float, drain_seconds: float) -> None:
-    unready.set()                              # 1. readiness false
-    await asyncio.sleep(withdraw_seconds)      # 2. keep serving late arrivals
-    closed.set()                               # 3. close admission
-    await asyncio.wait_for(wait_until_idle(), drain_seconds)  # 4. drain, bounded
+    unready.set()                          # 1. readiness false
+    await asyncio.sleep(withdraw_seconds)  # 2. keep serving late arrivals
+    closed.set()                           # 3. close admission
+    try:                                   # 4. drain, bounded
+        await asyncio.wait_for(idle.wait(), drain_seconds)
+        print("drained")
+    except TimeoutError:
+        print("deadline: stop remaining work")
+
+
+async def main() -> None:
+    task = asyncio.create_task(request("accepted", 0.3))
+    await asyncio.sleep(0.05)
+    await shutdown(0.1, 1.0)
+    await task
+    print("late after close:", admit())
+
+
+asyncio.run(main())
 ```
 
-Production servers have flags for this. As of uvicorn 0.30, `--timeout-graceful-shutdown N` makes it stop accepting new connections on `SIGTERM`, wait up to N seconds for open requests, then cancel the rest. Gunicorn's `--graceful-timeout N` (default 30 seconds) gives workers N seconds after `SIGTERM` before the master sends `SIGKILL`. Neither one fails your readiness route early or waits out the routing delay for you. You still add that delay yourself, for example with a `preStop` sleep. Check your server version's documentation, because this behavior has changed between releases.
+```output
+accepted done
+drained
+late after close: False
+```
+
+If the accepted request took longer than the drain deadline, `wait_for` would raise `TimeoutError`, and the handler would print `deadline: stop remaining work` instead of `drained`. As in the deadline cell, that line is a decision, not proof that the work stopped.
+
+Production servers have flags for this. In uvicorn, `--timeout-graceful-shutdown N` makes it stop accepting new connections on `SIGTERM`, wait up to N seconds for open requests, then cancel the rest. Gunicorn's `--graceful-timeout N` (default 30 seconds) gives workers N seconds after `SIGTERM` before the master sends `SIGKILL`. Neither one fails your readiness route early or waits out the routing delay for you. You still add that delay yourself, for example with a `preStop` sleep. These flags and their defaults have changed between releases, so check your own server version's documentation (the uvicorn and Gunicorn settings pages) before relying on them.
 
 <Callout type="deeper" title="Deeper dive: real servers">
 A production web server usually handles signals, admission, and draining for you. Your code then handles resource cleanup. Use the server's documented shutdown hooks. Python's [`http.server` documentation](https://docs.python.org/3.13/library/http.server.html) says this teaching server is not for production.
@@ -500,11 +565,11 @@ Write “may enter?” and “already inside?” on paper. At shutdown, change t
 
 Set up the thing that reads the endpoint as carefully as the endpoint itself. Choose the path, the expected status, a timeout, how often to probe, and how many failures in a row count as real. One slow response should not trigger a restart.
 
-A real example is Kubernetes v1.34, which runs containers in groups called **Pods**. A failed readiness check marks the Pod unready, so it gets no traffic. A failed liveness check can restart the container. A startup probe holds off the other two until the app has started. Kubernetes accepts any HTTP status from 200 to 399 as success, while our demo accepts only 200. Read the [probe documentation](https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) before you copy a policy to another system.
+One concrete platform is Kubernetes v1.34, which runs containers in groups called **Pods**. A failed readiness check, run by the kubelet (the agent on each node), marks the Pod unready, so it gets no traffic. A failed liveness check can restart the container. A startup probe holds off the other two until the app has started. Kubernetes accepts any HTTP status from 200 to 399 as success, while our demo accepts only 200. Read the [probe documentation](https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) before you copy a policy to another system.
 
-When a Pod stops, routing updates and the app's shutdown happen at the same time. A `preStop` hook is a command, often just `sleep`, that Kubernetes runs before it sends `SIGTERM`. Its time comes out of the grace period. If the app is still running when the grace period ends, Kubernetes sends `SIGKILL`, which cannot be caught, so cleanup code never runs. The later [graceful termination lesson](/learn/7-infrastructure/k8s-scheduling-health/graceful-termination/) covers this. The [Pod lifecycle reference](https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) shows the order.
+When a Pod stops, routing updates and the app's shutdown happen at the same time. Note that inside Kubernetes the proxy does not run readiness probes. As soon as deletion starts, the control plane removes the Pod from the ready endpoints, whatever its readiness probe says. So there the `preStop` sleep, not the readiness flip, covers the propagation delay. Failing readiness on `SIGTERM` matters most for external load balancers (such as an AWS ALB or HAProxy) that health-check each instance themselves. The diagrams in this lesson show that generic case. A `preStop` hook is a command, often just `sleep`, that Kubernetes runs before it sends `SIGTERM`. Its time comes out of the grace period. If the app is still running when the grace period ends, Kubernetes sends `SIGKILL`, which cannot be caught, so cleanup code never runs. The later [graceful termination lesson](/learn/7-infrastructure/k8s-scheduling-health/graceful-termination/) covers this. The [Pod lifecycle reference](https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) shows the order.
 
-**Budget example.** Say routing takes up to 3 seconds to withdraw the instance. During those 3 seconds the app is still serving, with readiness false and admission open. Then admission closes, and accepted work needs up to 12 more. Cleanup needs 2. You keep 3 as a margin. Add them: `3 + 12 + 2 + 3 = 20` seconds. A request that needs 25 seconds cannot fit.
+**Budget example.** Say routing takes up to 3 seconds to withdraw the instance. During those 3 seconds the app is still serving, with readiness false and admission open. Then admission closes, and accepted work needs up to 12 more. Cleanup needs 2. You keep 3 as a margin. Add them: `3 + 12 + 2 + 3 = 20` seconds. The supervisor allows 24 seconds in total (Kubernetes' default `terminationGracePeriodSeconds` is 30), and `20 <= 24`, so this plan fits. A request that needs 25 seconds fails: `3 + 25 + 2 + 3 = 33 > 24`. The sum is conservative, because work admitted during the withdrawal seconds already runs during those 3 seconds.
 
 <Callout type="deeper" title="Deeper dive: probes, security, and scale">
 Expensive database queries inside a probe turn probes into load. Keep details in protected logs, and keep credentials and connection strings out of public health bodies. Make sure login middleware does not redirect a probe to a login page that the consumer counts as success. With several worker processes, one worker's flag says nothing about the others, so use a server-level policy. Record when draining began, the active count, how long it took, and any forced stops.

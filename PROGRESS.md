@@ -77,3 +77,9 @@ packages; `app` alone is 28.2 MB); `coverage/plan.json` stays gitignored per ADR
 incomplete drafts left uncommitted in team worktrees (multiple-inheritance-and-mro, object-creation-hooks,
 datetime-and-zoneinfo, processes-and-jobs, late-binding); e2e locally needs a free `E2E_PORT` or the
 running preview on 4321 (Astro 7 daemon).
+
+## Merge update (Stage 0 continuation)
+Merged python-environments/uv-and-pyproject and learning-habits (reading-docs-and-source,
+reading-stack-traces, learning-journal). Lessons written per stage: Stage 0 29/32 (173/189 items),
+Stage 1 95/194, Stage 2 7/180, Stages 3-9 none. Fixed an MDX-invalid HTML comment in uv-and-pyproject.
+Next: finish remaining Stage 0 lessons (markdown-and-readmes branch pending), then continue Stage 1/2 content.

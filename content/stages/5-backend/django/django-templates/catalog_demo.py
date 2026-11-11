@@ -13,6 +13,8 @@ from django.urls import path
 
 def catalog(request: HttpRequest) -> HttpResponse:
     names = [] if request.GET.get("empty") == "1" else ["Tea & Cake"]
+    if "name" in request.GET:  # lets a test supply its own product name
+        names = [request.GET["name"]]
     context = {"title": "Catalog", "products": names}
     return render(request, "shop/catalog.html", context)
 

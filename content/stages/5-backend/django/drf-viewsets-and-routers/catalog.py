@@ -30,9 +30,20 @@ class BookSerializer(serializers.ModelSerializer[Book]):
         read_only_fields = ["id", "published"]
 
 
+class BookSummarySerializer(serializers.ModelSerializer[Book]):
+    class Meta:
+        model = Book
+        fields = ["id", "title"]
+
+
 class BookViewSet(viewsets.ModelViewSet[Book]):
     queryset = Book.objects.order_by("id")
     serializer_class = BookSerializer
+
+    def get_serializer_class(self) -> type[serializers.BaseSerializer[Book]]:
+        if self.action == "list":
+            return BookSummarySerializer
+        return BookSerializer
 
     @action(detail=True, methods=["post"], url_path="publish", url_name="publish")
     def publish(self, request: Request, pk: str | None = None) -> Response:
@@ -77,6 +88,8 @@ def demonstrate() -> None:
     publish = reverse("catalog:book-publish", kwargs={"pk": book_id})
     print("create", created.status_code, created.json())
     print("public before", client.get(public).json())
+    print("list", client.get(collection).json())
+    print("retrieve", client.get(reverse("catalog:book-detail", kwargs={"pk": book_id})).json())
     changed = client.patch(detail, {"title": "River Atlas, revised"}, format="json")
     print("patch", changed.status_code, changed.json()["title"])
     invalid = client.post(collection, {"title": ""}, format="json")

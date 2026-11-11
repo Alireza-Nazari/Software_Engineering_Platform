@@ -1,6 +1,6 @@
 import threading
 
-def worker():
+def worker() -> None:
     import slowpkg
 
 threads = [threading.Thread(target=worker) for _ in range(3)]

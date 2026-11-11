@@ -113,3 +113,11 @@ static-files-and-templates, reverse-proxy, twelve-factor-app; pydantic: pydantic
 static-files-and-templates (MDX build failure). Lessons complete: Stage 0 29/32, Stage 1 124/194, Stage 2 7/180, Stage 5 9/300
 (per coverage report), Stages 3-4 and 6-9 none. verify-code for pydantic lessons needs `pydantic` installed in the interpreter.
 Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 1 stdlib/files-and-io wave 2)
+Merged 9 Stage 1 lesson branches (standard-library: text-and-functional-helpers, sqlite3, archives-zipfile-gzip, typing-module-tour;
+files-and-io: opening-files, reading-and-writing, pathlib, file-position-and-buffering, config-formats). Resolved a conflict in
+archives-zipfile-gzip (kept revised draft/ready example plus captured duplicate-name warning). verify-code for these lessons
+needs `pyyaml` (config-formats) installed in the interpreter. Lessons complete: Stage 0 29/32, Stage 1 127/194, Stage 2 7/180,
+Stage 5 9/300, others none. lint 0 errors (1 metaclasses warning), build ok.
+Next: remaining Stage 1 lessons (67), finish Stage 0, then Stage 2 and the rest of Stage 5.

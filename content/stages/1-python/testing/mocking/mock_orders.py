@@ -1,7 +1,9 @@
 from mock_delivery import send_receipt
 
+
 def receipt_text(order_id: str) -> str:
     return f"Receipt for {order_id}"
+
 
 def place_order(order_id: str, address: str) -> str:
     if not order_id:

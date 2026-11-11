@@ -105,3 +105,11 @@ circular-imports, project-layout, datetime-and-zoneinfo, numbers-math-decimal, r
 binary-data-pickle-struct, logging, subprocess-signal-atexit, networking-modules). verify-code 1805/1805 pass, build ok.
 Lessons complete: Stage 0 29/32, Stage 1 124/194, Stage 2 7/180, Stages 3-9 none.
 Next: remaining Stage 1 lessons (70), finish Stage 0, then Stage 2 content.
+
+## Merge update (Stage 5 web-backend and pydantic wave)
+Merged 12 Stage 5 lesson branches (web-backend: client-server-and-request-lifecycle, wsgi-and-asgi, routing-and-parameters,
+handlers-and-middleware, parsing-and-content-types, status-codes-and-headers, stateless-requests-sessions-cookies, cors,
+static-files-and-templates, reverse-proxy, twelve-factor-app; pydantic: pydantic-validators). Fixed an unescaped `<Mug>` in
+static-files-and-templates (MDX build failure). Lessons complete: Stage 0 29/32, Stage 1 124/194, Stage 2 7/180, Stage 5 9/300
+(per coverage report), Stages 3-4 and 6-9 none. verify-code for pydantic lessons needs `pydantic` installed in the interpreter.
+Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.

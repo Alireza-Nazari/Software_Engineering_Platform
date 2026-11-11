@@ -1,0 +1,748 @@
+---
+id: s1/concurrency/asyncio-coordination
+code: "1.18.06"
+title: "asyncio coordination: gather, create_task, timeouts, Queue, Semaphore"
+description: "Coordinate asyncio tasks with explicit failure handling, time budgets, bounded queues, and shared concurrency limits."
+stage: 1
+module: concurrency
+slug: asyncio-coordination
+order: 6
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S1-M10-I005-05, S1-M10-I005-06, S1-M10-I005-07, S1-M10-I005-08, S1-M10-I005-09, S1-M10-I005-10]
+prerequisites: [s1/concurrency/asyncio-fundamentals]
+related: [s1/concurrency/concurrent-futures]
+usedLater: [s1/concurrency/async-context-managers-and-iterators]
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [python, asyncio, tasks, cancellation, timeouts, queues, backpressure, semaphore]
+objectives:
+  - "Schedule related operations and predict the order of gather results."
+  - "Handle task failure and cancellation without leaving owned tasks running."
+  - "Apply wait_for and timeout with cleanup and a clearly defined time budget."
+  - "Build a bounded producer-consumer pipeline with correct queue accounting."
+  - "Choose a shared semaphore limit separately from a queue capacity."
+mastery:
+  recognize: ["Identify which tool controls task lifetime, waiting time, backlog, or active work."]
+  explain: ["Explain why an empty queue can still have unfinished work and why gather failure leaves siblings running."]
+  implement: ["Build a pipeline that acknowledges every retrieved item and awaits every worker."]
+  debug: ["Find a missing task_done call and prove that it causes join to remain pending."]
+  design: ["Choose queue capacity, worker count, semaphore scope, and timeout scope for an import service."]
+  evaluate: ["Review a cancellation path for leaked permits, unobserved exceptions, and unintended retries."]
+references:
+  - title: "Coroutines and tasks"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-task.html
+    section: "Creating tasks; Task cancellation; Task groups; Running tasks concurrently; Timeouts"
+    version: "Python 3.13; examples tested on CPython 3.13.1"
+    why: "Check the exact failure and cancellation contracts for task creation, gather, wait_for, and timeout."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Queues"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-queue.html#asyncio.Queue
+    section: "Queue: put, get, task_done, join, and shutdown"
+    version: "Python 3.13"
+    why: "Distinguish queue capacity, unfinished-item accounting, and the Python 3.13 shutdown API."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Synchronization Primitives"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-sync.html#asyncio.Semaphore
+    section: "Semaphore and BoundedSemaphore"
+    version: "Python 3.13"
+    why: "Read the permit-counting contract and the exception-safe async with idiom."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Developing with asyncio"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-dev.html#debug-mode
+    section: "Debug Mode; Running Blocking Code; Detect never-awaited coroutines; Detect never-retrieved exceptions"
+    version: "Python 3.13"
+    why: "Use debug mode to investigate slow callbacks and work whose result nobody observes."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+An importer starts thousands of requests, exhausts its connections, and keeps running after its caller reports failure. Another importer finishes every record but never exits because one queue acknowledgment is missing. Coordination makes the rules explicit: who owns each operation, how long it may wait, and how much work may accumulate.
+
+## Where it fits
+
+[Asyncio fundamentals](/learn/1-python/concurrency/asyncio-fundamentals/) introduced a **coroutine**, a suspendable computation, and a **task**, the object that schedules and tracks it. You already know that an **event loop** resumes runnable work on its thread. Here the question changes from “How does one coroutine run?” to “How do several operations finish safely together?”
+
+An **async context manager** uses `async with` to enter and leave a scope whose setup or cleanup may await. We use that syntax with library objects here; the [next lesson](/learn/1-python/concurrency/async-context-managers-and-iterators/) teaches how to implement it and how asynchronous iteration works.
+
+```mermaid caption="From execution to coordinated lifetimes" alt="Asyncio fundamentals leads to task ownership, which leads to bounded work and then async resource protocols."
+flowchart TB
+  A["Coroutines and event loop"] -->|schedule work| B["Tasks and result collection"]
+  B -->|define limits| C["Deadlines, queues, permits"]
+  C -->|manage resource scopes| D["Async context managers"]
+```
+
+Read downward: each box adds a responsibility, and each arrow names what the earlier idea lets you control.
+
+## Intuitive explanation
+
+Imagine a small repair desk. A coordinator gives each repair a ticket, waits for a customer's set of repairs, and decides what to do if one fails. A tray holds waiting tickets. Two shared tools allow only two repairs to use those tools at once. A customer also has a deadline.
+
+The ticket is a task handle. Collecting a customer's results is `gather`. The tray is a queue. Tool permits form a semaphore. The deadline becomes a timeout. These are separate controls: a large tray does not create more tools, and a deadline does not magically undo a repair already performed.
+
+Start with two harmless operations. Save this as `desk.py` and run it with Python 3.13:
+
+```python title="desk.py"
+import asyncio
+
+async def label(item: str) -> str:
+    await asyncio.sleep(0)
+    return item.upper()
+
+async def main() -> None:
+    labels = await asyncio.gather(label("lamp"), label("radio"))
+    print(labels)
+
+asyncio.run(main())
+```
+
+```output
+['LAMP', 'RADIO']
+```
+
+The coordinator submits both computations before collecting their results. `sleep(0)` deliberately yields control; it stands in for waiting without relying on a network or a measured delay. The returned list matches submission order. This example has no failures yet. The next step is to decide what the coordinator owes its caller when a repair fails or never finishes.
+
+## Core explanation
+
+### Schedule work, then account for it
+
+An **awaitable** is an object accepted by `await`; coroutine objects and tasks are examples. Calling an `async def` function produces a coroutine object. `create_task(coroutine)` gives that computation its own scheduled task. Keep the returned handle so you can await its result, inspect its state, or request cancellation.
+
+A task's **owner** is the code responsible for observing its result and arranging its shutdown. This is a design responsibility, not a special Python attribute. A local variable or collection retains task handles; the event loop alone does not promise to keep every background task alive. In these examples, the function that creates work also waits for it before returning.
+
+Use this three-step process:
+
+1. Create the tasks whose work may overlap.
+2. Await their results through an explicit collection or supervision policy.
+3. On early exit, settle the tasks you still own before leaving their scope.
+
+Creating two tasks and then awaiting their handles one after another still permits overlap: both were already scheduled. By contrast, awaiting one coroutine before even creating the second operation makes that pair sequential.
+
+### Collect results with `gather`
+
+`asyncio.gather(a, b)` accepts awaitables and schedules coroutine arguments. On success it returns a list in argument order, regardless of completion order. Its default failure behavior matters: the first ordinary exception reaches the awaiting caller while sibling work continues. With `return_exceptions=True`, failures become entries in the result list and must be examined.
+
+Canceling a still-pending gather propagates cancellation to unfinished children. A child being canceled does not itself cancel all siblings. Canceling a gather that already finished by reporting an exception is too late to stop those siblings. These distinctions are part of the [task API contract](https://docs.python.org/3.13/library/asyncio-task.html#asyncio.gather).
+
+Decide what “done” means for your operation. Independent lookups may return a mixture of values and failures. A single import job may instead require every worker to stop when any worker unexpectedly fails. The laboratory shows both explicit cleanup and `TaskGroup`, a library scope that supervises related tasks and waits for them to finish.
+
+### Cancellation and time budgets
+
+**Cancellation** is a request to stop a task cooperatively. `task.cancel()` requests delivery of `asyncio.CancelledError`; it does not synchronously kill the task. Await the task to observe the outcome. Put resource cleanup in `finally`, and normally let cancellation propagate. `CancelledError` derives from `BaseException`, so a normal `except Exception` handler does not catch it.
+
+`wait_for(aw, timeout=seconds)` puts a time limit around one awaitable. `asyncio.timeout(seconds)` puts a time budget around an `async with` block. On its own expiry, the latter cancels the current task and converts that cancellation into built-in `TimeoutError` as the context exits. Catch that timeout outside the block. Both are available in Python 3.13; `timeout` was added in 3.11. See the [timeout contracts](https://docs.python.org/3.13/library/asyncio-task.html#timeouts).
+
+Neither is a hard interruption of synchronous Python. The loop must regain control to act. Cleanup may also extend elapsed time beyond the requested budget. A coroutine that suppresses cancellation can defeat the caller's intended stopping behavior; a timeout is not permission to swallow `CancelledError`.
+
+Choose the scope before choosing the number. A five-second budget around “wait for a permit, then make a request” includes contention for the permit. Moving the timeout inside the permit scope allows an unlimited wait to enter, followed by five seconds of request time. Neither choice is universally correct. State which delay the caller is paying for.
+
+### Hand off items with `Queue`
+
+A **producer** supplies work; a **consumer** retrieves and processes it. `asyncio.Queue` connects them in first-in, first-out order. `await put(item)` waits when a positive `maxsize` is full. `await get()` waits when empty. Waiting suspends that task, so another task can make progress. The default `maxsize=0` means unbounded capacity.
+
+**Backpressure** means a slower consumer makes its producer wait instead of accepting unlimited additional work. To get it, the producer must actually await each `put`. Creating an unlimited number of tasks whose job is to call `put` merely moves the backlog into those tasks.
+
+Queue size and unfinished work are separate counts. `get()` removes an item from the waiting buffer; `task_done()` acknowledges a retrieved item. `join()` waits for all submitted items to be acknowledged. It neither shuts down consumers nor verifies that processing succeeded. These are separate parts of the [queue contract](https://docs.python.org/3.13/library/asyncio-queue.html#asyncio.Queue).
+
+For every successful `get`, arrange exactly one acknowledgment. Put the processing and acknowledgment in a `try`/`finally` after the `get` succeeds. If a job fails, record that failure or let supervision abort the pipeline. Do not interpret acknowledgment as a successful business outcome.
+
+### Limit active work with `Semaphore`
+
+A **semaphore** maintains available permits. With two permits, at most two participating tasks may occupy the guarded region. `async with sem` acquires a permit, waits if necessary, and releases it when the region exits, including exceptional exit. All participants must share the same semaphore object. This is the standard [semaphore idiom](https://docs.python.org/3.13/library/asyncio-sync.html#asyncio.Semaphore).
+
+The region must include the operation consuming the scarce resource. Releasing the permit immediately after starting a request leaves the request unprotected. Giving every request its own semaphore creates separate counters and no useful shared limit.
+
+A semaphore limits simultaneous use, not requests per second. Fast requests can reuse its permits many times per second. It also does not bound the number of tasks waiting for those permits. A bounded queue plus a fixed worker count controls that additional dimension.
+
+| Goal | Common wrong way | Right way |
+|---|---|---|
+| Overlap operations | Await each coroutine before creating the next | Schedule first, then collect |
+| Stop after a failure | Assume default `gather` stopped siblings | Retain and settle them, or use a supervising scope |
+| Enforce a whole-job budget | Give every stage a fresh full budget | Put the budget around the intended whole operation |
+| Drain a queue | Treat `empty()` as completed work | Acknowledge retrieved items, then await `join()` |
+| Limit active requests | Construct a semaphore inside every request | Share one semaphore across callers |
+| Bound a large input stream | Create one waiting task per record | Await bounded puts and use fixed workers |
+
+## Diagrams and flows
+
+### One task, several states
+
+This schematic follows the first laboratory example, with one worker for clarity. It draws suspended coroutine frames separately because they retain local references even when they are not executing. It assumes Python 3.13's default task factory; an explicitly enabled eager task factory can start a coroutine during task construction.
+
+<Stepper title="Follow the task handle and suspended frame">
+<Step title="1. Schedule the worker">
+<Figure caption="After create_task: a handle points to pending work" alt="The main frame holds job, which refers to a pending Task that refers to a worker coroutine.">
+<MemoryDiagram alt="Main's job points to Task T, and T owns coroutine C."
+  frames={[{ label: 'main: running', names: [{ name: 'job', ref: 'T' }] }]}
+  objects={[
+    { id: 'T', type: 'Task', note: 'pending', items: [{ ref: 'C', label: 'coroutine' }] },
+    { id: 'C', type: 'coroutine', note: 'worker not started', value: 'value = 7' },
+  ]}
+/>
+<Fragment slot="guide">Follow the reference arrows from `main` to the task and its coroutine: scheduling creates an owned computation, not another running thread.</Fragment>
+</Figure>
+</Step>
+<Step title="2. Main awaits; the worker yields">
+<Figure caption="After the worker yields: both computations retain their state" alt="Main waits on job while the worker frame keeps value 7 and its coroutine is suspended at sleep zero.">
+<MemoryDiagram alt="Main retains Task T; the suspended worker frame retains integer 7."
+  frames={[
+    { label: 'main: awaiting job', names: [{ name: 'job', ref: 'T' }] },
+    { label: 'worker: suspended at sleep(0)', names: [{ name: 'value', ref: 'V' }] },
+  ]}
+  objects={[
+    { id: 'T', type: 'Task', note: 'pending; resume scheduled', items: [{ ref: 'C', label: 'coroutine' }] },
+    { id: 'C', type: 'coroutine', note: 'suspended', value: 'next: return value * 2' },
+    { id: 'V', type: 'int', value: '7' },
+  ]}
+/>
+<Fragment slot="guide">Read each frame label as a pause location and each arrow as a retained reference: yielding saves the worker's place so the event loop can resume it later.</Fragment>
+</Figure>
+</Step>
+<Step title="3. Return and resume the owner">
+<Figure caption="After completion: the task retains a result" alt="Main has job pointing to a finished Task and result pointing to integer 14, which is also held by the Task.">
+<MemoryDiagram alt="The finished task and main's result both refer to integer 14."
+  frames={[{ label: 'main: resumed', names: [{ name: 'job', ref: 'T' }, { name: 'result', ref: 'R', state: 'new' }] }]}
+  objects={[
+    { id: 'T', type: 'Task', note: 'finished', items: [{ ref: 'R', label: 'result' }], state: 'changed' },
+    { id: 'R', type: 'int', value: '14', state: 'new' },
+  ]}
+/>
+<Fragment slot="guide">Follow both arrows to 14: the completed task stores the outcome that `await` gives to its owner, and the worker no longer has an active frame.</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+The drawings omit scheduling callbacks and the completed coroutine object in the final step. They show ownership and retained state, not an exact snapshot of every internal reference. A synchronous line tracer cannot faithfully explain these scheduling transitions, so the stepper is deliberately schematic.
+
+```mermaid caption="Cancellation completes before the caller handles the timeout" alt="Caller waits for a worker task through wait_for. The deadline requests cancellation, the worker executes finally, and then wait_for raises TimeoutError to the caller."
+sequenceDiagram
+  participant C as Caller
+  participant W as wait_for
+  participant T as Worker task
+  C->>W: await existing task with budget
+  W->>T: wait for outcome
+  Note over W,T: Budget expires
+  W-->>T: request cancellation
+  T->>T: execute finally cleanup
+  T-->>W: finish with CancelledError
+  W-->>C: raise TimeoutError
+```
+
+Read downward in time: the three participants separate the caller's budget from the worker's cleanup, and the return arrows show why cancellation is not instantaneous termination.
+
+## Code laboratory
+
+All displayed Python outputs were checked on **CPython 3.13.1**. Save each named example as a file and run `python3 filename.py`. These examples use local data and deliberate yields, so they require no network. Completion order is controlled explicitly where it matters; no elapsed times are asserted.
+
+<Callout type="note" title="Running the async examples">
+Use local Python for the async programs and coding exercises. The site's current browser runner enters Python synchronously, which prevents its runtime from completing `asyncio.run()`. The queue-accounting cell below uses only synchronous queue methods and can run in the browser. Its output was also checked there.
+</Callout>
+
+### 1. Minimal: create now, collect later
+
+Both handles exist before the first await. Predict whether the second worker must wait for the first worker's result before it can start.
+
+```python title="task_handles.py"
+import asyncio
+
+async def worker(value: int) -> int:
+    await asyncio.sleep(0)
+    return value * 2
+
+async def main() -> None:
+    first = asyncio.create_task(worker(7), name="double-seven")
+    second = asyncio.create_task(worker(9), name="double-nine")
+    print("scheduled")
+    print(await first, await second)
+
+asyncio.run(main())
+```
+
+```output
+scheduled
+14 18
+```
+
+**Execution flow.** `main` schedules both workers, prints, then suspends while awaiting the first. The loop can run either scheduled worker as it becomes ready. The order of the awaits controls where results are consumed, not when the second task is created. This minimal version assumes the workers succeed; example 3 adds an early-exit cleanup policy.
+
+### 2. Intermediate: completion order differs from result order
+
+An `asyncio.Event` is a flag that tasks can await until another task calls `set()`. Here it is only a test gate: the first operation cannot finish until the second opens it.
+
+```python title="gather_order.py"
+import asyncio
+
+async def main() -> None:
+    gate = asyncio.Event()
+    completed: list[str] = []
+
+    async def first() -> str:
+        await gate.wait()
+        completed.append("first")
+        return "A"
+
+    async def second() -> str:
+        completed.append("second")
+        gate.set()
+        return "B"
+
+    results = await asyncio.gather(first(), second())
+    print("completed:", completed)
+    print("results:", results)
+
+asyncio.run(main())
+```
+
+```output
+completed: ['second', 'first']
+results: ['A', 'B']
+```
+
+**Common mistake.** Associating the first returned result with the first completed request mixes up records. Keep submission order or explicit identifiers. The gate removes timing guesses from this demonstration; changing machine speed cannot let the first operation pass the unopened gate.
+
+### 3. Advanced: a failed gather leaves a sibling alive
+
+The slow task announces that it started, then waits on a flag nobody will set. The failing task waits for that announcement before raising. This guarantees that the cleanup path has real running work to handle.
+
+```python title="gather_failure.py"
+import asyncio
+
+async def main() -> None:
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def slow() -> None:
+        started.set()
+        try:
+            await never.wait()
+        finally:
+            print("slow cleaned")
+
+    async def fail() -> None:
+        await started.wait()
+        raise ValueError("invalid record")
+
+    tasks = [asyncio.create_task(slow()), asyncio.create_task(fail())]
+    try:
+        await asyncio.gather(*tasks)
+    except ValueError:
+        print("failure observed")
+        print("slow still pending:", not tasks[0].done())
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+asyncio.run(main())
+```
+
+```output
+failure observed
+slow still pending: True
+slow cleaned
+```
+
+**Execution flow.** The owner sees failure before the slow task finishes. Its `finally` requests cancellation and then awaits all outcomes. `return_exceptions=True` is deliberate here: this collection is settling already-owned work during cleanup. In ordinary result processing, inspect every returned exception instead of silently treating it as a value.
+
+**Alternative implementation.** A `TaskGroup` scope automates sibling cancellation on an ordinary child failure and waits for cleanup before exiting. It reports ordinary failures in an **exception group**, an exception containing other exceptions. Prefer it when the tasks form one supervised unit; the pipeline below uses it. It does not undo side effects or automatically create an ordered result list.
+
+### 4. Advanced: observe cleanup at a timeout boundary
+
+The first worker is already suspended before `wait_for` receives a zero budget. The second example enters `timeout(0)` and then suspends. Zero deliberately exercises expiration without a race against a “fast enough” successful operation.
+
+```python title="timeouts.py"
+import asyncio
+
+async def main() -> None:
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def worker() -> None:
+        started.set()
+        try:
+            await never.wait()
+        finally:
+            print("wait_for cleanup")
+
+    task = asyncio.create_task(worker())
+    await started.wait()
+    try:
+        await asyncio.wait_for(task, timeout=0)
+    except TimeoutError:
+        print("wait_for timeout:", task.cancelled())
+
+    try:
+        async with asyncio.timeout(0):
+            try:
+                await never.wait()
+            finally:
+                print("scope cleanup")
+    except TimeoutError:
+        print("scope timeout")
+
+asyncio.run(main())
+```
+
+```output
+wait_for cleanup
+wait_for timeout: True
+scope cleanup
+scope timeout
+```
+
+**Common mistake.** Catching `TimeoutError` only inside the context misses the exception created at its exit. The worker sees cancellation; the caller outside sees timeout. Use a realistic positive budget in an application. An external cancellation should normally propagate as cancellation, rather than being mislabeled as the operation's own timeout.
+
+### 5. Intermediate: prove the active-work limit
+
+Count entries into the guarded region. The counter updates have no await between reading and writing, so other tasks on this loop cannot interleave during those updates.
+
+```python title="permits.py"
+import asyncio
+
+async def main() -> None:
+    sem = asyncio.Semaphore(2)
+    active = 0
+    peak = 0
+
+    async def double(value: int) -> int:
+        nonlocal active, peak
+        async with sem:
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0)
+                return value * 2
+            finally:
+                active -= 1
+
+    results = await asyncio.gather(*(double(n) for n in range(4)))
+    print(results)
+    print("peak:", peak, "active afterward:", active)
+
+asyncio.run(main())
+```
+
+```output
+[0, 2, 4, 6]
+peak: 2 active afterward: 0
+```
+
+**Execution flow.** Two tasks acquire permits and yield inside the region. The others wait for permits. Exiting releases capacity, including on cancellation. Four scheduled tasks are fine for this experiment; scheduling a million waiting tasks would still allocate a million task objects.
+
+### 6. Debugging demonstration: empty but unfinished
+
+First run this small browser-safe cell. Retrieving a record removes it from the queue before any processing acknowledgment happens.
+
+```python run title="queue_counts.py"
+import asyncio
+
+queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+queue.put_nowait("record")
+print("waiting before get:", queue.qsize())
+item = queue.get_nowait()
+print("retrieved:", item)
+print("waiting after get:", queue.qsize())
+queue.task_done()
+```
+
+```output
+waiting before get: 1
+retrieved: record
+waiting after get: 0
+```
+
+Now diagnose the missing acknowledgment with a bounded wait. The short timeout does not race with successful processing: nothing can acknowledge the item until after the diagnostic finishes.
+
+```python title="debug_join.py"
+import asyncio
+
+async def main() -> None:
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    await queue.put("record")
+    item = await queue.get()
+    print("processed:", item)
+    print("empty:", queue.empty())
+    # Deliberate bug: the consumer forgot task_done().
+    try:
+        await asyncio.wait_for(queue.join(), timeout=0.01)
+    except TimeoutError:
+        print("join still waiting for acknowledgment")
+    queue.task_done()
+    await queue.join()
+    print("join completed")
+
+asyncio.run(main())
+```
+
+```output
+processed: record
+empty: True
+join still waiting for acknowledgment
+join completed
+```
+
+**Debugging procedure.** Count successful puts, successful gets, and acknowledgments separately. Check every exit from processing, including exceptions and stop messages. Add `finally: queue.task_done()` after each successful retrieval. Then rerun a test that waits for `join` with a bounded diagnostic timeout. Increasing queue capacity cannot fix a missing acknowledgment.
+
+### 7. Real world: a bounded import pipeline
+
+Three workers share two permits to a pretend external service. A queue buffers two waiting records. Each item gets a five-second budget including permit waiting. The service is a local function so the example remains reproducible offline.
+
+`None` is a **sentinel**, a distinguished value meaning “stop.” The producer sends one sentinel per worker after all real records. `TaskGroup` owns the workers: an unexpected worker failure interrupts the enclosing work, cancels siblings, and waits for their cleanup. Expected bad records are recorded and processing continues.
+
+```python title="pipeline.py"
+import asyncio
+
+async def convert(record: str) -> str:
+    await asyncio.sleep(0)
+    if record == "bad":
+        raise ValueError("invalid record")
+    return record.upper()
+
+async def main() -> None:
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=2)
+    sem = asyncio.Semaphore(2)
+    results: list[str] = []
+    failures: list[str] = []
+    worker_count = 3
+
+    async def worker() -> None:
+        while True:
+            record = await queue.get()
+            try:
+                if record is None:
+                    return
+                try:
+                    async with asyncio.timeout(5):
+                        async with sem:
+                            result = await convert(record)
+                    results.append(result)
+                except (ValueError, TimeoutError):
+                    failures.append(record)
+            finally:
+                queue.task_done()
+
+    async with asyncio.TaskGroup() as group:
+        for number in range(worker_count):
+            group.create_task(worker(), name=f"import-{number}")
+        for record in ["lamp", "bad", "radio", "clock"]:
+            await queue.put(record)
+        for _ in range(worker_count):
+            await queue.put(None)
+        await queue.join()
+
+    print("results:", sorted(results))
+    print("failed:", sorted(failures))
+    print("workers finished")
+
+asyncio.run(main())
+```
+
+```output
+results: ['CLOCK', 'LAMP', 'RADIO']
+failed: ['bad']
+workers finished
+```
+
+**Execution flow.** Start consumers before filling a bounded queue; otherwise a producer can block before any consumer exists. FIFO retrieval places stop messages behind submitted work. Each worker consumes one stop message and exits. Every retrieved message, including a sentinel, is acknowledged. `join` settles queue accounting; exiting the task group settles worker lifetimes.
+
+Sorting only the final display makes the example independent of worker completion order. The in-memory result lists suit four records. A large importer should write results to a bounded or durable destination rather than accumulate its entire output in memory. The per-item budget starts at retrieval; it does not include time spent waiting in the queue.
+
+## Mental model
+
+**Own the task, budget the wait, bound the backlog, and count active work separately.**
+
+For any stalled program, ask which of these four responsibilities is waiting for progress. A queue with room does not imply an available permit. A completed task does not imply its siblings finished. An expired budget does not imply a remote side effect was undone.
+
+This model simplifies real programs: tasks can use several resources, and cancellation can arrive during cleanup. Still, writing down the four responsibilities usually exposes a missing owner or a limit placed around the wrong operation.
+
+## How it works underneath
+
+A coroutine frame preserves its local variables and execution position when suspended. A task drives that coroutine and retains its eventual result, exception, or canceled state. An unfinished wait typically uses a **Future**, a placeholder for an eventual outcome. When the outcome becomes available, a scheduled callback makes progress possible again; the waiting coroutine does not need a private operating-system thread.
+
+Not every await suspends. A queue with an item can satisfy `get` immediately; an available semaphore permit can be acquired immediately too. A loop doing only immediately satisfied awaits can run for a long stretch without yielding. Do not use the number of `await` keywords as a measure of fairness or responsiveness.
+
+For the default CPython 3.13 queue, think of three pieces: a deque storing items, waiters needing an item or free space, and an unfinished-work counter. **Deque** means a double-ended queue; here items enter at one end and leave at the other. Removing an item can wake a producer waiting for space without changing the unfinished-work counter. Acknowledgment changes that separate counter.
+
+| Operation | Waiting items | Unfinished items |
+|---|---:|---:|
+| Start empty | 0 | 0 |
+| Put record A | 1 | 1 |
+| Worker gets A | 0 | 1 |
+| Worker acknowledges A | 0 | 0 |
+
+This ledger explains the debugging example without private attribute inspection. It also explains why `join()` called before any producer submits work may return immediately. `join` waits on current accounting; it does not promise to wait for hypothetical future submissions. Finish production before treating it as a whole-pipeline drain.
+
+A timeout is scheduled against the loop's clock, not checked after every Python instruction. A long synchronous function delays that scheduled action. Cancellation then travels through awaits and exception handling. Cleanup that raises a new exception can replace the expected cancellation outcome; cleanup that suppresses cancellation can let execution continue. Test cleanup paths as real behavior, not as decoration around the happy path.
+
+## Misconceptions
+
+<Callout type="misconception" title="If I await the handles in order, the tasks run one at a time">
+The tasks were already scheduled. Waiting for one handle does not prevent another ready task from progressing. Awaiting bare coroutines one after another is the sequential pattern.
+</Callout>
+
+<Callout type="misconception" title="When gather raises, all its work has stopped">
+The failure example prints that its slow sibling is still pending. Stopping owned work requires an explicit cleanup policy or supervision through a task group.
+</Callout>
+
+<Callout type="misconception" title="A timeout kills the operation at exactly that second">
+The loop must run to deliver cancellation, and cleanup still has to finish. A timed-out caller may also be uncertain whether a remote service already committed its work.
+</Callout>
+
+<Callout type="misconception" title="The queue is empty, so join must return">
+An empty buffer says no items are waiting for retrieval. A worker may still be processing a retrieved item, or may have forgotten its acknowledgment. Trace the two counts separately.
+</Callout>
+
+<Callout type="misconception" title="Semaphore(10) means ten tasks total and ten requests per second">
+It means at most ten participants inside the guarded region. Other tasks may wait outside it, and permits may be reused many times each second. Task count and request rate need their own policies.
+</Callout>
+
+<Callout type="still-confused" title="Keep four separate ledgers">
+Write four headings on paper: **owned tasks**, **remaining budget**, **waiting items**, and **occupied permits**. For three workers, a queue capacity of two, and one permit, a possible snapshot is three owned workers, two buffered items, and one occupied permit. Two workers may each hold another item while waiting for that permit.
+
+That is five accepted records outside the producer: two buffered and three held by workers. The semaphore limits only the one actively using the resource. When that worker finishes, its acknowledgment reduces unfinished work, its permit becomes available, and it can retrieve another item. Different events update different ledgers.
+</Callout>
+
+## In practice
+
+Teams use these patterns for imports, independent service lookups, and background processing within one application process. Name important tasks, record queue waiting time separately from processing time, and count failures explicitly. Otherwise a service can report fast request handling while users spend most of their time waiting for a permit or a queue slot.
+
+The included `pipeline.py` is the same program as the final laboratory example. From this lesson's directory, these commands run on macOS with zsh:
+
+```bash title="Run the import example normally and with asyncio diagnostics"
+python3 pipeline.py
+PYTHONASYNCIODEBUG=1 python3 -W default pipeline.py
+```
+
+The first command prints the three output lines shown above. The second enables asyncio debug mode and normal warning reporting; it prints the same result for this example. Debug mode can help locate forgotten awaits, unobserved exceptions, and slow callbacks. It does not prove a cancellation or queue protocol correct. See [Developing with asyncio](https://docs.python.org/3.13/library/asyncio-dev.html#debug-mode).
+
+**Performance and scale.** Start with a small worker count and a measured resource limit. More waiting tasks do not make a saturated dependency faster. Queue capacity counts items, not bytes: ten enormous payloads can still exhaust memory. Store small identifiers where possible, and bound result storage too. These in-memory queues do not survive process crashes.
+
+**Security and failure boundaries.** Bound input size before admitting untrusted records. Give slow external work a budget, but do not assume timeout proves that a remote write failed. A retry may repeat an action whose response was lost. An **idempotent** operation tolerates repetition without adding another effect; use that property or a request identifier when retries could duplicate work.
+
+**Concurrency boundaries.** Asyncio queues and semaphores coordinate tasks on one event loop; they are not thread-safe coordination tools. Blocking network libraries and long CPU computations still stall this loop. Use the executor techniques from [concurrent futures](/learn/1-python/concurrency/concurrent-futures/) for work that cannot cooperate with it.
+
+**When not to bother.** One small dependent operation needs a direct await. A short independent batch often needs only `gather`. Add a queue when work arrives over time or the pending population needs a limit. Add a semaphore when several participants share a scarce resource; three workers already cap whole-worker concurrency at three.
+
+## Design perspective
+
+| Choice | What it controls | Cost or limitation |
+|---|---|---|
+| Direct await | One dependency in the current flow | Does not overlap a later operation by itself |
+| `create_task` plus owned handles | Independently scheduled work | Owner must observe outcomes and settle early exits |
+| `gather` | Ordered collection for a batch | Default failure does not stop siblings |
+| `TaskGroup` | Related task lifetimes | Failures can abort the group; results need explicit storage |
+| Bounded queue with fixed workers | Waiting backlog and worker population | Requires acknowledgment and shutdown protocols |
+| Shared semaphore | Resource users inside a chosen region | Does not bound backlog or request rate |
+
+```mermaid caption="Choose the controls for this workload" alt="A decision flow chooses direct await for no overlap, gather or TaskGroup for a small batch, and a bounded queue for a stream, then considers a shared resource limit and time budget."
+flowchart TB
+  A{"Need overlap?"} -->|no| B["Direct await"]
+  A -->|yes| C{"Small finite batch?"}
+  C -->|yes| D{"Must siblings stop on failure?"}
+  D -->|yes| E["TaskGroup"]
+  D -->|no| F["gather with explicit policy"]
+  C -->|no| G["Bounded queue and workers"]
+  E -->|check resource| H{"Shared scarce resource?"}
+  F -->|check resource| H
+  G -->|check resource| H
+  H -->|yes| I["Add shared semaphore"]
+  H -->|no| J["Choose timeout scope"]
+  I -->|budget waiting too?| J
+  B -->|budget dependency| J
+```
+
+Read each diamond as a workload question: the leaves choose collection and admission policies, then the paths rejoin because resource limits and budgets apply across several designs.
+
+For a stream with queue capacity B and W workers, up to B records wait in the queue and up to W more sit with workers. A producer may also hold the next record while its `put` waits. A semaphore with S permits inside those workers caps that resource's active users at the smaller of S and W. These counts exclude input already loaded elsewhere and output retained after processing.
+
+That arithmetic makes a design review concrete. Increasing B absorbs bursts but allows more waiting memory. Increasing W creates more worker state and competition. Increasing S may improve throughput until the external resource saturates. Moving a timeout changes whose waiting time is covered, even if its numeric value stays identical.
+
+**Alternative shutdown protocol.** Python 3.13 adds `Queue.shutdown()`. Graceful shutdown rejects new puts and lets queued work drain; consumers eventually receive `QueueShutDown`. It can replace sentinels if the application consistently handles that exception. Immediate shutdown can discard queued work, so it must not be presented as proof that every item was processed. The sentinel example keeps the stop protocol visible and also works on Python 3.11 and 3.12.
+
+<Callout type="design" title="The review question">
+If the caller leaves now, who owns each remaining task, which resource can it still hold, and what evidence tells us the accepted work succeeded or failed?
+</Callout>
+
+## Exercises
+
+Work from recall to design. For coding exercises, use local Python 3.13: combine your implementation with the supplied tests, then run the `test_*` functions. Each reference solution is checked against those same tests, and each starter fails at least one. Do not use a successful queue drain as your only correctness assertion.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+An owner observes and settles its tasks. Backpressure delays producers when capacity runs out. A permit authorizes entry to a bounded region. A sentinel is a data value reserved for a control message. Cancellation requests cooperative unwinding; acknowledgment records that a consumer has accounted for an item.
+
+| Syntax | Read it as |
+|---|---|
+| `asyncio.create_task(coro, name="job")` | Schedule a coroutine and retain its handle |
+| `await asyncio.gather(*tasks)` | Collect outcomes in supplied order |
+| `await asyncio.wait_for(task, timeout=5)` | Budget this awaitable and cancel it on expiry |
+| `async with asyncio.timeout(5)` | Budget this scope; catch its timeout outside |
+| `await queue.put(item)` / `await queue.get()` | Transfer an item with waiting when needed |
+| `queue.task_done()` / `await queue.join()` | Acknowledge one retrieval / await all acknowledgments |
+| `async with sem` | Hold one shared permit for this scope |
+
+### Rules for review
+
+Keep task references until their outcomes are observed. Share one semaphore across the intended resource users. Acknowledge sentinels too. Stop production before treating `join` as the final drain. Write down whether a budget includes queue time, permit time, or only resource time.
+
+### Interview questions
+
+1. Why can `gather` report failure while another submitted task is still running? Its default exception policy reports a child failure without canceling siblings.
+2. Why can a queue of size zero still have unfinished work? Retrieval and acknowledgment update different counters.
+3. Why does adding a semaphore not fix memory growth from creating a task per input record? Waiting tasks still exist and retain their arguments.
+4. Why can a five-second timeout take longer than five seconds to finish? Delivery needs a responsive loop, and cooperative cleanup may take additional time.
+
+These ideas connect the task scheduling from the prerequisite to resource ownership in the next lesson. Keep the connection practical: a scope is useful because it makes entry, exit, and failure responsibilities visible together.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Predict result order and explain who settles sibling tasks after a failure or timeout.
+- Repair a stuck queue drain and test both success and failure paths without leaking a permit.
+- Design a bounded pipeline with separate limits for backlog, workers, resource use, and waiting time.
+</Checkpoint>
+
+<MasteryChecklist />

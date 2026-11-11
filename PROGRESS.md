@@ -134,3 +134,10 @@ Merged 2 Stage 0 lesson branches (python-environments/import-resolution, learnin
 Stage 0 31/32, Stage 1 127/194, Stage 2 7/180, Stage 5 13/300, others none. lint 0 errors (1 metaclasses warning), build ok.
 verify-code failures are only missing interpreter deps (pydantic/fastapi/pyyaml), none in the merged lessons.
 Next: last Stage 0 lesson, remaining Stage 1 lessons (67), then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 web-backend, pydantic, fastapi)
+Merged 4 Stage 5 lesson branches (web-backend: application-servers, health-checks-and-graceful-shutdown; pydantic: pydantic-models;
+fastapi: depends, re-committed from its lesson folder only because its branch history held a .verify folder). Lessons complete:
+Stage 0 31/32, Stage 1 127/194, Stage 2 7/180, Stage 5 16/300, others none. lint 0 errors (1 metaclasses warning), build ok.
+verify-code passes with fastapi/pydantic installed (only 2 existing config-formats blocks fail).
+Next: last Stage 0 lesson, remaining Stage 1 lessons (67), then Stage 2 and the rest of Stage 5.

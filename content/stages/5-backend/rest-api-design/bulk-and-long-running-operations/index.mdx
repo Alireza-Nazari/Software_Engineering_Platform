@@ -1,0 +1,669 @@
+---
+id: s5/rest-api-design/bulk-and-long-running-operations
+code: "5.06.13"
+title: "Bulk endpoints and long-running operations (202 + status resource)"
+description: "Design bounded bulk requests and observable background operations whose clients can distinguish acceptance, completion, and individual failures."
+stage: 5
+module: rest-api-design
+slug: bulk-and-long-running-operations
+order: 13
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M06-I020, S5-M06-I021]
+prerequisites: [s5/rest-api-design/idempotency-keys]
+related: [s5/rest-api-design/rate-limiting]
+usedLater:
+  - s5/rest-api-design/file-endpoints
+  - s5/background-processing/long-running-jobs
+  - s5/background-processing/job-idempotency-and-dead-letters
+  - s5/background-processing/outbox-pattern
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [rest, http, bulk, partial-failure, polling, operations]
+objectives:
+  - "Separate bulk size, atomicity, and response timing when choosing an endpoint contract."
+  - "Implement bounded bulk validation with a correlated outcome for every item."
+  - "Trace a 202 response through polling to a terminal operation state."
+  - "Diagnose duplicate submissions, misleading success checks, and lost accepted work."
+  - "Design an operation resource with retry, authorization, cancellation, and retention rules."
+mastery:
+  recognize:
+    - "Identify which response describes request acceptance, operation completion, or an individual item."
+  explain:
+    - "Explain why a successful status GET can describe a failed operation."
+  implement:
+    - "Return one result per bulk item and stop polling on every terminal state."
+  debug:
+    - "Find the crash window between acceptance and recoverable storage of the work."
+  design:
+    - "Specify limits, per-item outcomes, state transitions, cancellation, and retention for an import API."
+  evaluate:
+    - "Choose synchronous or asynchronous processing using a request deadline and measured work duration."
+references:
+  - title: "RFC 9110: HTTP Semantics"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke (IETF)"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3
+    section: "15.3.3 (202 Accepted); 10.2.3 (Retry-After)"
+    version: "RFC 9110, June 2022"
+    why: "Defines what acceptance means independently of any framework or operation schema."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; retain notices when redistributing"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Asynchronous Request-Reply pattern"
+    author: Microsoft
+    type: docs
+    url: https://learn.microsoft.com/en-us/azure/architecture/patterns/asynchronous-request-reply
+    section: "Solution; Problems and considerations"
+    version: "Azure Architecture Center, accessed 2026-11-12"
+    why: "Shows a documented HTTP polling pattern with a status location and an eventual result."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Bulk index or delete documents"
+    author: Elastic
+    type: docs
+    url: https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-bulk
+    section: "Bulk request format and response examples"
+    version: "Elasticsearch API v9"
+    why: "Provides a real bulk API whose response exposes individual operation results."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sqlite3: How to use the connection context manager"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager
+    section: "How to use the connection context manager"
+    version: "Python 3.13"
+    why: "Explains the commit and rollback behavior used by the submission example."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A store uploads 10,000 price changes, but the connection closes after 30 seconds. Some prices may already have changed, so sending the upload again can repeat work. A useful API tells the client which items took effect and provides a way to follow work that outlives its first request.
+
+## Where it fits
+
+The previous lesson's [idempotency key](/learn/5-backend/rest-api-design/idempotency-keys/) identifies retries of one intended request. Here, that request can contain many items or create work that continues after the response. The next lesson covers [file endpoints](/learn/5-backend/rest-api-design/file-endpoints/): URLs for uploading and downloading bytes, which can carry large import inputs and result reports.
+
+```mermaid caption="From a safe submission to an inspectable import" alt="Idempotency keys lead to bulk and operation contracts, which lead to file inputs and reports."
+flowchart TB
+  K["Idempotency key"] -->|identifies one submission| O["Bulk and operation contract"]
+  O -->|connects work to bytes| F["File inputs and reports"]
+```
+
+Read downward: the key identifies the submission, the operation records its progress, and file endpoints carry data too large for an ordinary response.
+
+## Intuitive explanation
+
+Imagine leaving three coats at a repair shop. A numbered receipt identifies your visit. Each coat has its own tag. The shop can finish two coats and reject the third because its fabric cannot be repaired.
+
+Those labels answer different questions. The receipt answers “Which visit?” The tags answer “Which coat?” A phone call asking about the receipt can succeed even when a coat could not be repaired.
+
+Our catalog API follows that structure. The submission becomes operation `op-7`. Its rows have identifiers `a`, `b`, and `c`. The client keeps the operation URL and checks it later. The final report names each row, including failures.
+
+Here is the receipt and a later progress read as small Python values:
+
+```python run title="receipt.py"
+receipt = {"status": 202, "location": "/operations/op-7"}
+operation = {"state": "running", "processed": 0, "total": 3}
+print(receipt["status"], receipt["location"])
+print(200, operation["state"])
+```
+
+```output
+202 /operations/op-7
+200 running
+```
+
+The first response accepts the work. The later read finds it still running.
+
+**Bulk** means several items travel in one request. **Asynchronous processing** means the work can continue after the server sends its response. Neither implies the other: three cheap edits can finish immediately, while generating one large report can take minutes.
+
+## Core explanation
+
+### Three independent decisions
+
+An **endpoint** is an API address with a defined request method and behavior. A bulk endpoint adds a collection of item requests to that contract. Its **envelope** is the outer object containing shared settings and the item list.
+
+| Decision | Choice A | Choice B |
+|---|---|---|
+| Number of items | One | Several, with a documented limit |
+| Failure boundary | Atomic: all changes commit together or none do | Independent: each item can succeed or fail |
+| Response timing | Synchronous: finish within the request | Asynchronous: return acceptance and expose progress |
+
+**Atomicity** is the all-or-nothing property. One HTTP request does not create that property automatically. An atomic batch needs a storage mechanism that actually commits all changes together. Prechecking every row is insufficient: another writer can change the data before your updates finish.
+
+For independent price edits, retaining valid changes is useful. For moving money between two accounts, applying only one side breaks the business rule. Decide the failure boundary before selecting a response code.
+
+### A concrete bulk contract
+
+Our example endpoint is `POST /price-batches`. It accepts 1–100 items and at most 64 KiB of encoded request content. Each item carries a unique `itemId`, a product identifier, and a nonnegative integer price in cents. These limits and field names are our design choices, not HTTP rules.
+
+Process the request in this order:
+
+1. Identify the caller and check permission to submit a batch.
+2. Validate the envelope, byte limit, item count, and uniqueness of item identifiers. Reject an invalid envelope before making changes.
+3. For each item, check permission to edit that product and validate its price.
+4. Apply each permitted, valid edit independently. Record success or a structured error against its `itemId`.
+5. Return a report with one outcome per input item, even when some items fail.
+
+**Correlation** means matching an outcome to its input. Preserve `itemId` in the report; do not depend on completion order. This contract rejects repeated product identifiers within one batch so two rows cannot silently overwrite the same product.
+
+Use an error code the client can branch on, a safe human explanation, and enough context to find the bad row. A negative price needs correction. Temporary service unavailability may justify a later retry. Repeating every successful row because one row failed wastes work and can repeat side effects.
+
+For a completed independent batch, this lesson uses an outer `200` with per-item results. An unreadable envelope receives `400`; an over-limit body receives `413`; an item with an invalid price has `422` inside its result. The distinction is the level of failure. An application can choose another documented mapping, but clients must never infer that every row succeeded from the outer status alone.
+
+### Acceptance and the status resource
+
+A **long-running operation** is tracked work whose completion cannot fit reliably within the request's time budget. An **operation resource**, also called a **status resource**, is the addressable record of that work: identity, state, progress, result, and error.
+
+`202 Accepted` says processing has been accepted but is incomplete. It does not promise eventual success. HTTP does not later replace that response with a final status; the client needs another exchange. [RFC 9110 §15.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3)
+
+Our `POST /imports` response uses `Location: /operations/op-7`, a JSON body containing the same URL, and `Retry-After: 2`. **Polling** means repeatedly fetching this URL to observe progress. Here the header requests a two-second delay before the next poll; it is not a completion estimate. `Retry-After` also permits an HTTP date, so general-purpose clients must support both forms. [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+
+The location convention and JSON schema belong to the API contract; `202` alone does not define them. Microsoft documents a similar acceptance-and-polling pattern. [Asynchronous Request-Reply pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/asynchronous-request-reply)
+
+### Define completion precisely
+
+Our operation has five possible states. A **terminal state** is one that will not change again for this operation identity.
+
+| State | Meaning | Terminal? |
+|---|---|---|
+| `queued` | Accepted work awaits a worker | No |
+| `running` | A worker is processing items | No |
+| `completed` | Every item has a recorded outcome | Yes |
+| `failed` | The operation stopped without a complete report | Yes |
+| `cancelled` | Processing stopped after a cancellation request | Yes |
+
+A **worker** is a process that performs accepted work outside the request handler; its implementation continues in [long-running jobs](/learn/5-backend/background-processing/long-running-jobs/). In this contract, `completed` can include rejected items. Report `processed`, `total`, `succeeded`, and `failedItems` so the client can distinguish finished work from successful changes. Count an item as processed only after recording its outcome.
+
+A successful `GET /operations/op-7` returns `200` whether the stored state is `running`, `completed`, or `failed`. That response describes the successful retrieval of a record. A failure to read the record is a separate HTTP error; it says nothing certain about the worker's outcome.
+
+| Goal | Common wrong way | Contract to use |
+|---|---|---|
+| Finish a slow import | Keep one request open indefinitely | Accept work and return a status URL |
+| Recover a lost submission response | Create a new operation on every retry | Reuse the original scoped idempotency key |
+| Detect success | Check only whether the status GET returned `200` | Inspect operation state and item outcomes |
+| Cancel work | Delete its record and assume rollback | Request a stop and report what already took effect |
+
+## Diagrams and flows
+
+<Figure caption="One accepted import, several short HTTP exchanges" alt="A client submits to the API, the API commits a queued record, and a worker later stores results while the client polls.">
+
+```mermaid alt="Sequence with client, API, operation database, and worker. The API commits before acceptance; polling reads worker updates."
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant D as Operation DB
+  participant W as Worker
+  C->>A: 1. POST /imports + key
+  A->>D: 2. Commit queued work
+  D-->>A: Commit confirmed
+  A-->>C: 3. 202 + Location
+  W->>D: 4. Claim queued work
+  D-->>W: Input and operation ID
+  C->>A: 5. GET status URL
+  A->>D: Read operation
+  D-->>A: running
+  A-->>C: 200 + running
+  W->>D: 6. Store report + completed
+  C->>A: 7. GET status URL
+  A->>D: Read operation
+  D-->>A: completed + report link
+  A-->>C: 200 + completed
+```
+
+<Fragment slot="guide">
+Read downward through the numbered messages: the database preserves work before the receipt is sent, and subsequent requests inspect the worker's updates. The worker polls the database in this design, so there is no separate message queue to notify. Reply arrows return information; they do not execute the job.
+</Fragment>
+</Figure>
+
+<Figure caption="Legal state changes for one operation identity" alt="Queued work can start or be cancelled. Running work can complete, fail, or be cancelled. Terminal states have no outgoing transitions.">
+
+```mermaid alt="State machine with queued, running, completed, failed, and cancelled states. All transitions have labels."
+stateDiagram-v2
+  queued --> running: worker claims
+  queued --> cancelled: stop before claim
+  running --> completed: all outcomes recorded
+  running --> failed: processing cannot continue
+  running --> cancelled: worker confirms stop
+```
+
+<Fragment slot="guide">
+Follow one labeled arrow at a time: the labels identify the event allowed to change a stored state, and terminal boxes have no outgoing arrows. A retry of a failed job creates a new operation under this contract; it never makes the old record run backward.
+</Fragment>
+</Figure>
+
+<Stepper title="Read the record after each event">
+<Step title="Submission committed">
+
+`state=queued, processed=0, total=3`. The client can retain the URL immediately. The receipt proves acceptance, not that a worker has started.
+
+</Step>
+<Step title="Two outcomes recorded">
+
+`state=running, processed=2, succeeded=1, failedItems=1`. A rejected row is processed work. Progress measures recorded outcomes, not successful changes.
+
+</Step>
+<Step title="Last outcome recorded">
+
+`state=completed, processed=3, succeeded=2, failedItems=1`. Stop polling and inspect the report. Only the rejected row needs correction.
+
+</Step>
+</Stepper>
+
+Read the steps as snapshots after events; the counters explain why finishing an import and accepting every price are different outcomes.
+
+## Code laboratory
+
+These examples use **CPython 3.13.1** and its standard library. Each cell is independent and runs without network access. They model the endpoint logic; the displayed dictionaries and tuples are application data, not captured HTTP traffic. Outputs were produced by executing the cells on CPython 3.13.1 and Pyodide with Python 3.14.2.
+
+### 1. Minimal: distinguish a receipt from a result
+
+This cell formats the acceptance status, selected response headers, and JSON body. It shows the API contract without starting a server.
+
+```python run title="acceptance_contract.py"
+import json
+
+headers = {"Location": "/operations/op-7", "Retry-After": "2"}
+body = {"id": "op-7", "state": "queued", "statusUrl": headers["Location"]}
+print("202 Accepted")
+for name, value in headers.items():
+    print(f"{name}: {value}")
+print("Content-Type: application/json\n")
+print(json.dumps(body, sort_keys=True))
+```
+
+```output
+202 Accepted
+Location: /operations/op-7
+Retry-After: 2
+Content-Type: application/json
+
+{"id": "op-7", "state": "queued", "statusUrl": "/operations/op-7"}
+```
+
+**Execution flow.** The response points to the operation in both the header and the body. Its queued state and polling delay tell the client what to do next; they do not claim the import succeeded.
+
+### 2. Intermediate: independent items and stable identifiers
+
+This reduced batch uses the item identifier as the product identifier too. Python type annotations describe already-parsed input; a real HTTP adapter must validate JSON types, authentication, authorization, and the byte limit before calling it.
+
+```python run title="bulk_prices.py"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Edit:
+    item_id: str
+    cents: int
+
+def apply_batch(
+    edits: list[Edit], prices: dict[str, int]
+) -> list[tuple[str, int, str]]:
+    if not 1 <= len(edits) <= 100:
+        raise ValueError("batch size must be 1..100")
+    if len({edit.item_id for edit in edits}) != len(edits):
+        raise ValueError("duplicate item ID")
+    results: list[tuple[str, int, str]] = []
+    for edit in edits:
+        if edit.cents < 0:
+            results.append((edit.item_id, 422, "negative_price"))
+        elif edit.item_id not in prices:
+            results.append((edit.item_id, 404, "unknown_product"))
+        else:
+            prices[edit.item_id] = edit.cents
+            results.append((edit.item_id, 200, "updated"))
+    return results
+
+catalog = {"a": 100, "b": 200, "c": 300}
+report = apply_batch([Edit("a", 120), Edit("b", -5), Edit("c", 330)], catalog)
+print("outer status:", 200)
+for row in report:
+    print(*row)
+print("prices:", catalog)
+```
+
+```output
+outer status: 200
+a 200 updated
+b 422 negative_price
+c 200 updated
+prices: {'a': 120, 'b': 200, 'c': 330}
+```
+
+**Execution flow.** Envelope checks precede mutations. The loop keeps the valid edits and records the invalid one. **Common mistake:** throwing an exception for row `b` after applying `a`, then describing the entire batch as rolled back. This implementation promises independent outcomes instead.
+
+### 3. Advanced: make illegal transitions visible
+
+A **state machine** defines allowed states and transitions. Here, a table prevents late worker updates from reviving terminal operations.
+
+```python run title="operation_states.py"
+ALLOWED: dict[str, set[str]] = {
+    "queued": {"running", "cancelled"},
+    "running": {"completed", "failed", "cancelled"},
+    "completed": set(),
+    "failed": set(),
+    "cancelled": set(),
+}
+
+def transition(current: str, target: str) -> str:
+    if target not in ALLOWED.get(current, set()):
+        raise ValueError(f"illegal transition: {current} -> {target}")
+    return target
+
+state = "queued"
+print(state)
+for next_state in ["running", "completed"]:
+    state = transition(state, next_state)
+    print(state)
+try:
+    transition(state, "running")
+except ValueError as error:
+    print(error)
+```
+
+```output
+queued
+running
+completed
+illegal transition: completed -> running
+```
+
+**Execution flow.** The last call reproduces a stale update. The table rejects it. For concurrent workers, enforce the same condition in the database update; a Python check followed by an unconditional write leaves a race between the two steps.
+
+### 4. Advanced: read a changing status body
+
+This polling trace uses three prepared responses and a simulated clock. It advances time without sleeping or opening a socket. The final body links to the item report; the client stops fetching once the state is terminal.
+
+```python run title="poll_operation.py"
+import json
+from typing import TypedDict
+
+class Status(TypedDict):
+    state: str
+    processed: int
+    total: int
+    resultUrl: str | None
+
+snapshots: list[Status] = [
+    {"state": "queued", "processed": 0, "total": 3, "resultUrl": None},
+    {"state": "running", "processed": 2, "total": 3, "resultUrl": None},
+    {"state": "completed", "processed": 3, "total": 3,
+     "resultUrl": "/operations/op-7/results"},
+]
+terminal = {"completed", "failed", "cancelled"}
+elapsed = 0
+for body in snapshots:
+    print(f"GET /operations/op-7 at {elapsed}s -> 200")
+    print(json.dumps(body, sort_keys=True))
+    if body["state"] in terminal:
+        print("stop:", body["state"])
+        break
+    print("wait: 2 seconds")
+    elapsed += 2
+```
+
+```output
+GET /operations/op-7 at 0s -> 200
+{"processed": 0, "resultUrl": null, "state": "queued", "total": 3}
+wait: 2 seconds
+GET /operations/op-7 at 2s -> 200
+{"processed": 2, "resultUrl": null, "state": "running", "total": 3}
+wait: 2 seconds
+GET /operations/op-7 at 4s -> 200
+{"processed": 3, "resultUrl": "/operations/op-7/results", "state": "completed", "total": 3}
+stop: completed
+```
+
+**Execution flow.** Repeated reads expose updated facts about the same operation. The two-second interval stands in for this API's delay guidance. A real client also handles read failures, unknown states, and its waiting deadline; Exercise 3 covers the state decisions. It must check the result report before celebrating success.
+
+### 5. Real world: recover the same operation after a lost reply
+
+An import submitter must remember both the request key and the work. This SQLite model stores them in one row and commits before returning its ID. The worker can discover `queued` rows directly.
+
+The database is deliberately in memory so the cell works offline without files. It demonstrates the transaction boundary, not persistence across a process restart. A production database must preserve committed rows across the failures your service promises to survive. The `with db` block commits on a successful exit and rolls back an open transaction on an exception. [Python 3.13 connection context manager](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager)
+
+```python run title="remember_submission.py"
+import json
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("""
+    CREATE TABLE operations (
+        id INTEGER PRIMARY KEY,
+        tenant TEXT NOT NULL,
+        request_key TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        state TEXT NOT NULL,
+        UNIQUE (tenant, request_key)
+    )
+""")
+
+def submit(tenant: str, key: str, items: list[str]) -> int:
+    # This table serves only POST /imports; keys are scoped to that endpoint.
+    payload = json.dumps(items, separators=(",", ":"))
+    with db:
+        db.execute(
+            "INSERT INTO operations (tenant, request_key, payload, state) "
+            "VALUES (?, ?, ?, 'queued') "
+            "ON CONFLICT (tenant, request_key) DO NOTHING",
+            (tenant, key, payload),
+        )
+        row = db.execute(
+            "SELECT id, payload FROM operations WHERE tenant = ? AND request_key = ?",
+            (tenant, key),
+        ).fetchone()
+        assert row is not None
+        if row[1] != payload:
+            raise ValueError("key reused with different input")
+        operation_id = int(row[0])
+    # Leaving the with block commits before this return.
+    return operation_id
+
+first = submit("shop-a", "upload-9", ["a", "b"])
+retry = submit("shop-a", "upload-9", ["a", "b"])
+print("same operation:", first == retry)
+print("queued:", db.execute("SELECT COUNT(*) FROM operations").fetchone()[0])
+try:
+    submit("shop-a", "upload-9", ["c"])
+except ValueError as error:
+    print(error)
+print("other tenant:", submit("shop-b", "upload-9", ["c"]))
+db.close()
+```
+
+```output
+same operation: True
+queued: 1
+key reused with different input
+other tenant: 2
+```
+
+**Execution flow.** Pretend the first reply was lost. The retry finds the same operation, and changed input is rejected. A separate tenant can use the same key. This is one connection used sequentially; production code also needs bounded retries for database contention and atomic worker claims.
+
+**Alternative implementations.** A database table can serve as the initial work queue. If a separate message broker carries jobs, arrange reliable publication from committed work records. Adding a broker does not remove the acceptance-storage problem.
+
+### 6. Debugging demonstration: a green HTTP check hides failure
+
+The status read below succeeds, but the work failed. Run it before changing the condition.
+
+```python run title="debug_status.py"
+http_status = 200
+operation = {"state": "failed", "error": "source_unavailable"}
+print("buggy success:", http_status == 200)
+print("operation state:", operation["state"])
+terminal = {"completed", "failed", "cancelled"}
+print("stop polling:", operation["state"] in terminal)
+print("inspect report:", operation["state"] == "completed")
+```
+
+```output
+buggy success: True
+operation state: failed
+stop polling: True
+inspect report: False
+```
+
+Diagnose it in three steps: capture the status response body, compare the client's branch with the documented states, then separate “stop polling” from “show success.” Even `completed` requires checking the item report. Exercise 3 turns that procedure into a tested fix.
+
+## Mental model
+
+**The receipt identifies the work; the record tracks the work; the report explains each item.** Never substitute one for another.
+
+This is a simplification: an API can embed the report in the operation record. The distinction is about meaning, not necessarily three separate documents or URLs.
+
+## How it works underneath
+
+### The dangerous gap is before recoverable acceptance
+
+Consider returning `202`, then keeping the job only in a request process's memory. A restart loses the job while the client still holds a receipt. Switching to a database row changes the recovery question: a replacement worker can find accepted work without the original request handler.
+
+If the database and a **message broker**, a service that holds messages for workers, are separate, saving the operation and sending a message are two writes. A crash between them can strand a job. One approach is to let workers poll the database, as our diagram does. Another stores a pending publication alongside the operation in the same transaction, then retries publication from that stored record. This stored-publication approach is the [transactional outbox pattern](/learn/5-backend/background-processing/outbox-pattern/).
+
+Workers can also crash after changing a price but before recording its outcome. Restarting the row may repeat the change. Save the effect and outcome together when they share a database transaction. For external effects, give the receiving service a stable per-item identity it can use to recognize repeated work. Submission deduplication alone cannot solve this second retry boundary. This is [job idempotency](/learn/5-backend/background-processing/job-idempotency-and-dead-letters/): repeated attempts preserve the intended effect.
+
+### Claims and progress must survive competing workers
+
+Two workers may read the same queued row. A **conditional update** changes a row only if its stored state still matches an expected value. Claim with “change queued to running where state is queued” and continue only if one row changed. A recoverable claim also needs an expiry and ownership token so an abandoned worker can be replaced and stale writes rejected.
+
+Counters should describe committed facts. If a worker crashes, it must not count an item twice after recovery. For three rows, the terminal report must satisfy `processed = succeeded + failedItems = total`. During execution, `processed` can be smaller than `total`. If the total is unknown, return an unknown value rather than a fabricated percentage.
+
+## Misconceptions
+
+<Callout type="misconception" title="One request means one transaction">
+An HTTP envelope groups messages. Atomicity requires a storage guarantee. Independent items can legitimately leave some successful changes after others fail.
+</Callout>
+
+<Callout type="misconception" title="202 means my import succeeded">
+It means accepted but unfinished. The operation record and final report carry the eventual outcome.
+</Callout>
+
+<Callout type="misconception" title="The status URL returned 200, so every row worked">
+You successfully read a record. That record can describe a failed operation or a completed import with rejected rows.
+</Callout>
+
+<Callout type="misconception" title="Closing the browser cancels the worker">
+The worker has its own lifetime. Cancellation requires a documented request and a confirmed terminal state; already committed changes remain unless the API explicitly provides an undo operation.
+</Callout>
+
+<Callout type="misconception" title="An idempotency key makes every worker effect happen once">
+The submission key prevents duplicate operation creation within its documented scope and retention window. Worker retries need their own protection at each effect boundary.
+</Callout>
+
+<Callout type="still-confused" title="Ask three separate questions">
+Write three columns: “Did submission get accepted?”, “Is processing finished?”, and “Which items succeeded?” Put `202`, `completed`, and `2 of 3` in those columns. All three can be true together. Now replace `completed` with `failed`: you can still read the record successfully, but you no longer have a complete item report.
+</Callout>
+
+## In practice
+
+### Bound work and polling
+
+Measure real request duration, including validation, storage, and response generation. Leave room below the shortest client or intermediary deadline. A 20-second computation is a poor fit for a 20-second request budget. A ten-item batch that reliably takes 50 milliseconds usually does not need an operation resource.
+
+Limit bytes, item count, simultaneous operations per tenant, and total queued work. Larger batches reduce repeated request overhead but retain more memory and make failures costlier to inspect. Restrict concurrency instead of launching one task for every item without a limit.
+
+Poll at the advertised interval. On transient read failures, increase the delay with a cap and add **jitter**, a small random variation that prevents clients from retrying together. Apply a client deadline. Reaching it means “stop waiting locally,” not “cancel server work.” Save the URL so the user can resume checking.
+
+If 1,000 clients poll every two seconds, they generate about 500 status requests per second. At ten seconds, they generate about 100. That reduction trades freshness for load. A notification can reduce polling, but clients still need a durable record to recover a missed notification.
+
+### Protect and retain the record
+
+Check authorization on submission, each affected product, status reads, result downloads, and cancellation. An unguessable operation ID is useful but does not grant access by itself. Avoid leaking other tenants' object identifiers or internal exception details through item errors.
+
+Publish a retention window. For example, keep terminal records and results for seven days and expose `expiresAt`. After expiry, this API can return `410 Gone` for a known expired operation while keeping unknown identifiers indistinguishable from unauthorized ones. Explain what happens to submission keys too: retrying after deduplication expires may create new work.
+
+Record an operation ID and item ID in logs. Track queue age, execution duration, item failure rate, and time since the last progress update. A queue that grows while submission latency stays low can hide a failing worker fleet.
+
+## Design perspective
+
+| Option | Useful when | Main cost |
+|---|---|---|
+| Individual synchronous requests | Few small independent edits | Repeated request overhead |
+| Synchronous bulk | Bounded work fits the deadline | Larger responses and mixed outcomes |
+| Asynchronous bulk | Imports vary greatly in duration | Stored state, recovery, polling, and cleanup |
+| Atomic bulk | A business rule forbids partial application | Transaction limits and contention |
+
+Atomicity is a separate choice that can combine with either response timing. A long-running atomic job might prepare its input outside a transaction, then commit a bounded final change. It must still handle the data changing between preparation and commit.
+
+```mermaid caption="Choose the failure boundary, then response timing" alt="A decision flow first asks whether partial changes are allowed, then whether work fits a request deadline."
+flowchart TB
+  A{"Partial changes allowed?"} -->|yes| I["Independent item outcomes"]
+  A -->|no| T["Require atomic commit"]
+  I -->|measure duration| D{"Fits deadline reliably?"}
+  T -->|measure duration| D
+  D -->|yes| S["Synchronous response"]
+  D -->|no| O["202 and operation resource"]
+```
+
+Read from the first decision to the last: the upper branches choose what can commit, and the lower branches choose when the client receives its response. This prevents “bulk” from becoming an accidental promise about transactions or timing.
+
+**Public example.** Elasticsearch's v9 bulk API accepts multiple document actions and returns an `items` collection plus an `errors` indicator. Its documented request format uses newline-delimited JSON: separate JSON values on separate lines. The transferable design lesson is to inspect individual outcomes; copying its wire format is optional. [Elasticsearch bulk API](https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-bulk)
+
+Our import contract makes cancellation cooperative: a request records the desire to stop, and the worker checks between items. Completion can win a race with cancellation. The final state and report must reflect what actually committed, not what the client hoped would happen.
+
+<Callout type="design" title="The design-review question">
+“After any lost response or worker restart, can the client discover what took effect without causing an extra effect?” Walk through submission, item execution, cancellation, and result expiry separately.
+</Callout>
+
+## Exercises
+
+Start with the contract questions, then fix the client and implement the report logic. Finish by designing an import that another engineer could implement without guessing its failure behavior.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain:** a batch groups items; atomicity defines their commit boundary; an operation resource exposes ongoing work; a terminal state ends polling; correlation connects each outcome to its input.
+
+| Contract field or response | Read it as |
+|---|---|
+| `itemId` | Stable identity within the submitted batch |
+| `202` and `Location` | Acceptance and where this API exposes status |
+| `Retry-After` | Delay guidance before a follow-up request |
+| `processed` and `total` | Recorded outcomes versus expected outcomes |
+| `resultUrl` | Where the completed item report can be retrieved |
+| `error` | Why processing stopped, with safe client-facing detail |
+| `expiresAt` | When the retained resource becomes unavailable |
+
+**Rules:** validate the envelope before effects; bound work; preserve item identities; commit recoverable acceptance before responding; make terminal states final. Keep HTTP read failures separate from stored job failures.
+
+**Interview checks:** Why can a status read return `200` for failed work? What breaks between saving a job and publishing it? Why does cancelling halfway through an independent batch leave changes behind? Answer each using a concrete failure point.
+
+Connect submission recovery to the previous [idempotency lesson](/learn/5-backend/rest-api-design/idempotency-keys/) and polling load to [rate limiting](/learn/5-backend/rest-api-design/rate-limiting/). Large report downloads continue in the next [file endpoints lesson](/learn/5-backend/rest-api-design/file-endpoints/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Design a three-item batch with one rejected row and explain every reported outcome.
+- Trace acceptance, polling, completion, failure, and cancellation without confusing HTTP status with operation state.
+- Explain how your design recovers a lost submission reply and a worker restart without blindly repeating successful effects.
+
+</Checkpoint>
+
+<MasteryChecklist />

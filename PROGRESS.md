@@ -141,3 +141,10 @@ fastapi: depends, re-committed from its lesson folder only because its branch hi
 Stage 0 31/32, Stage 1 127/194, Stage 2 7/180, Stage 5 16/300, others none. lint 0 errors (1 metaclasses warning), build ok.
 verify-code passes with fastapi/pydantic installed (only 2 existing config-formats blocks fail).
 Next: last Stage 0 lesson, remaining Stage 1 lessons (67), then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 1 protocols/files/context-managers/concurrency wave)
+Merged 10 Stage 1 lesson branches (protocols-and-data-classes/typed-namedtuple; files-and-io: standard-streams, csv-files, json;
+context-managers/contextlib; concurrency: threading, multiprocessing, asyncio-fundamentals, asyncio-coordination,
+async-context-managers-and-iterators). Lessons complete: Stage 0 31/32, Stage 1 133/194, Stage 2 7/180, Stage 5 16/300, others none.
+lint 0 errors (1 metaclasses warning), verify-code 85/85 blocks pass for the merged lessons, build ok.
+Next: last Stage 0 lesson, remaining Stage 1 lessons (61), then Stage 2 and the rest of Stage 5.

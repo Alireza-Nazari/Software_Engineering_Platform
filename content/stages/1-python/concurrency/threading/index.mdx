@@ -1,0 +1,693 @@
+---
+id: s1/concurrency/threading
+code: "1.18.02"
+title: "threading and queue for I/O-bound work"
+description: "Build a bounded group of I/O workers, protect shared updates, report results through queues, and shut every thread down deliberately."
+stage: 1
+module: concurrency
+slug: threading
+order: 2
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S1-M10-I002, S1-M07-I034, S1-M07-I038]
+prerequisites: [s1/concurrency/concurrency-and-the-gil]
+related: [s1/basics/mutability-and-aliasing]
+usedLater:
+  - s1/concurrency/multiprocessing
+  - s1/concurrency/concurrent-futures
+  - s1/concurrency/asyncio-fundamentals
+  - s1/concurrency/choosing-a-concurrency-model
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [threading, queue, io-bound, locks, race-conditions, shutdown]
+objectives:
+  - "Start and join threads without accidentally serializing independent work."
+  - "Explain a lost update with separate worker frames and one shared object."
+  - "Protect a shared invariant with a lock and communicate readiness or stopping with an event."
+  - "Build a bounded queue pipeline that acknowledges work, reports failures, and stops its consumers."
+  - "Choose threads for a measured waiting problem and identify when a sequential loop is sufficient."
+mastery:
+  recognize:
+    - "Identify I/O waiting, shared mutable state, and missing completion signals in a worker program."
+  explain:
+    - "Distinguish Thread.join(), Queue.join(), and an empty queue using a worker that has taken its last job."
+  implement:
+    - "Run two workers with a bounded input queue, indexed results, and one stop message per worker."
+  debug:
+    - "Reproduce a lost update deterministically and protect the complete read-modify-write operation."
+    - "Find a missing task_done() on an error or stop path without writing a test that hangs."
+  design:
+    - "Specify ownership, capacity, error reporting, and shutdown for an I/O worker group."
+  evaluate:
+    - "Explain why adding threads cannot guarantee faster CPU work or bound an unconsumed result queue."
+references:
+  - title: "threading — Thread-based parallelism"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/threading.html#thread-objects
+    section: "Thread objects; Lock objects; Event objects; Barrier objects"
+    version: "Python 3.13"
+    why: "Check lifecycle, timeout, exception, and synchronization contracts when reviewing a worker."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally Zero Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "queue — A synchronized queue class"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/queue.html#queue-objects
+    section: "Queue objects; Waiting for task completion; Terminating queues"
+    version: "Python 3.13"
+    why: "Resolve the difference between retrieval, acknowledgement, capacity, and the Python 3.13 shutdown API."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally Zero Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Python experimental support for free threading"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/howto/free-threading-python.html#thread-safety
+    section: "Thread safety"
+    version: "Python 3.13 experimental free-threaded build"
+    why: "Understand why explicit synchronization remains necessary when the interpreter runs without the GIL."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally Zero Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+Picture a script that downloads 100 files, one after another. Most of its time goes to waiting for the network, and the computer sits idle. Threads let the script start the next download while the first one waits.
+
+That speed-up comes with three new ways to fail. Two threads can overwrite each other's updates. A failed job can disappear without a trace. The program can hang forever after the input runs out. This lesson shows how to prevent each one.
+
+## Where it fits
+
+[Concurrency vs parallelism and the GIL](/learn/1-python/concurrency/concurrency-and-the-gil/) explains why overlapping tasks differs from executing calculations simultaneously. Here you turn that distinction into working code using the standard-library `threading` and `queue` modules. The key addition to [mutability and aliasing](/learn/1-python/basics/mutability-and-aliasing/) is that another thread can use a shared reference between your operations.
+
+```mermaid caption="From choosing concurrency to managing workers" alt="Concurrency and the GIL lead to threads and queues. Threads and queues lead to separate processes and executor-managed workers."
+flowchart TB
+  G["Concurrency and the GIL"] -->|overlap waiting| T["Threads and queues"]
+  T -->|isolate CPU work| P["Processes"]
+  T -->|manage submitted jobs| E["Executors"]
+```
+
+Read downward: the boxes are lesson topics, and each labeled arrow names the next capability built on worker coordination.
+
+The next lesson introduces [multiprocessing](/learn/1-python/concurrency/multiprocessing/): workers in separate running programs with separate memory. Later, [executors](/learn/1-python/concurrency/concurrent-futures/) manage workers and return objects representing pending results. This lesson handles the lifecycle directly so those abstractions have a concrete meaning.
+
+## Intuitive explanation
+
+Imagine two clerks asking an archive for records. Each clerk sends a request and then waits for the reply. A second clerk helps a lot, because the first clerk spends most of the day waiting. A second clerk helps much less if both must share one calculator.
+
+The clerks are **threads**: separate paths of execution inside one running program. A clerk's private notepad is a local variable. A shared tally sheet is a mutable object that both clerks can reach. The inbox is a queue of jobs. Here is where the analogy bites. If both clerks read a tally of zero, each writes one, and one contribution is erased.
+
+First, give one clerk a task and wait for it to finish. This complete program runs in a local Python terminal:
+
+```python title="hello_thread.py"
+from threading import Thread
+
+worker = Thread(target=print, args=("record received",))
+worker.start()
+worker.join()
+print("file closed")
+```
+
+```output
+record received
+file closed
+```
+
+`target` is the function the worker will call. `args` holds its arguments, and the comma makes a one-element tuple. `start()` launches the worker. `join()` waits until the worker finishes, which is why "file closed" prints last. One thread does not make this tiny program faster. It only shows the lifecycle.
+
+## Core explanation
+
+### Start work, then wait for it
+
+A **process** is a running program with its own memory. All threads in a process share the same Python objects. Each function call still gets its own **frame**, which holds that call's local names. Private names do not mean private objects: two threads can each have a variable that points at the same list.
+
+**I/O** (input/output) means exchanging data with something outside your program, such as a file or a network connection. **I/O-bound** work spends most of its time waiting for that exchange. A **blocking** call pauses the calling thread until the exchange can continue. While one worker is blocked, another can run.
+
+For a small group of independent tasks:
+
+1. Construct a `Thread` for each task. Construction alone does not call the target.
+2. Start every thread. The operating system chooses when each gets execution time.
+3. Join every thread before using its final results or releasing shared resources.
+
+Start and join belong in separate loops when work should overlap. Joining immediately after each start makes the next task wait for the previous one to finish. `run()` is an ordinary method call in the current thread; it does not launch a new thread. A `Thread` object can be started only once.
+
+`join()` returns `None`, not the target's return value. With a timeout, it still returns `None`; check `is_alive()` afterward. A timeout means your wait ended, not that the worker stopped. An uncaught worker exception goes to `threading.excepthook`, which normally prints it; `join()` does not re-raise it in the caller. Use an explicit result or error channel. These are lifecycle contracts in the [Python 3.13 thread reference](https://docs.python.org/3.13/library/threading.html#thread-objects).
+
+### Protect a rule, not just an assignment
+
+Start with an example. Two jobs must each add one to a shared total, taking it from zero to two. Each worker reads the total, adds one, and stores the result. If both read zero before either stores, both store one. Every line was valid Python, yet the total is wrong.
+
+That bug has names. A **race condition** is a bug whose outcome depends on how the operations of different threads interleave. An **interleaving** is the combined order of those operations. A **lost update** is a write based on an old value that overwrites someone else's update.
+
+A **lock**, also called a mutex, admits one cooperating thread at a time to a **critical section**, the operations that must stay together. An **invariant** is a rule your program must preserve, such as “each completed job contributes exactly one.” Acquire the same lock before reading the total and release it after storing. Protecting only the final write leaves the stale read intact.
+
+Use `with lock:` so an exception releases the lock when execution leaves the block. Create the lock outside the worker and share it. A fresh lock inside every call coordinates nobody. Every competing access that depends on the protected rule must follow the same protocol; the lock does not automatically guard an object.
+
+Keep network waiting outside that critical section when it does not need protection. Otherwise every worker waits behind the slowest request. If several locks are necessary, define one acquisition order. **Deadlock** means participants cannot progress because each waits for an action that the others cannot perform. Holding a lock while joining a worker that needs it creates exactly that cycle.
+
+### Use events for signals
+
+An `Event` holds a Boolean flag. `set()` makes it true and wakes waiters; `wait()` blocks until it is true, or until an optional timeout. Setting an event before another thread waits is safe: the flag stays true until `clear()`. This makes an event useful for “initialization finished” or “please stop.” It is not a counter of how many times something happened.
+
+**Cooperative cancellation** means a worker observes a stop request and exits through its own cleanup path. Setting an event cannot interrupt an unrelated blocking socket read. Real I/O needs a timeout or another library-supported way to unblock it. A **daemon thread** does not keep the program alive; it may be cut off during shutdown. Use non-daemon workers for work that must finish or clean up.
+
+### Transfer jobs through a queue
+
+A **producer** submits jobs; a **consumer** takes them. `queue.Queue` coordinates these operations across threads. Its default order is **FIFO**, first in, first out: retrieval follows insertion order. With multiple consumers, completion order can differ because jobs take different amounts of time.
+
+`Queue(maxsize=2)` allows at most two waiting entries. Once full, `put()` waits for space. This is **backpressure**: slowing a producer when the next stage cannot keep up. Capacity counts waiting entries, not jobs already held by consumers. With two workers and capacity two, as many as four jobs may be waiting or in progress inside that part of the pipeline.
+
+The two meanings of “join” are worth learning together:
+
+| Operation | What it establishes | What it does not establish |
+|---|---|---|
+| `work.get()` | One item was removed and returned | Its processing finished |
+| `work.task_done()` | One retrieved item was acknowledged | The job succeeded |
+| `work.join()` | The unfinished-task count reached zero | Workers exited; future producers stopped |
+| `worker.join()` | That thread terminated, if no timeout remains | Its task succeeded |
+
+Every `put()` adds to the unfinished count; `get()` does not subtract from it. Pair each successful `get()` with exactly one `task_done()` after handling the item. A `finally` block covers success, handled failures, and return paths. This acknowledgement accounting is described in the [queue reference](https://docs.python.org/3.13/library/queue.html#queue-objects).
+
+`empty()`, `full()`, and `qsize()` are observations, not reservations. Another consumer can remove an item between your `empty()` check and your `get()`. For an immediate attempt, call `get_nowait()` and catch `queue.Empty`. A timed `get(timeout=...)` also raises `Empty` if no item arrives; a timed `put()` can raise `queue.Full`. An empty queue is not proof that producers have finished.
+
+A queue transfers a reference, not a deep copy. Prefer immutable messages or stop mutating an object after sending it. Queue safety covers the handoff, not later unsynchronized edits to the payload. The queue also lives only in this process: it is not durable storage for jobs after a crash.
+
+### Choose a stopping protocol
+
+A **sentinel** is a special message meaning “stop.” Our batch uses `None`, which is not a valid job, and sends one sentinel per consumer after all jobs. A consumer acknowledges its sentinel and returns. FIFO retrieval ensures stop messages do not jump ahead of queued jobs; other consumers may still be processing their earlier jobs.
+
+Only after submitting all work and stop messages does the producer call `work.join()`. It then joins every worker. Acknowledgement and termination are separate promises, so the code checks both.
+
+<Callout type="deeper" title="Other coordination tools">
+`RLock` allows the owning thread to acquire the same lock repeatedly, with matching releases. `Condition` combines a lock with waiting for a shared predicate to become true. `Semaphore` limits how many callers enter a region. `Barrier` waits for a fixed number of participants to reach a point; the debugging example uses one to force a race. Use the simplest tool that expresses the actual rule.
+
+The queue family also includes `LifoQueue` for newest-first retrieval, `PriorityQueue` for lowest-priority-value-first retrieval, and `SimpleQueue` for an unbounded FIFO without task tracking. Python 3.13 adds `Queue.shutdown()`: normal shutdown rejects new puts and lets consumers drain existing items, then `get()` raises `ShutDown`. Immediate shutdown discards waiting items, so a later queue join no longer proves every submitted job was processed. The examples use sentinels to make each worker's exit visible.
+</Callout>
+
+### Common wrong ways and their replacements
+
+| Goal | Common wrong way | Replacement |
+|---|---|---|
+| Pass a task | `target=fetch()` calls it during construction | Pass `target=fetch` and arguments separately |
+| Overlap jobs | Start and immediately join each worker | Start all, then join all |
+| Protect a counter | Lock only the final store | Lock the whole read-modify-write |
+| Wait for readiness | Sleep an arbitrary duration | Wait on an event |
+| Try taking work | Check `empty()`, then call `get()` | Call `get_nowait()` and handle `Empty` |
+| Finish reliably | Make workers daemons | Signal stopping, acknowledge jobs, join workers |
+
+## Diagrams and flows
+
+### Separate frames, shared storage
+
+Follow one bad schedule for two workers incrementing `total[0]`. Each frame contains a reference to the same list, but its own local `old`. The drawings show values inside list slots for compactness; those slots actually hold references to immutable integers.
+
+<Stepper title="How two increments leave a total of one">
+<Step title="1. Worker A reads zero">
+<Figure caption="A saves a local snapshot" alt="Worker A and worker B both refer to shared list total containing zero. Only A has a local old value of zero.">
+<MemoryDiagram
+  alt="Both workers refer to list T; A's old refers to integer zero."
+  frames={[
+    { label: 'Worker A frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z', state: 'new' }] },
+    { label: 'Worker B frame', names: [{ name: 'total', ref: 'T' }] },
+  ]}
+  objects={[{ id: 'T', type: 'list', items: ['0'] }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+Read the labeled reference arrows from each frame to its object: A has read zero into `old`, while the shared list has not changed.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Worker B also reads zero">
+<Figure caption="Two snapshots precede either write" alt="Both worker frames now have old equal to zero and both refer to the same list containing zero.">
+<MemoryDiagram
+  alt="Both frames have old referring to zero and total referring to list T."
+  frames={[
+    { label: 'Worker A frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z' }] },
+    { label: 'Worker B frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z', state: 'new' }] },
+  ]}
+  objects={[{ id: 'T', type: 'list', items: ['0'] }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+Follow B's new `old` arrow: both snapshots now represent zero, so both future calculations will produce one regardless of which worker writes first.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Worker A stores one">
+<Figure caption="A changes the list, not B's snapshot" alt="The shared list now contains one, but both workers' local old values remain zero.">
+<MemoryDiagram
+  alt="List T has changed to one; the local old references still point to zero."
+  frames={[
+    { label: 'Worker A frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z' }] },
+    { label: 'Worker B frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z' }] },
+  ]}
+  objects={[{ id: 'T', type: 'list', items: ['1'], state: 'changed' }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+Compare the changed list with the unchanged local arrows: A stored `old + 1`, but B still holds the earlier integer and will not reread the list.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. Worker B stores one again">
+<Figure caption="One completed increment is lost" alt="Both workers have written their result. The list contains one instead of two because each used its own snapshot of zero.">
+<MemoryDiagram
+  alt="The shared list still contains one after B's store; both snapshots were zero."
+  frames={[
+    { label: 'Worker A frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z' }] },
+    { label: 'Worker B frame', names: [{ name: 'total', ref: 'T' }, { name: 'old', ref: 'Z' }] },
+  ]}
+  objects={[{ id: 'T', type: 'list', note: 'expected 2', items: ['1'], state: 'changed' }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+Read B's snapshot before its store: replacing the list entry with one again explains the missing increment without requiring two operations to execute simultaneously.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+This browser cell models that exact schedule sequentially. `a_old` and `b_old` stand for the two workers' local names; it does not start real threads.
+
+```python run title="schedule_model.py"
+total = [0]
+a_old = total[0]
+b_old = total[0]
+total[0] = a_old + 1
+total[0] = b_old + 1
+print(total[0])
+```
+
+```output
+1
+```
+
+<Figure caption="Trace the snapshots in a sequential model" alt="Python visualizer showing two saved zeros and a shared list that receives one twice.">
+<PyViz title="Trace one lost-update schedule" code={`total = [0]
+a_old = total[0]
+b_old = total[0]
+total[0] = a_old + 1
+total[0] = b_old + 1
+print(total[0])
+`} />
+<Fragment slot="guide">
+Step through the assignments and compare the saved integers with the list entry; this trace models one chosen schedule so the stale reads remain visible.
+</Fragment>
+</Figure>
+
+### Acknowledgement is a separate event
+
+```mermaid caption="One job, one acknowledgement, and one worker exit" alt="Main puts a job, the worker retrieves and processes it, then acknowledges it. Main sends a stop message. The worker retrieves and acknowledges it and exits. Main waits for both queue completion and thread termination."
+sequenceDiagram
+  participant M as Main
+  participant Q as Work queue
+  participant W as Worker
+  M->>Q: put(job), unfinished +1
+  W->>Q: get job
+  Note over Q,W: Queue can be empty while work runs
+  W->>W: process job and report outcome
+  W->>Q: task_done(), unfinished -1
+  M->>Q: put(None), unfinished +1
+  W->>Q: get stop message
+  W->>Q: task_done(), unfinished -1
+  Note over W: Return from worker function
+  M->>Q: join(), wait for count zero
+  M->>W: join(), wait for termination
+```
+
+Read downward across the main thread, queue, and worker: each labeled call changes a different piece of state, so taking the last job cannot stand in for finishing it. The drawing shows one possible order; main may enqueue the stop message earlier.
+
+## Code laboratory
+
+All displayed outputs were produced with **CPython 3.13.1 on macOS**, using a normal GIL-enabled build. Programs containing real threads run locally. The browser's WebAssembly Python runtime does not provide these OS threads; only the explicitly marked sequential cell and visualizer run there. Save each complete program under its shown filename, or use the matching `.py` file beside this lesson.
+
+### 1. Minimal: pass a function and wait for it
+
+This version names the worker and passes a typed function. Run `python3 first_thread.py` from the lesson directory.
+
+```python title="first_thread.py"
+from threading import Thread
+
+
+def prepare(label: str) -> None:
+    print(f"prepared {label}")
+
+
+worker = Thread(target=prepare, args=("report",), name="report-worker")
+worker.start()
+worker.join()
+print("ready to send")
+```
+
+```output
+prepared report
+ready to send
+```
+
+**Execution flow.** Main starts the target, waits for its return, and then prints. Passing `prepare("report")` as the target would run the function in main during construction. Passing the function itself lets the worker call it later.
+
+### 2. Intermediate: overlap independent waits
+
+Run `python3 overlap.py`. `sleep()` stands in for a blocking response wait so the example works offline. It is not a mechanism for ordering the workers.
+
+```python title="overlap.py"
+from queue import Queue
+from threading import Thread
+from time import sleep
+
+results: Queue[str] = Queue()
+
+
+def fetch(label: str) -> None:
+    sleep(0.02)  # Stand-in for a blocking I/O call; not a synchronization rule.
+    results.put(f"{label}: ready")
+
+
+workers = [Thread(target=fetch, args=(name,)) for name in ("alpha", "beta")]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+
+print(sorted(results.get_nowait() for _ in workers))
+```
+
+```output
+['alpha: ready', 'beta: ready']
+```
+
+**Execution flow.** Both starts happen before either join. Results arrive in an unspecified order; sorting makes display deterministic. These two targets always produce one result each, and both have terminated before retrieval. This result queue uses no task tracking or queue join; `SimpleQueue` would also fit.
+
+### 3. Advanced debugging: force a lost update, then repair it
+
+Run `python3 lost_update.py`. `Barrier(2)` holds each worker until both have read zero. It creates a reproducible test schedule instead of hoping that repeated runs happen to expose the bug.
+
+```python title="lost_update.py"
+from threading import Barrier, Lock, Thread
+
+
+def broken_total() -> int:
+    total = [0]
+    both_read = Barrier(2)
+
+    def increment() -> None:
+        old = total[0]
+        both_read.wait()  # Both workers must read zero before either stores.
+        total[0] = old + 1
+
+    workers = [Thread(target=increment) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    return total[0]
+
+
+def locked_total() -> int:
+    total = [0]
+    lock = Lock()
+
+    def increment() -> None:
+        with lock:
+            old = total[0]
+            total[0] = old + 1
+
+    workers = [Thread(target=increment) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    return total[0]
+
+
+print("unprotected:", broken_total())
+print("protected:", locked_total())
+```
+
+```output
+unprotected: 1
+protected: 2
+```
+
+**Debugging procedure.** First state the invariant: two increments must produce two. Find the shared object, then separate each update into read, calculation, and store. Force the two reads before either store. Finally, make that whole operation a critical section and verify the invariant again.
+
+Remove the barrier from the fixed version. Keeping a two-party barrier inside the lock would deadlock: the first worker would hold the lock while waiting for a second worker that cannot enter. This demo establishes a logical race, not a promise about the scheduling of a particular Python `+=` instruction on every interpreter version.
+
+### 4. Advanced: request a clean stop
+
+Run `python3 stop_worker.py`. The first event acknowledges readiness; the second requests shutdown. No guessed delay is needed.
+
+```python title="stop_worker.py"
+from threading import Event, Thread
+
+ready = Event()
+stop = Event()
+
+
+def monitor() -> None:
+    ready.set()
+    stop.wait()  # Wait for a request rather than repeatedly checking a flag.
+    print("worker cleaned up")
+
+
+worker = Thread(target=monitor, name="monitor", daemon=False)
+worker.start()
+ready.wait()
+stop.set()
+worker.join()
+print("worker alive:", worker.is_alive())
+```
+
+```output
+worker cleaned up
+worker alive: False
+```
+
+**Common mistake.** Treating `stop.set()` as forced termination. Here it works because the worker waits on that very event and then returns. A worker waiting forever on a different operation would need that wait to end before it could respond.
+
+### 5. Real world: a bounded batch importer
+
+Run `python3 batch_import.py`. Two consumers handle a fixed batch of response texts. Each job includes its input index, allowing main to reconstruct input order even when completion order differs. The simulated response wait keeps the program offline.
+
+```python title="batch_import.py"
+from queue import Queue
+from threading import Thread
+from time import sleep
+
+
+def read_response(job: str) -> int:
+    sleep(0.01)  # Offline stand-in for waiting on a remote response.
+    return int(job)
+
+
+def import_batch(jobs: list[str]) -> list[tuple[int, str]]:
+    work: Queue[tuple[int, str] | None] = Queue(maxsize=2)
+    outcomes: Queue[tuple[int, str]] = Queue()
+
+    def consume() -> None:
+        while True:
+            item = work.get()
+            try:
+                if item is None:  # One stop message per consumer.
+                    return
+                index, job = item
+                try:
+                    value = read_response(job)
+                except ValueError:
+                    outcomes.put((index, "invalid integer"))
+                else:
+                    outcomes.put((index, f"value={value}"))
+            finally:
+                work.task_done()  # Includes failures and stop messages.
+
+    workers = [Thread(target=consume, name=f"import-{i}") for i in range(2)]
+    for worker in workers:
+        worker.start()
+    for index, job in enumerate(jobs):
+        work.put((index, job))
+    for _ in workers:
+        work.put(None)
+    work.join()
+    for worker in workers:
+        worker.join()
+    return sorted(outcomes.get_nowait() for _ in jobs)
+
+
+if __name__ == "__main__":
+    print(import_batch(["10", "bad", "30"]))
+```
+
+```output
+[(0, 'value=10'), (1, 'invalid integer'), (2, 'value=30')]
+```
+
+**Execution flow.** Consumers start before the producer can fill the bounded queue. Every job produces one success or validation-error outcome. Stop messages follow the jobs. The queue join waits for acknowledgements, thread joins wait for exits, and sorting by index reconstructs input order.
+
+**Failure boundary.** This example handles the expected `ValueError` from integer conversion. An unexpected worker failure could leave queued jobs unprocessed and a producer or join blocked. Replacing the stub with a network client requires explicit connection/read timeouts, outcomes for expected I/O failures, and supervision for unexpected worker death. Do not interpret `task_done()` as proof of success.
+
+The input queue is bounded; the result queue is not. For this finite batch, memory for outcomes grows with the number of jobs. Making the result queue bounded without changing the collector can deadlock: main waits in a join while consumers wait for main to remove results. For a stream of jobs, collect results concurrently and define limits at every stage.
+
+**Alternative implementations.** A sequential loop is easier for a small, fast batch. An executor is often simpler for independent function calls and propagating failures through results. A custom queue pipeline fits when long-lived workers, capacity limits, or an explicit job protocol matter. All three still need a policy for errors and stopping.
+
+## Mental model
+
+**Share messages freely; share mutable state only with a rule. Start work, account for its outcome, then prove it stopped.**
+
+This is a simplification: queue messages can themselves refer to mutable objects, and a lock protects only cooperating code. The useful review habit is to name the owner of each object and the event that makes the next step safe. “It usually finishes by then” names neither.
+
+## How it works underneath
+
+CPython's threads correspond to native operating-system threads. The **scheduler**, the operating-system mechanism that chooses runnable threads, decides when they get execution time. A **context switch** saves one thread's execution state and resumes another. A waiting thread need not repeatedly execute Python code just to check whether its wait is over.
+
+In the normal CPython 3.13 build, the **GIL**, Global Interpreter Lock, permits only one thread at a time to execute Python code in an interpreter. Blocking I/O commonly releases it while the operating system waits. That creates the useful overlap: one request waits while another thread prepares or processes its request. Extra threads do not provide ordinary pure-Python calculations with simultaneous execution on multiple cores in this build.
+
+The GIL is not a transaction around your business rule. Our broken example releases execution during `Barrier.wait()` after saving a value. The later store still uses that saved value. No simultaneous Python execution is required to lose the update. Counting source lines or interpreter instructions cannot replace an application-level synchronization contract.
+
+A queue maintains its storage, capacity coordination, and unfinished-work accounting separately. Taking an item frees storage capacity immediately, while finishing it changes the acknowledgement count later. This separation is why a queue can be empty with two busy workers. Its internal synchronization protects queue operations, not the entire job function.
+
+Python 3.13 also offers an experimental **free-threaded build**, which can run without the GIL. The [free-threading guide](https://docs.python.org/3.13/howto/free-threading-python.html#thread-safety) recommends explicit synchronization instead of depending on internal container locks. Neither build turns several related reads and writes into one protected operation automatically.
+
+## Misconceptions
+
+<Callout type="misconception" title="The GIL makes my counter safe">
+It does not protect the interval between your read and your later write. The barrier demo loses an update on a normal GIL-enabled interpreter. Protect the full invariant with a shared lock or give the counter one owner.
+</Callout>
+
+<Callout type="misconception" title="Joining a thread gives me its result or exception">
+`join()` waits for termination and returns `None`. A worker may have terminated by failing. Send an outcome explicitly, including failures, and inspect it before declaring the job successful.
+</Callout>
+
+<Callout type="misconception" title="An empty queue means the batch finished">
+A worker removes a job before processing it, so the queue can become empty while work continues. Queue join waits for acknowledgements. Worker joins separately establish termination.
+</Callout>
+
+<Callout type="misconception" title="A sleep gives the other thread enough time">
+A delay is not evidence of readiness, completion, or lock release. System load can change the schedule. Use an event, a join, or a queue operation whose meaning matches what you need to know.
+</Callout>
+
+<Callout type="misconception" title="Daemon mode safely cleans up a stuck worker">
+Daemon mode allows the program to exit without waiting for that worker. It does not guarantee cleanup or completion. Request shutdown and join non-daemon workers when their work matters.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate counts">
+Write two numbers on paper: **waiting entries** and **unfinished entries**. Start with zero and zero. After one put they are one and one. After a worker gets that job they are zero and one. After it finishes and calls `task_done()`, they are zero and zero.
+
+Now ask a third question: is the worker still inside its loop, waiting for another job? It can be alive even when both counts are zero. A stop message ends that loop; a thread join confirms the exit. Empty, acknowledged, and terminated answer three different questions.
+</Callout>
+
+## In practice
+
+Give a **worker pool**, a reusable group of workers, a fixed size instead of starting a thread for every input row. Pick an initial size that respects the remote service's limits, then measure. More workers consume memory and can increase contention, meaning time spent competing for shared resources. More outstanding requests can also trigger throttling by the remote service.
+
+Estimate the opportunity before changing the code. If ten independent requests each spend about 100 milliseconds waiting and do negligible computation, sequential waiting totals about one second. Two evenly loaded workers suggest about half a second of waiting. This is an estimate, not a measured promise: connection limits, unequal durations, startup, and shared resources affect elapsed time.
+
+From the repository root, these commands run the demonstrations without creating bytecode cache files:
+
+```bash title="macOS zsh: run the verified examples"
+python3 -B content/stages/1-python/concurrency/threading/first_thread.py
+python3 -B content/stages/1-python/concurrency/threading/overlap.py
+python3 -B content/stages/1-python/concurrency/threading/lost_update.py
+python3 -B content/stages/1-python/concurrency/threading/stop_worker.py
+python3 -B content/stages/1-python/concurrency/threading/batch_import.py
+```
+
+The first two demonstrate lifecycle and overlapping waits. The third compares broken and protected updates. The last two demonstrate event-based stopping and a complete queue protocol. Their outputs appear above; the programs need no network access or third-party packages.
+
+For a hang, record the last completed job and inspect which operation each worker is waiting on. A missing acknowledgement keeps a queue join waiting; a missing sentinel leaves a consumer in `get()`; a worker exception may leave nobody to drain the queue. Reproduce a small failing schedule before increasing worker counts or inserting delays.
+
+Keep job identifiers in logs so results can be matched to inputs. Do not log credentials or complete sensitive responses. Threads share process memory and permissions, so they are not a security boundary between untrusted jobs. Give each job its own data and check whether any reused client object is documented as safe for concurrent calls.
+
+**When not to bother.** Keep a sequential loop when it already meets the time requirement, when jobs depend on each other's side effects, or when a downstream resource requires strict serialization. Threads add an ownership and shutdown problem even when they add no speed.
+
+## Design perspective
+
+Choose a model by the work and its coordination needs, not by the number of cores alone. **CPU-bound** work spends most of its time calculating. **Asyncio** is cooperative concurrency in which tasks explicitly yield while waiting; it requires compatible I/O APIs and is introduced in [asyncio fundamentals](/learn/1-python/concurrency/asyncio-fundamentals/).
+
+| Model | Useful starting point | Cost or constraint |
+|---|---|---|
+| Sequential loop | Small batches or dependent operations | Waits do not overlap |
+| Threads plus queues | Blocking I/O with a capacity or worker protocol | Shared-state rules, failure reporting, shutdown |
+| Thread executor | Independent blocking function calls | Submission and buffering still need limits |
+| Processes | CPU work needing multiple cores in a GIL-enabled build | Separate memory and communication overhead |
+| Asyncio tasks | Many waits through async-compatible libraries | Blocking calls can stall the event loop |
+
+```mermaid caption="Choose the smallest coordination model that fits" alt="If sequential execution meets the goal, keep it. Otherwise distinguish mostly waiting from mostly computation. For waiting, choose threads for blocking APIs or consider asyncio for async APIs. For computation, evaluate processes or native code."
+flowchart TB
+  S{"Sequential meets goal?"} -->|yes| L["Keep the loop"]
+  S -->|no| W{"Mostly waiting?"}
+  W -->|no| P["Evaluate processes or native code"]
+  W -->|yes| A{"Blocking I/O API?"}
+  A -->|yes| T["Bounded thread workers"]
+  A -->|async API available| C["Consider asyncio"]
+```
+
+Follow the labeled answers from the top question: each leaf names a candidate design, and measurement decides whether its added complexity pays for itself.
+
+The batch importer puts mutable coordination in two queues and makes messages immutable tuples and strings. Main owns submission and collection; workers own processing. That division removes the need for a separate shared result-list lock. It also exposes a trade-off: collecting after completion is simple, but retains every outcome until the batch ends.
+
+<Callout type="design" title="The design-review question">
+For every submitted job, who records its outcome, what bounds its wait and memory use, and what proves its worker has stopped? Trace a failed job and an empty batch through the same protocol before approving the design.
+</Callout>
+
+The later [concurrency model comparison](/learn/1-python/concurrency/choosing-a-concurrency-model/) weighs these alternatives together. The lifecycle and ownership questions remain the same whichever abstraction you choose.
+
+## Exercises
+
+Start with the counts and schedules, then repair and implement the queue-handling functions. Their automatic tests call one worker step synchronously, so they can check success, failure, and stop paths in the browser without OS threads. Run the real threaded programs locally as a separate integration check.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to keep close
+
+A thread is an execution path; a queue is a coordinated handoff; a lock guards a critical section; an event records a signal. Backpressure limits admission, while cooperative cancellation gives workers a chance to leave cleanly. None of these alone proves that a job succeeded.
+
+| Syntax | Meaning to remember |
+|---|---|
+| `Thread(target=f, args=(x,), name="worker")` | Describe a worker without calling `f` yet |
+| `t.start()` / `t.join()` | Launch once / wait for termination |
+| `t.join(timeout=1)` then `t.is_alive()` | Bound the caller's wait and check termination |
+| `with lock:` | Acquire and reliably release one shared lock |
+| `event.set()` / `event.wait()` | Record and wait for a persistent flag |
+| `Queue(maxsize=n)` | Bound waiting entries when `n` is positive |
+| `q.get_nowait()` | Retrieve immediately or raise `Empty` |
+| `q.task_done()` / `q.join()` | Acknowledge one item / wait for the unfinished count |
+
+### Rules, questions, and connections
+
+Keep slow operations outside locks unless the protected resource requires otherwise. Do not use queue size as a readiness protocol. Include failure and stop paths when counting acknowledgements. Never place a wait inside a critical section without checking what the other participant needs to proceed.
+
+Practice answering these interview questions with the diagrams: Why can a race happen without parallel Python execution? Why can a queue be empty while its join blocks? How can bounding a result queue introduce deadlock? The answers are stale snapshots, unfinished work, and a collector that is waiting instead of draining.
+
+Shared references connect this lesson to aliasing. Error outcomes connect it to exception handling. Processes change the memory boundary, and executors change who manages the workers; neither removes the need to define success and stopping.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Reproduce a lost update, explain each saved value, and protect the entire update with one shared lock.
+- Run the batch importer on an empty batch and on mixed valid and invalid jobs, and account for every acknowledgement and worker exit.
+- Explain when threads improve waiting time and identify the input, output, failure, and shutdown limits your design still needs.
+</Checkpoint>
+
+<MasteryChecklist />

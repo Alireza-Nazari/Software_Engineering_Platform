@@ -1,0 +1,579 @@
+---
+id: s5/rest-api-design/rate-limiting
+code: "5.06.11"
+title: "Rate limiting and 429 with Retry-After"
+description: "Design a rate limit, return a useful 429 response, and write a client that waits before retrying."
+stage: 5
+module: rest-api-design
+slug: rate-limiting
+order: 11
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M06-I018]
+prerequisites: [s5/rest-api-design/http-caching-for-apis]
+related:
+  - s5/rest-api-design/status-codes-for-apis
+  - s5/rest-api-design/methods-and-idempotency
+usedLater:
+  - s5/rest-api-design/idempotency-keys
+  - s8/building-blocks-services/distributed-rate-limiting-with-redis
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [http, rate-limiting, retry-after, token-bucket, retries]
+objectives:
+  - "Distinguish a caller's exhausted allowance from a service-wide outage."
+  - "Trace a token bucket and calculate a whole-second retry delay."
+  - "Construct a 429 response and interpret both forms of Retry-After."
+  - "Debug premature retries and bound a client's retry attempts."
+  - "Choose a limit key and enforcement location for a shared API."
+mastery:
+  recognize:
+    - "Identify a 429 response as a rate-limit rejection rather than an authentication failure."
+  explain:
+    - "Explain why burst capacity and sustained rate are separate settings."
+  implement:
+    - "Implement token refill and parse seconds and HTTP dates in Retry-After."
+  debug:
+    - "Find rounding and per-worker counter bugs using a request trace."
+  design:
+    - "Specify the identity, cost, scope, burst allowance, and outage behavior of a limit."
+  evaluate:
+    - "Evaluate whether a retry policy respects the server's delay and a caller's deadline."
+references:
+  - title: "RFC 6585: Additional HTTP Status Codes"
+    author: "Mark Nottingham and Roy Fielding; IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc6585.html#section-4
+    section: "4. 429 Too Many Requests"
+    version: "RFC 6585, April 2012"
+    why: "Defines 429, its optional Retry-After field, and its prohibition on cache storage."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions (BCP 78); retain notices when redistributing"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "RFC 9110: HTTP Semantics"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke; IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3
+    section: "10.2.3 Retry-After; 5.6.7 Date/Time Formats; 15.6.4 503 Service Unavailable"
+    version: "RFC 9110, June 2022"
+    why: "Specifies both Retry-After forms and the meaning of a service-wide 503 response."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions (BCP 78); retain notices when redistributing"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "time — Time access and conversions"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/time.html#time.monotonic
+    section: "time.monotonic()"
+    version: "Python 3.13"
+    why: "Explains why elapsed-time accounting needs a clock unaffected by wall-clock adjustments."
+    free: true
+    offline: true
+    license: "PSF License Agreement"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "email.utils: Miscellaneous utilities"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/email.utils.html#email.utils.parsedate_to_datetime
+    section: "email.utils.parsedate_to_datetime()"
+    version: "Python 3.13"
+    why: "Documents the standard-library date parser, its return value, and invalid-date errors."
+    free: true
+    offline: true
+    license: "PSF License Agreement"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Best practices for using the REST API"
+    author: GitHub
+    type: docs
+    url: https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately
+    section: "Handle rate limit errors appropriately"
+    version: "Living documentation, checked November 12, 2026"
+    why: "Shows how a public API combines retry delays, reset information, and bounded retries."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A dashboard refresh loop sends 100 requests each second to an API built for occasional updates. Other customers now wait behind that traffic, and immediate retries make the queue longer. A rate limit gives the busy caller a clear refusal and a useful time to try again, while protecting capacity for others.
+
+## Where it fits
+
+[HTTP caching](/learn/5-backend/rest-api-design/http-caching-for-apis/) reduces repeated work by reusing responses. Rate limiting controls how much work a caller may start. The next lesson introduces an **idempotency key**, a client-supplied identifier that helps a server recognize a repeated operation and avoid repeating its effects: [idempotency keys](/learn/5-backend/rest-api-design/idempotency-keys/).
+
+```mermaid caption="Reducing work, controlling arrivals, and handling repetition" alt="Caching leads to rate limiting, which leads to idempotency keys."
+flowchart TB
+  C["HTTP caching"] -->|reduce repeated work| R["Rate limiting"]
+  R -->|retry an operation safely| I["Idempotency keys"]
+```
+
+Read downward: each box adds a separate API responsibility; the arrows connect reuse, admission, and repeated operations.
+
+## Intuitive explanation
+
+Imagine a ticket tray at a service desk. It holds at most three tickets. A machine adds one ticket every two seconds, but never overfills the tray. Each visitor must take one ticket before entering. A visitor who finds an empty tray leaves and tries later; there is no waiting line inside this model.
+
+The tray is an allowance, each ticket permits one request, and the refill rate determines how quickly permission returns. Three visitors can enter together after a quiet period. A fourth must wait. Returning a ticket when a visitor finishes would describe a different mechanism: limiting how many visitors are inside at once.
+
+Here is the smallest version, before adding time:
+
+```python run title="spend_allowance.py"
+tokens = 3
+for request in range(1, 5):
+    allowed = tokens >= 1
+    if allowed:
+        tokens -= 1
+    print(request, "allow" if allowed else "reject", tokens)
+```
+
+```output
+1 allow 2
+2 allow 1
+3 allow 0
+4 reject 0
+```
+
+**Execution flow.** The decision happens before the decrement. Rejection leaves the balance at zero. The missing piece is elapsed time: without refill, this is a one-time allowance.
+
+## Core explanation
+
+### Define the policy before choosing an algorithm
+
+**Rate limiting** restricts requests or units of work over time. A **limit key** identifies which requests share an allowance. A **burst** is a group of requests arriving close together. A **quota** is a total allowance over a longer period, such as a billing month. A **concurrency limit** caps work currently in progress; it does not measure arrivals per second.
+
+A usable policy answers five questions:
+
+1. **Who shares it?** An authenticated account, organization, or anonymous network address?
+2. **What counts?** Each admitted request, every attempt, or weighted units of work?
+3. **Where does it apply?** One endpoint, a group of routes, or the whole API?
+4. **How much and how fast?** An immediate burst of three, then one request every two seconds?
+5. **What happens on rejection?** Return a delay, and explain which policy was exhausted.
+
+Our example charges one token per admitted request, including one whose handler later fails. Rejected requests do not spend tokens. These are policy choices; document them so clients can predict their usage.
+
+### A token bucket separates burst from sustained rate
+
+A **token bucket** stores available permission and replenishes it over time, up to a maximum. Let `B` be capacity, `r` tokens per second, `T` the stored balance, and `elapsed` seconds since the last update. Every request follows these steps:
+
+1. Refill: `available = min(B, T + elapsed * r)`.
+2. If `available >= 1`, admit the request and store `available - 1`.
+3. Otherwise, reject it and store `available` without subtracting.
+4. Store the current time in either case.
+
+With capacity three and rate `0.5`, an empty bucket gains one token in two seconds. After one second it holds half a token, which cannot buy a request. The missing half takes one more second. Whole-second advice is `ceil((1 - available) / r)`, where **ceiling** means rounding upward to an integer.
+
+Capacity allows a short burst; refill controls sustained admission. This policy does not promise “at most three requests in every two seconds.” Starting full permits three immediately and another two seconds later. Over an interval lasting `d` seconds, admission cannot spend more than the initial balance plus `r * d` new tokens.
+
+### Turn the decision into HTTP
+
+Return **`429 Too Many Requests`** when the caller has exceeded its applicable rate policy. Include a short explanation. `Retry-After` is optional in the standard; include it when you can give useful advice. A `429` response must not be stored by a cache. [RFC 6585 §4](https://www.rfc-editor.org/rfc/rfc6585.html#section-4)
+
+`Retry-After` has two forms: a nonnegative integer number of seconds after receipt, or an HTTP date. For example, `Retry-After: 2` means wait two seconds; it does not mean two milliseconds or an epoch timestamp. A date names an absolute time in GMT. Use a date-aware parser, then subtract the current wall time. [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+
+Treat the delay as the earliest time to try, not a reservation. Other requests sharing the key can consume the allowance first. Header field names are case-insensitive, so `retry-after` and `Retry-After` name the same field.
+
+| Situation | Common wrong response | Useful response |
+|---|---|---|
+| Caller exhausted its allowance | `200` with an error hidden in the body | `429` with an explanation and retry advice |
+| Service is temporarily unavailable generally | Blame each caller's allowance | `503 Service Unavailable`, possibly with retry advice |
+| Permission will return in 0.2 seconds | `Retry-After: 0` from truncation | `Retry-After: 1` from rounding upward |
+| Caller hits a limit | Cache the refusal for other callers | Prevent storage; our response adds `Cache-Control: no-store` |
+
+`503` describes temporary service unavailability, such as overload or maintenance. It can also carry `Retry-After`; the header is not exclusive to `429`. [RFC 9110 §15.6.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.4)
+
+## Diagrams and flows
+
+<Figure caption="One rejected request never reaches the handler" alt="The client asks the API to read a report. The API checks the limiter, returns 429 on rejection, and invokes the report handler only after a later admission.">
+
+```mermaid alt="Sequence with client, API, limiter, and report handler; a rejection is followed by a successful retry."
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant L as Limiter
+  participant H as Handler
+  C->>A: 1. GET /reports/7
+  A->>L: 2. Check account allowance
+  L-->>A: 3. Reject; wait 2 seconds
+  A-->>C: 4. 429; Retry-After: 2
+  Note over C: Wait at least 2 seconds
+  C->>A: 5. GET /reports/7 again
+  A->>L: 6. Check allowance again
+  L-->>A: 7. Admit and spend one token
+  A->>H: 8. Read report
+  H-->>A: 9. Report data
+  A-->>C: 10. 200 with report
+```
+
+<Fragment slot="guide">
+Read top to bottom: the client sends requests, the API consults the limiter, and only admission opens the path to the handler; separating these participants shows where expensive work is prevented.
+</Fragment>
+</Figure>
+
+<Figure caption="A bounded client retry policy" alt="The client sends a request, finishes on a non-429 response, or waits and retries a 429 while its attempt and time budgets permit.">
+
+```mermaid alt="State diagram showing Send, Wait, Done, and Stop with a bounded retry loop."
+stateDiagram-v2
+  [*] --> Send: Begin
+  Send --> Done: Response is not 429
+  Send --> Wait: 429 and retry fits budgets
+  Send --> Stop: Attempts or deadline exhausted
+  Wait --> Send: Delay elapsed
+  Done --> [*]: Return response
+  Stop --> [*]: Report rate-limit failure
+```
+
+<Fragment slot="guide">
+Follow the labeled transitions: the client owns these states, the response selects a branch, and the two stopping paths prevent retries from continuing forever; Done means return the response, which may still be another HTTP error.
+</Fragment>
+</Figure>
+
+The explorer implements the same bucket model. Leave the clock paused and press **Send 1** four times: three requests succeed and the fourth fails. Reset, select **Manual only**, run the clock, and watch permission refill.
+
+<Figure caption="Change burst capacity independently of refill rate" alt="Interactive token bucket showing available tokens and accepted or rejected requests over simulated time.">
+<Explorer id="token-bucket" capacity={3} rate={0.5} />
+<Fragment slot="guide">
+Read time left to right and tokens vertically: requests lower the balance, elapsed time raises it, and the capacity line stops accumulation; compare changing capacity with changing refill rate.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These independent examples use the Python 3.13 standard library. Outputs were produced with **CPython 3.13.1** and matched in **Pyodide with CPython 3.14.2**. Time is supplied explicitly, so experiments work offline without real sleeping or network requests.
+
+### 1. Minimal: build the refusal
+
+This program prints an HTTP/1.1 response for inspection. It does not open a socket. The body is ordinary JSON with an application-defined error shape.
+
+```python run title="rejection_response.py"
+import json
+
+body = json.dumps({"error": "rate_limited", "detail": "Account read allowance exhausted."})
+headers = {
+    "Date": "Thu, 12 Nov 2026 12:00:00 GMT",
+    "Content-Type": "application/json",
+    "Content-Length": str(len(body.encode("utf-8"))),
+    "Cache-Control": "no-store",
+    "Retry-After": "2",
+}
+print("HTTP/1.1 429 Too Many Requests")
+for name, value in headers.items():
+    print(f"{name}: {value}")
+print()
+print(body)
+```
+
+```output
+HTTP/1.1 429 Too Many Requests
+Date: Thu, 12 Nov 2026 12:00:00 GMT
+Content-Type: application/json
+Content-Length: 72
+Cache-Control: no-store
+Retry-After: 2
+
+{"error": "rate_limited", "detail": "Account read allowance exhausted."}
+```
+
+**Execution flow.** Build the body, calculate its byte length, then print headers and body. In a server, let the HTTP framework serialize line endings and framing. Use your API's established error format rather than inventing a new shape for each endpoint.
+
+### 2. Intermediate: implement one bucket
+
+The class below owns one key's state. Calls must be sequential, with finite, nondecreasing times in seconds; the constructor requires positive finite capacity and rate. Fractional tokens are permission accumulating, not partially executed requests.
+
+```python run title="token_bucket.py"
+from math import ceil, isfinite
+
+class TokenBucket:
+    def __init__(self, capacity: int, rate: float, now: float) -> None:
+        if capacity < 1 or rate <= 0 or not isfinite(rate) or not isfinite(now):
+            raise ValueError("positive capacity and finite positive rate required")
+        self.capacity = capacity
+        self.rate = rate
+        self.tokens = float(capacity)
+        self.last = now
+
+    def take(self, now: float) -> tuple[bool, int]:
+        if not isfinite(now) or now < self.last:
+            raise ValueError("time must be finite and nondecreasing")
+        elapsed = now - self.last
+        self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+        self.last = now
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True, 0
+        return False, ceil((1 - self.tokens) / self.rate)
+
+bucket = TokenBucket(capacity=3, rate=0.5, now=0.0)
+for now in [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 100.0]:
+    allowed, retry_after = bucket.take(now)
+    print(f"t={now:5.1f} allow={allowed!s:5} tokens={bucket.tokens:.1f} wait={retry_after}")
+```
+
+```output
+t=  0.0 allow=True  tokens=2.0 wait=0
+t=  0.0 allow=True  tokens=1.0 wait=0
+t=  0.0 allow=True  tokens=0.0 wait=0
+t=  0.0 allow=False tokens=0.0 wait=2
+t=  1.0 allow=False tokens=0.5 wait=1
+t=  2.0 allow=True  tokens=0.0 wait=0
+t=100.0 allow=True  tokens=2.0 wait=0
+```
+
+**Execution flow.** Every call refills before deciding. Even the rejection at one second records its half token and timestamp. At 100 seconds, the balance reaches the capacity of three, then spends one. Waiting longer cannot build an unlimited burst.
+
+**Alternative implementations.** A fixed-window counter counts requests in aligned intervals, such as each clock minute. It is simpler, but requests just before and after a reset can form a large burst. A sliding-window log retains recent admission timestamps and removes expired entries. Python has no standard-library HTTP rate limiter; these examples implement the policy directly.
+
+| Implementation | Decision work per key | State per key | Main limitation |
+|---|---|---|---|
+| Fixed window | O(1), a counter update | O(1) | Boundary bursts |
+| Token bucket | O(1), fixed arithmetic | O(1) | Allows a configured burst |
+| Sliding log using a deque | O(k) when removing k expired entries; O(1) amortized | O(n) for n recent admissions | More stored history |
+
+### 3. Advanced: read both delay forms
+
+This parser returns `None` when the field is absent or unusable, letting the caller choose a fallback. It accepts legacy dates without timezone information as UTC, as needed for the old HTTP asctime form. Its `now` argument must be timezone-aware.
+
+```python run title="parse_retry_after.py"
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from math import ceil
+
+def retry_seconds(value: str | None, now: datetime) -> int | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    try:
+        target = parsedate_to_datetime(value)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        return max(0, ceil((target - now).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+now = datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc)
+for value in ["2", "Thu, 12 Nov 2026 12:00:03 GMT",
+              "Thu, 12 Nov 2026 11:59:59 GMT", "soon", None]:
+    print(repr(value), "->", retry_seconds(value, now))
+```
+
+```output
+'2' -> 2
+'Thu, 12 Nov 2026 12:00:03 GMT' -> 3
+'Thu, 12 Nov 2026 11:59:59 GMT' -> 0
+'soon' -> None
+None -> None
+```
+
+**Common mistake.** Converting every field with `int()` crashes on valid HTTP dates. Conversely, interpreting a seconds value as a timestamp can schedule an immediate retry. The [date parser](https://docs.python.org/3.13/library/email.utils.html#email.utils.parsedate_to_datetime) is permissive; this is a client helper, not a strict HTTP grammar validator. A past date means no additional server-requested delay, not unlimited retries.
+
+### 4. Real world: bound a GET retry loop
+
+**Backoff** increases the delay after repeated failures. **Jitter** adds a random offset so many clients do not retry together. A **deadline** limits the total time available. This simulation uses already-parsed delays, at most three attempts, and fixed jitter values to make the output reproducible.
+
+```python run title="bounded_retry.py"
+responses: list[tuple[int, int | None]] = [(429, 2), (429, None), (200, None)]
+jitter = [0.25, 0.50]
+now = 0.0
+deadline = 10.0
+max_attempts = 3
+
+for attempt in range(max_attempts):
+    status, server_delay = responses[attempt]
+    print(f"t={now:.2f} GET -> {status}")
+    if status != 429:
+        print("return response")
+        break
+    if attempt + 1 == max_attempts:
+        print("stop: attempts exhausted")
+        break
+    fallback = min(8, 2 ** attempt)
+    delay = max(server_delay or 0, fallback) + jitter[attempt]
+    if delay > deadline - now:
+        print("stop: delay exceeds deadline")
+        break
+    print(f"wait {delay:.2f}s")
+    now += delay
+```
+
+```output
+t=0.00 GET -> 429
+wait 2.25s
+t=2.25 GET -> 429
+wait 2.50s
+t=4.75 GET -> 200
+return response
+```
+
+**Execution flow.** The server's delay is a floor. Cap only the fallback backoff, never shorten valid server advice to fit a local cap. If the wait exceeds the deadline, stop instead. Real clients sample jitter, use a monotonic deadline, and include request duration in that deadline. Each network attempt also needs a timeout.
+
+This loop retries a GET, which reads data. Do not apply it blindly to an operation that charges a card. Decide whether repetition is safe using the API's contract and, where supported, an idempotency key.
+
+### 5. Debugging: the retry that arrives too early
+
+A client receives zero-second advice even though the bucket lacks one fifth of a token. Inspect the missing tokens, the refill rate, and the rounding separately.
+
+```python run title="debug_rounding.py"
+from math import ceil
+
+tokens = 0.8
+rate = 1.0
+wait = (1 - tokens) / rate
+wrong = int(wait)
+right = ceil(wait)
+print(f"missing={1 - tokens:.1f} tokens, exact wait={wait:.1f}s")
+print("truncated:", wrong, "rounded up:", right)
+print("enough after wrong wait:", tokens + wrong * rate >= 1)
+print("enough after right wait:", tokens + right * rate >= 1)
+```
+
+```output
+missing=0.2 tokens, exact wait=0.2s
+truncated: 0 rounded up: 1
+enough after wrong wait: False
+enough after right wait: True
+```
+
+**Debugging procedure.** Reproduce with a supplied clock. Record balance before refill, elapsed seconds, balance after refill, and emitted delay. Check units, then rounding, then whether another request consumed tokens. Add a fractional-wait regression test; whole-second examples alone hide this bug.
+
+## Mental model
+
+**Permission refills; work does not return it. The refusal tells the client when to ask again.**
+
+This is a simplification: real APIs can apply several limits together and charge different costs. Even then, finishing a request does not normally refill a rate bucket. Completion releases a concurrency slot instead.
+
+## How it works underneath
+
+A bucket needs no background timer. It stores a balance and a timestamp, then computes the refill when a request arrives. Use a **monotonic clock**, whose readings do not move backward, for local elapsed time. `time.monotonic()` is unaffected by system clock updates; only differences between readings are meaningful. Use wall time for absolute HTTP dates. [Python 3.13 time documentation](https://docs.python.org/3.13/library/time.html#time.monotonic)
+
+The read, refill, check, and deduction must form one **atomic operation**: competing requests cannot interleave inside it. Otherwise, two requests may both read one remaining token and both enter. A lock can protect cooperating threads in one process. It does not combine counters in separate server processes.
+
+Four workers with independent three-token buckets can admit twelve requests for the same account. A shared allowance needs a shared authority that performs the entire decision atomically. A **distributed limiter** coordinates admission across processes or machines; the later [Redis limiter lesson](/learn/8-building-blocks-services/distributed-rate-limiting-with-redis/) implements that arrangement. Local monotonic timestamps are not portable timestamps to exchange across machines.
+
+State also consumes memory. Expire inactive keys only when deleting them is equivalent to restoring a full bucket. Expiring a partly empty bucket early grants extra permission. The example holds one bucket; a production service must bound the number of tracked keys.
+
+## Misconceptions
+
+<Callout type="misconception" title="A 429 means my password is wrong">
+It means an applicable request allowance was exceeded. Refreshing credentials does not repair the exhausted policy and can add traffic.
+</Callout>
+
+<Callout type="misconception" title="Retry-After always contains seconds">
+It can contain an HTTP date. Parse either form and distinguish a missing or unusable field from a valid zero.
+</Callout>
+
+<Callout type="misconception" title="Waiting guarantees the next request succeeds">
+Waiting replenishes permission, but does not reserve it. A different request sharing the key may arrive first.
+</Callout>
+
+<Callout type="misconception" title="Three per second means only three requests can run at once">
+Arrival rate and work in progress differ. Three new requests each second, each lasting ten seconds, can build roughly thirty concurrent operations.
+</Callout>
+
+<Callout type="misconception" title="Each worker can enforce the account limit independently">
+Independent counters enforce independent allowances. Adding workers can multiply admitted traffic unless the policy explicitly permits that behavior.
+</Callout>
+
+<Callout type="still-confused" title="Keep a permission ledger">
+Write four columns: elapsed time, refill, balance, decision. Start empty at time zero with rate 0.5. At one second, add 0.5 and reject. At two seconds, add another 0.5, admit, and subtract one. The balance is zero again. You needed two seconds total, not two additional seconds after every rejection.
+</Callout>
+
+## In practice
+
+Place the check before the expensive handler. An authenticated account key needs identity verification first. For anonymous traffic, a coarse network-address limit can protect that earlier work. Network addresses are imperfect identities: several people may share one, and a caller may use many. Trust forwarded address headers only from proxies your service controls.
+
+Document scope, refill, burst, cost, rejection behavior, and whether errors count. Do not let callers pick arbitrary account keys to gain new allowances. Keep raw credentials out of logs. Track admission and rejection counts, limiter latency, and the retry delays you emit. Group metrics by route and policy rather than creating a separate metric label for every customer.
+
+Test a small arrival schedule before load testing: same-time bursts, fractional waits, long idle periods, separate accounts, and competing requests for the final token. The code cells provide a repeatable starting point. A successful cache hit may or may not consume allowance depending on where enforcement runs; make that choice explicit.
+
+When allowance storage fails, **fail open** means admitting without a decision; **fail closed** means refusing without a decision. Choose according to the cost of excess work and the availability promise. An unavailable limiter is not evidence that a particular caller exceeded its allowance; consider a service-unavailability response for that failure.
+
+For a private script with one controlled producer, pacing requests at the producer may be enough. Avoid building distributed counters until traffic or shared ownership requires them. A public expensive endpoint needs stronger enforcement because clients can ignore pacing advice.
+
+## Design perspective
+
+Suppose a report API serves many customer organizations through four workers. Limit by verified organization and route group, so one organization's dashboard cannot consume another's allowance. Use shared enforcement when the advertised allowance must hold across workers; keep the admission check separate from report generation.
+
+| Approach | Benefit | Cost or trade-off |
+|---|---|---|
+| Fixed window | Small counter and simple reset | Abrupt boundary bursts |
+| Token bucket | Independent burst and sustained rate | Does not enforce every rolling-window count |
+| Sliding-window log | Exact admission count in a moving interval | Stores recent timestamps |
+| Concurrency limit | Bounds active expensive work | Does not control rapid short requests |
+
+```mermaid caption="Choose the control from the promise" alt="Decision flow chooses a concurrency limit for active work, a sliding log for exact rolling counts, a token bucket for bursts with a sustained rate, or a fixed window for simple interval quotas."
+flowchart TB
+  Q{"Must bound active work?"} -->|yes| C["Concurrency limit"]
+  Q -->|no| R{"Exact rolling count?"}
+  R -->|yes| S["Sliding-window log"]
+  R -->|no| B{"Allow bursts with steady refill?"}
+  B -->|yes| T["Token bucket"]
+  B -->|no| F["Fixed-window counter"]
+```
+
+Read downward from the promise: each question selects the property you need, and each leaf names a mechanism; combine controls when both arrival rate and active work need limits.
+
+A public example is GitHub's REST API guidance. It tells clients to honor `retry-after`, consult its reset information when appropriate, increase waits after repeated failures, and stop after a bounded number of retries. Those provider-specific details belong in a client adapter, while your application owns its overall deadline. [GitHub REST API best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately)
+
+<Callout type="design" title="The design-review question">
+“Which requests share permission, where is the decision atomic, and what does the caller do when permission or the limiter itself is unavailable?” A number such as “100 per minute” cannot answer those questions alone.
+</Callout>
+
+## Exercises
+
+Predict first, then run. The tasks move from identifying the contract to implementing it and reviewing a shared deployment.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain.** A limit key defines shared identity. Capacity bounds stored permission. Refill rate restores it. Backoff and jitter spread retries. Atomic admission prevents competing requests from spending the same permission. A deadline bounds total waiting and work.
+
+| Expression or field | Meaning |
+|---|---|
+| `min(capacity, tokens + elapsed * rate)` | Refill without overfilling |
+| `ceil((1 - tokens) / rate)` | Whole-second wait for a rejected one-token request |
+| `Retry-After: 2` | Two seconds after receipt |
+| `Cache-Control: no-store` | Explicitly prevent response storage |
+| `time.monotonic()` | Read local elapsed-time clock |
+
+**Review rules.** Check before starting work. Keep time units explicit. Test fractional delays. Coordinate counters when the allowance spans workers. Give retries a stopping condition.
+
+**Interview checks.** Why can four correct local counters violate one global policy? Each grants its own allowance. Why can a retry after the advised wait still receive `429`? Another caller sharing its key may consume the refill.
+
+**Connection.** Caching reduces repeat work, rate limiting controls admission, and idempotency keys help make repeated operations safe. These responsibilities complement one another.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace the three-token bucket through a burst, a rejection, and a partial refill.
+- Produce a 429 response and compute a delay from either form of Retry-After without retrying early.
+- Design an account limit across four workers and explain how the client stops retrying.
+</Checkpoint>
+
+<MasteryChecklist />

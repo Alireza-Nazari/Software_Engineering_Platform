@@ -157,3 +157,10 @@ verify-code needs django, djangorestframework, flask, pydantic installed; the dj
 auth_lab.py importable (the runner does not copy sibling helper files). With those present all merged lessons pass.
 Lessons complete: Stage 0 31/32, Stage 1 133/194, Stage 2 7/180, Stage 5 20/300, others none (191 complete total).
 Next: last Stage 0 lesson, remaining Stage 1 lessons (61), then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 1 type-hints/concurrency/tooling/testing wave)
+Merged 9 Stage 1 lesson branches (type-hints: overload-cast-type-checking, type-checkers; concurrency: concurrency-and-the-gil,
+choosing-a-concurrency-model; tooling: pep8-and-zen, formatters-and-linters, docstring-conventions, pre-commit-and-editorconfig;
+testing: why-test). Lessons complete (per coverage report): Stage 0 31/32, Stage 1 137/194, Stage 2 7/180, Stage 5 20/300,
+Stages 3-4 and 6-9 none. lint 0 errors (1 metaclasses warning), verify-code 80/80 blocks pass for merged lessons, build ok.
+Next: remaining Stage 1 lessons (57), finish Stage 0, then Stage 2 and the rest of Stage 5.

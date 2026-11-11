@@ -25,5 +25,6 @@ print("Python calls:", calls)
 for adapter in (python_checks, core_checks):
     try:
         adapter.validate_python([0])
-    except ValidationError:
-        print("zero rejected")
+    except ValidationError as error:
+        first = error.errors()[0]
+        print("zero rejected:", first["type"], "|", first["msg"])

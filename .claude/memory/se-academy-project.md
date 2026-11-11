@@ -8,7 +8,7 @@ metadata:
   modified: 2026-11-10T15:06:00.109Z
 ---
 
-SE Academy (repo /Users/alireza/Coding/Software_Engineering, spec in SPEC.md). PAUSED on 2026-11-10 at the user's request; they will say when to resume (do not start on your own). Full human-readable state: docs/RESUME.md (commit 2fc5721).
+SE Academy (repo /Users/alireza/Coding/Software_Engineering, spec in SPEC.md). Paused 2026-11-10, RESUMED 2026-11-11 at the user's request (see session-2 note at the end; old run IDs below are superseded). Full human-readable state: docs/RESUME.md (commit 2fc5721).
 
 State at pause:
 - master: 128 lessons merged, plan 2167 lessons (awareness lessons in stages 3-9 folded, b8cb408). Integration fixes f598662; checks/tests/build passed.
@@ -22,3 +22,7 @@ Merge step uses lock dir .git/sea-merge-lock (remove if stale). Pipeline queues 
 Pending proposals awaiting user approval: split stages 5/7/8 into several runs (~30-35h total vs ~2 days); merge finished lessons every few hours.
 Site preview: dev server is unstable while runs edit files; build a snapshot worktree in the scratchpad and `astro preview` it instead.
 Related: [[model-roles]], [[se-academy-build-style]].
+
+2026-11-11 session 2: all 324 team/* branches + main pushed to github.com/Alireza-Nazari/Software_Engineering_Platform (private; local master -> remote main; zsh needs "${b}:refs/..." quoting). 3 junk branches (s5 fastapi depends/fastapi-parameters/response-models) were pushed as cleaned copies; local versions still hold .verify/.checks junk. Workflow script now lives in repo .claude/workflows/ (edited: Select includes unmerged branch lessons, draft skips finished drafts, merge avoids junk history). Old run IDs are NOT resumable (other session). New runs: A wf_d8ac567a-ec8 [0,1]; B wf_adbdb549-3cb [2]; C wf_8f1c8a88-914 [3]; D wf_074c5771-319 [4]; E wf_2683c2f4-9f8 [5]; F wf_8adba196-3d5 [6]; G wf_7028c0f0-f0f [7]; H wf_a1eb544b-ea6 [8]; I wf_3ea701af-fb9 [9]. Resume with scriptPath .claude/workflows/se-academy-content-wf_89a5a9c4-363.js + same args.
+
+2026-11-11 later: user's Mac (16 GB RAM) ran out of memory with 9 parallel runs (~54 agents). User asked for fewer agents. Now ONE run: wf_fa651bdb-d2a, args {stages:[0..9],run:"main",max:3,batch:12} — 3 lessons in flight, each lesson fully drafted/reviewed/revised, merged into master every 12 lessons. Draft agents must not start dev servers/builds/browsers. The 9 session-2 run IDs are superseded. Do not raise concurrency without asking (RAM).

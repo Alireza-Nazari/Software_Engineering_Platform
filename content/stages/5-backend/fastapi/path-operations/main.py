@@ -1,4 +1,4 @@
-"""A read-only catalog API and a deterministic, socket-free smoke check."""
+"""A read-only catalog API and a smoke check that needs no network connection."""
 
 from fastapi import FastAPI
 

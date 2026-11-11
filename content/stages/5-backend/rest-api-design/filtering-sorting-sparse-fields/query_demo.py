@@ -56,8 +56,9 @@ def list_tasks(db: sqlite3.Connection, tenant: int, query: str) -> list[dict[str
     fields = ["id"] + [name for name in requested if name != "id"]
 
     # SQL structure comes only from fixed maps; client values use placeholders.
+    # Ruff's S608 cannot see that, so the noqa comment records why it is safe.
     sql = (
-        "SELECT " + ", ".join(PUBLIC[name] for name in fields)
+        "SELECT " + ", ".join(PUBLIC[name] for name in fields)  # noqa: S608 (fixed maps)
         + " FROM tasks WHERE " + " AND ".join(predicates)
         + " ORDER BY " + ", ".join(order) + " LIMIT 2"
     )
@@ -83,12 +84,16 @@ def main() -> None:
             "status=open&sort=-priority,id&fields=title",
             "status=closed&priority_min=5&fields=id,title",
             "status=closed&priority_min=5&fields=tenant_id",
+            "sort=priority;DROP TABLE tasks",
+            "fields=title,tenant_id--",
         ]
         for query in queries:
             try:
                 print(200, json.dumps({"data": list_tasks(db, 7, query)}))
             except ValueError as error:
                 print(400, json.dumps({"error": str(error)}))
+        count = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        print("tasks still stored:", count)
     finally:
         db.close()
 

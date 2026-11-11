@@ -121,3 +121,10 @@ archives-zipfile-gzip (kept revised draft/ready example plus captured duplicate-
 needs `pyyaml` (config-formats) installed in the interpreter. Lessons complete: Stage 0 29/32, Stage 1 127/194, Stage 2 7/180,
 Stage 5 9/300, others none. lint 0 errors (1 metaclasses warning), build ok.
 Next: remaining Stage 1 lessons (67), finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 pydantic/fastapi wave)
+Merged 6 Stage 5 lesson branches (pydantic: pydantic-serialization, strict-mode-and-custom-types, pydantic-settings,
+pydantic-performance; fastapi: path-operations, request-models). verify-code passes with pydantic, pydantic-settings and
+fastapi installed in the interpreter. Lessons complete: Stage 5 13/300 (per coverage report), Stage 1 and others unchanged
+(Stage 0 29/32, Stage 1 127/194, Stage 2 7/180). lint 0 errors (1 metaclasses warning), build ok.
+Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.

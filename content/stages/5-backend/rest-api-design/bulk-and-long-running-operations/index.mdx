@@ -154,7 +154,33 @@ For independent price edits, retaining valid changes is useful. For moving money
 
 Our example endpoint is `POST /price-batches`. It accepts 1–100 items and at most 64 KiB of encoded request content. Each item carries a unique `itemId`, a product identifier, and a nonnegative integer price in cents. These limits and field names are our design choices, not HTTP rules.
 
-Process the request in this order:
+Here is the whole exchange on the wire. The client sends three edits:
+
+```json
+{
+  "items": [
+    {"itemId": "a", "productId": "p-1", "cents": 120},
+    {"itemId": "b", "productId": "p-2", "cents": -5},
+    {"itemId": "c", "productId": "p-3", "cents": 330}
+  ]
+}
+```
+
+The server applies `a` and `c`, rejects `b`, and answers `200` with one result per `itemId`:
+
+```json
+{
+  "results": [
+    {"itemId": "a", "status": 200, "code": "updated"},
+    {"itemId": "b", "status": 422, "code": "negative_price", "message": "cents must be 0 or more"},
+    {"itemId": "c", "status": 200, "code": "updated"}
+  ]
+}
+```
+
+The outer `200` says the server processed the envelope. The `status` inside each result says what happened to that item. Cell 2 below runs this same batch.
+
+Behind that exchange, the server works through these steps in order:
 
 1. Identify the caller and check permission to submit a batch.
 2. Validate the envelope, byte limit, item count, and uniqueness of item identifiers. Reject an invalid envelope before making changes.
@@ -166,7 +192,7 @@ Process the request in this order:
 
 Use an error code the client can branch on, a safe human explanation, and enough context to find the bad row. A negative price needs correction. Temporary service unavailability may justify a later retry. Repeating every successful row because one row failed wastes work and can repeat side effects.
 
-For a completed independent batch, this lesson uses an outer `200` with per-item results. An unreadable envelope receives `400`; an over-limit body receives `413`; an item with an invalid price has `422` inside its result. The distinction is the level of failure. An application can choose another documented mapping, but clients must never infer that every row succeeded from the outer status alone.
+For a completed independent batch, this lesson uses an outer `200` with per-item results. An unreadable envelope (invalid JSON) receives `400`. A body over the byte limit receives `413`, because that status is about content size. An envelope with too many items (101 or more), no items, or repeated `itemId` values is readable and small enough but breaks the item rules, so it receives `422` with a `too_many_items`, `no_items` or `duplicate_item_id` error code and no changes are made. An item with an invalid price has `422` inside its own result. The distinction is the level of failure. An application can choose another documented mapping, but clients must never infer that every row succeeded from the outer status alone.
 
 ### Acceptance and the status resource
 
@@ -187,8 +213,10 @@ Our operation has five possible states. A **terminal state** is one that will no
 | `queued` | Accepted work awaits a worker | No |
 | `running` | A worker is processing items | No |
 | `completed` | Every item has a recorded outcome | Yes |
-| `failed` | The operation stopped without a complete report | Yes |
+| `failed` | The operation stopped without a complete report, for example the source file expired or a worker kept crashing | Yes |
 | `cancelled` | Processing stopped after a cancellation request | Yes |
+
+Work can fail while still `queued`, for instance when its stored input has expired or cannot be read. A worker whose claim lease expires does not change the operation's meaning: it returns to `queued` and another worker takes over. Only the five states above ever appear in a status body.
 
 A **worker** is a process that performs accepted work outside the request handler; its implementation continues in [long-running jobs](/learn/5-backend/background-processing/long-running-jobs/). In this contract, `completed` can include rejected items. Report `processed`, `total`, `succeeded`, and `failedItems` so the client can distinguish finished work from successful changes. Count an item as processed only after recording its outcome.
 
@@ -229,49 +257,107 @@ sequenceDiagram
 ```
 
 <Fragment slot="guide">
-Read downward through the numbered messages: the database preserves work before the receipt is sent, and subsequent requests inspect the worker's updates. The worker polls the database in this design, so there is no separate message queue to notify. Reply arrows return information; they do not execute the job.
+**Components.** The client sends requests. The API handles each request and then forgets it. The operation database keeps the record. The worker does the slow processing outside any request.
+
+**How information moves.** Solid arrows are requests, dashed arrows are replies. Messages 1 to 3 submit and accept: the API writes the queued record, waits for the commit, and only then answers `202`. Messages 4 and 6 are the worker reading and writing the database. Messages 5 and 7 are the client's polling reads, which only look at what the database holds.
+
+**What each step means.** Step 2 is the important one: the work exists on disk before the client holds a receipt. Step 6 stores the report and the `completed` state together. Reply arrows return information; they do not execute the job.
+
+**Why it is drawn this way.** One column per actor shows that the worker and the client never talk to each other; the database is their only meeting point. **Simplification:** the diagram omits the claim lease, retries, the results endpoint and cancellation, and the worker polls the database instead of receiving a message from a broker.
 </Fragment>
 </Figure>
 
-<Figure caption="Legal state changes for one operation identity" alt="Queued work can start or be cancelled. Running work can complete, fail, or be cancelled. Terminal states have no outgoing transitions.">
+<Figure caption="Legal state changes for one operation identity" alt="Queued work can start, fail, or be cancelled. Running work can return to queued, complete, fail, or be cancelled. Terminal states have no outgoing transitions.">
 
 ```mermaid alt="State machine with queued, running, completed, failed, and cancelled states. All transitions have labels."
 stateDiagram-v2
   queued --> running: worker claims
+  queued --> failed: input expired or unreadable
   queued --> cancelled: stop before claim
+  running --> queued: lease expires, worker lost
   running --> completed: all outcomes recorded
   running --> failed: processing cannot continue
   running --> cancelled: worker confirms stop
 ```
 
 <Fragment slot="guide">
-Follow one labeled arrow at a time: the labels identify the event allowed to change a stored state, and terminal boxes have no outgoing arrows. A retry of a failed job creates a new operation under this contract; it never makes the old record run backward.
+**Components.** Five boxes are the five states an operation can be in. Each arrow is one allowed change, and its label names the event that causes it.
+
+**How information moves.** Follow one arrow at a time. A worker claim moves `queued` to `running`. A recorded last outcome moves `running` to `completed`. A lease expiry (the worker vanished) moves `running` back to `queued` so another worker can take over.
+
+**What each step means.** `failed` is reachable from `queued` (input expired or unreadable) and from `running` (processing cannot continue). `cancelled` is reachable from both too. `completed`, `failed` and `cancelled` have no outgoing arrows: they are terminal.
+
+**Why it is drawn this way.** Every legal change is on the picture, so any change that is not drawn is illegal. **Simplification:** a retry of a failed job creates a new operation under this contract; it never makes the old record run backward, so no arrow leaves a terminal state.
 </Fragment>
 </Figure>
+
+Before you press Next on each step, write down the body you expect after the event, then compare. Changed fields are highlighted.
 
 <Stepper title="Read the record after each event">
 <Step title="Submission committed">
 
-`state=queued, processed=0, total=3`. The client can retain the URL immediately. The receipt proves acceptance, not that a worker has started.
+Event: the API commits the record and answers `202`. Predict: which state, and how many items processed?
+
+```json {2,3}
+{
+  "state": "queued",
+  "processed": 0,
+  "total": 3,
+  "succeeded": 0,
+  "failedItems": 0
+}
+```
+
+The client can retain the URL immediately. The receipt proves acceptance, not that a worker has started.
 
 </Step>
 <Step title="Two outcomes recorded">
 
-`state=running, processed=2, succeeded=1, failedItems=1`. A rejected row is processed work. Progress measures recorded outcomes, not successful changes.
+Event: a worker claimed the work and recorded rows `a` (ok) and `b` (rejected). Predict: does `processed` count only the successes?
+
+```json {2,3,5,6}
+{
+  "state": "running",
+  "processed": 2,
+  "total": 3,
+  "succeeded": 1,
+  "failedItems": 1
+}
+```
+
+| Counter | Value | Why |
+|---|---|---|
+| `processed` | 2 | Rows with a recorded outcome, rejected ones included |
+| `succeeded` | 1 | Row `a` |
+| `failedItems` | 1 | Row `b` |
+
+A rejected row is processed work. Progress measures recorded outcomes, not successful changes.
 
 </Step>
 <Step title="Last outcome recorded">
 
-`state=completed, processed=3, succeeded=2, failedItems=1`. Stop polling and inspect the report. Only the rejected row needs correction.
+Event: the worker recorded row `c`. Predict: which state, and does `failedItems` go back to 0?
+
+```json {2,3,5}
+{
+  "state": "completed",
+  "processed": 3,
+  "total": 3,
+  "succeeded": 2,
+  "failedItems": 1
+}
+```
+
+Stop polling and inspect the report. Only the rejected row needs correction. Here `processed = succeeded + failedItems = total`, which a `completed` report must satisfy.
 
 </Step>
 </Stepper>
 
-Read the steps as snapshots after events; the counters explain why finishing an import and accepting every price are different outcomes.
+The steps are snapshots after events; the counters explain why finishing an import and accepting every price are different outcomes.
 
 ## Code laboratory
 
-These examples use **CPython 3.13.1** and its standard library. Each cell is independent and runs without network access. They model the endpoint logic; the displayed dictionaries and tuples are application data, not captured HTTP traffic. Outputs were produced by executing the cells on CPython 3.13.1 and Pyodide with Python 3.14.2.
+These examples use **CPython 3.13.1** and its standard library. Each cell is independent and runs without network access. They model the endpoint logic; the displayed dictionaries and tuples are application data, not captured HTTP traffic. The real HTTP exchange is in [Try a real HTTP exchange](#try-a-real-http-exchange) under In practice. Outputs were produced by executing the cells on CPython 3.13.1 and Pyodide with Python 3.14.2.
 
 ### 1. Minimal: distinguish a receipt from a result
 
@@ -302,40 +388,57 @@ Content-Type: application/json
 
 ### 2. Intermediate: independent items and stable identifiers
 
-This reduced batch uses the item identifier as the product identifier too. Python type annotations describe already-parsed input; a real HTTP adapter must validate JSON types, authentication, authorization, and the byte limit before calling it.
+This reduced batch applies the contract above. Python type annotations describe already-parsed input; a real HTTP adapter must validate JSON types, authentication, authorization, and the byte limit (`413`) before calling it. Envelope problems raise an error that carries the HTTP status and code the adapter would send.
 
 ```python run title="bulk_prices.py"
 from dataclasses import dataclass
 
+class EnvelopeError(ValueError):
+    """The whole request is rejected before any item is applied."""
+    def __init__(self, http_status: int, code: str) -> None:
+        super().__init__(f"{http_status} {code}")
+        self.http_status = http_status
+        self.code = code
+
 @dataclass(frozen=True)
 class Edit:
     item_id: str
+    product_id: str
     cents: int
 
 def apply_batch(
     edits: list[Edit], prices: dict[str, int]
 ) -> list[tuple[str, int, str]]:
-    if not 1 <= len(edits) <= 100:
-        raise ValueError("batch size must be 1..100")
+    if not edits:
+        raise EnvelopeError(422, "no_items")
+    if len(edits) > 100:
+        raise EnvelopeError(422, "too_many_items")
     if len({edit.item_id for edit in edits}) != len(edits):
-        raise ValueError("duplicate item ID")
+        raise EnvelopeError(422, "duplicate_item_id")
     results: list[tuple[str, int, str]] = []
     for edit in edits:
         if edit.cents < 0:
             results.append((edit.item_id, 422, "negative_price"))
-        elif edit.item_id not in prices:
+        elif edit.product_id not in prices:
             results.append((edit.item_id, 404, "unknown_product"))
         else:
-            prices[edit.item_id] = edit.cents
+            prices[edit.product_id] = edit.cents
             results.append((edit.item_id, 200, "updated"))
     return results
 
-catalog = {"a": 100, "b": 200, "c": 300}
-report = apply_batch([Edit("a", 120), Edit("b", -5), Edit("c", 330)], catalog)
+catalog = {"p-1": 100, "p-2": 200, "p-3": 300}
+report = apply_batch(
+    [Edit("a", "p-1", 120), Edit("b", "p-2", -5), Edit("c", "p-3", 330)], catalog
+)
 print("outer status:", 200)
 for row in report:
     print(*row)
 print("prices:", catalog)
+too_many = [Edit(f"i{n}", "p-1", 1) for n in range(101)]
+try:
+    apply_batch(too_many, catalog)
+except EnvelopeError as error:
+    print("101 items ->", error, "| prices untouched:", catalog["p-1"] == 120)
 ```
 
 ```output
@@ -343,10 +446,11 @@ outer status: 200
 a 200 updated
 b 422 negative_price
 c 200 updated
-prices: {'a': 120, 'b': 200, 'c': 330}
+prices: {'p-1': 120, 'p-2': 200, 'p-3': 330}
+101 items -> 422 too_many_items | prices untouched: True
 ```
 
-**Execution flow.** Envelope checks precede mutations. The loop keeps the valid edits and records the invalid one. **Common mistake:** throwing an exception for row `b` after applying `a`, then describing the entire batch as rolled back. This implementation promises independent outcomes instead.
+**Execution flow.** The three envelope checks precede every mutation, so the 101-item request changes nothing and maps to one HTTP status. Inside a valid envelope, the loop keeps the valid edits and records the invalid one. **Common mistake:** throwing an exception for row `b` after applying `a`, then describing the entire batch as rolled back. This implementation promises independent outcomes instead.
 
 ### 3. Advanced: make illegal transitions visible
 
@@ -354,8 +458,8 @@ A **state machine** defines allowed states and transitions. Here, a table preven
 
 ```python run title="operation_states.py"
 ALLOWED: dict[str, set[str]] = {
-    "queued": {"running", "cancelled"},
-    "running": {"completed", "failed", "cancelled"},
+    "queued": {"running", "failed", "cancelled"},
+    "running": {"queued", "completed", "failed", "cancelled"},
     "completed": set(),
     "failed": set(),
     "cancelled": set(),
@@ -368,7 +472,8 @@ def transition(current: str, target: str) -> str:
 
 state = "queued"
 print(state)
-for next_state in ["running", "completed"]:
+# running -> queued is the lease-expiry recovery: the first worker vanished.
+for next_state in ["running", "queued", "running", "completed"]:
     state = transition(state, next_state)
     print(state)
 try:
@@ -380,11 +485,13 @@ except ValueError as error:
 ```output
 queued
 running
+queued
+running
 completed
 illegal transition: completed -> running
 ```
 
-**Execution flow.** The last call reproduces a stale update. The table rejects it. For concurrent workers, enforce the same condition in the database update; a Python check followed by an unconditional write leaves a race between the two steps.
+**Execution flow.** The loop includes the recovery path: a worker claims the work (`running`), its claim runs out, and the work returns to `queued` for another worker. The last call reproduces a stale update from the first worker after completion. The table rejects it. For concurrent workers, enforce the same condition in the database update; a Python check followed by an unconditional write leaves a race between the two steps.
 
 ### 4. Advanced: read a changing status body
 
@@ -478,7 +585,10 @@ def submit(tenant: str, key: str, items: list[str]) -> int:
 first = submit("shop-a", "upload-9", ["a", "b"])
 retry = submit("shop-a", "upload-9", ["a", "b"])
 print("same operation:", first == retry)
-print("queued:", db.execute("SELECT COUNT(*) FROM operations").fetchone()[0])
+print(
+    "queued:",
+    db.execute("SELECT COUNT(*) FROM operations WHERE state = 'queued'").fetchone()[0],
+)
 try:
     submit("shop-a", "upload-9", ["c"])
 except ValueError as error:
@@ -500,26 +610,49 @@ other tenant: 2
 
 ### 6. Debugging demonstration: a green HTTP check hides failure
 
-The status read below succeeds, but the work failed. Run it before changing the condition.
+A teammate wrote `poll_until_done`. It reports success whenever the status read returns `200` and the state is finished. Run it against the replies of an import that actually failed.
 
 ```python run title="debug_status.py"
-http_status = 200
-operation = {"state": "failed", "error": "source_unavailable"}
-print("buggy success:", http_status == 200)
-print("operation state:", operation["state"])
-terminal = {"completed", "failed", "cancelled"}
-print("stop polling:", operation["state"] in terminal)
-print("inspect report:", operation["state"] == "completed")
+TERMINAL = {"completed", "failed", "cancelled"}
+
+# Three prepared (http_status, body) replies for one operation that fails.
+replies = [
+    (200, {"state": "queued"}),
+    (200, {"state": "running"}),
+    (200, {"state": "failed", "error": "source_unavailable"}),
+]
+
+def poll_until_done(replies: list[tuple[int, dict]]) -> str:
+    for http_status, body in replies:
+        if http_status == 200 and body["state"] in TERMINAL:
+            return "success"  # BUG: 200 only says the read worked
+    return "timeout"
+
+print("buggy client says:", poll_until_done(replies))
+print("what the record says:", replies[-1][1])
+
+def poll_fixed(replies: list[tuple[int, dict]]) -> str:
+    for http_status, body in replies:
+        if http_status != 200:
+            return "read_error"
+        if body["state"] == "completed":
+            return "inspect_report"
+        if body["state"] == "failed":
+            return "show_error: " + body["error"]
+        if body["state"] == "cancelled":
+            return "show_cancelled"
+    return "timeout"
+
+print("fixed client says:", poll_fixed(replies))
 ```
 
 ```output
-buggy success: True
-operation state: failed
-stop polling: True
-inspect report: False
+buggy client says: success
+what the record says: {'state': 'failed', 'error': 'source_unavailable'}
+fixed client says: show_error: source_unavailable
 ```
 
-Diagnose it in three steps: capture the status response body, compare the client's branch with the documented states, then separate “stop polling” from “show success.” Even `completed` requires checking the item report. Exercise 3 turns that procedure into a tested fix.
+The first two lines of output are the symptom: the client announces success for an import whose record says `failed`. Diagnose it in three steps. First, capture the status body (third reply). Second, compare the client's branch with the documented states: the code never looks at which terminal state it saw. Third, separate "stop polling" from "show success": all three terminal states stop the loop, but only `completed` leads to a report, and even then the per-item results must be checked. `poll_fixed` applies the steps, and its output is the third line. Exercise 3 turns the same procedure into a tested fix.
 
 ## Mental model
 
@@ -539,9 +672,9 @@ Workers can also crash after changing a price but before recording its outcome. 
 
 ### Claims and progress must survive competing workers
 
-Two workers may read the same queued row. A **conditional update** changes a row only if its stored state still matches an expected value. Claim with “change queued to running where state is queued” and continue only if one row changed. A recoverable claim also needs an expiry and ownership token so an abandoned worker can be replaced and stale writes rejected.
+Two workers may read the same queued row. A **conditional update** changes a row only if its stored state still matches an expected value. Claim with “change queued to running where state is queued” and continue only if one row changed. A recoverable claim also needs a **lease**: a claim that expires if the worker stops reporting in, such as after a crash. Each claim also gets an **ownership token**, a random value stored with it. When a lease expires, the operation goes from `running` back to `queued` (the recovery transition in the state diagram). A new worker then claims it and gets a new token. The database rejects any write that carries an old token, so a slow first worker cannot overwrite the new worker's progress.
 
-Counters should describe committed facts. If a worker crashes, it must not count an item twice after recovery. For three rows, the terminal report must satisfy `processed = succeeded + failedItems = total`. During execution, `processed` can be smaller than `total`. If the total is unknown, return an unknown value rather than a fabricated percentage.
+Only count an item once its outcome is saved, and never count it twice after a crash and recovery. A `completed` report must satisfy `processed = succeeded + failedItems = total`. A `failed` or `cancelled` record may have `processed < total`, and the report must say which items were never processed. During execution, `processed` can also be smaller than `total`. If the total is unknown, return an unknown value rather than a fabricated percentage.
 
 ## Misconceptions
 
@@ -573,13 +706,123 @@ Write three columns: “Did submission get accepted?”, “Is processing finish
 
 ### Bound work and polling
 
-Measure real request duration, including validation, storage, and response generation. Leave room below the shortest client or intermediary deadline. A 20-second computation is a poor fit for a 20-second request budget. A ten-item batch that reliably takes 50 milliseconds usually does not need an operation resource.
+Measure real request duration, including validation, storage, and response generation. Leave room below the shortest timeout among the client and any proxy or load balancer between it and your server. A 20-second computation is a poor fit for a 20-second request budget. A ten-item batch that reliably takes 50 milliseconds usually does not need an operation resource.
 
 Limit bytes, item count, simultaneous operations per tenant, and total queued work. Larger batches reduce repeated request overhead but retain more memory and make failures costlier to inspect. Restrict concurrency instead of launching one task for every item without a limit.
 
 Poll at the advertised interval. On transient read failures, increase the delay with a cap and add **jitter**, a small random variation that prevents clients from retrying together. Apply a client deadline. Reaching it means “stop waiting locally,” not “cancel server work.” Save the URL so the user can resume checking.
 
 If 1,000 clients poll every two seconds, they generate about 500 status requests per second. At ten seconds, they generate about 100. That reduction trades freshness for load. A notification can reduce polling, but clients still need a durable record to recover a missed notification.
+
+### Try a real HTTP exchange
+
+The code lab models the logic with dictionaries. This small server uses only Python's standard library, so you can see real `HTTP` headers. It always creates one fake operation, `op-7`; each status read advances it one step, so the second `GET` shows it finished. It is a teaching sketch with no storage, authentication or concurrency control.
+
+```python title="import_server.py"
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# One in-memory operation. Each status read moves it forward one step.
+STEPS = [
+    {"state": "running", "processed": 2, "total": 3, "succeeded": 1, "failedItems": 1},
+    {"state": "completed", "processed": 3, "total": 3, "succeeded": 2, "failedItems": 1},
+]
+reads = 0
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, status: int, body: dict, headers: dict[str, str] | None = None) -> None:
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:
+        if self.path != "/imports":
+            return self.send_json(404, {"error": "not_found"})
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_json(
+            202,
+            {"id": "op-7", "state": "queued", "statusUrl": "/operations/op-7"},
+            {"Location": "/operations/op-7", "Retry-After": "2"},
+        )
+
+    def do_GET(self) -> None:
+        global reads
+        if self.path != "/operations/op-7":
+            return self.send_json(404, {"error": "not_found"})
+        step = STEPS[min(reads, len(STEPS) - 1)]
+        reads += 1
+        self.send_json(200, {"id": "op-7", **step}, {"Retry-After": "2"})
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+HTTPServer(("127.0.0.1", 8077), Handler).serve_forever()
+```
+
+Start it with `python3 import_server.py`, then in a second terminal submit and poll with `curl -i` (`-i` prints the response headers):
+
+```bash
+curl -i -X POST http://127.0.0.1:8077/imports \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: upload-9' \
+  -d '{"items":[{"itemId":"a"}]}'
+curl -i http://127.0.0.1:8077/operations/op-7
+curl -i http://127.0.0.1:8077/operations/op-7
+```
+
+Output captured with curl 8.7.1 against CPython 3.13.1 (`Date` lines trimmed):
+
+```text
+HTTP/1.0 202 Accepted
+Server: BaseHTTP/0.6 Python/3.13.1
+Content-Type: application/json
+Content-Length: 66
+Location: /operations/op-7
+Retry-After: 2
+
+{"id": "op-7", "state": "queued", "statusUrl": "/operations/op-7"}
+
+HTTP/1.0 200 OK
+Content-Type: application/json
+Retry-After: 2
+
+{"id": "op-7", "state": "running", "processed": 2, "total": 3, "succeeded": 1, "failedItems": 1}
+
+HTTP/1.0 200 OK
+Content-Type: application/json
+Retry-After: 2
+
+{"id": "op-7", "state": "completed", "processed": 3, "total": 3, "succeeded": 2, "failedItems": 1}
+```
+
+Read it as the lesson's contract made real: `202` plus `Location` and `Retry-After` on submission, then two `200` reads whose bodies carry the state. The second and third responses were shortened to their key headers. The server sends `Retry-After: 2` on every status read and ignores the `Idempotency-Key` header, which a real endpoint would store as in cell 5.
+
+### Cancel an operation
+
+Cancellation is its own request: `POST /operations/op-7/cancel`. It returns `202`, because the stop is requested, not yet done. The body is the current record with a `cancelRequested` flag:
+
+```json
+{"id": "op-7", "state": "running", "cancelRequested": true, "processed": 40, "total": 100}
+```
+
+The worker checks the flag between items. When it stops, a later `GET /operations/op-7` shows the final record. Note `unprocessed`, the count of items that were never attempted, and that the 40 outcomes already recorded stay in place:
+
+```json
+{
+  "id": "op-7", "state": "cancelled",
+  "processed": 40, "total": 100, "succeeded": 38, "failedItems": 2,
+  "unprocessed": 60, "resultUrl": "/operations/op-7/results"
+}
+```
+
+If the worker finished the last item before it saw the flag, the record says `completed` instead; completion wins that race. Cancelling an operation that is already terminal returns `409 Conflict` with the current state, so the client learns what really happened.
 
 ### Protect and retain the record
 
@@ -597,6 +840,14 @@ Record an operation ID and item ID in logs. Track queue age, execution duration,
 | Synchronous bulk | Bounded work fits the deadline | Larger responses and mixed outcomes |
 | Asynchronous bulk | Imports vary greatly in duration | Stored state, recovery, polling, and cleanup |
 | Atomic bulk | A business rule forbids partial application | Transaction limits and contention |
+
+Reviewers will ask why this contract does not use the other common shapes:
+
+| Alternative | What it does | Why this lesson chose differently |
+|---|---|---|
+| `207 Multi-Status` (WebDAV) | Outer status says "mixed"; a body lists each result | Clients must still read the body, and many HTTP tools do not know `207`. Plain `200` plus per-item `status` is simpler to teach and use. Pick `207` if your clients already speak WebDAV-style APIs. |
+| Status endpoint answers `303 See Other` when done (the Azure pattern) | Polling returns `202` while running; when finished it redirects to the result resource | It splits "status" and "result" cleanly, but needs clients that follow redirects and hides terminal failures in the result. Here the status body always carries `state`, so one `GET` shows failed and cancelled operations too. |
+| Google AIP-151 operation (`done`, `response`, `error`) | One boolean `done`, plus `response` on success or `error` on failure | Compact, but it folds queued, running and cancelled into `done: false`. Item-level partial failure fits less naturally, so this contract names five states and counters. |
 
 Atomicity is a separate choice that can combine with either response timing. A long-running atomic job might prepare its input outside a transaction, then commit a bounded final change. It must still handle the data changing between preparation and commit.
 

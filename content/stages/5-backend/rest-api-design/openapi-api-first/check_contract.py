@@ -9,7 +9,9 @@ from contract import SPEC, TASK
 
 
 def resolve(node: dict[str, Any]) -> dict[str, Any]:
-    # This lesson uses only local component references with simple names.
+    # Only "#/components/<group>/<name>" is supported. JSON Pointer escapes
+    # (~1 for "/", ~0 for "~") are NOT decoded, so a path such as
+    # /tasks/{task_id} (written #/paths/~1tasks~1{task_id}) cannot be resolved.
     if "$ref" not in node:
         return node
     prefix, group, name = node["$ref"].rsplit("/", 2)

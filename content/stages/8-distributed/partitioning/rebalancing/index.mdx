@@ -1,0 +1,498 @@
+---
+id: s8/partitioning/rebalancing
+code: "8.05.04"
+title: "Rebalancing strategies: fixed partitions, dynamic splitting, proportional to nodes"
+description: "Choose a rebalancing strategy, calculate how much data must move, and explain how to transfer ownership without losing writes."
+stage: 8
+module: partitioning
+slug: rebalancing
+order: 4
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-11
+syllabusItems: [S8-M01-I018]
+prerequisites: [s8/partitioning/hot-spots-and-skew]
+related: [s8/partitioning/key-range-vs-hash, s8/partitioning/consistent-hashing]
+usedLater: [s8/partitioning/request-routing, s8/partitioning/re-sharding]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [partitioning, rebalancing, data-movement, splitting, ownership]
+objectives:
+  - "Distinguish fixed partition counts, dynamic splitting, and partition counts proportional to nodes."
+  - "Calculate partition counts, average partition sizes, and a lower bound on movement when adding a node."
+  - "Implement a range split that preserves every record and assigns the boundary key exactly once."
+  - "Diagnose a lost update during migration and order the catch-up and ownership steps correctly."
+  - "Choose a strategy using growth, load, migration cost, and operational constraints."
+mastery:
+  recognize:
+    - "Identify which quantity stays fixed in each of the three rebalancing strategies."
+  explain:
+    - "Explain why changing a partition's owner differs from changing its boundaries."
+  implement:
+    - "Split a half-open range into two complete, nonoverlapping ranges with tests."
+  debug:
+    - "Reject a cutover when the destination has not applied all writes through the final source position."
+  design:
+    - "Propose a growth strategy with a movement budget, ownership handoff, and recovery plan."
+  evaluate:
+    - "Compare equal partition counts against bytes and request load before approving a move."
+references:
+  - title: "Dynamo: Amazon's Highly Available Key-value Store"
+    author: "Giuseppe DeCandia et al., Amazon.com"
+    type: paper
+    url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    section: "4.2 Partitioning Algorithm; 6.2 Ensuring Uniform Load distribution"
+    version: "SOSP 2007"
+    why: "Shows a real system comparing node-driven token ranges with fixed partitions and explains how storage layout changes migration cost."
+    free: true
+    offline: false
+    license: "ACM copyright; personal/classroom copying has conditions, and general redistribution requires permission. Linked only."
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Apache HBase Reference Guide"
+    author: "Apache HBase Team"
+    type: docs
+    url: https://hbase.apache.org/2.4/book.html
+    section: "9.2.6 Managed Splitting; 71 Regions"
+    version: "2.4.0 reference guide (historical architecture example)"
+    why: "Connects dynamic range splitting to regions in an implemented database and discusses automatic versus manually managed splitting."
+    free: true
+    offline: true
+    license: "Apache License 2.0; preserve license and notices."
+    verified: true
+    verifiedAt: "2026-11-11"
+---
+
+## Why this matters
+
+Three servers each hold four pieces of a customer database, and you add a fourth server because storage is running out. The new server contributes nothing until some data moves to it. Move too much at once and requests slow down; switch ownership before copying the latest writes and customers see old data.
+
+## Where it fits
+
+[Hot spots and skewed workloads](/learn/8-distributed/partitioning/hot-spots-and-skew/) explained why one server can be much busier than another. Rebalancing changes where work lives. It builds on [key ranges and hashing](/learn/8-distributed/partitioning/key-range-vs-hash/), which decide which records belong together.
+
+Next comes [request routing](/learn/8-distributed/partitioning/request-routing/): directing a request to the server that currently owns its data. Later, [re-sharding](/learn/8-distributed/partitioning/re-sharding/) covers broader changes to a live system's partition layout.
+
+```mermaid caption="From detecting imbalance to finding the new owner" alt="Hot spots lead to a rebalancing decision; rebalancing changes ownership, which request routing must follow."
+flowchart TB
+  H["Hot spots and skew"] -->|identify overloaded nodes| B["Rebalancing"]
+  B -->|publish new owners| R["Request routing"]
+```
+
+Read downward: measurement identifies the problem, movement changes ownership, and routing makes the new placement usable.
+
+## Intuitive explanation
+
+Imagine twelve labeled boxes in three storage rooms. Each room holds four boxes. A fourth room opens, so you move one box from each old room into it. Every room now holds three boxes. The box labels and contents stay the same; only the room directory changes.
+
+A **node** is a server participating in the database. A **partition**, also called a shard here, is a group of records managed as a unit. The room is the node; the box is the partition. A **partition map** records which node owns each partition. **Rebalancing** redistributes partitions or their data as membership, capacity, or workload changes.
+
+Suppose box P3 belongs to room A. Changing its directory entry expresses the intended result:
+
+```python run title="ownership_directory.py"
+owners = {"P3": "A", "P7": "B", "P11": "C"}
+print(owners["P3"])
+owners["P3"] = "D"
+print(owners["P3"])
+```
+
+```output
+A
+D
+```
+
+The assignment above only edits a directory entry. That is metadata: information about the data. It does not copy a single record, and it does not make server D ready to serve anything.
+
+The box analogy also exposes two other choices. You could divide a box when it becomes too large. Or you could arrange to keep about four boxes per room as rooms are added. Those policies change the number of boxes, not just their locations.
+
+## Core explanation
+
+### Separate boundaries from placement
+
+Two things can change. **Boundaries** decide which keys belong in each partition. **Placement** decides which node stores each partition. Fixed partitions change only placement. Splitting changes boundaries first, and then the new pieces get placed.
+
+Below, we count one copy of the data. A **replica** is an extra copy kept for availability. A real plan must keep replicas of one partition on different nodes, and often on different racks or zones. Equal partition counts alone do not prove placement is safe.
+
+Let `D` be total data size, `P` the partition count, and `N` the node count. Average partition size is `D / P`; average partitions per node is `P / N`. These are averages, not promises about the largest partition.
+
+### Strategy 1: fix the total partition count
+
+Choose many partitions in advance, generally more than the expected number of nodes. Map keys into those stable partitions, then maintain a separate partition-to-node map. Adding a node changes selected ownership entries.
+
+With twelve equal partitions on three equal nodes, each node holds four. Add D and move P3, P7, and P11 from A, B, and C. Each node now holds three, and only three partitions move.
+
+The advantage is predictable movement units. The disadvantage appears as data or the cluster grows: partitions get larger with `D`, while partitions per node shrink with `N`. With fewer partitions than nodes, some nodes cannot own even one primary partition. Increasing `P` later requires a separate repartitioning procedure.
+
+### Strategy 2: split partitions as data grows
+
+**Dynamic splitting** divides a partition when its size or load exceeds a policy threshold. For a range partition `[0, 100)`, splitting at 60 produces `[0, 60)` and `[60, 100)`. This **half-open range** includes its lower boundary and excludes its upper boundary, so key 60 belongs only to the second child.
+
+Pick the split key from the data. Half of the key range does not always hold half of the bytes. If most records have keys near zero, the best split point is near zero, not at 50.
+
+If partitions average about `T` bytes, then `P` is roughly `D / T`. Think of `T` as a rough target, not a promise. Some systems also merge small neighbors. They use **hysteresis**: the merge threshold sits well below the split threshold, so a partition is not split and merged again and again.
+
+Adding a node need not cause a split; existing partitions can move to it. Conversely, splitting while both children remain on the same node does not add CPU or disk capacity. A table that begins as one partition may need **pre-splitting**, creating boundaries before loading data, to use several nodes immediately.
+
+### Strategy 3: make partition count proportional to nodes
+
+Choose a target of `k` partitions per node, so `P` is approximately `k × N`. One implementation assigns each node several positions, called **tokens**, in a hash ring. Adding tokens creates new range boundaries. This extends the [virtual-node idea](/learn/8-distributed/partitioning/consistent-hashing/): one physical node owns several logical ranges.
+
+For `k = 4`, three nodes imply twelve partitions; four nodes imply sixteen. The extra boundaries subdivide existing ranges. The new node takes responsibility for selected resulting ranges, and data must move to match. This describes a policy family, not a requirement that every implementation split exactly the same ranges.
+
+Average partition size is `D / (k × N)`. It grows if data grows while node count stays fixed. It stays roughly steady if data and nodes grow together. Random token positions produce unequal ranges, so a fixed number of tokens per node does not guarantee equal bytes or requests.
+
+### Movement is a cost, not a failure
+
+With equal-capacity nodes and uniform data, a new node needs about `D / (N + 1)` bytes to reach an equal share. That is a lower bound on bytes arriving at an initially empty node in this single-copy model. Replicas, retries, and storage processing can require more work.
+
+For 120 GiB on three nodes, the fourth needs about 30 GiB. A GiB, or gibibyte, is `2**30` bytes. Changing the mapping from `hash(key) % 3` directly to `hash(key) % 4` can remap most keys. That changes which physical node owns a key much more widely than moving selected stable partitions.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Add capacity | Use node count as the key's modulo divisor | Keep logical partitions separate from node placement |
+| Relieve an overloaded node | Count partitions only | Measure bytes, requests, and node capacity |
+| Transfer ownership | Publish the new owner after a snapshot | Catch up writes and enforce a safe handoff |
+
+## Diagrams and flows
+
+### Containers and deployment
+
+This is a container-level view: each box is a running service or storage process. It depicts an original teaching system with one writable owner per partition, not a particular database product.
+
+```mermaid caption="Placement information and data travel on different paths" alt="An application asks a metadata service for the owner, then reads or writes node A. A streams partition data to D. A and D run on different hosts."
+flowchart TB
+  APP(["Application"]) -->|1. locate partition| M(["Metadata service"])
+  M -->|2. owner and version| APP
+  subgraph HA["Host A"]
+    A[("Storage A: source")]
+  end
+  subgraph HD["Host D"]
+    D[("Storage D: destination")]
+  end
+  APP -->|3. read or write| A
+  A ==>|4. snapshot and changes| D
+```
+
+Follow the numbered arrows: the directory supplies an address, the application uses it, and a separate stream copies data between hosts; changing arrow 2 cannot replace arrow 4. The metadata service is drawn once for readability; a real deployment must protect its availability too.
+
+### A safe ownership transfer
+
+A **snapshot** captures data at a recorded point. A **change log** records later writes in order. **Cutover** is the moment authority moves to the destination. **Fencing** prevents the former owner from accepting writes under its old authority.
+
+```mermaid caption="Copy, catch up, then transfer write authority" alt="A client writes to A while A copies a snapshot to D. A controller fences A, waits for D to apply the final log position, publishes D, and the client refreshes ownership before writing to D."
+sequenceDiagram
+  participant C as Client
+  participant M as Controller
+  participant A as Source A
+  participant D as Destination D
+  M->>A: 1. Begin transfer
+  A->>D: 2. Snapshot at position 40
+  C->>A: 3. Write while copying
+  A-->>D: 4. Changes through position 41
+  M->>A: 5. Fence and drain writes
+  A-->>M: Final position 41
+  M->>D: 6. Confirm durable position 41
+  D-->>M: Ready
+  M->>M: 7. Publish D as owner
+  C->>M: 8. Refresh stale ownership
+  M-->>C: D owns the partition
+  C->>D: 9. Retry write
+```
+
+Read time downward across the four participants: the final position closes the gap between the snapshot and cutover, while fencing stops that gap from growing again. Some requests may wait or retry during the handoff. A real retry also needs protection against performing an already-completed operation twice.
+
+```mermaid caption="Migration states and their exit conditions" alt="A migration moves from planned to copying, catching up, fenced, switched, and cleaned; each transition requires its preceding work to finish."
+stateDiagram-v2
+  Planned --> Copying: destination reserved
+  Copying --> CatchingUp: snapshot installed
+  CatchingUp --> Fenced: destination nearly current
+  Fenced --> Switched: final writes durable and owner published
+  Switched --> Cleaned: recovery checks passed
+```
+
+Read each arrow label as a gate: retaining the source through `Switched` makes recovery possible, but after D accepts new writes the old source is no longer automatically current. Cleanup removes the old copy only when the system's recovery rules permit it.
+
+## Code laboratory
+
+These small models ran on **CPython 3.13.1**, and the outputs below are the real ones. Each runs in one process. They show decisions and ordering. They are not a real database or network protocol.
+
+### 1. Minimal: move three fixed partitions
+
+The twelve partition IDs stay unchanged. Predict how many owners change before pressing **Run**.
+
+```python run title="fixed_partitions.py"
+from collections import Counter
+
+before = {p: "ABC"[p // 4] for p in range(12)}
+after = before.copy()
+for partition in (3, 7, 11):
+    after[partition] = "D"
+
+moved = [p for p in before if before[p] != after[p]]
+print("moved:", moved)
+print("counts:", sorted(Counter(after.values()).items()))
+
+# Integers stand in for already-computed hash values.
+direct_moves = sum(h % 3 != h % 4 for h in range(12))
+print("direct modulo moves:", direct_moves, "of 12 keys")
+```
+
+```output
+moved: [3, 7, 11]
+counts: [('A', 3), ('B', 3), ('C', 3), ('D', 3)]
+direct modulo moves: 9 of 12 keys
+```
+
+**Execution flow.** Copy the map, change three owners, then compare old and new placement. The modulo experiment is a separate twelve-key dataset: it demonstrates nine remappings, not a universal movement percentage. Equal partition counts imply equal bytes only under our equal-size assumption.
+
+### 2. Intermediate: split a range without duplicating its boundary
+
+Here the records are small integers. The split assigns each record exactly once; moving the right child would be a separate operation.
+
+```python run title="split_range.py"
+def split_range(keys: list[int], pivot: int) -> tuple[list[int], list[int]]:
+    left = [key for key in keys if key < pivot]
+    right = [key for key in keys if key >= pivot]
+    return left, right
+
+records = [10, 20, 59, 60, 75, 90]
+left, right = split_range(records, 60)
+print("[0, 60):", left)
+print("[60, 100):", right)
+print("preserved:", sorted(left + right) == records)
+```
+
+```output
+[0, 60): [10, 20, 59]
+[60, 100): [60, 75, 90]
+preserved: True
+```
+
+**Common mistake.** Using `<= pivot` on the left and `>= pivot` on the right duplicates key 60. Two strict comparisons lose it. In a storage engine, a split can initially share underlying files instead of copying every record immediately.
+
+### 3. Advanced: predict the proportional policy
+
+Keep `k` fixed and vary data size and node count. Sizes use GiB.
+
+```python run title="proportional_partitions.py"
+k = 4
+for data_gib, nodes in [(120, 3), (240, 3), (240, 6)]:
+    partitions = k * nodes
+    average = data_gib / partitions
+    print(f"D={data_gib}, N={nodes}: P={partitions}, average={average:.1f} GiB")
+```
+
+```output
+D=120, N=3: P=12, average=10.0 GiB
+D=240, N=3: P=12, average=20.0 GiB
+D=240, N=6: P=24, average=10.0 GiB
+```
+
+**Execution flow.** Data growth alone doubles partition size. Doubling nodes as well restores the old average. This arithmetic predicts sizes; it does not allocate tokens or promise equal load.
+
+### 4. Debugging: a copied partition can still be stale
+
+A destination reports that its snapshot is complete, but it missed a later write. The first read below deliberately reproduces that bug. The second read follows the corrected ordering.
+
+```python run title="debug_cutover.py"
+source = {"customer:7": 100}
+destination = source.copy()
+log: list[tuple[int, str, int]] = []
+applied = 40
+
+source["customer:7"] = 125
+log.append((41, "customer:7", 125))
+print("premature cutover:", destination["customer:7"])
+
+# Model fencing and draining: no more source writes after this line.
+source_fenced = True
+final_position = 41
+for position, key, value in log:
+    destination[key] = value
+    applied = position
+
+ready = source_fenced and applied >= final_position
+assert ready
+owner = "D"
+print("safe cutover:", owner, destination["customer:7"])
+```
+
+```output
+premature cutover: 100
+safe cutover: D 125
+```
+
+**Debugging procedure.** Compare the source's last accepted log position with the destination's applied position. Find the first missing write. Check whether the source could still accept another write after that comparison. Fix both the data gap and the authority gap before publishing the new owner.
+
+The boolean is only a model of fencing. A flag in one controller's memory cannot stop a disconnected server. Real systems enforce authority in their storage protocol and persist transfer progress for recovery.
+
+### 5. Real world: estimate a migration budget
+
+Suppose three partitions contain 10 GiB each. The team allows migration to use 64 MiB per second of sustained effective copy throughput; one MiB is `2**20` bytes.
+
+```python run title="migration_budget.py"
+from math import ceil
+
+sizes_gib = {3: 10, 7: 10, 11: 10}
+copy_mib_per_second = 64
+total_mib = sum(sizes_gib.values()) * 1024
+seconds = ceil(total_mib / copy_mib_per_second)
+print("copy bytes:", total_mib, "MiB")
+print("ideal snapshot time:", seconds, "seconds")
+
+backlog_mib = 300
+replay_mib_per_second = 20
+incoming_mib_per_second = 15
+net_drain = replay_mib_per_second - incoming_mib_per_second
+print("catch-up time:", ceil(backlog_mib / net_drain), "seconds")
+```
+
+```output
+copy bytes: 30720 MiB
+ideal snapshot time: 480 seconds
+catch-up time: 60 seconds
+```
+
+**Execution flow.** Divide snapshot bytes by effective throughput, then divide the change backlog by its net drain rate. The 480-second snapshot and 60-second catch-up are separate ideal phases with constant rates. If replay cannot exceed incoming writes, catch-up never finishes under continuing traffic; reduce writes or improve replay capacity.
+
+**Alternative implementations.** Fixed partitions can use a lookup table. Dynamic ranges need an ordered boundary index. Token-based placement can search sorted ring positions. Python lists and dictionaries model those choices, but the standard library does not supply distributed ownership transfer. Production systems also optimize file reuse and replica placement.
+
+## Mental model
+
+**Choose the boxes, choose their rooms, then move their contents before changing who may write.**
+
+Fixed partitioning keeps the boxes. Dynamic splitting sizes the boxes around the data. A proportional policy sizes the number of boxes around the node count. This is a simplification: real systems combine policies, maintain replicas, and sometimes transfer authority without copying all bytes again.
+
+## How it works underneath
+
+The planner produces a desired placement. A separate transfer process must make it true. Durable migration metadata normally records the partition, source, destination, progress, and ownership version. An **ownership epoch** is a version that advances when authority changes. A stale request can then be rejected or redirected instead of silently writing to an obsolete owner.
+
+For the single-writer handoff shown above:
+
+1. Reserve destination space and start retaining the source log.
+2. Copy a consistent snapshot tied to a known log position.
+3. Apply later changes, including deletions, in the required order.
+4. Fence and drain old writers, record the final position, and finish catch-up.
+5. Publish the new authority and let stale routes refresh.
+6. Verify recovery requirements before deleting the source copy.
+
+The log position must describe a contiguous applied prefix. Receiving entry 50 does not prove entries 41–49 arrived. Similarly, a snapshot copy percentage says nothing about whether recent updates are present.
+
+Failure handling depends on the state. Before cutover, a failed destination can usually be discarded while the source remains authoritative. After cutover, returning to the source requires bringing it current with writes accepted by the destination. Blindly restoring the old map loses those writes.
+
+Storage layout affects cost. Copying an entire partition file is different from scanning a mixed file to extract selected keys. A logical split can be cheap initially yet create later work to reorganize physical files. Budget disk reads and writes alongside network traffic.
+
+## Misconceptions
+
+<Callout type="misconception" title="A new server automatically takes a fair share">
+It adds available capacity. A placement decision and data transfer make that capacity useful. Until then, the old owners still carry the load.
+</Callout>
+
+<Callout type="misconception" title="Fixed partitions mean fixed servers">
+The partition count and boundaries stay fixed. Owners can change whenever the placement policy requires it.
+</Callout>
+
+<Callout type="misconception" title="Splitting a hot partition always fixes its load">
+The children need usable capacity. If one key causes nearly all requests, a range split still leaves that key on one owner. Splitting cannot divide one indivisible key's work.
+</Callout>
+
+<Callout type="misconception" title="Four partitions each means four equally busy servers">
+Partitions can differ in bytes, request rates, and processing cost. Compare demand against each node's actual capacity, not just partition counts.
+</Callout>
+
+<Callout type="misconception" title="The snapshot finished, so I can switch now">
+Writes accepted during the copy still need to arrive. You also need an enforced boundary after which the old owner cannot accept conflicting writes.
+</Callout>
+
+<Callout type="still-confused" title="Track three numbers separately">
+Write down `D = 120 GiB`, `N = 3`, and `P = 12`. Now change only `N` to 4. Under fixed partitioning, `P` stays 12 and only ownership changes. Under a four-partitions-per-node policy, `P` becomes 16. Under size-driven splitting, adding the node alone does not require changing `P`. Ask which input triggered new boundaries: data growth, node growth, or neither.
+</Callout>
+
+## In practice
+
+Teams review a movement plan before execution: affected partitions, estimated bytes, destination headroom, replica placement, and expected benefit. **Headroom** is unused capacity reserved for growth, recovery, and temporary work. During a copy, both old and new data can occupy storage, so final steady-state usage understates the space needed.
+
+Throttle transfers and limit how many run simultaneously. Observe request latency, disk saturation, errors, and change backlog. Pause new moves when service health deteriorates. Keep migrations resumable so a brief interruption does not force a full restart.
+
+Separate automatic planning from automatic execution. A small installation may prefer an operator-approved plan. A larger one may automate bounded moves with health gates. Use a minimum expected benefit and a cooldown, a waiting period before another move, to avoid chasing short-lived load spikes.
+
+Protect the migration path like any other data path: authenticate participating nodes, authorize placement changes, encrypt sensitive traffic, and retain an audit trail. A copied partition contains the same customer information as the source.
+
+Do not rebalance merely because a dashboard is imperfectly symmetrical. If nodes have adequate headroom and the workload spike will end before migration completes, the transfer may cost more than it saves. A small database on one adequate server may need no partitioning at all.
+
+## Design perspective
+
+| Strategy | Stable quantity | Growth consequence | Main cost |
+|---|---|---|---|
+| Fixed partitions | Total `P` | More data makes larger partitions | Choosing enough units ahead of time |
+| Dynamic splitting | Approximate size target | More data creates more partitions | Maintaining changing boundaries |
+| Proportional to nodes | Target `k` per node | More nodes create more partitions | Boundary changes during membership changes |
+
+```mermaid caption="Choose the trigger for changing partition boundaries" alt="First ask whether existing partitions are suitable. If yes, move them. Otherwise choose dynamic splitting for size-driven growth or a proportional policy when data and nodes grow together."
+flowchart TB
+  Q{"Existing units small<br/>and numerous enough?"} -->|yes| F["Move fixed units"]
+  Q -->|no| G{"What should drive<br/>new boundaries?"}
+  G -->|data size or spread-out load| S["Dynamic splitting"]
+  G -->|node count grows with data| P["Proportional policy"]
+```
+
+Follow the questions from top to bottom: use existing movement units when they fit; introduce boundary changes only when their trigger matches the workload. This narrows the choice but still requires measuring skew and migration cost.
+
+**Public-system case study.** The 2007 Dynamo paper compares an initial strategy with a fixed number of random tokens per node against later fixed, equal-sized hash-space partitions. Its final strategy separates partition boundaries from placement, enabling partition files to move as units. The authors report easier transfer and archival, with coordination needed to maintain the assignment. This is the published Dynamo design, not a claim about today's DynamoDB. See [Dynamo §6.2](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf).
+
+For a contrasting implemented approach, HBase calls its range partitions **regions**. Its version 2.4.0 guide describes automatic splitting governed by region policies and discusses manual splitting when operators know the key distribution. This illustrates data-driven boundaries; the historical configuration is not an operational recommendation for another release. See [HBase §9.2.6 and §71](https://hbase.apache.org/2.4/book.html).
+
+<Callout type="design" title="The design-review question">
+Which measured bottleneck will this move relieve, how many bytes must move, and what proves the destination is ready to become authoritative? A balanced final diagram is insufficient without answers about the transition.
+</Callout>
+
+## Exercises
+
+Classify the strategies, trace a placement change, then implement and debug the safety conditions before designing a growth plan.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and notation
+
+Rebalancing changes distribution; splitting changes boundaries; cutover changes write authority. Keep those operations separate in logs and incident reports.
+
+| Notation | Meaning |
+|---|---|
+| `D / P` | Average bytes per partition |
+| `P / N` | Average partitions per node |
+| `P ≈ D / T` | Size-driven policy at average size near `T` |
+| `P ≈ k × N` | Node-driven policy with target `k` |
+| `[a, b)` | Keys at least `a` and strictly below `b` |
+
+### Rules and interview prompts
+
+Preserve coverage with no overlapping child ranges. Keep replicas separated. Compare a destination's contiguous applied log position against a final source position. Never treat source deletion as the first step.
+
+Why can a split leave latency unchanged? Both children may remain on the same constrained node, or one hot key may dominate. Why can a transfer fail to catch up? Incoming changes may arrive at least as fast as replay applies them. Why retain a source after cutover? It can assist recovery, though it must be updated before regaining authority.
+
+These questions connect placement to replication and capacity planning. The next lesson's routing choices determine how quickly applications discover a changed owner.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain which quantity each strategy holds stable and predict what changes when data or node count doubles.
+- Calculate movement and catch-up costs, then diagnose a handoff that publishes an outdated destination.
+- Choose a strategy for a growing dataset and defend its migration, replica, and recovery requirements.
+</Checkpoint>
+
+<MasteryChecklist />

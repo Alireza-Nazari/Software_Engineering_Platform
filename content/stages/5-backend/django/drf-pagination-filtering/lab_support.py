@@ -148,5 +148,5 @@ def client_for(user_id: int = 1) -> APIClient:
     return client
 
 
-def result_ids(data: dict) -> list[int]:
+def result_ids(data: dict[str, Any]) -> list[int]:
     return [row["id"] for row in data["results"]]

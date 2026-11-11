@@ -32,6 +32,8 @@ def fetch_greeting(url: str) -> str:
     opener = build_opener(ProxyHandler({}))
     request = Request(url, headers={"Accept": "text/plain"}, method="GET")
     with opener.open(request, timeout=2.0) as response:
+        # urllib already raised HTTPError for 4xx and 5xx and followed redirects,
+        # so this only guards other success codes, such as 204.
         if response.status != 200:
             raise ValueError("expected status 200")
         if response.headers.get_content_type() != "text/plain":
@@ -39,6 +41,8 @@ def fetch_greeting(url: str) -> str:
         body = response.read(129)
         if len(body) > 128:
             raise ValueError("greeting exceeds 128 bytes")
+        # bytes() is only here for mypy --strict: opener.open() is untyped, so
+        # without it the return type would be Any. It is not needed at run time.
         return bytes(body).decode("utf-8")
 
 

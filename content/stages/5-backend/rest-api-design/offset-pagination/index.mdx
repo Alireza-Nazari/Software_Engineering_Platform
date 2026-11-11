@@ -1,0 +1,546 @@
+---
+id: s5/rest-api-design/offset-pagination
+code: "5.06.06"
+title: "Offset/limit pagination and where it breaks"
+description: "Build a bounded offset/limit collection response and explain its ordering, consistency, and database costs."
+stage: 5
+module: rest-api-design
+slug: offset-pagination
+order: 6
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M06-I009-01]
+prerequisites: [s5/rest-api-design/envelopes-and-problem-details]
+related: [s5/rest-api-design/status-codes-for-apis]
+usedLater: [s5/rest-api-design/cursor-pagination]
+forwardRefs: [s5/rest-api-design/filtering-sorting-sparse-fields]
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [rest, pagination, offset, limit, ordering, consistency]
+objectives:
+  - "Calculate an offset from a page number and predict the returned records."
+  - "Validate pagination parameters and return honest continuation metadata."
+  - "Explain why a unique order prevents ties but cannot prevent page drift."
+  - "Choose offset pagination for suitable workloads and identify when to replace it."
+mastery:
+  recognize:
+    - "Distinguish an offset, a page number, and a record ID in three requests."
+  explain:
+    - "Trace one duplicate and one omission caused by writes between page requests."
+  implement:
+    - "Return a bounded, ordered page with correct has_more metadata using one extra row."
+  debug:
+    - "Repair an incorrect next-page test and verify an exact-full final page."
+  design:
+    - "Specify defaults, bounds, ordering, empty-page behavior, and consistency expectations."
+  evaluate:
+    - "Compare offset pagination with keyset navigation and a frozen export for a stated workload."
+references:
+  - title: "PostgreSQL 18: LIMIT and OFFSET"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/queries-limit.html
+    section: "7.6 LIMIT and OFFSET"
+    version: "PostgreSQL 18"
+    why: "Defines SQL page boundaries, the need for unique ordering, and the cost of skipped rows."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Row Values"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/rowvalue.html#scrolling_window_queries
+    section: "3.1 Scrolling Window Queries"
+    version: "SQLite 3 documentation; examples tested with SQLite 3.45.3"
+    why: "Explains why increasing an offset increases work even when only a small page is returned."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#sqlite3-placeholders
+    section: "How to use placeholders to bind values in SQL queries"
+    version: "Python 3.13"
+    why: "Shows how to pass values separately from SQL text in the laboratory implementation."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "GitLab REST API: Offset-based pagination"
+    author: GitLab
+    type: docs
+    url: https://docs.gitlab.com/api/rest/#offset-based-pagination
+    section: "Pagination: Offset-based pagination"
+    version: "REST API v4; documentation checked 2026-11-12"
+    why: "Provides a public example of page-number parameters, page-size limits, and a maximum offset."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+An orders screen asks for two records at a time. A new order arrives before the screen requests its second page, and an order appears twice. Offset pagination makes small responses easy, but understanding what an offset counts is essential to avoiding missing records and unexpectedly expensive queries.
+
+## Where it fits
+
+The previous lesson, [Envelopes and Problem Details](/learn/5-backend/rest-api-design/envelopes-and-problem-details/), separates response data from metadata and errors. Here, metadata describes a slice of a collection. The next lesson introduces [cursor pagination](/learn/5-backend/rest-api-design/cursor-pagination/): continuation based on a saved position, often a record's sort key, instead of a skipped-row count.
+
+```mermaid caption="From response shape to collection navigation" alt="Response envelopes lead to offset pages, which lead to cursor pagination."
+flowchart TB
+  E["Response envelope"] -->|add page metadata| O["Offset and limit"]
+  O -->|replace counting with a position| C["Cursor pagination"]
+```
+
+Read downward: each box adds one responsibility to the collection response, and each labeled arrow names that addition.
+
+## Intuitive explanation
+
+Imagine a clerk holding a numbered stack of order cards. You say, “Skip two cards, then hand me at most two.” With cards `[105, 104, 103, 102, 101]`, you receive `[103, 102]`. The card numbers identify orders; they are not positions in the stack.
+
+An API request expresses that instruction as `GET /orders?offset=2&limit=2`. The **offset** is the number of matching records to skip. The **limit** is the maximum number to return. **Pagination** divides a collection into smaller responses called pages.
+
+Here is the same operation on a fixed Python list:
+
+```python run title="skip_then_take.py"
+orders = [105, 104, 103, 102, 101]
+offset = 2
+limit = 2
+print(orders[offset:offset + limit])
+```
+
+```output
+[103, 102]
+```
+
+The slice starts at position two and stops before position four. It does not search for order ID two. If the clerk inserts a card at the front, every later position moves even though each card keeps its ID.
+
+## Core explanation
+
+### Specify the contract
+
+A pagination **contract** tells clients how requests and responses behave. These choices belong to this example API; HTTP does not prescribe these parameter names or limits.
+
+| Rule | Example contract |
+|---|---|
+| Defaults | `limit=20`, `offset=0` |
+| Input | One value per parameter, consisting of one to ten ASCII digits |
+| Bounds | `1 <= limit <= 100`; `0 <= offset <= 10000` |
+| Ordering | Newest first, then descending unique ID to break ties |
+| Empty page | `200 OK` with an empty data array |
+| Invalid input | `400 Bad Request` with the existing error envelope |
+| Continuation | Report whether another matching record existed during this query |
+
+Reject an explicit zero limit; do not silently replace it with the default. Reject negative, fractional, blank, duplicate, and excessive values. A product may clamp large limits instead, but then it must return the effective limit and use it when calculating continuation.
+
+Page numbers are another interface to the same counting operation. For pages numbered from one, `offset = (page - 1) * limit`. Page four at size twenty starts at offset sixty. Keep the page size fixed during a traversal, and reset the offset when changing which records match or how they are ordered.
+
+### Define the collection before slicing it
+
+The logical request flow is:
+
+1. Validate the requested window.
+2. Select records the caller is authorized to see, then apply the requested filters.
+3. Order those records predictably.
+4. Skip `offset` records and take at most `limit`.
+5. Return the data and metadata describing that same selection.
+
+A **filter** selects matching records, such as open orders. A **tie-breaker** is an additional sort field that distinguishes records equal on earlier fields. Two orders can share a creation time, so use `ORDER BY created_at DESC, id DESC`, with a unique ID. SQL requires explicit ordering for a predictable subset. [PostgreSQL 18, §7.6](https://www.postgresql.org/docs/18/queries-limit.html)
+
+| Tempting implementation | Correct implementation |
+|---|---|
+| Slice all orders, then remove another customer's orders | Apply authorization before the slice |
+| Order only by a timestamp that can repeat | Add a unique tie-breaker |
+| Treat offset as the last record's ID | Count positions in the filtered order |
+| Fetch all rows and slice them in Python | Apply `LIMIT` and `OFFSET` in the database |
+
+The later [filtering and sorting lesson](/learn/5-backend/rest-api-design/filtering-sorting-sparse-fields/) teaches configurable selection and ordering. Here, both stay fixed so the pagination mechanism remains visible.
+
+### Know whether another page exists
+
+**Metadata** describes the returned data. `count` usually means records in this response; `total` means records in the entire matching collection. Name and document them explicitly.
+
+To provide `has_more` without counting the whole collection, fetch `limit + 1` rows. Return only the first `limit`. The extra row is evidence of continuation, not part of the response. A full page alone proves nothing: exactly two remaining records fill a page of two but leave no next page.
+
+When a next page exists, its offset is `offset + limit`. A next URL must preserve filters and ordering. An offset ceiling needs separate treatment: report that traversal is capped rather than falsely claiming the collection ended. Our parser demonstrates such a ceiling; the database laboratory returns evidence about remaining rows, leaving navigation policy to the HTTP adapter.
+
+## Diagrams and flows
+
+<Figure caption="One request, from page parameters to response" alt="A client asks the API for two orders. The API asks the database for three matching ordered rows and returns two with continuation metadata.">
+
+```mermaid alt="Client, API, and database exchange a page request, a bounded query, and a response."
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant D as Database
+  C->>A: GET /orders?limit=2&offset=0
+  A->>A: Validate; identify caller
+  A->>D: Authorized rows; order; take 3
+  D-->>A: IDs 105, 104, 103
+  A->>A: Keep 105, 104; has_more=true
+  A-->>C: 200 with data and metadata
+```
+
+<Fragment slot="guide">
+Read top to bottom: the client supplies the window, the API applies policy, and the database supplies one extra row so the API can report continuation without a total count.
+</Fragment>
+</Figure>
+
+**Page drift** means records move across page boundaries between requests. Predict the second page before revealing the final step.
+
+<Stepper title="A correct offset can repeat an order">
+<Step title="1. Read the first page">
+
+<Figure caption="The first request sees five ordered IDs" alt="A fixed order has 105 and 104 in the first page, followed by 103, 102, and 101.">
+
+```mermaid alt="The ordered collection divides into returned IDs 105 and 104 and remaining IDs 103, 102, 101."
+flowchart TB
+  S["105, 104, 103, 102, 101"] -->|offset 0; limit 2| P["Return 105, 104"]
+  S -->|not returned yet| R["103, 102, 101"]
+```
+
+<Fragment slot="guide">
+Read from the collection to its two branches: two IDs reach the client, while the rest remain unread.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="2. Insert a newer order">
+
+<Figure caption="A new first row moves every existing position" alt="Order 106 is inserted before 105, making the current order 106, 105, 104, 103, 102, 101.">
+
+```mermaid alt="The previous order becomes a new order with 106 at the front."
+flowchart TB
+  B["105, 104, 103, 102, 101"] -->|insert 106 at front| A["106, 105, 104, 103, 102, 101"]
+```
+
+<Fragment slot="guide">
+Follow the insertion arrow: ID 104 moves from position one to position two, although its identity is unchanged.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="3. Skip two in the current collection">
+
+<Figure caption="The second request repeats ID 104" alt="Offset two skips 106 and 105, then returns 104 and 103; the client has already seen 104.">
+
+```mermaid alt="The second request skips IDs 106 and 105 and returns IDs 104 and 103."
+flowchart TB
+  S["106, 105, 104, 103, 102, 101"] -->|skip first two| K["Skip 106, 105"]
+  K -->|take next two| P["Return 104, 103"]
+```
+
+<Fragment slot="guide">
+Follow skip then take: the server counts today's positions, so the client receives 104 again despite a unique descending order.
+</Fragment>
+</Figure>
+
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All displayed outputs were produced with **CPython 3.13.1**, using **SQLite 3.45.3** where needed. Each cell runs independently. No web server or external database is required.
+
+### Minimal: boundaries, including an exact-full final page
+
+Try an offset beyond the collection before running this cell.
+
+```python run title="page_boundaries.py"
+def window(ids: list[int], offset: int, limit: int) -> tuple[list[int], bool]:
+    if offset < 0 or limit < 1:
+        raise ValueError("invalid window")
+    fetched = ids[offset:offset + limit + 1]
+    return fetched[:limit], len(fetched) > limit
+
+for start in (0, 2, 4, 9):
+    print(start, window([105, 104, 103, 102], start, 2))
+```
+
+```output
+0 ([105, 104], True)
+2 ([103, 102], False)
+4 ([], False)
+9 ([], False)
+```
+
+**Execution flow.** Fetch the candidate window including one extra item, trim it, then report whether that extra item existed. The offset-two page is full but final.
+
+### Intermediate: validate query text at the boundary
+
+Query parameters arrive as strings. `parse_qs` retains repeated values in lists; keeping blank values lets us reject them instead of accidentally applying defaults.
+
+```python run title="validate_window.py"
+from urllib.parse import parse_qs
+
+def parse_window(query: str) -> tuple[int, int]:
+    params = parse_qs(query, keep_blank_values=True, max_num_fields=8)
+    if set(params) - {"limit", "offset"}:
+        raise ValueError("unknown parameter")
+
+    def number(name: str, default: str, low: int, high: int) -> int:
+        values = params.get(name, [default])
+        if len(values) != 1:
+            raise ValueError(f"{name}: use one value")
+        raw = values[0]
+        if not (1 <= len(raw) <= 10 and raw.isascii() and raw.isdecimal()):
+            raise ValueError(f"{name}: use ASCII digits")
+        value = int(raw)
+        if not low <= value <= high:
+            raise ValueError(f"{name}: outside {low}..{high}")
+        return value
+
+    return number("limit", "20", 1, 100), number("offset", "0", 0, 10000)
+
+for query in ("", "limit=2&offset=4", "limit=0", "offset=-1", "limit=2&limit=3"):
+    try:
+        print(repr(query), parse_window(query))
+    except ValueError as error:
+        print(repr(query), str(error))
+```
+
+```output
+'' (20, 0)
+'limit=2&offset=4' (2, 4)
+'limit=0' limit: outside 1..100
+'offset=-1' offset: use ASCII digits
+'limit=2&limit=3' limit: use one value
+```
+
+**Common mistake.** `value or default` accepts an explicit zero as if it were missing. This parser distinguishes absence from invalid input. An HTTP adapter catches `ValueError` and constructs a `400` response using the previous lesson's error format. This cell itself only prints the result.
+
+### Advanced debugging: reproduce duplicates and omissions
+
+Here the arithmetic is correct. The changing input causes the failure.
+
+```python run title="page_drift.py"
+original = [105, 104, 103, 102, 101]
+first = original[:2]
+after_insert = [106] + original
+after_delete = original[1:]
+print("first:", first)
+print("after insert:", after_insert[2:4])
+print("after delete:", after_delete[2:4])
+print("fixed copy:", original[2:4])
+```
+
+```output
+first: [105, 104]
+after insert: [104, 103]
+after delete: [102, 101]
+fixed copy: [103, 102]
+```
+
+After deletion of 105, ID 103 moves into the first two positions and is skipped. Use this debugging procedure:
+
+1. Record the filter, order, offset, limit, and returned IDs for both requests.
+2. Reproduce with unchanged data; verify arithmetic and tie-breaking first.
+3. Insert or delete a record before the boundary and replay the requests.
+4. If only the changing-data run fails, revise the traversal guarantee.
+
+A **snapshot** is a consistent view of data at one point in time. The fixed list models one. Keeping a real database snapshot across separate HTTP requests requires additional coordination; a normal second request does not inherit the first request's view. Removing duplicates in the client cannot recover an omitted record.
+
+### Real world: authorize, filter, order, and fetch one extra
+
+A **tenant** is a customer or organization whose records share a database with others. This function receives the tenant from already authenticated server context. `created_at` uses small integer time values to make ties visible. The `?` placeholders bind values separately from SQL text. [Python 3.13 sqlite3 documentation](https://docs.python.org/3.13/library/sqlite3.html#sqlite3-placeholders)
+
+```python run title="orders_page.py"
+import json
+import sqlite3
+
+def page_orders(
+    db: sqlite3.Connection, tenant: str, limit: int, offset: int
+) -> dict[str, object]:
+    if not 1 <= limit <= 100 or offset < 0:
+        raise ValueError("invalid window")
+    rows = db.execute(
+        "SELECT id FROM orders WHERE tenant = ? AND status = ? "
+        "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        (tenant, "open", limit + 1, offset),
+    ).fetchall()
+    return {
+        "data": [{"id": int(row[0])} for row in rows[:limit]],
+        "meta": {"limit": limit, "offset": offset, "has_more": len(rows) > limit},
+    }
+
+db = sqlite3.connect(":memory:")
+try:
+    db.executescript("""
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY, tenant TEXT NOT NULL,
+            status TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE INDEX orders_page
+            ON orders(tenant, status, created_at DESC, id DESC);
+    """)
+    db.executemany("INSERT INTO orders VALUES (?, ?, ?, ?)", [
+        (101, "a", "open", 10), (102, "a", "open", 10),
+        (103, "b", "open", 12), (104, "a", "closed", 11),
+        (105, "a", "open", 11), (106, "a", "open", 12),
+        (107, "a", "open", 12),
+    ])
+    db.commit()
+    for start in (0, 2, 4):
+        print(json.dumps(page_orders(db, "a", 2, start), sort_keys=True))
+finally:
+    db.close()
+```
+
+```output
+{"data": [{"id": 107}, {"id": 106}], "meta": {"has_more": true, "limit": 2, "offset": 0}}
+{"data": [{"id": 105}, {"id": 102}], "meta": {"has_more": true, "limit": 2, "offset": 2}}
+{"data": [{"id": 101}], "meta": {"has_more": false, "limit": 2, "offset": 4}}
+```
+
+**Execution flow.** The query excludes tenant `b` and closed orders before counting positions. The tie at time twelve resolves to IDs 107 then 106. This is the database portion of an endpoint; request parsing, authentication, offset-ceiling policy, and HTTP serialization surround it.
+
+**Alternative implementations.** Use list slicing for a small collection already in memory. Use database pagination for stored collections. A framework can generate response metadata, but its query still needs correct authorization and ordering.
+
+## Mental model
+
+**An offset is a count into the current ordered collection, not a bookmark attached to a record.**
+
+The stack-of-cards analogy simplifies database execution. It predicts page contents and drift, but a database may sort, scan an index, or combine several operations before it can count those positions.
+
+## How it works underneath
+
+An **index** is a lookup structure that can also supply rows in a useful order. The laboratory index groups tenant and status first, then orders each group by time and ID. It can avoid a separate sort. It does not generally provide a direct jump to “the millionth matching row.”
+
+For an ordered scan, let `O` be the offset and `L` the limit. Reaching a page can require passing over `O` matching entries before producing `L` entries. SQLite describes this skip-and-discard behavior explicitly. [SQLite, Scrolling Window Queries](https://www.sqlite.org/rowvalue.html#scrolling_window_queries)
+
+| Quantity | What it bounds |
+|---|---|
+| Response rows | At most `L` |
+| Rows requested with lookahead | At most `L + 1` after skipping |
+| Ordered entries visited in a simple scan | Up to `O + L + 1`, if enough exist |
+| Work to find or sort matches | Additional; depends on the query and indexes |
+
+For offset 10,000 and limit 20, that scan may visit 10,021 entries to send twenty records. This is a work model, not a timing benchmark. Filters may require inspecting more entries. A small response does not imply a cheap query.
+
+An exact total is another task: `COUNT(*)` counts all matching rows, not just this page. It can add substantial work. If the count and page read different database views, they can also disagree during writes. Decide whether the product needs an exact total, an explicitly approximate count, or just continuation.
+
+## Misconceptions
+
+<Callout type="misconception" title="Offset twenty means page twenty">
+It means skip twenty matching records. At a limit of ten, that is the start of page three when page numbering begins at one.
+</Callout>
+
+<Callout type="misconception" title="A full page means there is another page">
+A final page can be exactly full. Fetch one extra record to distinguish that case from a page with more records behind it.
+</Callout>
+
+<Callout type="misconception" title="A unique sort order prevents duplicates forever">
+It resolves ties within a query. Inserts, deletes, or updates to sort fields can still move records across boundaries between queries.
+</Callout>
+
+<Callout type="misconception" title="An index makes every offset equally fast">
+An index can help find and order matches. A deep offset still requires skipping earlier matches in an ordinary ordered scan.
+</Callout>
+
+<Callout type="misconception" title="No rows means the collection URL is missing">
+An empty slice of an existing collection is still a successful collection response under our contract. Return an empty array, including when the offset exceeds the current length.
+</Callout>
+
+<Callout type="still-confused" title="Count positions again">
+Write `105, 104, 103, 102` on paper and number the positions `0, 1, 2, 3`. Cross out 105, then renumber: 104 is now zero, 103 is one, and 102 is two. A second request with offset two starts at 102. The server never received a promise that 103 must be next; it only received a count.
+</Callout>
+
+## In practice
+
+Offset pagination fits modest administrative tables with numbered pages and tolerable changes between clicks. For five fixed configuration choices, returning the whole small list may be simpler. For a live activity stream or a complete data export, choose stronger continuation or snapshot guarantees.
+
+Save the real-world cell as `orders_page.py` and run this command in its directory on macOS or Linux:
+
+```bash title="Run the database example"
+python3 orders_page.py
+```
+
+It prints the three JSON lines shown above. Review the generated SQL in your application's query logs. Compare early and deep offsets using realistic data; record database time separately from response size.
+
+For security, bind values, cap page sizes, and apply authorization before both pagination and any total count. Never accept a tenant identity from the query string as proof of access. Treat an offset ceiling as an explicit product limit, and give users another way to retrieve records beyond it.
+
+For concurrency, test a writer inserting and deleting before the reader's current boundary. Document whether the UI shows a changing collection or a frozen result. A retry of the same GET can legitimately return different contents after a write.
+
+## Design perspective
+
+| Choice | Best fit | Cost or limitation |
+|---|---|---|
+| Return the whole list | Tiny, bounded collection | Response grows with collection size |
+| Offset/limit | Numbered pages over modest collections | Deep scans and page drift |
+| Keyset/cursor | Sequential traversal of large collections | No simple arbitrary page jump |
+| Frozen export | Complete, reproducible result | Extra storage or database coordination |
+
+**Keyset pagination** continues after a remembered sort key. It avoids positional shifts caused by earlier rows, but does not automatically freeze all data. The next lesson covers its mechanics.
+
+```mermaid caption="Choose from the product's navigation requirement" alt="Choose a whole response for tiny bounded collections, a frozen export for reproducibility, offset for modest numbered pages, or keyset for large sequential navigation."
+flowchart TB
+  T{"Tiny and bounded?"} -->|yes| A["Return whole list"]
+  T -->|no| F{"Need a frozen result?"}
+  F -->|yes| E["Snapshot or export"]
+  F -->|no| N{"Modest numbered pages?"}
+  N -->|yes| O["Offset with limits"]
+  N -->|no| K["Consider keyset"]
+```
+
+Read each question downward: the branches choose a contract from collection size, reproducibility, and navigation needs.
+
+**Public example.** GitLab's REST API v4 documents `page` and `per_page`, with a maximum page size of 100 and an offset ceiling. It recommends keyset pagination for large collections where supported. Those names differ from ours, but page numbers still translate to skipped-row counts. [GitLab pagination documentation](https://docs.gitlab.com/api/rest/#offset-based-pagination)
+
+**Architectural consequence.** Promising arbitrary page jumps and exact totals couples the interface to potentially expensive database work. Promising only “next” leaves more freedom to change the storage query.
+
+<Callout type="design" title="The design-review question">
+“Must clients see every record exactly once while other users write, or are they browsing a changing collection?” If exact traversal is required, ordinary offset requests do not meet the contract.
+</Callout>
+
+## Exercises
+
+Calculate boundaries first, repair continuation metadata next, and finish by choosing a contract for two different products.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** Offset counts skipped matches; limit caps returned records; a tie-breaker makes equal primary sort values distinguishable; page drift moves records across boundaries between requests; a snapshot fixes the data view.
+
+| Expression | Meaning |
+|---|---|
+| `(page - 1) * limit` | Convert a one-based page number to an offset |
+| `rows[offset:offset + limit]` | Slice a collection already in memory |
+| `LIMIT ? OFFSET ?` | Bind maximum rows first, then skipped rows in SQLite |
+| `len(fetched) > limit` | Detect continuation after fetching one extra row |
+
+**Review rules.** Keep filters and ordering consistent across pages. Never expose the lookahead row. Never equate a traversal ceiling with the end of the collection.
+
+**Interview check.** Why can ID 104 repeat despite unique ordering? Because its position changed between requests. Why can twenty returned rows require substantial work? Because the response size does not count skipped entries or sorting.
+
+**Connection.** Response envelopes carry page metadata; database indexes affect retrieval cost; the next lesson changes what the client remembers between requests.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Implement a validated page and test empty, partial, and exact-full final pages.
+- Draw an insertion and deletion between requests and identify the repeated or omitted ID.
+- Choose a pagination contract and defend its navigation, consistency, and cost trade-offs.
+</Checkpoint>
+
+<MasteryChecklist />

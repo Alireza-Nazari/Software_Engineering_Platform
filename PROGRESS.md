@@ -90,3 +90,11 @@ MRO, ABCs, mixins, composition-vs-inheritance, object-creation-hooks, protocols/
 descriptors/metaclasses, tracebacks, import-system). Lessons complete: Stage 1 109/194, Stage 2 7/180, Stage 0 29/32.
 Checks: lint 0 errors (1 warning: metaclasses awareness flag), coverage ok, verify-code 1607/1607 blocks pass, build ok.
 Next: remaining Stage 1 lessons (85), finish Stage 0, then Stage 2 content.
+
+## Merge update (Stage 1 modules/stdlib/files wave)
+Merged 14 Stage 1 lesson branches (modules-and-packages: packages, relative-and-absolute-imports, project-layout;
+standard-library: datetime-and-zoneinfo, random-secrets-uuid, binary-data-pickle-struct, logging,
+subprocess-signal-atexit, networking-modules, text-and-functional-helpers, sqlite3, archives-zipfile-gzip;
+files-and-io: opening-files, reading-and-writing). Fixed duplicate_name.py output (warning captured) in archives-zipfile-gzip.
+Lessons complete: Stage 0 29/32, Stage 1 120/194, Stage 2 7/180, Stages 3-9 none.
+Next: remaining Stage 1 lessons (74), finish Stage 0, then Stage 2 content.

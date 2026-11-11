@@ -128,3 +128,9 @@ pydantic-performance; fastapi: path-operations, request-models). verify-code pas
 fastapi installed in the interpreter. Lessons complete: Stage 5 13/300 (per coverage report), Stage 1 and others unchanged
 (Stage 0 29/32, Stage 1 127/194, Stage 2 7/180). lint 0 errors (1 metaclasses warning), build ok.
 Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 0 finishing)
+Merged 2 Stage 0 lesson branches (python-environments/import-resolution, learning-habits/markdown-and-readmes). Lessons complete:
+Stage 0 31/32, Stage 1 127/194, Stage 2 7/180, Stage 5 13/300, others none. lint 0 errors (1 metaclasses warning), build ok.
+verify-code failures are only missing interpreter deps (pydantic/fastapi/pyyaml), none in the merged lessons.
+Next: last Stage 0 lesson, remaining Stage 1 lessons (67), then Stage 2 and the rest of Stage 5.

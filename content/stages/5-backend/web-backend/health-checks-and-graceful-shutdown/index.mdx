@@ -184,11 +184,14 @@ Keep checks cheap, fast, and free of writes. A check may reuse a recent result, 
 
 The order matters, so here are the steps.
 
-1. Record the stop request and set readiness false.
-2. Withdraw this instance from routing and close application admission. Allow for delayed routing updates.
-3. Track admitted requests until they finish or the drain deadline expires.
-4. After workers have finished or stopped using resources, close those resources and flush bounded diagnostic output.
-5. Exit. If graceful stopping fails, the supervisor's outer deadline may force termination.
+1. Record the stop request and set readiness to `503`.
+2. Keep admitting and serving new requests for the measured routing-withdrawal delay. Routers notice late, so requests still arrive. A `preStop` sleep or an in-app delay does this.
+3. Then close admission and start the drain deadline.
+4. Track admitted requests until they finish or the deadline expires.
+5. After workers have finished or stopped using resources, close those resources and write out the last log lines, with a size limit.
+6. Exit. If graceful stopping fails, the supervisor's outer deadline arrives and it sends `SIGKILL`. That signal cannot be caught, so no cleanup code runs. That is what makes the deadline real.
+
+Closing admission at the same moment readiness turns false is a common mistake. Any request routed during the delay would get a `503`, and the client would see an error. Refusing late arrivals is safe only if the proxy retries them on another instance.
 
 The safety rule is simple. After admission closes, the count of active requests must never go up. To guarantee that, "check the flag" and "add one to the count" must happen as one step, under one lock. If they are separate, shutdown can look at the count between them, see zero, and close a database connection that a new request is about to use.
 
@@ -196,7 +199,7 @@ The safety rule is simple. After admission closes, the count of active requests 
 |---|---|---|
 | Recover a stuck application | Restart whenever a shared database fails | Use local liveness evidence; assess database availability in readiness |
 | Finish accepted work | Close database connections immediately on stop | Drain users of those connections before closing them |
-| Handle routing delay | Assume one failed probe stops all traffic instantly | Gate admission locally and test late arrivals |
+| Handle routing delay | Close admission the instant readiness fails, so late arrivals get `503` | Fail readiness, keep serving for the measured withdrawal delay, then close admission; test late arrivals |
 | Bound exit time | Wait forever for active requests | Give work a deadline and define what happens when it expires |
 
 Once draining starts, a recovering database must not make this instance ready again. Stopping is its own state. It is not just another temporary failure.
@@ -220,39 +223,45 @@ Follow the numbered customer path first, then the two probe paths. The proxy use
 
 ### Lifecycle and stop sequence
 
-```mermaid caption="Readiness can recover; draining cannot" alt="Starting becomes serving after initialization. Serving and unready alternate as a required dependency fails or recovers. All running states can enter draining, which ends with stopped."
+```mermaid caption="Readiness can recover; draining cannot" alt="Starting becomes serving after initialization. Serving and unready alternate as a required dependency fails or recovers. All running states move to withdrawing on a stop request, then draining once the delay ends, then stopped."
 stateDiagram-v2
   Starting --> Serving: initialization done
   Serving --> Unready: required dependency fails
   Unready --> Serving: dependency recovers
-  Starting --> Draining: stop requested
-  Serving --> Draining: stop requested
-  Unready --> Draining: stop requested
+  Starting --> Withdrawing: stop requested
+  Serving --> Withdrawing: stop requested
+  Unready --> Withdrawing: stop requested
+  Withdrawing --> Draining: delay ends, admission closed
   Draining --> Stopped: work ends or is stopped, then cleanup
 ```
 
-Each arrow is an event. `Unready` can recover. `Draining` can only move toward `Stopped`, so a recovering database cannot reopen the door.
+Each arrow is an event. `Unready` can recover. `Withdrawing` is readiness false with admission still open. From there the instance can only move toward `Stopped`, so a recovering database cannot reopen the door.
 
-```mermaid caption="A request accepted before shutdown can finish afterward" alt="A client sends work through a proxy to the app. The supervisor requests stop. The app marks itself unready, the proxy observes 503, and the app completes the accepted response before cleanup and exit."
+```mermaid caption="Late requests are served during the withdrawal gap" alt="The supervisor stops the app. The app turns readiness false but keeps admitting. The proxy probes, sees 503, and stops routing there. Until then a late request is still served with 200. After the delay the app closes admission, finishes accepted work, cleans up and exits."
 sequenceDiagram
   participant C as Client
   participant P as Proxy
   participant A as App
   participant S as Supervisor
-  C->>P: Request
+  C->>P: Request 1
   P->>A: Admit work
-  S->>A: Stop requested
-  A->>A: Unready; close admission
+  S->>A: SIGTERM
+  A->>A: Readiness false, still admitting
+  C->>P: Late request 2
+  P->>A: Routed before the proxy noticed
+  A-->>P: 200 (served)
   P->>A: Readiness probe
-  A-->>P: 503; withdraw destination
-  A-->>P: Accepted work completes: 200
+  A-->>P: 503
+  P->>P: Stop routing here
+  A->>A: Delay ends, close admission
+  A-->>P: Request 1 completes: 200
   P-->>C: Deliver response
   A->>A: Cleanup and exit
 ```
 
-Read downward as time. The request was admitted before the stop, so the `503` from readiness does not cancel it. This sketch shows one probe and leaves out the delay before the proxy notices.
+Read downward as time. The app only reports `503`. Stopping the routing is the proxy's own decision, shown as a separate step. The gap between the `SIGTERM` and that step is the withdrawal window. Request 2 arrives inside it and must still get `200`. The app closes admission only after the delay.
 
-<Figure caption="Three snapshots of one drain" alt="Three steps show readiness becoming false while the active request count stays at one, then falls to zero before cleanup.">
+<Figure caption="Four snapshots of one drain" alt="Four steps show readiness becoming false while admission stays open, then admission closing while the active request count stays at one, then falling to zero before cleanup.">
 <Stepper title="Predict the state after each event">
 <Step title="A request enters">
 
@@ -262,7 +271,15 @@ Read downward as time. The request was admitted before the stop, so the `503` fr
 
 The count rises when the request is admitted, before it uses shared resources.
 </Step>
-<Step title="Stop is requested">
+<Step title="Stop is requested: withdrawing">
+
+| Ready | Admission | Active requests | Shared resources |
+|---|---|---|---|
+| false | open | 1 | open |
+
+Readiness is false, but the app still admits late arrivals. A late request would raise the count and still get `200`.
+</Step>
+<Step title="The delay ends: admission closed">
 
 | Ready | Admission | Active requests | Shared resources |
 |---|---|---|---|
@@ -280,7 +297,7 @@ The last request has released its claim on the resources.
 </Step>
 </Stepper>
 <Fragment slot="guide">
-Read one row per event. Readiness turns false first. Cleanup is safe only when the active count reaches zero.
+Read one row per event. Readiness turns false first, admission closes later. Cleanup is safe only when the active count reaches zero.
 </Fragment>
 </Figure>
 
@@ -288,7 +305,7 @@ Read one row per event. Readiness turns false first. Cleanup is safe only when t
 
 The runnable cells and local program were executed with **CPython 3.13.1 on macOS**. Their outputs are deterministic. Browser cells model policy without sockets; the final program uses local HTTP and a real process signal and must run in a terminal.
 
-### 1. Minimal: make the endpoint contract explicit
+### 1. Minimal: make the endpoint rules explicit
 
 This pure function maps application state to a status code. `initialized` means startup work finished; `database_ok` represents a current check of a required dependency.
 
@@ -317,7 +334,7 @@ still live: 200
 draining: 503
 ```
 
-**Execution flow.** The function picks the route first, then applies the readiness rule. A liveness check that always returns `200` is called a **shallow** check. It proves the handler ran. It does not prove every part of the app works. A frozen server cannot answer even this, so the check still catches a hang.
+**Execution flow.** The function picks the route first, then applies the readiness rule. A liveness check that always returns `200` is called a **shallow** check. It proves the handler ran. It does not prove every part of the app works. In a threaded server, `/livez` keeps answering even when some request threads are deadlocked, because each new request gets a new thread. So a shallow check catches only a frozen accept loop or event loop, or a worker pool that is completely used up. Deeper local evidence looks like a heartbeat timestamp that the worker loop updates, with the check comparing its age to a maximum, for example `time.monotonic() - last_beat < 30`.
 
 ### 2. Intermediate: reproduce a misleading health response
 
@@ -368,9 +385,9 @@ for active, now in [(2, 10.0), (1, 14.0), (1, 15.0), (0, 15.0)]:
 
 **Common mistake.** The words "stop remaining work" are a decision. They do not mean the work has stopped. Ask workers to stop, then wait until they let go of their resources. Python cannot safely kill a thread from outside, so as a last resort the supervisor ends the whole process.
 
-### 4. Real world: watch an HTTP request survive a stop signal
+### 4. Real world: watch a request survive a stop signal and a withdrawal window
 
-The full source below is also saved next to this lesson as `health_demo.py`. It listens only on your own machine, on a port the OS picks. It needs no packages, database, or outside service. Event objects order the steps, so the output never depends on lucky timing.
+The scripted run below sends itself `SIGTERM` with `signal.raise_signal`, and the main flow checks the flag at once. No supervisor or `kill` is involved and nothing polls the flag, so it is a model of the sequence. Step 5 below sends a real signal from outside. The full source below is also saved next to this lesson as `health_demo.py`. It listens only on your own machine, on a port the OS picks. It needs no packages, database, or outside service. Event objects order the steps, so the output never depends on lucky timing.
 
 <CodeBlock code={healthDemoSource} lang="python" title="health_demo.py" />
 
@@ -382,16 +399,54 @@ python3 -B content/stages/5-backend/web-backend/health-checks-and-graceful-shutd
 
 ```text title="CPython 3.13.1 terminal output"
 before: ready 200
-draining: ready 503
-draining: live 200
-new work: 503
+withdrawing: ready 503
+withdrawing: late request 200
+closed: new request 503
+closed: live 200
 accepted work: 200
 closed: active 0
 ```
 
-`-B` stops Python from writing cache files. `signal.raise_signal` sends `SIGTERM`, the standard "please stop" signal, to the program itself. The handler only records that the signal arrived. The main flow then closes admission, checks both health routes, and lets the accepted request finish. The `finally` block lowers the count even if sending the response fails.
+`-B` stops Python from writing cache files. `signal.raise_signal` sends `SIGTERM`, the standard "please stop" signal, to the program itself. The handler only records that the signal arrived. The main flow then turns readiness false but keeps admitting, so the late request still gets `200`. Only then does it close admission, so the next request gets `503`. The accepted request finishes last. In the demo the two phases are called back to back. The `serve` mode below waits out a 3-second delay between them. The `finally` block lowers the count even if sending the response fails.
 
 The demo keeps its listener open on purpose, so you can watch readiness turn `503` and see a late request refused. It shows one successful drain. It does not show cancelling stuck work. The deadline cell above covers that decision.
+
+#### Try it with a real signal
+
+Open two terminals. Start the server in the first, then send the signal from the second. This is the same file, in `serve` mode, on port 8765 (pass another port as a last argument if it is busy).
+
+```bash
+# Terminal 1: start the server; it prints its pid
+python3 -B content/stages/5-backend/web-backend/health-checks-and-graceful-shutdown/health_demo.py serve
+
+# Terminal 2:
+curl -i http://127.0.0.1:8765/readyz    # status line shows 200 while serving
+curl http://127.0.0.1:8765/slow &       # a 6-second request, accepted before the stop
+kill -TERM <pid>                        # replace <pid>; asks the process to stop
+curl -i http://127.0.0.1:8765/readyz    # now 503: readiness is false
+curl -i http://127.0.0.1:8765/quick     # within 3 seconds: still 200, a late arrival
+```
+
+`curl -i` prints the response headers, so you see the status line. `&` runs a command in the background. `kill -TERM` sends `SIGTERM` (plain `kill` does the same). In terminal 1 you will see `SIGTERM: readiness now 503, still admitting`, then three seconds later `admission closed, draining`, and finally `closed: active 0` once the slow request has finished. A real run of this sequence printed `200`, `503`, `200` for the three checks, and the `/slow` request returned `200`. After admission closes this simple server stops accepting connections, so a late `curl` hangs or is refused instead of getting a clean `503`. The scripted demo above shows the clean `503`.
+
+#### Alternative implementations
+
+The shutdown order is the same in an async server: fail readiness, keep serving for the delay, close admission, drain, clean up. Here is a sketch with an `asyncio.Event` gate. It is not run in this lesson.
+
+```python
+import asyncio
+
+unready = asyncio.Event()   # set => readiness answers 503
+closed = asyncio.Event()    # set => new requests are refused
+
+async def shutdown(withdraw_seconds: float, drain_seconds: float) -> None:
+    unready.set()                              # 1. readiness false
+    await asyncio.sleep(withdraw_seconds)      # 2. keep serving late arrivals
+    closed.set()                               # 3. close admission
+    await asyncio.wait_for(wait_until_idle(), drain_seconds)  # 4. drain, bounded
+```
+
+Production servers have flags for this. As of uvicorn 0.30, `--timeout-graceful-shutdown N` makes it stop accepting new connections on `SIGTERM`, wait up to N seconds for open requests, then cancel the rest. Gunicorn's `--graceful-timeout N` (default 30 seconds) gives workers N seconds after `SIGTERM` before the master sends `SIGKILL`. Neither one fails your readiness route early or waits out the routing delay for you. You still add that delay yourself, for example with a `preStop` sleep. Check your server version's documentation, because this behavior has changed between releases.
 
 <Callout type="deeper" title="Deeper dive: real servers">
 A production web server usually handles signals, admission, and draining for you. Your code then handles resource cleanup. Use the server's documented shutdown hooks. Python's [`http.server` documentation](https://docs.python.org/3.13/library/http.server.html) says this teaching server is not for production.
@@ -399,9 +454,9 @@ A production web server usually handles signals, admission, and draining for you
 
 ## Mental model
 
-**Close the sign, finish the bench, pack the tools, leave.** Readiness controls the sign; admission enforces it; draining protects the bench; cleanup packs the tools.
+**Change the sign, wait for late customers, finish the bench, pack the tools, leave.** Readiness controls the sign; admission closes the door after a short delay; draining protects the bench; cleanup packs the tools.
 
-The analogy leaves out two things. Routers learn about the sign late, and some repairs never finish. A local admission gate handles the first gap. A fixed deadline handles the second.
+The analogy leaves out two things. Routers learn about the sign late, and some repairs never finish. A delay before closing the door handles the first gap, so customers who were already on their way still get served. A fixed deadline handles the second.
 
 ## How it works underneath
 
@@ -422,11 +477,11 @@ A running instance may still be initializing or draining. Liveness and readiness
 </Callout>
 
 <Callout type="misconception" title="A database outage should restart every app">
-Restarting healthy application processes does not repair a shared database. It can add connection attempts and startup work during recovery. Decide whether the failure makes the request contract unavailable instead.
+Restarting healthy application processes does not repair a shared database. It can add connection attempts and startup work during recovery. Instead, ask whether the failure stops this instance from doing the job a request asks for, such as saving an order.
 </Callout>
 
 <Callout type="misconception" title="Once readiness fails, no more requests can arrive">
-A router may still hold an earlier result, and an existing connection may submit another request. Enforce admission locally and measure late arrivals during deployment.
+A router may still hold an earlier result, and an existing connection may submit another request. Keep serving those late arrivals for the measured withdrawal delay, then close admission. Refusing them with `503` is safe only if the proxy retries them on another instance.
 </Callout>
 
 <Callout type="misconception" title="Graceful means every request is guaranteed to succeed">
@@ -447,9 +502,9 @@ Set up the thing that reads the endpoint as carefully as the endpoint itself. Ch
 
 A real example is Kubernetes v1.34, which runs containers in groups called **Pods**. A failed readiness check marks the Pod unready, so it gets no traffic. A failed liveness check can restart the container. A startup probe holds off the other two until the app has started. Kubernetes accepts any HTTP status from 200 to 399 as success, while our demo accepts only 200. Read the [probe documentation](https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) before you copy a policy to another system.
 
-When a Pod stops, routing updates and the app's shutdown happen at the same time. A `preStop` hook is a command that runs first, and its time comes out of the grace period. The later [graceful termination lesson](/learn/7-infrastructure/k8s-scheduling-health/graceful-termination/) covers this. The [Pod lifecycle reference](https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) shows the order.
+When a Pod stops, routing updates and the app's shutdown happen at the same time. A `preStop` hook is a command, often just `sleep`, that Kubernetes runs before it sends `SIGTERM`. Its time comes out of the grace period. If the app is still running when the grace period ends, Kubernetes sends `SIGKILL`, which cannot be caught, so cleanup code never runs. The later [graceful termination lesson](/learn/7-infrastructure/k8s-scheduling-health/graceful-termination/) covers this. The [Pod lifecycle reference](https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) shows the order.
 
-**Budget example.** Say routing takes up to 3 seconds to withdraw the instance. Accepted work needs up to 12 more. Cleanup needs 2. You keep 3 as a margin. Add them: `3 + 12 + 2 + 3 = 20` seconds. A request that needs 25 seconds cannot fit.
+**Budget example.** Say routing takes up to 3 seconds to withdraw the instance. During those 3 seconds the app is still serving, with readiness false and admission open. Then admission closes, and accepted work needs up to 12 more. Cleanup needs 2. You keep 3 as a margin. Add them: `3 + 12 + 2 + 3 = 20` seconds. A request that needs 25 seconds cannot fit.
 
 <Callout type="deeper" title="Deeper dive: probes, security, and scale">
 Expensive database queries inside a probe turn probes into load. Keep details in protected logs, and keep credentials and connection strings out of public health bodies. Make sure login middleware does not redirect a probe to a login page that the consumer counts as success. With several worker processes, one worker's flag says nothing about the others, so use a server-level policy. Record when draining began, the active count, how long it took, and any forced stops.
@@ -463,7 +518,7 @@ Expensive database queries inside a probe turn probes into load. Keep details in
 |---|---|---|
 | One always-successful endpoint | Cheap reachability evidence | Cannot distinguish initialization, draining, or dependency failure |
 | Separate local liveness and readiness | Restart and routing policies stay independent | Requires clear state ownership |
-| Required-dependency readiness | Removes an instance that cannot fulfill its contract | Shared outages can withdraw every instance |
+| Required-dependency readiness | Removes an instance that cannot do the job requests ask of it | Shared outages can withdraw every instance |
 | Full business transaction as a frequent probe | Exercises more behavior | Expensive and may create side effects; better as a separate monitored check |
 
 ```mermaid caption="Choose checks by the action their result should trigger" alt="A decision asks whether the process is still initializing, whether a restart would repair a local failure, and whether it can serve new work. The leaves select startup, liveness, readiness, or a separate diagnostic check."
@@ -481,7 +536,7 @@ Start at the top and ask what action the result should trigger. Not every warnin
 The main design choice is who owns stopping. Let one server component own admission and the drain deadline. Register application cleanup to run after the drain. If several handlers each shut things down on their own, one can close a resource that another still needs.
 
 <Callout type="design" title="The design-review question">
-“After readiness turns false, what can still enter, who is counting accepted work, and what happens when the deadline expires?” Require an observable answer for each part.
+“After readiness turns false, what can still enter, who is counting accepted work, and what happens when the deadline expires?” Ask for an answer you can check, such as a log line or a test, for each part.
 </Callout>
 
 ## Exercises
@@ -496,21 +551,22 @@ Start with the state classifications, then implement the policy and debug the re
 
 ## Engineering notes
 
-**Terms.** Readiness controls eligibility for new work. Liveness supplies evidence for process recovery. Admission accepts responsibility for a request. Draining lets accepted work finish. A deadline bounds the opportunity, and cleanup releases resources after their users stop.
+**Terms.** Readiness says whether to send new requests. Liveness says whether to restart the process. Admission is the app agreeing to handle a request. Draining lets accepted requests finish. The deadline limits how long that may take, and cleanup frees resources once nothing uses them.
 
 | Operation | Meaning in the laboratory |
 |---|---|
 | `signal.signal(signal.SIGTERM, handler)` | Register the main-thread stop notification handler |
-| `state.begin_drain()` | Close admission and readiness under the state lock |
+| `state.begin_withdrawal()` | Turn readiness false while still admitting, under the state lock |
+| `state.close_admission()` | Refuse new work under the state lock, after the delay |
 | `server.shutdown()` | Stop the accept loop running in another thread |
 | `server.server_close()` | Close the server and wait for its non-daemon request threads |
 | `finally` | Release request accounting even when a response fails |
 
-**Rules and pitfalls.** Never derive liveness directly from every remote dependency. Never let dependency recovery undo draining. Test shutdown with active work and late arrivals, not only an idle server. Avoid promising a clean exit if arbitrary worker code can ignore every deadline.
+**Rules and pitfalls.** Never derive liveness directly from every remote dependency. Never let dependency recovery undo draining. Never close admission in the same instant readiness fails, unless the proxy retries refused requests. Test shutdown with active work and late arrivals during the withdrawal delay, not only an idle server. Avoid promising a clean exit if arbitrary worker code can ignore every deadline.
 
 **Interview checks.** Why can liveness succeed during shutdown? The instance is still progressing on accepted work. Why keep database connections open after readiness fails? Those requests may still need them. Does a missing response prove an order was not saved? No; the response and the business change are separate events.
 
-**Connections.** The earlier [signals lesson](/learn/3-systems/processes/signals/) explains process notifications. The reverse proxy and the application now share a contract: the router selects a destination, while that destination controls admission and owns completion.
+**Connections.** The earlier [signals lesson](/learn/3-systems/processes/signals/) explains process notifications. The reverse proxy and the application now share an agreement: the router selects a destination, while that destination controls admission and owns completion.
 
 <KeyPoints />
 

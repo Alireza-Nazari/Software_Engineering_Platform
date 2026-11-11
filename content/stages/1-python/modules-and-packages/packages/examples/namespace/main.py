@@ -9,4 +9,4 @@ import fieldtools.maps
 
 print(fieldtools.weather.LABEL, fieldtools.maps.LABEL)
 print(len(fieldtools.__path__))
-print(getattr(fieldtools, "__file__", None) is None)
+print(fieldtools.__file__)

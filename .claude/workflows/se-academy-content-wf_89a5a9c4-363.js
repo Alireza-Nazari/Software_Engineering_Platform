@@ -126,6 +126,7 @@ for (const stage of STAGES) {
 }
 const results = all
 const merge = merges
+const ok = all.filter((r) => r && r.d && r.d.lintPassed)
 
 const scored = results.filter((r) => r && r.review)
 const avg = (f) => scored.length ? Math.round((scored.reduce((s, r) => s + r.review[f], 0) / scored.length) * 10) / 10 : null

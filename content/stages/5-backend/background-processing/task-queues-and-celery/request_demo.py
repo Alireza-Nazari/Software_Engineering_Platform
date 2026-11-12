@@ -1,5 +1,3 @@
-"""Framework-independent response logic; this file is not an HTTP server."""
-
 from kombu.exceptions import OperationalError
 
 from tasks import build_report

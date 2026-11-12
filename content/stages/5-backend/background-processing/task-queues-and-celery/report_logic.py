@@ -1,6 +1,3 @@
-"""Small, deterministic report calculation shared by local and worker runs."""
-
-
 def summarize(report_id: str, amounts: list[int]) -> dict[str, str | int]:
     if not report_id:
         raise ValueError("report_id is required")

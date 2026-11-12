@@ -1,5 +1,3 @@
-"""Terminal-only integration check: intentionally wait for a worker result."""
-
 from tasks import build_report
 
 

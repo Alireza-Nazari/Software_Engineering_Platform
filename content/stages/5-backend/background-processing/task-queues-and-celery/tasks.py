@@ -1,5 +1,3 @@
-"""Celery application for the local, disposable Redis lab."""
-
 import os
 
 from celery import Celery

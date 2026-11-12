@@ -1,5 +1,3 @@
-"""Inspect a Celery protocol-v2 message locally without publishing it."""
-
 from tasks import app, build_report
 
 message = app.amqp.create_task_message(

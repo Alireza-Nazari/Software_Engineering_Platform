@@ -21,8 +21,8 @@ def provider(request: httpx.Request) -> httpx.Response:
 def get_product_sdk(sdk: CatalogSDK, sku: str) -> Product:
     try:
         item = sdk.products.retrieve(sku)          # SDK: URL, auth header, JSON decoding
-    except NotFoundError:                          # YOURS: what a 404 means to callers
-        raise ProductNotFound(sku)
+    except NotFoundError as exc:                   # YOURS: what a 404 means to callers
+        raise ProductNotFound(sku) from exc
     except APIConnectionError as exc:              # YOURS: translate SDK errors
         raise CatalogUnavailable("catalog request failed") from exc
     except APIError as exc:                        # YOURS: status policy
@@ -63,5 +63,5 @@ with CatalogSDK("demo-only", transport=httpx.MockTransport(provider)) as sdk, \
                      headers={"Authorization": "Bearer demo-only"},
                      transport=httpx.MockTransport(provider)) as http:
     for sku in ["PEN-1", "OLD-9", "NOPE"]:
-        show(f"{sku} sdk", lambda: get_product_sdk(sdk, sku))
-        show(f"{sku} raw", lambda: get_product_raw(http, sku))
+        show(f"{sku} sdk", lambda sku=sku: get_product_sdk(sdk, sku))
+        show(f"{sku} raw", lambda sku=sku: get_product_raw(http, sku))

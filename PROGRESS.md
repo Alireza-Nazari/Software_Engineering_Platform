@@ -183,3 +183,11 @@ Lessons complete: Stage 0 31/32, Stage 1 138/194, Stage 2 7/180, Stage 5 21/300.
 lint 0 errors, build ok. verify-code: all new lesson blocks pass; the 33 failures are other lessons needing django, fastapi,
 flask, pydantic installed (plus sets-and-frozensets, config-formats).
 Next: remaining Stage 1 lessons (56), promote Stage 5 rest-api-design drafts, finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 1 packaging/cli/iteration/type-hints wave)
+Merged 7 Stage 1 lesson branches (packaging: wheels-and-sdists, versioning, publishing; cli: argparse; iteration: lazy-evaluation;
+type-hints: callable-and-abstract-collections, generics). lazy-evaluation was brought in by copying only its lesson folder
+(branch history held a scratch .validation-site). 5 of the 7 are still `status: draft` awaiting review, so the coverage report
+counts: Stage 0 31/32, Stage 1 140/194, Stage 2 7/180, Stage 5 21/300.
+lint 0 errors, verify-code 76/76 blocks pass for the merged lessons, build ok.
+Next: review and promote Stage 1 and Stage 5 drafts, remaining Stage 1 lessons (54), finish Stage 0, then Stage 2 and the rest of Stage 5.

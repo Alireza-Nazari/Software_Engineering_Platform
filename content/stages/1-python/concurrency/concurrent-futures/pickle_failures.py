@@ -1,7 +1,12 @@
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
+from threading import Lock
 
 square = lambda number: number * number
+
+
+def use(value: object) -> str:
+    return "ok"
 
 
 def main() -> None:
@@ -10,10 +15,11 @@ def main() -> None:
 
     with ProcessPoolExecutor(
         max_workers=1, mp_context=get_context("spawn")
-    ) as pool:
-        for job in (square, nested):
+    ) as pool, open(__file__, encoding="utf-8") as handle:
+        jobs = [(square, 3), (nested, 3), (use, Lock()), (use, handle)]
+        for job, argument in jobs:
             try:
-                pool.submit(job, 3).result()
+                pool.submit(job, argument).result()
             except Exception as error:
                 print(type(error).__name__, error)
 

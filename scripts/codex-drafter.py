@@ -47,6 +47,18 @@ def git(*args, cwd=REPO, check=False, retries=5):
     return r
 
 
+def over_memory_budget(share):
+    """True when Claude Code, Codex and this repo's processes together exceed `share` of physical RAM."""
+    try:
+        total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout)
+        ps = subprocess.run(['ps', '-axo', 'rss=,command='], capture_output=True, text=True).stdout
+        used = sum(int(line.split(None, 1)[0]) * 1024 for line in ps.splitlines()
+                   if line.strip() and re.search(r'Software_Engineering|codex|claude', line))
+        return used > share * total
+    except Exception:
+        return False
+
+
 def branch_of(lesson_id):
     return 'team/l-' + lesson_id.replace('/', '-')
 
@@ -134,6 +146,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=6)
     ap.add_argument('--queues', nargs='+', default=['0,1,2,3,4', '5,6,7,8,9'])
+    ap.add_argument('--max-mem', type=float, default=0.40,
+                    help='do not start a new draft while project processes use more than this share of RAM')
     a = ap.parse_args()
     if os.path.exists(STOP):
         os.remove(STOP)
@@ -150,7 +164,7 @@ def main():
                 return
             time.sleep(10)
             continue
-        if len(running) >= a.workers or time.time() < pause_until[0]:
+        if len(running) >= a.workers or time.time() < pause_until[0] or over_memory_budget(a.max_mem):
             time.sleep(10)
             continue
         picked = None

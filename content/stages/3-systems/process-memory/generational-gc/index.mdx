@@ -64,6 +64,18 @@ references:
     license: "Python Software Foundation License Version 2"
     verified: true
     verifiedAt: "2026-11-12"
+  - title: "Garbage collector design"
+    author: Python Software Foundation and CPython contributors
+    type: docs
+    url: https://github.com/python/cpython/blob/main/InternalDocs/garbage_collector.md
+    section: "Generations and differences between GC implementations"
+    version: "CPython internal design documentation, checked 2026-11-12"
+    why: "Explains collection scopes and external references. Replaces https://devguide.python.org/internals/garbage-collector/, which returned HTTP 404; this URL returned HTTP 200."
+    free: true
+    offline: true
+    license: "PSF"
+    verified: true
+    verifiedAt: "2026-11-12"
   - title: "Trash talk: the Orinoco garbage collector"
     author: Peter Marshall, V8 project
     type: article
@@ -92,11 +104,13 @@ references:
 
 ## Why this matters
 
-A service creates thousands of temporary objects while keeping a large configuration graph alive for hours. Rechecking that whole graph whenever temporary storage fills wastes work. Generational garbage collection can reduce that work, but overlooking one reference from an older container can make a collector reclaim an object the program still needs.
+A Python service has fast typical requests, but its **p99 latency**—the response time below which 99% of requests finish—spikes when a generation-2 collection scans a large cache. A bulk import builds millions of tuples and other containers, then slows as full collections repeatedly scan objects the import still needs. Both failures spend collection work on data that stays alive.
+
+A generational collector must never lose a live object referenced from old storage.
 
 ## Where it fits
 
-[Mark-and-sweep](/learn/3-systems/process-memory/mark-and-sweep-gc/) established **reachability**: an object must stay if the program can reach it by following references from its starting points. Generations add a policy for choosing which objects to examine frequently. They can be combined with tracing; they do not replace its correctness rule.
+[Mark-and-sweep](/learn/3-systems/process-memory/mark-and-sweep-gc/) established **reachability**: an object must stay if the program can reach it by following references from its starting points. Generations make us check young objects more often than old objects. Each collection still has to preserve reachable objects.
 
 ```mermaid caption="From finding garbage to choosing the collection scope" alt="Mark-and-sweep leads to generational collection, which leads to distinguishing object reclamation from virtual memory management."
 flowchart TB
@@ -104,7 +118,15 @@ flowchart TB
   G -->|separate object and page lifetimes| V["Virtual memory"]
 ```
 
-Read downward: the first arrow supplies the safety rule, and the second separates object storage from the operating system's view of memory.
+**Components.** The three boxes are tracing, generational collection, and virtual memory.
+
+**How information moves.** Read downward: each arrow names the idea carried into the next topic.
+
+**What each step means.** Tracing supplies the reachability rule; generations choose which objects to check; virtual memory explains the process's address space.
+
+**Why it is drawn this way.** A single chain separates deciding an object's lifetime from managing its storage.
+
+**Simplification.** These are logical topic groups, not addresses or collector stages. Object ages appear as labels in the later heap diagrams.
 
 Next, [virtual memory](/learn/3-systems/virtual-memory/why-virtual-memory/) explains the private address space each process sees. Freeing an object and returning memory to the operating system are separate events.
 
@@ -112,11 +134,18 @@ Next, [virtual memory](/learn/3-systems/virtual-memory/why-virtual-memory/) expl
 
 Imagine a desk with an inbox for new forms and a cabinet for forms kept across several reviews. Most incoming forms become unnecessary quickly. Checking the inbox often and the cabinet occasionally saves repeated work.
 
-The inbox represents new objects, a review represents a collection, and moving a surviving form to the cabinet represents **promotion** into an older group. A form's age never means it is safe to throw away. You must still check whether someone needs it.
+The inbox represents young objects, cabinet folders represent old containers, and a review represents a collection. Moving a surviving form to the cabinet represents **promotion**. A form's age never means it is safe to throw away: you must still check whether someone needs it.
 
-Suppose one request creates 100 objects and keeps five in a shared container. The other 95 become unreachable when the request finishes. If the next request behaves similarly, repeatedly inspecting those five survivors and thousands of older objects is avoidable work.
+A sticky-note list on the inbox naming every cabinet folder that points at an inbox form is the **remembered set**. Writing the sticky note when you file such a reference is the **write barrier**. At the next inbox review, inspect the listed folders to find the inbox forms they still need.
 
-There is one catch: an old cabinet form may refer to a new inbox form. Ignoring the cabinet must not make that new form look unused. Recording that connection is the central safety problem of a partial collection.
+Here `cache` stands for an old cabinet folder and `A` for a young form. These four lines sketch the bookkeeping; Python does not implement this toy barrier for us.
+
+```python run title="sticky_note.py"
+from types import SimpleNamespace
+cache, A, remembered = SimpleNamespace(), object(), set()
+cache.saved = A
+remembered.add("cache")  # the write barrier records the old owner
+```
 
 ## Core explanation
 
@@ -124,9 +153,9 @@ There is one catch: an old cabinet form may refer to a new inbox form. Ignoring 
 
 The **generational hypothesis**, often called the weak generational hypothesis, says that most allocated objects become unreachable soon after allocation. It describes a common workload pattern, not a guarantee for every program. The practical strategy is to spend collection effort on newcomers first.
 
-A **generation** groups objects by survival history. The **young generation**, also called a nursery in many collectors, holds recent allocations. An **old generation** holds objects selected for less frequent examination. Exact placement and promotion rules belong to the runtime; this lesson's model promotes after two survived young collections.
+A **generation** groups objects by survival history. The **young generation**, also called a nursery in many collectors, holds recent allocations. An **old generation** holds objects selected for less frequent examination. GIL-enabled CPython 3.13.1 has three generations with count thresholds; this lesson's two-generation toy model promotes after two survived young collections.
 
-Age here counts survived collections, not seconds or reference reads. A survivor is an object retained by a collection. Survival gives evidence about lifetime, but the object may become unreachable immediately afterward.
+Age here counts survived collections, not seconds or reference reads. A survivor is an object retained by a collection. Dropping its last incoming reference immediately afterward still makes it unreachable.
 
 | Operation | Scope in our model | Result |
 |---|---|---|
@@ -135,7 +164,7 @@ Age here counts survived collections, not seconds or reference reads. A survivor
 | Promotion | Young survivor at age two | Join old generation |
 | Full collection | Young and old generations | Reconsider reachability across the whole graph |
 
-**Minor collection** means a young collection here. **Major collection** usually involves old objects, but its exact scope varies by collector. Use **full collection** when you specifically mean the whole managed heap, the memory area the runtime manages for objects.
+**Minor collection** means a young collection here. **Major collection** refers to collection involving old objects; check the runtime's definition for its exact scope. **Full collection** means the whole managed heap, the memory area the runtime manages for objects.
 
 ### Preserve every entrance into the young generation
 
@@ -160,9 +189,9 @@ A retained young object may also point into old storage and back into young stor
 
 ### What work can disappear?
 
-Count the work in our model. `Y` is the number of young objects and `E` their outgoing references. `R` is the root entries we inspect. `S` is the remembered containers plus their reference slots. A minor trace and sweep takes expected **O(Y + E + R + S)** time, using sets and dictionaries. Its worklist can hold duplicate references, so extra storage is also **O(Y + E + R + S)**. Old objects outside the remembered containers are never scanned.
+A collection's **scope** is the group it checks. A **candidate** is an object in that scope. The **worklist** holds objects whose references still need tracing. To **sweep** is to inspect the candidates and reclaim those the trace did not reach.
 
-A whole-heap trace and sweep instead costs **O(N + E_all + R)** for `N` total objects and all their references. These bounds count operations, not milliseconds. A huge remembered set or high survival rate can remove much of the expected advantage.
+For the table, `Y` counts young candidates, `E` their references, `R` the root entries, and `S` the remembered containers plus their reference slots. `N` counts all objects and `E_all` all references. These bounds count operations, not milliseconds.
 
 | Operation in the model | Expected time | What grows the work? |
 |---|---|---|
@@ -170,15 +199,19 @@ A whole-heap trace and sweep instead costs **O(N + E_all + R)** for `N` total ob
 | Survivor aging | O(Y) | Young candidates checked against the live set |
 | Whole-heap trace and sweep | O(N + E_all + R) | All candidates and edges, plus roots |
 
-```mermaid caption="Sweep work with 100 young objects and a growing old population" alt="Line chart: as old objects increase from zero to four thousand, full sweep visits increase from one hundred to forty-one hundred while young sweep visits stay at one hundred."
-xychart-beta
-  x-axis "Old objects" [0, 1000, 2000, 3000, 4000]
-  y-axis "Objects swept" 0 --> 4200
-  line [100, 1100, 2100, 3100, 4100]
-  line [100, 100, 100, 100, 100]
-```
+For fixed roots and references per object, minor cost grows with young objects plus remembered entries, not with the total number of old objects.
 
-Read left to right: the rising line counts full-sweep candidates, and the flat line counts young-sweep candidates; this isolates sweep growth and omits roots, remembered scans, copying, and timings.
+With 100 young objects, the sweep candidates alone grow as follows:
+
+| Old objects | Full collection candidates | Minor collection candidates |
+|---|---|---|
+| 0 | 100 | 100 |
+| 1,000 | 1,100 | 100 |
+| 2,000 | 2,100 | 100 |
+| 3,000 | 3,100 | 100 |
+| 4,000 | 4,100 | 100 |
+
+This counts sweep candidates only, not reclaimed objects, root checks, remembered scans, copying, or elapsed time.
 
 ## Diagrams and flows
 

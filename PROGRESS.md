@@ -259,3 +259,11 @@ Lint 0 errors; build ok (core bundle 50.2 MB, slightly over the 50.0 MB budget w
 Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 12/206, Stage 5 35/300, others none.
 Next: install pydantic/django/fastapi/httpx/pillow in the verify interpreter, remaining Stage 1 lessons (44), finish Stage 0,
 then Stage 2, Stage 3, rest of Stage 5; trim core bundle under 50 MB.
+
+## Merge update (Stage 5 input-config-logging pair)
+Merged 2 Stage 5 lesson branches (input-config-logging: validate-and-sanitize-input, serialization-and-dtos). Both are still status: draft
+in front matter, so coverage counts are unchanged. Lint 0 errors; build ok (core bundle 50.5 MB, over the 50.0 MB budget warning).
+verify-code: no failures in these lessons (remaining failures are missing pydantic etc. in the verify interpreter).
+Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 12/206, Stage 5 35/300, others none.
+Next: promote the two drafts to complete after review, install pydantic/django/fastapi/httpx in the verify interpreter,
+remaining Stage 1 lessons (44), Stage 2, Stage 3, rest of Stage 5; trim core bundle under 50 MB.

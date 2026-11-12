@@ -43,16 +43,18 @@ class Store:
             raise ValueError("limit must be between 1 and 10")
         return [t for t in self.tasks.values() if done is None or t.done == done][:limit]
 
-    def set_done(self, info: GraphQLResolveInfo, id: str, done: bool) -> Task:
-        task = self.tasks[id]
-        task.done = done
+    def set_done(self, info: GraphQLResolveInfo, id: str, done: bool) -> Task | None:
+        task = self.tasks.get(id)
+        if task is not None:
+            task.done = done
         return task
 
-    def rename(self, info: GraphQLResolveInfo, id: str, title: str) -> Task:
+    def rename(self, info: GraphQLResolveInfo, id: str, title: str) -> Task | None:
         if not title.strip():
             raise ValueError("title must not be blank")
-        task = self.tasks[id]
-        task.title = title
+        task = self.tasks.get(id)
+        if task is not None:
+            task.title = title
         return task
 
 

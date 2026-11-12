@@ -1,0 +1,809 @@
+---
+id: s5/real-time/websocket-connections-and-rooms
+code: "5.19.02"
+title: "WebSocket connection management, broadcasting and rooms"
+description: "Build a room registry that routes WebSocket messages to authorized connections, bounds slow-client queues, and cleans up every disconnect."
+stage: 5
+module: real-time
+slug: websocket-connections-and-rooms
+order: 2
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I043-01, S5-M08-I043-02, S5-M08-I043-03]
+prerequisites: [s5/real-time/long-polling-and-sse, s5/fastapi/websocket-endpoints]
+related: [s5/web-backend/wsgi-and-asgi]
+usedLater: [s5/real-time/scaling-websockets]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [websocket, fastapi, starlette, rooms, broadcasting, backpressure]
+objectives:
+  - "Trace a connection from acceptance through room membership to cleanup."
+  - "Implement join, leave, and broadcast operations with explicit sender behavior."
+  - "Reject unauthorized room access before changing membership."
+  - "Demonstrate how a full client queue affects that connection without blocking other recipients."
+  - "Test room isolation, repeated cleanup, and multiple connections for one user."
+mastery:
+  recognize:
+    - "Distinguish a user, a WebSocket connection, and a room in a chat trace."
+  explain:
+    - "Explain why successful send completion does not prove that a user saw a message."
+  implement:
+    - "Build a registry with matching room-to-peer and peer-to-room indexes."
+  debug:
+    - "Reproduce and repair a disconnect that leaves stale membership behind."
+  design:
+    - "Choose a bounded outbound queue policy and specify what reconnecting clients recover."
+  evaluate:
+    - "Assess a broadcast loop for authorization gaps, slow-client stalls, and cleanup leaks."
+references:
+  - title: "The WebSocket Protocol"
+    author: "Ian Fette and Alexey Melnikov, IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc6455.html
+    section: "Sections 1.3–1.4, 5.2–5.5, 7.4, and 10.2"
+    version: "RFC 6455, December 2011; HTTP/1.1 handshake"
+    why: "Defines the opening exchange, message frames, close behavior, and Origin security model."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; retain the RFC notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "WebSockets"
+    author: "Starlette contributors"
+    type: docs
+    url: https://starlette.dev/websockets/
+    section: "Accepting, sending, receiving, closing, and sending denial responses"
+    version: "Rolling documentation; behavior checked with Starlette 1.3.1"
+    why: "Explains the WebSocket wrapper used by FastAPI, including state-aware send and receive methods."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "FastAPI: WebSockets"
+    author: "Sebastián Ramírez and FastAPI contributors"
+    type: docs
+    url: https://fastapi.tiangolo.com/advanced/websockets/
+    section: "Using Depends and others; Handling disconnections and multiple clients"
+    version: "Rolling documentation; examples checked with FastAPI 0.136.3"
+    why: "Connects dependencies, disconnect handling, and an in-memory connection manager."
+    free: true
+    offline: true
+    license: "MIT; retain the copyright and permission notice."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "asyncio Queues"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-queue.html
+    section: "Queue, maxsize, put_nowait, get, and QueueFull"
+    version: "Python 3.13; examples run on CPython 3.13.1"
+    why: "Specifies the bounded FIFO queue used to separate publishing from socket writes."
+    free: true
+    offline: true
+    license: "PSF License; retain the documentation license notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "FastAPI: Testing WebSockets"
+    author: "Sebastián Ramírez and FastAPI contributors"
+    type: docs
+    url: https://fastapi.tiangolo.com/advanced/testing-websockets/
+    section: "TestClient and websocket_connect context managers"
+    version: "FastAPI 0.136.3, Starlette 1.3.1, HTTPX 0.28.1"
+    why: "Shows how to exercise a WebSocket endpoint without opening a listening socket."
+    free: true
+    offline: true
+    license: "MIT; retain the copyright and permission notice."
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+Alice and Bob are discussing a private order when a broadcast accidentally sends their messages to every connected customer. Later, Bob closes his tab, but the server keeps trying to send to it. A working WebSocket endpoint needs rules for who receives each message, how much waiting work it stores, and who removes a connection when it ends.
+
+## Where it fits
+
+[WebSocket endpoints](/learn/5-backend/fastapi/websocket-endpoints/) introduced accepting a connection and exchanging messages. [Long polling and Server-Sent Events](/learn/5-backend/real-time/long-polling-and-sse/) compared ways to deliver updates. Here we keep the transport and add application ownership: connections, recipients, and cleanup.
+
+<Figure caption="From one endpoint to a group of recipients" alt="Endpoint and delivery choices lead to a local room registry, which later leads to cross-process delivery.">
+```mermaid alt="Prerequisites lead to the local registry, then shared event delivery."
+flowchart TB
+  E["WebSocket endpoint"] -->|owns a connection| R["Local room registry"]
+  D["Polling and SSE"] -->|choose delivery needs| R
+  R -->|extend beyond one process| S["Shared event delivery"]
+```
+<Fragment slot="guide">
+Read downward: the earlier lessons supply connections and delivery choices; this lesson groups those connections before the next lesson shares events across processes.
+</Fragment>
+</Figure>
+
+The next lesson covers [scaling WebSockets](/learn/5-backend/real-time/scaling-websockets/). Its Redis publish/subscribe service distributes events between server processes. Our registry deliberately lives in one process; a second worker does not share its Python objects.
+
+## Intuitive explanation
+
+Imagine a receptionist with a list of active phone extensions and a separate list for each meeting. Alice's laptop and phone have different extensions even though they belong to one person. Sending an announcement to the blue meeting means looking up its extensions and sending one copy to each.
+
+The extension is a **connection**: one ongoing communication session. A **room**, also called a channel here, is a named group of connections maintained by the application. Hanging up removes that extension from every meeting. Leaving one meeting removes only that membership; the extension can stay connected.
+
+The smallest routing example uses strings instead of sockets. Predict whether the second join adds a second recipient.
+
+```python run title="Recipients are a set"
+rooms: dict[str, set[str]] = {"blue": {"alice-tab"}}
+rooms["blue"].add("bob-tab")
+rooms["blue"].add("bob-tab")
+print(sorted(rooms["blue"]))
+print("green" in rooms)
+```
+
+```output
+['alice-tab', 'bob-tab']
+False
+```
+
+The set prevents duplicate membership. It does not check permission or send any bytes. Those are separate operations, just as knowing an extension does not grant entry to a private meeting.
+
+## Core explanation
+
+### Connection management: ownership over time
+
+WebSocket is a protocol for two-way messages over a persistent connection. **Connection management** is the application's work of registering accepted connections, supervising their work, detecting endings, and releasing resources. A registry is a collection that lets the application find those connections later.
+
+Use this lifecycle:
+
+1. Authenticate the caller: establish an identity from a verified credential.
+2. Authorize the requested room: check that this identity may enter it.
+3. Accept the WebSocket, then register a fresh connection object.
+4. Receive messages and route authorized publications while the connection is active.
+5. On disconnect, failure, or cancellation, remove its memberships and stop its background work.
+
+FastAPI exposes Starlette's WebSocket methods. High-level receive methods can raise `WebSocketDisconnect`; the lower-level `receive()` used below returns an event describing a message or a disconnect. Put shared-state cleanup in `finally` so that an unexpected exception also reaches it. [Starlette's WebSocket API](https://starlette.dev/websockets/) describes these methods.
+
+A user ID is not a connection ID. If Alice opens two tabs, the registry must hold two connection objects. Otherwise the second tab can overwrite the first, and cleanup from the first can delete the second. The laboratory uses object identity for each connection, even when user names match.
+
+Cleanup should be **idempotent**: repeating it has the same effect as doing it once. The reader may notice a disconnect just after the broadcaster has evicted the same peer. Sets with `discard` and lookups with a default let both paths remove it safely. Empty rooms should disappear too, or arbitrary old room names accumulate forever.
+
+### Broadcasting: choose recipients, then deliver
+
+A **broadcast** routes one event to several connections. **Fan-out** is the work of making those deliveries. A global broadcast selects all connections; a room broadcast selects only members of that room. Decide whether the sender receives its own event. Our contract includes the sender, which lets every client render messages through the same receive path.
+
+A direct loop that awaits each socket send is simple, but one slow recipient delays everyone after it. Starting unlimited background sends hides that delay by accumulating unfinished work. Neither choice answers what happens when clients cannot keep up.
+
+Our broadcaster puts the message into a bounded **outbound queue**, a waiting line of messages for one connection. A separate **writer task**, a coroutine scheduled to run independently, takes messages from that queue and sends them. One writer per connection preserves that queue's order and avoids competing sends on the same socket.
+
+**Backpressure** means responding when work arrives faster than it can finish. A queue only absorbs a burst. Once it fills, the application must wait, discard something, replace older state, or disconnect the lagging client. This lesson disconnects that client and removes it from routing immediately. Its queued messages are not promised delivery.
+
+Python's `asyncio.Queue(maxsize=N)` bounds the number of waiting items when `N` is positive. `put_nowait` raises `QueueFull` rather than waiting. A size of zero means unbounded capacity. These details matter because waiting inside the fan-out loop would put the slow-client delay back into publishing. [Python queue reference](https://docs.python.org/3.13/library/asyncio-queue.html).
+
+### Rooms: two indexes, one permission boundary
+
+Use a room-to-connections index to publish efficiently. Keep a connection-to-rooms index as well, so disconnect cleanup can find every membership without scanning all rooms. An **invariant** is a condition that must stay true: if the blue room contains Bob's connection, Bob's connection must list blue.
+
+Joining adds both entries. Leaving removes both. Disconnecting leaves every joined room and removes the connection. These membership changes contain no `await` in the laboratory. On one event loop, another task cannot interrupt them halfway through. This is not a promise of safety across threads or processes.
+
+A room name comes from the client and is untrusted input. Authentication answers who Alice is; authorization answers whether Alice may enter blue. Check before adding either index entry. Publishing needs a check too: an authenticated connection must not claim another room or another sender identity in its message.
+
+For overlapping rooms, define recipient combination explicitly. Publishing once to the union of blue and green should usually reach a connection in both only once. Two separate room publications are two events and may legitimately reach it twice. WebSocket itself provides no room feature; these choices belong to your application.
+
+| Goal | Common wrong way | Working rule |
+|---|---|---|
+| Track tabs | Store one socket under a user name | Create one peer per connection |
+| Join safely | Add membership, then check permission | Check first, then update both indexes |
+| Broadcast safely | Remove peers while iterating the live set | Iterate a snapshot |
+| Handle overload | Keep creating send tasks | Bound each queue and name an overflow policy |
+| Disconnect | Remove only the global entry | Remove memberships and stop owned tasks |
+
+A **snapshot** is a separate collection of the selected recipients. It prevents collection-size errors when overflow removes a peer during iteration. It does not make delivery atomic, guarantee receipt, or freeze authorization forever.
+
+## Diagrams and flows
+
+<Figure caption="A message stays inside its authorized room" alt="Alice opens a WebSocket to the server, which checks access, accepts, joins blue, and delivers a room message to Alice and Bob.">
+```mermaid alt="Alice connects to the server; a blue-room publication reaches Alice and Bob."
+sequenceDiagram
+  participant A as Alice
+  participant S as Server
+  participant B as Bob
+  A->>S: HTTP/1.1 upgrade
+  S->>S: Verify user and room
+  S->>A: 101 Switching Protocols
+  S->>S: Register and join blue
+  A-->>S: Text message
+  S->>S: Select blue members
+  S->>S: Queue for each peer
+  S-->>A: Writer sends echo
+  S-->>B: Writer sends copy
+```
+<Fragment slot="guide">
+Read top to bottom: the server lane contains the ASGI server, endpoint, hub, and writer tasks; access checks precede membership, and a publication reaches Alice and already-joined Bob through their separate writers.
+</Fragment>
+</Figure>
+
+ASGI, the asynchronous server/application interface from the earlier backend lessons, separates the network server from the Python application. The drawing uses the HTTP/1.1 opening exchange defined by RFC 6455. Its internal queue step represents application work, not extra network connections.
+
+<Figure caption="Connection lifecycle and cleanup ownership" alt="A connection moves from connecting to active to closing to closed; rejected handshakes and broken transports also reach closed.">
+```mermaid alt="Connecting, active, closing, and closed states show ownership transitions."
+stateDiagram-v2
+  Connecting --> Active: accept and register
+  Connecting --> Closed: reject handshake
+  Active --> Closing: local policy or shutdown
+  Active --> Closed: peer disconnect or transport loss
+  Closing --> Closed: close completes or times out
+  Closed --> Connecting: new connection attempt
+```
+<Fragment slot="guide">
+Follow the labeled transitions: each path out of active ownership requires registry cleanup, and reconnect creates a new connection rather than restoring the old object's memberships.
+</Fragment>
+</Figure>
+
+This is an application lifecycle, not the exact enum stored inside Starlette. A silent network failure can leave the server believing a connection is active until a heartbeat or timeout detects it.
+
+<Figure caption="Room membership after each operation" alt="Three steps show Alice and Bob joining blue, Bob also joining green, and Bob disconnecting from both.">
+<Stepper title="Predict both indexes before advancing">
+<Step title="1. Join blue">
+
+| Room index | Connection index |
+|---|---|
+| blue → Alice, Bob | Alice → blue; Bob → blue |
+
+Two connections can receive a blue publication. Joining Bob again changes neither index.
+
+</Step>
+<Step title="2. Bob joins green too">
+
+| Room index | Connection index |
+|---|---|
+| blue → Alice, Bob; green → Bob | Alice → blue; Bob → blue, green |
+
+One connection can belong to several groups without opening another socket.
+
+</Step>
+<Step title="3. Bob disconnects">
+
+| Room index | Connection index |
+|---|---|
+| blue → Alice | Alice → blue |
+
+Remove Bob everywhere and delete empty green. A second cleanup makes no further change.
+
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Compare each row's two indexes after the named operation; matching memberships make routing and cleanup agree about who is present.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs here were produced with **CPython 3.13.1**. The endpoint uses **FastAPI 0.136.3, Starlette 1.3.1, and HTTPX 0.28.1**. These are the tested versions, not a claim about the newest release. The small `run` cells use only the standard library and work offline. The file-based examples run locally with the named packages already installed.
+
+### 1. Minimal: cleanup belongs in finally
+
+A connection can disappear while its handler is doing unrelated work. This model deliberately raises an error after registration.
+
+```python run title="Cleanup on an error"
+active: set[str] = set()
+
+def handle(connection: str) -> None:
+    active.add(connection)
+    try:
+        raise ValueError("invalid message")
+    finally:
+        active.discard(connection)
+
+try:
+    handle("alice-tab")
+except ValueError:
+    print("message rejected")
+print("active:", sorted(active))
+```
+
+```output
+message rejected
+active: []
+```
+
+**Execution flow.** Registration happens first, the error interrupts processing, and `finally` still releases the entry. Catching only a normal disconnect would miss this path.
+
+### 2. Intermediate: implement the registry
+
+Save this as `rooms.py` in a local working directory, or use the accompanying lesson file. `Peer` uses `eq=False` so two tabs with the same user remain distinct objects. Its `allowed` set represents server-established permissions for this connection.
+
+```python title="rooms.py"
+"""One event loop, one process; no sockets or persistence in this registry."""
+
+import asyncio
+from dataclasses import dataclass, field
+
+
+@dataclass(eq=False)
+class Peer:
+    user: str
+    allowed: frozenset[str]
+    outbox: asyncio.Queue[str]
+    rooms: set[str] = field(default_factory=set)
+    stopped: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class Hub:
+    def __init__(self, capacity: int = 8) -> None:
+        if capacity < 1:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self.peers: set[Peer] = set()
+        self.rooms: dict[str, set[Peer]] = {}
+
+    def connect(self, user: str, allowed: frozenset[str]) -> Peer:
+        peer = Peer(user, allowed, asyncio.Queue(maxsize=self.capacity))
+        self.peers.add(peer)
+        return peer
+
+    def join(self, peer: Peer, room: str) -> None:
+        if peer not in self.peers or room not in peer.allowed:
+            raise PermissionError("room denied")
+        self.rooms.setdefault(room, set()).add(peer)
+        peer.rooms.add(room)
+
+    def leave(self, peer: Peer, room: str) -> None:
+        members = self.rooms.get(room)
+        if members is not None:
+            members.discard(peer)
+            if not members:
+                del self.rooms[room]
+        peer.rooms.discard(room)
+
+    def disconnect(self, peer: Peer) -> None:
+        for room in tuple(peer.rooms):
+            self.leave(peer, room)
+        self.peers.discard(peer)
+        peer.stopped.set()
+
+    def publish(self, sender: Peer, room: str, text: str) -> None:
+        if sender not in self.peers or room not in sender.rooms:
+            raise PermissionError("join before publishing")
+        if room not in sender.allowed:
+            raise PermissionError("room denied")
+        message = f"{sender.user}: {text}"
+        for peer in tuple(self.rooms.get(room, set())):
+            try:
+                peer.outbox.put_nowait(message)
+            except asyncio.QueueFull:
+                # Remove routing state now; the endpoint owns socket shutdown.
+                self.disconnect(peer)
+
+
+if __name__ == "__main__":
+    hub = Hub(capacity=2)
+    alice = hub.connect("alice", frozenset({"blue"}))
+    bob = hub.connect("bob", frozenset({"blue", "green"}))
+    hub.join(alice, "blue")
+    hub.join(bob, "blue")
+    hub.join(bob, "blue")
+    hub.join(bob, "green")
+    hub.publish(alice, "blue", "hello")
+    print(alice.outbox.get_nowait())
+    print(bob.outbox.get_nowait())
+    hub.disconnect(bob)
+    hub.disconnect(bob)
+    print("blue members:", len(hub.rooms["blue"]))
+    print("green exists:", "green" in hub.rooms)
+```
+
+Run from the directory containing the file:
+
+```bash
+python3 -B rooms.py
+```
+
+```text title="Actual output"
+alice: hello
+alice: hello
+blue members: 1
+green exists: False
+```
+
+**Execution flow.** Alice and Bob each receive one copy, including Alice's sender echo. The repeated join has no extra effect. Bob joins two rooms, then repeated disconnect removes both memberships without raising. `-B` avoids writing Python bytecode caches.
+
+The hub stores strings, not sockets. That keeps routing testable without the network. `publish` completes queue insertion before returning; it has not completed socket delivery. Sorting recipients is unnecessary because recipient order is not part of this contract.
+
+### 3. Advanced: reproduce overload without a timing race
+
+Save this alongside `rooms.py` as `slow_peer.py`. We drain the fast peer's queue after every event and deliberately never drain the slow peer's queue.
+
+```python title="slow_peer.py"
+"""Deterministic overflow experiment: no timing assumptions or sockets."""
+
+from rooms import Hub
+
+hub = Hub(capacity=2)
+fast = hub.connect("fast", frozenset({"blue"}))
+slow = hub.connect("slow", frozenset({"blue"}))
+hub.join(fast, "blue")
+hub.join(slow, "blue")
+
+for number in range(1, 4):
+    hub.publish(fast, "blue", str(number))
+    print("fast received:", fast.outbox.get_nowait())
+
+print("slow queued:", slow.outbox.qsize())
+print("slow active:", slow in hub.peers)
+print("stop requested:", slow.stopped.is_set())
+```
+
+```bash
+python3 -B slow_peer.py
+```
+
+```text title="Actual output"
+fast received: fast: 1
+fast received: fast: 2
+fast received: fast: 3
+slow queued: 2
+slow active: False
+stop requested: True
+```
+
+**Common mistake.** An eviction must also request socket shutdown. Removing the peer from a dictionary alone leaves its receiver and writer alive. Here `stopped` is an asynchronous event, a flag that can wake the endpoint's supervisor. The old queue still exists while the example holds `slow`; the endpoint will release its own references after cleanup.
+
+### 4. Real world: attach FastAPI and supervise the tasks
+
+Save `chat_app.py` next to `rooms.py`. Each connection joins the room in its path. The registry supports multiple memberships, but this endpoint deliberately exposes one room per connection to keep its message format small.
+
+`authenticated_user` rejects by default. An application using this endpoint must supply a verified session lookup. The demonstration below overrides it only inside a test; accepting a user name from an arbitrary header is not authentication. Room permissions are a fixed teaching fixture for the connection's lifetime.
+
+```python title="chat_app.py"
+"""A small, ephemeral room service. Authentication must be supplied by its host."""
+
+import asyncio
+from contextlib import suppress
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect, WebSocketException
+from starlette.websockets import WebSocketState
+
+from rooms import Hub, Peer
+
+app = FastAPI()
+hub = Hub()
+GRANTS = {"alice": frozenset({"blue"}), "bob": frozenset({"blue", "green"})}
+ORIGIN = "https://chat.example"
+
+
+async def authenticated_user() -> str:
+    # A real host replaces this dependency with its verified session lookup.
+    raise WebSocketException(code=1008)
+
+
+async def read_messages(ws: WebSocket, peer: Peer, room: str) -> int:
+    while True:
+        event = await ws.receive()
+        if event["type"] == "websocket.disconnect":
+            return 1000
+        text = event.get("text")
+        if not isinstance(text, str) or len(text.encode("utf-8")) > 1024:
+            return 1008
+        hub.publish(peer, room, text)
+
+
+async def write_messages(ws: WebSocket, peer: Peer) -> None:
+    while True:
+        message = await peer.outbox.get()
+        await asyncio.wait_for(ws.send_text(message), timeout=2.0)
+
+
+@app.websocket("/ws/{room}")
+async def chat(
+    ws: WebSocket,
+    room: str,
+    user: Annotated[str, Depends(authenticated_user)],
+) -> None:
+    allowed = GRANTS.get(user, frozenset())
+    if ws.headers.get("origin") != ORIGIN or room not in allowed:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    peer = hub.connect(user, allowed)
+    code = 1000
+    tasks: list[asyncio.Task[object]] = []
+    try:
+        hub.join(peer, room)
+        peer.outbox.put_nowait(f"joined {room}")
+        reader = asyncio.create_task(read_messages(ws, peer, room))
+        writer = asyncio.create_task(write_messages(ws, peer))
+        stopper = asyncio.create_task(peer.stopped.wait())
+        tasks = [reader, writer, stopper]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        code = reader.result() if reader in done else 1000
+        if stopper in done:
+            code = 1008
+    except (WebSocketDisconnect, OSError):
+        pass
+    except TimeoutError:
+        code = 1011
+    except PermissionError:
+        code = 1008
+    except Exception:
+        code = 1011
+        raise
+    finally:
+        hub.disconnect(peer)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if (
+            ws.client_state is WebSocketState.CONNECTED
+            and ws.application_state is WebSocketState.CONNECTED
+        ):
+            with suppress(WebSocketDisconnect, OSError, TimeoutError):
+                await asyncio.wait_for(ws.close(code=code), timeout=1.0)
+```
+
+The receiver accepts text up to 1,024 UTF-8 bytes. Binary messages violate this application's contract. The writer alone calls `send_text`; even the initial membership acknowledgment enters its queue. `wait_for` places a two-second deadline on each send.
+
+`asyncio.wait(..., FIRST_COMPLETED)` wakes when the reader ends, a writer fails, or eviction sets the stop flag. The `finally` block removes routing state before awaiting anything, cancels the remaining tasks, waits for them to finish, and attempts a bounded close. Unexpected errors propagate after cleanup rather than disappearing into a broad catch.
+
+Save and run this complete client demonstration as `chat_demo.py`. `TestClient` drives ASGI events in process: it exercises the endpoint, but does not test TCP framing, proxies, TLS, or real network backpressure. This is the approach documented in [Testing WebSockets](https://fastapi.tiangolo.com/advanced/testing-websockets/).
+
+```python title="chat_demo.py"
+"""Exercise the real ASGI endpoint in process, without a TCP listener."""
+
+from fastapi import WebSocket
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from chat_app import ORIGIN, app, authenticated_user, hub
+
+
+async def test_user(ws: WebSocket) -> str:
+    return ws.headers.get("x-test-user", "unknown")
+
+
+def headers(user: str) -> dict[str, str]:
+    return {"origin": ORIGIN, "x-test-user": user}
+
+
+if __name__ == "__main__":
+    with TestClient(app) as client:
+        try:
+            with client.websocket_connect("/ws/blue", headers=headers("alice")):
+                raise AssertionError("default authentication should deny")
+        except WebSocketDisconnect:
+            print("default authentication: denied")
+
+        app.dependency_overrides[authenticated_user] = test_user
+        try:
+            with client.websocket_connect("/ws/blue", headers=headers("alice")) as alice:
+                print(alice.receive_text())
+                with client.websocket_connect("/ws/blue", headers=headers("bob")) as bob:
+                    print(bob.receive_text())
+                    alice.send_text("hello")
+                    print("alice received:", alice.receive_text())
+                    print("bob received:", bob.receive_text())
+                alice.send_text("still here")
+                print("after bob left:", alice.receive_text())
+
+            try:
+                with client.websocket_connect("/ws/green", headers=headers("alice")):
+                    raise AssertionError("alice must not join green")
+            except WebSocketDisconnect:
+                print("unauthorized room: denied")
+        finally:
+            app.dependency_overrides.clear()
+
+    assert not hub.peers and not hub.rooms
+    print("remaining connections:", len(hub.peers))
+    print("remaining rooms:", len(hub.rooms))
+```
+
+```bash
+python3 -B chat_demo.py
+```
+
+```text title="Actual output"
+default authentication: denied
+joined blue
+joined blue
+alice received: alice: hello
+bob received: alice: hello
+after bob left: alice: still here
+unauthorized room: denied
+remaining connections: 0
+remaining rooms: 0
+```
+
+**Execution flow.** The first attempt proves authentication fails closed. The test then supplies known identities, joins two clients, verifies the sender echo and Bob's copy, closes Bob, and checks Alice still works. A private-room denial never becomes a membership. The context managers close all sessions before the final empty-registry assertions.
+
+### 5. Debugging demonstration: find the stale membership
+
+A global registry says Bob left, yet blue still lists him. This intentionally incomplete cleanup reproduces the contradiction without a socket.
+
+```python run title="Inspect both indexes"
+active = {"alice", "bob"}
+rooms = {"blue": {"alice", "bob"}, "green": {"bob"}}
+active.discard("bob")  # BUG: leaves room memberships behind.
+print("active:", sorted(active))
+print("blue:", sorted(rooms["blue"]))
+
+for room, members in tuple(rooms.items()):
+    members.discard("bob")
+    if not members:
+        del rooms[room]
+print("fixed blue:", sorted(rooms["blue"]))
+print("green exists:", "green" in rooms)
+```
+
+```output
+active: ['alice']
+blue: ['alice', 'bob']
+fixed blue: ['alice']
+green exists: False
+```
+
+**Debugging procedure.** Reproduce one join and one disconnect. Inspect the global entry and every room entry for that exact connection. Find which cleanup path omitted an index. Move the complete removal operation into one idempotent helper, then test a second disconnect and a two-room connection. The scan above makes the repair visible; `Hub.disconnect` uses the reverse index to avoid scanning unrelated rooms.
+
+**Alternative implementations.** A sequential send loop suits tiny, trusted groups if it bounds each send and isolates failures. Concurrent sends reduce cross-client waiting but still need limits and ordering rules. Per-client queues add supervision code; they buy independent waiting capacity and one clear writer owner.
+
+## Mental model
+
+**A connection owns its lifetime; a room selects its recipients; a queue holds its unfinished deliveries.** Ask which of those three changed whenever an event arrives.
+
+This is a simplification: buffers also exist in the WebSocket library, operating system, and network. An empty application queue does not prove that the remote application processed anything. It means only that our writer took the waiting items.
+
+## How it works underneath
+
+In the HTTP/1.1 exchange, the client requests an upgrade and the server accepts with status 101. Afterward, WebSocket frames carry message data and control information. A frame is a unit of protocol encoding; one application message may span several frames. The ASGI server handles that encoding so the endpoint receives application messages. [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html) defines this exchange.
+
+For this transport, TCP supplies an ordered byte stream while the connection is usable. It does not supply application rooms, history, or proof that a user read a chat message. Client-to-server masking transforms frame payload bytes; it is not encryption. Use `wss://`, WebSocket over TLS, to protect traffic in transit.
+
+A successful `send_text` means the send operation completed through the server interface. It is not an application acknowledgment. If a message must survive disconnects, assign it an identifier, store it durably, and define client acknowledgment and replay rules. Reconnecting makes a fresh socket; neither lost events nor room membership magically return.
+
+The hub's snapshot costs O(R) extra references for a room with R recipients. Queue insertion also performs O(R) work. Disconnect visits K joined rooms, giving expected O(K) set/dictionary work. A global scan would instead visit every room, including unrelated ones.
+
+For capacity planning, let N be connections, Q be queued messages per connection, and B be maximum encoded message bytes. N × Q × B estimates a conservative queued-payload budget. With 1,000 connections, 8 messages, and 1,024 bytes, that is about 7.8 MiB. Python objects, sender prefixes, one in-flight message per writer, and network buffers add overhead. The demo shares immutable message strings across queues, so this estimate is a sizing aid rather than a measured memory total.
+
+One event loop supplies a local enqueue order because `publish` has no suspension points. It does not promise a common clock or order across machines. Even locally, a huge fan-out can monopolize the event loop; bounded queues address memory pressure, not unlimited CPU work.
+
+## Misconceptions
+
+<Callout type="misconception" title="A room is part of the WebSocket protocol">
+A room is application state. The protocol carries messages; the hub decides which connections receive them.
+</Callout>
+
+<Callout type="misconception" title="One user means one connection">
+Two tabs are two connections, even with the same authenticated user. Closing one must not remove the other.
+</Callout>
+
+<Callout type="misconception" title="If send succeeds, the user received it">
+Completion does not prove application processing or human attention. Define an acknowledgment if your product needs evidence of receipt.
+</Callout>
+
+<Callout type="misconception" title="Async broadcasting cannot be blocked by a slow client">
+Sequential awaits still wait in sequence. A writer and bounded queue isolate each connection's waiting work; the overflow rule determines what happens next.
+</Callout>
+
+<Callout type="misconception" title="Knowing the room name grants access">
+Names are addresses, not credentials. Check the authenticated user's room permissions before join and publication.
+</Callout>
+
+<Callout type="still-confused" title="Use three separate ledgers">
+Write three questions on paper: Is Bob connected? Which rooms list Bob? How many messages await Bob's writer? After leaving blue, Bob may still be connected to green with previously queued blue messages. After disconnecting, he belongs to no room and his tasks must stop. Membership changes govern future selection; they do not automatically retract earlier queue entries. Sensitive permission revocation therefore needs an explicit queue-discard and shutdown policy.
+</Callout>
+
+## In practice
+
+The laboratory is an ephemeral chat service: events vanish on restart and lagging clients can miss messages. A durable chat product needs stored history and recovery. Do not present an in-memory broadcast as a replacement for a database.
+
+For a project with the tested dependencies installed, run these commands from this lesson's directory:
+
+```bash
+python3 -B rooms.py
+python3 -B slow_peer.py
+python3 -B chat_demo.py
+python3 -B test_rooms.py
+```
+
+The first checks membership, the second forces overflow, the third runs the endpoint exchange, and the last runs regression tests. The regression run passed all 10 tests; elapsed time varies. They need no listening port. A real deployment also needs a browser or network-client test through its actual proxy, including abnormal connection loss.
+
+**Security.** Replace the denying authentication dependency with your session verifier. Validate browser `Origin` against an exact allowlist when cookies authorize connections; Origin is a browser context signal, not a credential. A non-browser client can forge it. Check tenant and resource permissions, and derive sender identity on the server. Our immutable permission snapshot suits a fixed test; a production revocation must disconnect affected peers or refresh their authorization and discard unauthorized pending data.
+
+**Resource limits.** Set a message-size limit in the server as well as the application: the application checks only after the server has received a message. Limit connection counts, room counts, and publication rates. The example's one-room endpoint and fixed grants bound membership, but it does not implement rate limits. Choose send deadlines and queue capacity from measured traffic and latency requirements; the example's numbers are teaching values.
+
+**Liveness and shutdown.** A heartbeat is a periodic probe used to detect an unresponsive peer. WebSocket Ping/Pong frames can support this; the protocol server usually handles them. Coordinate its heartbeat and timeout settings with the proxy's idle timeout. During shutdown, stop accepting work, signal active sessions to end, and allow a bounded cleanup period. A process killed abruptly cannot execute `finally`, so clients still need reconnect logic with delayed, randomized retries.
+
+**Observability.** Record active connections, memberships, queue depths, evictions, send timeouts, and disconnect reasons. Separate connection counts from unique-user counts. Log identifiers and counts rather than private message contents. For a bug report, capture which connection and room were involved, not merely which user was online.
+
+**When not to use it.** A page that refreshes a report every few minutes can poll. A server-only progress feed may fit SSE. WebSockets earn their added lifetime management when clients and servers exchange frequent messages in both directions.
+
+## Design perspective
+
+| Delivery approach | Advantage | Cost or failure behavior |
+|---|---|---|
+| Sequential sends | Small implementation | One slow send delays later recipients |
+| Concurrent sends | Recipients can progress independently | Must bound tasks and define ordering |
+| Bounded queue per connection | One writer and explicit backlog | Needs overflow and task cleanup policies |
+| Store history, then notify | Reconnect can recover missed events | Requires persistence and replay rules |
+
+<Figure caption="Choose delivery from the event's meaning" alt="A decision flow chooses simple HTTP, durable history, or ephemeral bounded queues according to delivery needs.">
+```mermaid alt="Delivery needs determine recovery and overflow policies."
+flowchart TB
+  A{"Frequent two-way updates?"} -->|no| H["Consider HTTP or SSE"]
+  A -->|yes| D{"Must missed events be recovered?"}
+  D -->|yes| P["Store history and define replay"]
+  D -->|no| E["Ephemeral room delivery"]
+  P -->|notify active clients| Q["Bound per-client queues"]
+  E -->|send current events| Q
+  Q -->|at capacity| O{"Can older state be replaced?"}
+  O -->|yes| C["Keep latest state"]
+  O -->|no| X["Disconnect and resynchronize"]
+```
+<Fragment slot="guide">
+Follow each question from top to bottom: event meaning determines recovery and overflow rules before you choose how to schedule socket sends.
+</Fragment>
+</Figure>
+
+Typing indicators can replace old state with the newest state. A payment confirmation cannot disappear merely because the browser was slow. Even when both use WebSockets, they need different storage and recovery contracts.
+
+Room membership is a routing index, not the source of truth for permission. Keeping those responsibilities distinct lets the same permission service protect HTTP endpoints and WebSocket joins. Keeping the transport outside the hub lets tests force failure without real network timing.
+
+Moving to several processes changes the architecture: each hub knows only its own sockets. A shared event service can tell other processes what to publish locally, but it cannot transfer a live Python socket object. The next lesson develops that boundary; first make one process correct.
+
+<Callout type="design" title="The design-review question">
+If a client falls behind, disconnects, or loses permission, exactly which messages may it miss or still receive, and which component owns cleanup and recovery?
+</Callout>
+
+## Exercises
+
+Start by tracing ownership, then implement and break the routing rules. The final exercise asks you to choose a delivery contract before selecting tools.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and API reference
+
+A **peer** is one registered connection. Membership links that peer to a room. Fan-out selects many peers. Backpressure handles excess waiting work. These terms appear in the accompanying glossary.
+
+| Operation | Meaning in this lesson |
+|---|---|
+| `await ws.accept()` | Complete application acceptance before registration |
+| `hub.join(peer, room)` | Check permission and update both indexes |
+| `hub.leave(peer, room)` | Remove one membership without closing the connection |
+| `hub.publish(peer, room, text)` | Enqueue for current room members, including sender |
+| `hub.disconnect(peer)` | Remove all memberships and request task shutdown |
+| `peer.outbox.put_nowait(message)` | Insert immediately or raise `QueueFull` |
+
+### Rules and interview checks
+
+Keep one receiver and one writer owner per socket. Snapshot any recipient collection whose members may be removed during fan-out. Keep membership mutations together, and do not hold a shared lock across network waits.
+
+Why can a disconnected peer still appear in a room? One cleanup path updated only one index. Why is queue capacity insufficient by itself? It needs an overflow rule, a message-size bound, and supervision of the socket tasks. Why does adding a worker lose some recipients? Its memory registry is separate.
+
+Close code 1000 represents normal closure, 1008 a policy violation, and 1011 an unexpected server condition. The endpoint uses 1008 for its overload policy and 1011 for a send timeout. A pre-accept close rejects the HTTP handshake; a network client should not expect an established WebSocket close frame in that case. [Starlette denial behavior](https://starlette.dev/websockets/) explains the distinction.
+
+<KeyPoints />
+
+## Go deeper
+
+Read the protocol for wire behavior, the framework references for application events, and the queue reference for waiting semantics. The hub and exercises here are original examples, not a copied framework connection manager.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace join, publication, leave, and disconnect across both membership indexes.
+- Run a room-isolation test and a deterministic slow-client overflow test, explaining each result.
+- Choose an overflow and reconnect policy that matches whether your events may be lost.
+
+</Checkpoint>
+
+<MasteryChecklist />

@@ -76,6 +76,10 @@ class Bridge:
             self.healthy = False
             for peer in self.peers:
                 peer.stop.set()
+            # redis-py's PubSub would quietly reconnect and resubscribe; close it
+            # so a failed worker does not leave an orphaned subscription behind.
+            with suppress(Exception):
+                await subscription.aclose()  # type: ignore[no-untyped-call]
 
 
 @asynccontextmanager

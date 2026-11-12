@@ -243,3 +243,12 @@ environment only (pydantic/django not installed in the verify interpreter).
 Lessons complete: Stage 0 31/32, Stage 1 148/194, Stage 2 7/180, Stage 3 12/206, Stage 5 32/300, others none.
 Next: install pillow/django/fastapi/pydantic into the verify interpreter, remaining Stage 1 lessons (46), finish Stage 0,
 then Stage 2, the rest of Stage 3 and Stage 5.
+
+## Merge update (Stage 5 grpc/webhooks/real-time/integrations/search wave)
+Merged 15 Stage 5 lesson branches (grpc: when-to-use-grpc; webhooks-and-other-styles: outgoing-webhooks, receiving-webhooks;
+real-time: websocket-connections-and-rooms, scaling-websockets, presence-and-push; integrations: api-clients, timeouts-and-retries,
+circuit-breakers, third-party-rate-limits-and-caching, mocking-external-apis, card-data-pci-reconciliation; search-time-money-locale:
+full-text-search, autocomplete-and-faceting; password-security: authentication-vs-authorization). Lint 0 errors; build ok.
+Lessons complete: Stage 0 31/32, Stage 1 148/194, Stage 2 7/180, Stage 3 12/206, Stage 5 35/300, others none.
+verify-code failures are environment only (httpx/pydantic/django/fastapi missing in the verify interpreter).
+Next: install those packages in the verify interpreter, remaining Stage 1 lessons (46), finish Stage 0, then Stage 2, Stage 3, rest of Stage 5.

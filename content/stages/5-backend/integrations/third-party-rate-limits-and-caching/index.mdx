@@ -1,0 +1,550 @@
+---
+id: s5/integrations/third-party-rate-limits-and-caching
+code: "5.20.04"
+title: "Handling third-party rate limits and caching their responses"
+description: "Build an API read path that reuses suitable responses, respects provider cooldowns, and keeps cached data isolated between customers."
+stage: 5
+module: integrations
+slug: third-party-rate-limits-and-caching
+order: 4
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I058, S5-M08-I059]
+prerequisites: [s5/integrations/circuit-breakers]
+related: [s5/integrations/api-clients, s5/integrations/timeouts-and-retries]
+usedLater: [s5/integrations/mocking-external-apis]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [integrations, rate-limits, caching, retry-after, cache-keys]
+objectives:
+  - "Distinguish a provider's rate limit from concurrency limits and circuit breaking."
+  - "Interpret both forms of Retry-After and reject retries that exceed a caller's deadline."
+  - "Implement a response cache with explicit expiry and customer-specific keys."
+  - "Trace a cache hit, an upstream 429, and a shared cooldown without making network calls."
+  - "Choose a freshness policy and estimate its effect on upstream request volume."
+mastery:
+  recognize:
+    - "Identify a rate-limit response using the provider's documented status and headers."
+  explain:
+    - "Explain why cache freshness and permission to call the provider require separate state."
+  implement:
+    - "Write a cache lookup that misses at the exact expiry boundary and separates tenants."
+  debug:
+    - "Find a sliding-expiry bug by tracing the stored deadline across repeated reads."
+  design:
+    - "Specify cache identity, freshness, cooldown scope, and failure behavior for a shared API client."
+  evaluate:
+    - "Calculate expected upstream attempts from read volume, hit ratio, and retry amplification."
+references:
+  - title: "RFC 6585: Additional HTTP Status Codes"
+    author: "Mark Nottingham and Roy Fielding (IETF)"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc6585.html#section-4
+    section: "4. 429 Too Many Requests"
+    version: "RFC 6585, April 2012"
+    why: "Defines 429, optional Retry-After, and the prohibition on caching a 429 response."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; preserve copyright notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "RFC 9110: HTTP Semantics"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke (IETF)"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3
+    section: "10.2.3. Retry-After"
+    version: "RFC 9110, June 2022"
+    why: "Specifies the delay-seconds and HTTP-date forms of the retry instruction."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; preserve copyright notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "RFC 9111: HTTP Caching"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke (IETF)"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2
+    section: "4.1–4.3: keys, freshness, validation; 5.2: Cache-Control"
+    version: "RFC 9111, June 2022"
+    why: "Distinguishes storage permission, freshness, and validation in an HTTP cache."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; preserve copyright notices."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Best practices for using the REST API"
+    author: GitHub
+    type: docs
+    url: https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api
+    section: "Handle rate limit errors appropriately; Use conditional requests"
+    version: "GitHub.com REST API guidance, accessed November 12, 2026"
+    why: "Shows why provider-specific rate-limit signals and quota accounting matter."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "time — Time access and conversions"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/time.html#time.monotonic
+    section: "time.monotonic"
+    version: "Python 3.13"
+    why: "Explains the clock used for local expiry and cooldown durations."
+    free: true
+    offline: true
+    license: "PSF License Agreement"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A delivery dashboard asks a shipping provider for the same parcel status on every page refresh. At lunchtime it exhausts the account's request allowance, and refreshing again makes recovery slower. Reusing a recent answer can prevent that failure, but a poorly chosen cache key can show one customer's parcel to another customer.
+
+## Where it fits
+
+The previous lesson's [circuit breaker](/learn/5-backend/integrations/circuit-breakers/) temporarily stops calls after failures. This lesson adds two decisions: whether a saved answer is usable and whether the provider permits another attempt. [Timeouts and retries](/learn/5-backend/integrations/timeouts-and-retries/) supplies the bounded retry policy; here we apply it to provider quotas.
+
+```mermaid caption="The integration read path" alt="An application reads through a response cache, a request gate, and an API client before reaching the provider."
+flowchart TB
+  A([Application]) -->|look up answer| C[(Response cache)]
+  C -->|miss| G([Request gate])
+  G -->|allowed attempt| H([API client])
+  H -->|HTTP request| P[Provider]
+```
+
+Read downward: each component answers a separate question before a network request becomes necessary. Next, [mocking external APIs](/learn/5-backend/integrations/mocking-external-apis/) replaces network responses with controlled test responses; this lesson already uses small local fakes to make timing repeatable.
+
+## Intuitive explanation
+
+Imagine a receptionist who can telephone a courier only ten times per minute. A caller asks where parcel P7 is. The receptionist phones once and writes the answer on a card marked “usable until 12:01.” A second caller asking the same authorized question can receive the saved answer.
+
+The card is a **cache entry**, a saved result for reuse. Its **time to live (TTL)** is the permitted reuse duration. If the courier says “call again after 12:02,” the receptionist writes a separate **cooldown**, a time before which calls must wait. That instruction does not extend the card's expiry.
+
+At 12:00:30 the card may answer a caller even during cooldown. At 12:01:30 neither the expired card nor another call is available. The application must defer the request or return an explicit temporary failure. Keeping two deadlines makes this decision mechanical.
+
+## Core explanation
+
+### Rate limits govern attempts
+
+A **rate limit** bounds work over time, such as 100 requests per minute. Its **quota scope** identifies who shares the allowance: one credential, account, endpoint, or some combination. Ten application processes using one credential may share one allowance.
+
+A **concurrency limit** bounds simultaneous unfinished requests. These are different controls: one request at a time can still produce thousands per minute if each finishes quickly. Read the provider's rules for bursts, expensive operations, reset units, and which rejected attempts count.
+
+HTTP **429 Too Many Requests** reports excessive request frequency. It may include `Retry-After`; its absence does not mean “retry immediately.” Do not store the 429 response in a response cache. Store the resulting cooldown as separate control state. These rules come from [RFC 6585 §4](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).
+
+For each allowed retry of a safe read:
+
+1. Classify the response using the provider's documented signals.
+2. Parse its waiting instruction. `Retry-After: 5` means a delay in seconds; an HTTP date names an absolute time. [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) defines both forms.
+3. Use the later of that wait and your bounded **backoff**, a delay that grows across failures. Add nonnegative **jitter**, a random extra delay, to spread callers out.
+4. Stop when the attempt limit is reached or waiting would leave insufficient time before the caller's **deadline**, the time its operation must finish.
+
+Never shorten a provider's requested wait to fit your retry cap. Defer or fail instead. An absent or malformed header selects a documented fallback policy. Retrying writes also requires a guarantee against duplicate effects; a cooldown alone supplies no such guarantee.
+
+Cooldown is reactive: it responds after the provider rejects work. **Admission control** decides whether to start work at all. A simple scheduler spaces attempts apart before sending them. For an allowance of 60 attempts per minute, one attempt per second spreads demand evenly; use additional headroom when other clients share the account. The provider may also impose daily or endpoint-specific limits, so this calculation is only a starting schedule.
+
+Keep queued work bounded too. A queue that grows faster than the provider can drain it turns rate limiting into ever-increasing latency. Reject expired work before it consumes capacity, and give interactive reads priority only through an explicit scheduling policy.
+
+### Caches govern reuse
+
+A **cache hit** returns a reusable stored result; a **miss** needs another source. An entry is **fresh** within its permitted reuse interval and **stale** afterward. Our application cache uses `now < expires_at`, so equality means stale.
+
+A **cache key** identifies an answer, not merely a URL. Include the provider, API version, resource, relevant query values, language, and authorization scope when they affect the result. A **tenant** is a customer whose data must remain separate. Tenant identity must come from trusted authentication, not an arbitrary request parameter.
+
+The basic **cache-aside** process is:
+
+1. Authenticate and authorize the caller, then construct the key.
+2. Return a fresh entry if one exists.
+3. On a miss, pass through cooldown and rate admission checks.
+4. Fetch and validate the result. Cache only eligible successes with an explicit expiry.
+
+Storage permission and freshness are distinct. In ordinary HTTP caching, `no-store` prohibits storage, unqualified `no-cache` requires validation before reuse, and unqualified `private` prevents shared-cache storage. `max-age` supplies a freshness lifetime. `Vary` identifies request headers needed to select a representation. See [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).
+
+Our examples use an endpoint-specific application policy, not a general HTTP cache. Real HTTP age includes upstream age and transfer time; do not restart `max-age` at full length when receiving an already-aged response. A custom TTL must also respect provider terms and the product's freshness needs.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Recover from 429 | Retry every waiting caller immediately | Share cooldown across the affected quota scope |
+| Keep data recent | Extend expiry on every cache hit | Anchor expiry to fetch or successful validation |
+| Separate customers | Key only by parcel number | Include the authorized customer scope |
+| Bound memory | Assume expired entries disappear | Evict entries and enforce a capacity limit |
+
+## Diagrams and flows
+
+<Figure caption="A miss receives 429; a later attempt fills the cache" alt="Sequence showing the caller, API client, cache, quota gate, and provider during a rate-limit response and subsequent successful request.">
+
+```mermaid alt="The caller requests a parcel. A cache miss reaches the provider through the quota gate. A 429 sets cooldown. A later admitted request gets 200 and stores an expiring result."
+sequenceDiagram
+  participant U as Caller
+  participant A as API client
+  participant C as Cache
+  participant G as Quota gate
+  participant P as Provider
+  U->>A: 1. Read parcel
+  A->>C: 2. Look up key
+  C-->>A: Miss
+  A->>G: 3. Check admission
+  G-->>A: Allowed
+  A->>P: 4. GET parcel
+  P-->>A: 429, Retry-After: 5
+  A->>G: 5. Record cooldown
+  A-->>U: Defer read
+  U->>A: 6. Read after cooldown
+  A->>C: Recheck key
+  C-->>A: Miss
+  A->>G: Recheck admission
+  G-->>A: Allowed
+  A->>P: GET parcel
+  P-->>A: 200, validated body
+  A->>C: Store body and expiry
+  A-->>U: Return parcel
+```
+
+<Fragment slot="guide">
+Read downward in time: the cache stores answers, the quota gate stores permission state, and the provider sees only admitted misses. Step 6 is another bounded attempt; the diagram omits unrelated callers and transport timeouts.
+</Fragment>
+</Figure>
+
+<Figure caption="Two independent state machines" alt="Cache state changes from missing to fresh to stale. Request permission changes between eligible and cooling down.">
+
+```mermaid alt="Cache transitions: missing to fresh on success, fresh to stale at expiry, stale to fresh on refresh. Gate transitions: eligible to cooling on a rate-limit signal, cooling to eligible after the wait."
+stateDiagram-v2
+  state "Cache entry" as Cache {
+    Missing --> Fresh: eligible success
+    Fresh --> Stale: expiry reached
+    Stale --> Fresh: successful refresh
+    Stale --> Missing: eviction
+  }
+  state "Quota gate" as Gate {
+    Eligible --> Cooling: rate-limit signal
+    Cooling --> Eligible: cooldown elapsed
+  }
+```
+
+<Fragment slot="guide">
+Read each box separately: a transition in the gate never renews the cache entry. “Eligible” means cooldown has ended; proactive rate and concurrency checks can still deny an attempt.
+</Fragment>
+</Figure>
+
+<Stepper title="Predict the two deadlines">
+<Step title="At time 0: store an answer">
+The parcel result expires at time 10. The gate has no cooldown. State: **fresh / eligible**.
+</Step>
+<Step title="At time 2: another key receives 429">
+The same provider credential must wait five seconds, until time 7. The first parcel still expires at 10. State: **fresh / cooling**; it can answer a cache hit.
+</Step>
+<Step title="At time 10: the original answer expires">
+The gate's deadline has passed, but the cached answer cannot be reused directly. State: **stale / eligible**; refresh it through the gate.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+These independent examples run on **CPython 3.13.1**. Outputs were checked locally. Times are injected numbers representing seconds; no example sleeps, opens a socket, or uses an API key.
+
+### 1. Minimal: test the expiry boundary
+
+An answer fetched at time 10 has a five-second TTL. Predict the last line before running.
+
+```python run title="expiry_boundary.py"
+fetched_at = 10.0
+expires_at = fetched_at + 5.0
+for now in (10.0, 14.9, 15.0):
+    print(f"{now:.1f}: fresh={now < expires_at}")
+```
+
+```output
+10.0: fresh=True
+14.9: fresh=True
+15.0: fresh=False
+```
+
+**Execution flow.** The deadline remains fixed while the clock advances. Reading the entry never moves that deadline.
+
+### 2. Intermediate: isolate cached answers
+
+This fictional endpoint permits a ten-second application TTL. All calls use one provider, version, and language, so its variable key fields are tenant and parcel. Cached strings cannot be mutated by callers.
+
+```python run title="parcel_cache.py"
+cache: dict[tuple[str, str], tuple[str, float]] = {}
+calls = 0
+
+def read_parcel(tenant: str, parcel: str, now: float) -> str:
+    global calls
+    key = (tenant, parcel)
+    entry = cache.get(key)
+    if entry is not None and now < entry[1]:
+        return entry[0]
+    calls += 1
+    value = f"{tenant}/{parcel}: update {calls}"
+    cache[key] = (value, now + 10.0)
+    return value
+
+print(read_parcel("shop-a", "P7", 0.0))
+print(read_parcel("shop-a", "P7", 9.0))
+print(read_parcel("shop-b", "P7", 9.0))
+print(read_parcel("shop-a", "P7", 10.0))
+print("upstream calls:", calls)
+```
+
+```output
+shop-a/P7: update 1
+shop-a/P7: update 1
+shop-b/P7: update 2
+shop-a/P7: update 3
+upstream calls: 3
+```
+
+**Common mistake.** Removing `tenant` from the key makes the third read return shop A's answer. Authentication must still run before this helper, including on hits. This small dictionary demonstrates lookup behavior; a production cache also needs capacity and eviction policies.
+
+### 3. Advanced: parse the waiting instruction
+
+The parser returns `None` for unusable input, leaving fallback policy to its caller. Its wall-clock argument is timezone-aware; the example fixes it so output is repeatable.
+
+```python run title="retry_after.py"
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import re
+
+def retry_after(value: str | None, now: datetime) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    try:
+        if re.fullmatch(r"[0-9]+", value):
+            return float(int(value))
+        target = parsedate_to_datetime(value)
+        if target.tzinfo is None:
+            return None
+        return max(0.0, (target - now).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+now = datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc)
+for header in ("5", "Thu, 12 Nov 2026 12:00:08 GMT", "bad", "-1"):
+    print(retry_after(header, now))
+```
+
+```output
+5.0
+8.0
+None
+None
+```
+
+**Execution flow.** Digits become seconds; dates become a duration relative to the supplied clock; invalid input selects fallback handling. Past dates yield zero. Clock skew can affect date conversion, so synchronize clocks and retain a conservative backoff even when the parsed delay is zero.
+
+### 4. Real world: cache hits during a shared cooldown
+
+This simulation models two parcels under one provider credential. The fake transport returns normalized replies: `wait` already represents parsed seconds, and `cacheable` represents the endpoint's storage policy. It returns immediately, so time does not advance during a fetch.
+
+```python run title="shared_cooldown.py"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    body: str = ""
+    wait: float = 0.0
+    cacheable: bool = True
+
+class Client:
+    def __init__(self) -> None:
+        self.cache: dict[str, tuple[str, float]] = {}
+        self.blocked_until = 0.0
+        self.calls = 0
+        self.replies = iter([
+            Reply(200, "P7: in transit"),
+            Reply(429, wait=5.0, cacheable=False),
+            Reply(200, "P8: delivered"),
+        ])
+
+    def read(self, parcel: str, now: float) -> str:
+        entry = self.cache.get(parcel)
+        if entry is not None and now < entry[1]:
+            return "hit: " + entry[0]
+        if now < self.blocked_until:
+            return "deferred locally"
+        self.calls += 1
+        response = next(self.replies)
+        if response.status == 429:
+            self.blocked_until = max(self.blocked_until, now + response.wait)
+            return "deferred by provider"
+        if response.status != 200:
+            return "provider error"
+        if response.cacheable:
+            self.cache[parcel] = (response.body, now + 10.0)
+        return "fetched: " + response.body
+
+client = Client()
+for parcel, now in [("P7", 0.0), ("P8", 1.0), ("P7", 2.0),
+                    ("P8", 2.0), ("P8", 6.0)]:
+    print(client.read(parcel, now))
+print("upstream calls:", client.calls)
+```
+
+```output
+fetched: P7: in transit
+deferred by provider
+hit: P7: in transit
+deferred locally
+fetched: P8: delivered
+upstream calls: 3
+```
+
+**Execution flow.** The hit at time 2 bypasses cooldown safely. The miss at time 2 consumes no upstream attempt. Each invocation makes at most one attempt, handing deferral to the caller instead of hiding an unbounded retry loop.
+
+This client belongs to one already-authorized tenant and one credential. Sharing it between tenants requires the previous example's key design. A real adapter must validate bodies, apply storage rules, and bound transport time. Recheck time after I/O; set expiry from the accepted response's remaining freshness, not a stale pre-request timestamp.
+
+This is a reactive cooldown demonstration. It does not implement the proactive rate scheduler or cross-process coordination described above. Add those controls at the same admission boundary before using this pattern with a live provider.
+
+**Alternative implementations.** A background job can reschedule deferred work. An interactive request can return temporary unavailability. An automatic retry wrapper may retry within an attempt limit and deadline, but it must pass through the same gate again.
+
+### 5. Debugging: a hot entry never expires
+
+The following deliberate bug renews an entry each time someone reads it. The output exposes why a ten-second TTL can preserve old data indefinitely.
+
+```python run title="debug_sliding_expiry.py"
+expires_at = 10.0
+for now in (9.0, 18.0, 27.0):
+    hit = now < expires_at
+    if hit:
+        expires_at = now + 10.0  # BUG: read time replaces refresh time.
+    print(f"now={now:.0f} hit={hit} expiry={expires_at:.0f}")
+```
+
+```output
+now=9 hit=True expiry=19
+now=18 hit=True expiry=28
+now=27 hit=True expiry=37
+```
+
+**Debugging procedure.** Record fetch time, lookup time, and stored expiry. Reproduce with requests just before each expiry. Find the write that moves expiry without refreshing data, remove it, and test immediately before and exactly at the original boundary. Sliding expiry can suit an inactivity timer; it does not bound data age.
+
+## Mental model
+
+**A saved answer has an expiration date; permission to ask has a separate appointment time.** Check the answer first, then permission. This simplifies real systems: one request may face several quota scopes and several freshness constraints.
+
+## How it works underneath
+
+Use a **monotonic clock**, one that does not move backward due to wall-clock adjustments, for local elapsed durations. Python 3.13 provides [`time.monotonic()`](https://docs.python.org/3.13/library/time.html#time.monotonic). Convert an HTTP date using wall time, then record the resulting duration against the monotonic clock. Do not persist or exchange raw monotonic deadlines between hosts; use a shared store's expiration mechanism for shared state.
+
+Two processes can miss the same entry simultaneously. This **cache stampede** sends duplicate refreshes upstream. **Request coalescing**, also called single-flight, lets one caller fetch while others wait for that key's result. Coordination must cover every participating process; a local lock covers only its process. Give waits and locks deadlines, recheck the cache after acquiring the lock, and release ownership on failure.
+
+An **ETag** identifies a response version. **Conditional revalidation** sends that tag in `If-None-Match`; `304 Not Modified` permits reuse of the stored body with updated metadata. Revalidation still contacts the provider, so quota savings depend on its rules. These HTTP cache mechanisms are specified in [RFC 9111 §4.3](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.3).
+
+## Misconceptions
+
+<Callout type="misconception" title="If I have retries, I have handled rate limits">
+Retries create more attempts. You also need shared admission control, bounded waiting, and reduced demand. Retrying separately in both a library and its caller can multiply attempts.
+</Callout>
+
+<Callout type="misconception" title="A fresh entry proves the provider's value has not changed">
+Freshness is permission to reuse, not proof of current truth. A parcel may change state one second after you fetch it. The product decides whether that delay is acceptable.
+</Callout>
+
+<Callout type="misconception" title="My cache key is safe because the URL is unique">
+The same URL can return different customers' data. Include every relevant identity boundary and reauthorize callers before returning cached results.
+</Callout>
+
+<Callout type="misconception" title="Each worker gets the credential's full allowance">
+Workers sharing a credential may share its quota. Four independent limiters allowing ten requests per second can collectively send forty. Coordinate admission or allocate a conservative share to each worker.
+</Callout>
+
+<Callout type="still-confused" title="Write two yes-or-no answers">
+At time 12, the answer expired at 10 and cooldown ends at 20. “Can I reuse?” is no. “Can I fetch?” is also no. At time 21, only the second answer changes. You need a refresh, not a longer expiry on the old answer.
+</Callout>
+
+## In practice
+
+Estimate demand before choosing infrastructure. If the application receives 1,000 reads per minute and 80% hit the cache, 200 reads need upstream work. If those misses average 1.5 attempts each, expect about 300 upstream attempts per minute. This average hides bursts and cold starts; measure both.
+
+Track cache hits, misses, entry age, upstream attempts, 429 counts, deferred work, and time spent waiting. Break metrics down by provider and quota category. Avoid raw tokens, personal data, and unbounded customer identifiers in logs or metric labels.
+
+Bound cache memory. **Eviction** removes stored entries, for example when capacity is reached; expiry alone does not necessarily reclaim memory. Successful writes may require **invalidation**, explicitly removing related cached answers. Keep permission changes and data-deletion requirements in that policy too.
+
+At larger scale, put quota admission near the shared credential boundary. Reserve capacity atomically: checking a counter and incrementing it as separate operations allows concurrent callers to overspend. Releasing a cooldown can create another burst, so continue pacing attempts afterward.
+
+Do not cache a one-off request merely because caching is available. Do not serve stale payment authorization or inventory promises without a product rule that permits it. A bounded queue, fewer polls, or provider notifications may solve the actual problem more simply.
+
+## Design perspective
+
+| Strategy | Main benefit | Main cost or limit |
+|---|---|---|
+| Fresh request through a gate | No local data staleness | Every read needs provider capacity |
+| Application TTL cache | Avoids network work on hits | Data may change during the TTL |
+| Conditional revalidation | Reuses unchanged response bodies | Still incurs a round trip |
+| Explicit stale fallback | Can answer during an outage | Needs a maximum age and user-visible meaning |
+
+```mermaid caption="Choose a response policy" alt="Decision flow: storage forbidden means call through the gate; permitted storage with acceptable bounded age means use TTL; otherwise use conditional validation when supported or fetch."
+flowchart TB
+  S{"Storage permitted?"} -->|no| F["Fetch through gate" ]
+  S -->|yes| A{"Bounded age acceptable?"}
+  A -->|yes| T["TTL plus gate on miss"]
+  A -->|no| V{"Validator available?"}
+  V -->|yes| R["Revalidate through gate"]
+  V -->|no| F
+```
+
+Read from the top: policy permission comes before performance, and every branch that needs network work uses admission control. A stale fallback requires separate explicit approval in the product's freshness policy.
+
+Provider restrictions still apply: a product preference cannot override a requirement to validate before reuse. For example, `must-revalidate` prevents serving an expired HTTP response without successful validation. When a shared cache fails, keep the quota gate active; turning every failed lookup into an unrestricted upstream call can overwhelm the provider.
+
+**Public-system example.** GitHub documents `Retry-After`, exhausted-quota reset headers, and separate secondary-limit handling. It also documents that appropriately authorized conditional requests returning 304 do not consume the primary quota. That is a provider-specific benefit, not a universal property of HTTP. See [GitHub's integration guidance](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api).
+
+The architectural consequence is to centralize provider policy in the API client or its scheduler. Individual screens should not invent different cache keys, retry loops, or quota assumptions.
+
+<Callout type="design" title="The design-review question">
+“If every application instance misses this key at once, who controls the next upstream attempt, and what can each caller safely receive while it waits?”
+</Callout>
+
+## Exercises
+
+Work from classification to boundary tests, then design a shared read path. Predict outcomes before running code.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain.** A quota scope groups competing attempts. A TTL bounds reuse. A cooldown postpones network work. A cache key identifies equivalent authorized answers. Coalescing joins concurrent refreshes for one key.
+
+| Expression or signal | Meaning |
+|---|---|
+| `now < expires_at` | Cached answer remains reusable under this TTL policy |
+| `now < blocked_until` | Another upstream attempt must wait |
+| `max(server_wait, backoff) + jitter` | Delay that never undercuts the provider's wait |
+| `Retry-After` | Seconds or an HTTP date; parse before scheduling |
+| `If-None-Match` | Ask whether a stored version still matches |
+
+**Rules.** Count upstream attempts separately from user requests. Never renew data freshness merely because someone read it. Cache lookup must preserve authorization boundaries.
+
+**Interview checks.** Why can a high hit ratio coexist with many 429s? Hits may hide a burst of simultaneous misses or repeated retries. Why can a circuit breaker remain healthy during quota exhaustion? A provider can be operational while denying your account further capacity.
+
+**Connection.** Reproduce these timing boundaries with the controlled responses in [mocking external APIs](/learn/5-backend/integrations/mocking-external-apis/); real sleeps make such tests slower and less reliable.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace freshness and cooldown independently, including equality at each deadline.
+- Implement and test a tenant-safe cache and a bounded retry scheduling decision.
+- Choose acceptable data age and explain who coordinates attempts across workers.
+
+</Checkpoint>
+
+<MasteryChecklist />

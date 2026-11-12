@@ -32,7 +32,7 @@ def verify(raw: bytes, sent_at: str, signature: str, now: int) -> bool:
 
 
 def open_db(path: str) -> sqlite3.Connection:
-    db = sqlite3.connect(path, isolation_level=None)
+    db = sqlite3.connect(path, autocommit=True)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS inbox (
             source TEXT NOT NULL,
@@ -67,7 +67,7 @@ def receive(
         return 401, "rejected"
     try:
         event = json.loads(raw)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
         return 400, "bad JSON"
     if not isinstance(event, dict) or set(event) != {"id", "type", "order_id"}:
         return 400, "bad shape"

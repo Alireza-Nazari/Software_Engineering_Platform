@@ -191,3 +191,13 @@ type-hints: callable-and-abstract-collections, generics). lazy-evaluation was br
 counts: Stage 0 31/32, Stage 1 140/194, Stage 2 7/180, Stage 5 21/300.
 lint 0 errors, verify-code 76/76 blocks pass for the merged lessons, build ok.
 Next: review and promote Stage 1 and Stage 5 drafts, remaining Stage 1 lessons (54), finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 fastapi, rest-api-design, graphql, email-and-files wave)
+Merged 13 Stage 5 lesson branches (fastapi: fastapi-parameters, dependency-scopes-and-overrides; rest-api-design:
+api-documentation, versioning, compatibility-and-deprecation, style-guides-and-consistency; graphql: schema-and-types,
+queries-and-mutations, fragments-and-subscriptions, resolvers; email-and-files: file-uploads, streaming-large-files,
+object-storage-and-presigned-urls). Fixed two MDX build failures (raw `<coroutine ...>` in graphql/resolvers and braces in
+SVG text in rest-api-design/api-documentation). lint 0 errors, build ok. verify-code: 2607/2640 blocks pass; the 32 failures
+are exercises needing fastapi/pydantic/django/flask installed in the interpreter (ModuleNotFoundError) plus 2 existing
+config-formats blocks. Lessons complete: Stage 0 31/32, Stage 1 140/194, Stage 2 7/180, Stage 5 23/300 (201 total).
+Next: last Stage 0 lesson, remaining Stage 1 lessons (54), then Stage 2 and the rest of Stage 5.

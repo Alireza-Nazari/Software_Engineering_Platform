@@ -20,14 +20,16 @@ async def authenticated_user() -> str:
     raise WebSocketException(code=1008)
 
 
-async def read_messages(ws: WebSocket, peer: Peer, room: str) -> int:
+async def receive_messages(ws: WebSocket, peer: Peer, room: str) -> int:
     while True:
         event = await ws.receive()
         if event["type"] == "websocket.disconnect":
             return 1000
         text = event.get("text")
-        if not isinstance(text, str) or len(text.encode("utf-8")) > 1024:
-            return 1008
+        if not isinstance(text, str):
+            return 1003  # binary frame: unacceptable data type
+        if len(text.encode("utf-8")) > 1024:
+            return 1009  # message too big
         hub.publish(peer, room, text)
 
 
@@ -54,14 +56,14 @@ async def chat(
     try:
         hub.join(peer, room)
         peer.outbox.put_nowait(f"joined {room}")
-        reader = asyncio.create_task(read_messages(ws, peer, room))
+        receiver = asyncio.create_task(receive_messages(ws, peer, room))
         writer = asyncio.create_task(write_messages(ws, peer))
         stopper = asyncio.create_task(peer.stopped.wait())
-        tasks = [reader, writer, stopper]
+        tasks = [receiver, writer, stopper]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
-        code = reader.result() if reader in done else 1000
+        code = receiver.result() if receiver in done else 1000
         if stopper in done:
             code = 1008
     except (WebSocketDisconnect, OSError):

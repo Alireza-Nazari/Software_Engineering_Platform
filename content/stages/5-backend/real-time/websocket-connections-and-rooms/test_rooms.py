@@ -114,9 +114,9 @@ class EndpointTests(unittest.TestCase):
                         self.fail("handshake should be rejected")
                 self.assertFalse(hub.peers)
 
-    def test_invalid_payloads_close_with_policy_code(self) -> None:
+    def test_invalid_payloads_close_with_specific_codes(self) -> None:
         with TestClient(app) as client:
-            for binary in (False, True):
+            for binary, expected in ((False, 1009), (True, 1003)):
                 with client.websocket_connect("/ws/blue", headers=headers("alice")) as ws:
                     ws.receive_text()
                     if binary:
@@ -125,7 +125,7 @@ class EndpointTests(unittest.TestCase):
                         ws.send_text("x" * 1025)
                     with self.assertRaises(WebSocketDisconnect) as caught:
                         ws.receive_text()
-                    self.assertEqual(caught.exception.code, 1008)
+                    self.assertEqual(caught.exception.code, expected)
 
 
 class FailureTests(unittest.IsolatedAsyncioTestCase):

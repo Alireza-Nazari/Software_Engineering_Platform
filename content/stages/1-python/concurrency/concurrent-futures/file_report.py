@@ -20,7 +20,9 @@ def main() -> None:
             for future in as_completed(jobs):
                 name = jobs[future]
                 try:
-                    report[name] = f"{future.result()} lines"
+                    lines = future.result()
+                    unit = "line" if lines == 1 else "lines"
+                    report[name] = f"{lines} {unit}"
                 except FileNotFoundError:
                     report[name] = "missing"
         for name in sorted(report):

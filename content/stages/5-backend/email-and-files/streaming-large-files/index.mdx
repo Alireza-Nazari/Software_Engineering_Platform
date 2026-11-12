@@ -1,0 +1,726 @@
+---
+id: s5/email-and-files/streaming-large-files
+code: "5.17.04"
+title: "Streaming large files"
+description: "Transfer files with bounded reads, explain backpressure, and prevent interrupted uploads from becoming visible as complete files."
+stage: 5
+module: email-and-files
+slug: streaming-large-files
+order: 4
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I028]
+prerequisites: [s5/email-and-files/file-uploads]
+related: []
+usedLater: [s5/email-and-files/object-storage-and-presigned-urls]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [files, streaming, backpressure, memory, uploads, downloads]
+objectives:
+  - "Identify operations that retain a whole file despite reading it in chunks."
+  - "Estimate transfer memory from chunk size, queue capacity, and concurrent transfers."
+  - "Implement bounded reads with a byte limit and cleanup on failure."
+  - "Explain how a slow receiver controls production and why HTTP chunking is a separate concern."
+  - "Choose between an application stream, temporary storage, and direct file delivery."
+mastery:
+  recognize:
+    - "Spot unbounded read(), list(chunks), and growing queues in a transfer path."
+  explain:
+    - "Trace how a slow consumer eventually stops the source from reading more bytes."
+  implement:
+    - "Copy a binary stream using positive bounded reads and enforce the actual byte count."
+  debug:
+    - "Fix premature termination on a short read and demonstrate the fix with a test."
+  design:
+    - "Specify who closes resources and deletes partial uploads after failure or cancellation."
+  evaluate:
+    - "Estimate memory at a stated concurrency and identify buffers missing from the estimate."
+references:
+  - title: "io — Core tools for working with streams"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/io.html#io.BufferedIOBase.read
+    section: "Binary I/O; BufferedIOBase.read; BufferedIOBase.write"
+    version: "Python 3.13"
+    why: "Defines bounded binary reads, end-of-file behavior, and the difference between buffered and raw writes."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Streams — asyncio"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-stream.html#asyncio.StreamWriter.drain
+    section: "StreamWriter.write, drain, close, and wait_closed"
+    version: "Python 3.13"
+    why: "Explains the send buffer and the wait used by an asynchronous sender."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "shutil — High-level file operations"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/shutil.html#shutil.copyfileobj
+    section: "shutil.copyfileobj"
+    version: "Python 3.13"
+    why: "Provides a standard-library alternative when copying needs no custom validation or progress tracking."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "os — Miscellaneous operating system interfaces"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/os.html#os.replace
+    section: "os.replace"
+    version: "Python 3.13"
+    why: "Documents atomic replacement and the restriction on moves across filesystems."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "RFC 9112: HTTP/1.1"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke (editors), IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9112.html#name-chunked-transfer-coding
+    section: "6.3 Message Body Length; 7.1 Chunked Transfer Coding; 8 Handling Incomplete Messages"
+    version: "RFC 9112, June 2022"
+    why: "Separates HTTP message framing from application buffering and explains incomplete responses."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions (BCP 78)"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+Say your service sends a 2 GiB export. If it loads the whole file into memory first, ten users downloading at once need about 20 GiB of memory for the payload alone. Most servers would be killed by the operating system for using too much memory (an "OOM kill") or slow to a crawl as they swap to disk. Reading small pieces fixes this, but only if you also stop pieces from piling up when a client is slow. Streaming works when every stage limits what it holds and cleans up when a transfer stops.
+
+## Where it fits
+
+[File uploads](/learn/5-backend/email-and-files/file-uploads/) covered accepting and validating incoming files. This lesson follows their bytes through the service; it does not repeat multipart parsing or virus scanning. Next, [object storage and presigned URLs](/learn/5-backend/email-and-files/object-storage-and-presigned-urls/) introduces storage addressed by object keys and temporary permission links, which can move file delivery outside your application.
+
+```mermaid caption="Where this lesson sits" alt="Flowchart, left to right. File uploads leads to this lesson, streaming large files, which leads to object storage and presigned URLs."
+flowchart LR
+  UP["File uploads<br/>accept and validate"] --> THIS["Streaming large files<br/>move the bytes safely"]
+  THIS --> OS["Object storage and presigned URLs<br/>move delivery out of your app"]
+```
+
+## Intuitive explanation
+
+Imagine moving books from a storeroom to a classroom through a hallway, using small carts. A loader fills a cart. A teacher at the other end unloads it. Then the loader fills the next one. The pile of books can be huge, but you only ever need small carts.
+
+Each part of the picture has a name in software:
+
+| In the picture | In the lesson |
+|---|---|
+| The loader who fills carts | The **producer**, also called the **source**: it makes bytes |
+| The teacher who unloads carts | The **consumer**, also called the **sink**: it uses bytes |
+| One cartload of books | A **chunk**: one piece of bytes |
+| The hallway where full carts wait | A **queue** or **buffer**: a place holding bytes while they wait |
+| "The hallway fits only 2 carts" | The queue **capacity**: the most chunks it may hold |
+| The loader waits until there is room | **Backpressure**: a slow receiver makes the sender slow down |
+
+**Streaming** means using or forwarding pieces as they arrive, instead of collecting the whole input first.
+
+Now put a fast loader beside a slow teacher. If the hallway has no limit, carts keep arriving and the hallway fills with books. With a two-cart limit, the loader must stand and wait whenever the hallway is full. That waiting protects the building.
+
+Trace ten bytes with a four-byte cart: `abcd`, then `efgh`, then `ij`. After the receiver finishes each piece, the application can release it. The final piece does not need padding. Keeping all three pieces for later would undo the benefit.
+
+## Core explanation
+
+### The bounded transfer loop
+
+A **source** produces bytes; a **sink** consumes them. For a blocking binary file, the loop is:
+
+1. Read up to a positive chunk size from the source.
+2. Stop on `b""`, the end-of-file marker, abbreviated **EOF**.
+3. Count the actual bytes and reject a transfer that exceeds its limit.
+4. Write or process this chunk. If the sink is slow, this step waits (see the note below).
+5. Release it and repeat. Close owned resources on every exit path.
+
+Binary mode preserves byte values. Text mode works with characters and decoding, so it is the wrong default for copying arbitrary attachments. A read may return fewer bytes than requested; for the interfaces used here, only an empty read means EOF. A normal blocking `write()` does not return until the operating system has room for the bytes. So a plain loop like this one gets backpressure for free: when the sink is slow, the loop stops reading. You do not have to build the waiting yourself. (Some streams are "nonblocking", meaning a call returns at once instead of waiting. They need extra code and are not covered here.) See [Python's binary I/O contract](https://docs.python.org/3.13/library/io.html#io.BufferedIOBase.read).
+
+### What memory is bounded?
+
+Let `N` be file size, `C` chunk size, `Q` the maximum number of queued chunks, and `K` concurrent transfers. Whole-file buffering retains roughly `K × N` payload bytes. A bounded pipeline instead retains roughly `K × (Q + 2) × C`: queued pieces plus one being produced and one being consumed. This is a planning estimate, not an exact allocation count.
+
+With 20 transfers, two queued chunks, and 64 KiB chunks, that estimate is `20 × 4 × 64 KiB = 5 MiB`. Here KiB means 1,024 bytes; MiB means 1,024 KiB; GiB means 1,024 MiB. Buffering twenty 2 GiB files instead needs about 40 GiB of payload storage.
+
+Python objects, framework buffers, and operating-system buffers add overhead. A producer can briefly retain an old chunk while allocating the next. The useful claim is that memory scales with capacity and concurrency rather than file size. Both approaches still move `N` bytes: streaming changes retained memory, not the amount of data to transfer.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Read incrementally | `source.read()` without a size | Positive bounded reads |
+| Forward a generator | `list(chunks)` before sending | Consume each yielded chunk directly |
+| Process bytes | Append every chunk to a list | Update a count or checksum incrementally |
+| Handle a slow sink | Unbounded queue | Bounded queue whose producer waits |
+| Limit an upload | Trust a declared length alone | Count actual bytes as they arrive |
+
+A **generator** produces values on demand and pauses at `yield`. That gives demand control only while the consumer requests pieces incrementally. A **checksum** is a small value calculated from data to help detect changes; its calculation need not retain all the input.
+
+### Streaming and HTTP framing
+
+An HTTP body can be streamed even when its total size is known and sent in `Content-Length`. For an unknown-length HTTP/1.1 body, chunked transfer coding supplies length markers for pieces on the wire. HTTP chunks need not match Python read sizes. Let the HTTP implementation handle this framing; do not write those markers into application payload bytes. [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html#name-chunked-transfer-coding) defines that wire format.
+
+Before starting a download, check permission and whether the file can be opened. Once response headers have gone out, a later read error cannot become a fresh error status for the same response. Abort the failed transfer and record the failure. The client must not treat a truncated file as complete.
+
+**How the client knows it was truncated.** The client can only tell if the response says how it ends:
+
+- With `Content-Length`, the client counts bytes. If the connection ends after fewer bytes than declared, the download is incomplete.
+- With chunked coding, the body ends with a final chunk of size zero. If the connection ends before that chunk arrives, the download is incomplete ([RFC 9112 section 8](https://www.rfc-editor.org/rfc/rfc9112.html#name-handling-incomplete-messages)).
+
+So when a read fails halfway, the server must **abort** the connection (reset it), not finish the response normally. Sending the closing zero-size chunk, or just closing a cleanly framed response early, tells the client the file is complete. A body that ends only when the connection closes (no length, no chunking) is the worst case: a cut-off download looks exactly like a finished one.
+
+## Diagrams and flows
+
+<Figure caption="A download pauses when the receiver cannot accept more" alt="Sequence through client, HTTP server, application iterator, and file. The server stops requesting chunks while its output buffer is full.">
+
+```mermaid alt="Client requests a file; the application authorizes and opens it; the server pulls chunks only while output capacity permits."
+sequenceDiagram
+  participant C as Client
+  participant H as HTTP server
+  participant A as App iterator
+  participant F as File
+  C->>H: 1. Request download
+  H->>A: 2. Check access and open
+  A->>F: Open authorized file
+  F-->>A: Open handle
+  A-->>H: Response metadata
+  H-->>C: 3. Send headers
+  loop Until EOF or disconnect
+    H->>A: 4. Request next piece
+    A->>F: Read up to C bytes
+    F-->>A: Bytes or EOF
+    A-->>H: Yield piece or finish
+    H-->>C: 5. Send bytes
+    Note over H,A: Full output buffer: wait before next pull
+  end
+  H->>A: 6. Close on finish or failure
+  A->>F: Close handle
+```
+
+<Fragment slot="guide">
+Read downward through the numbered steps. The server asks the application for one piece at a time, and the pause when the output buffer is full stops the application from racing ahead. Network buffers allow a little read-ahead. The diagram leaves out a **proxy**, a server that forwards traffic and may buffer it too; check its settings as well.
+</Fragment>
+</Figure>
+
+<Figure caption="An upload becomes visible only after successful completion" alt="State diagram from receiving to checking to published; failures and cancellation lead to cleanup instead.">
+
+```mermaid alt="A temporary file receives data, is checked and closed, and is published by replacement; errors route to cleanup."
+stateDiagram-v2
+  [*] --> Receiving: Create private temporary file
+  Receiving --> Receiving: Write allowed chunk
+  Receiving --> Checking: Source reports clean completion
+  Receiving --> Cleanup: Error or cancellation
+  Checking --> Published: Checks pass and replace succeeds
+  Checking --> Cleanup: Check or replace fails
+  Cleanup --> [*]: Remove temporary file
+  Published --> [*]: Ready for readers
+```
+
+<Fragment slot="guide">
+Follow the success path downward, then each failure arrow to cleanup. The temporary file holds unfinished work. Publication is a separate step that decides what readers can see. Only the upload parser can say the upload finished cleanly; a broken connection is not a successful end of file.
+</Fragment>
+</Figure>
+
+<Stepper title="Occupancy with and without a bound">
+<Step title="Start: queue limit 2, consumer idle">
+
+```text
+bounded   (limit 2): queue [ _ _ ]   consumer: waiting
+unbounded (no limit): queue [ ]       consumer: waiting
+```
+
+Both pipelines start empty. The producer is fast and the consumer is slow.
+</Step>
+<Step title="Producer makes two chunks">
+
+```text
+bounded   (limit 2): queue [ 1 2 ]   consumer: still working on the first item
+unbounded (no limit): queue [ 1 2 ]
+```
+
+The consumer has not finished anything. Both queues hold two chunks so far.
+</Step>
+<Step title="Producer makes a third chunk">
+
+```text
+bounded   (limit 2): queue [ 1 2 ]   producer: WAITING (queue full)
+unbounded (no limit): queue [ 1 2 3 ]
+```
+
+The bounded queue is full, so the producer waits. The unbounded queue just grows. This is backpressure.
+</Step>
+<Step title="Consumer takes one chunk">
+
+```text
+bounded   (limit 2): queue [ 2 ]     consumer: working on 1
+unbounded (no limit): queue [ 2 3 4 5 ]  consumer: working on 1
+```
+
+One slot is free in the bounded queue. Meanwhile the unbounded producer kept running and has 4 chunks waiting.
+</Step>
+<Step title="Producer resumes, then the pattern repeats">
+
+```text
+bounded   (limit 2): queue [ 2 3 ]   producer: WAITING again
+unbounded (no limit): queue [ 2 3 4 5 6 7 8 ]
+```
+
+The bounded queue never holds more than 2, no matter how long the transfer runs. The unbounded queue keeps growing with the size of the file, which is exactly the memory problem streaming is meant to avoid.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+These independent examples use only the standard library. Their outputs were produced by running them with CPython 3.13.1 (and type-checked with `mypy --strict`). The browser runs them in Pyodide with Python 3.14.2. `BytesIO` is an in-memory binary file used for tiny test fixtures; it would itself retain the whole input if used to hold a large upload. The real-file example uses disk instead.
+
+### Minimal: see each piece
+
+Predict the last line before running this cell.
+
+```python run title="pieces.py"
+from io import BytesIO
+
+with BytesIO(b"abcdefghij") as source:
+    while chunk := source.read(4):
+        print(chunk)
+```
+
+```output
+b'abcd'
+b'efgh'
+b'ij'
+```
+
+**Execution flow.** Each iteration consumes one piece immediately. The next empty read ends the loop. Four bytes is a teaching size, not a recommended production setting.
+
+### Intermediate: copy and enforce a limit
+
+This function borrows its streams: the caller owns closing them. Its sink must accept a whole chunk or raise, as blocking buffered files and `BytesIO` do; raw socket writes need different handling.
+
+```python run title="limited_copy.py"
+from io import BytesIO
+from typing import BinaryIO
+
+
+def copy_limited(source: BinaryIO, sink: BinaryIO,
+                 limit: int, chunk_size: int = 65536) -> int:
+    if limit < 0 or chunk_size <= 0:
+        raise ValueError("invalid limit or chunk size")
+    total = 0
+    while chunk := source.read(chunk_size):
+        if len(chunk) > limit - total:
+            raise ValueError("file too large")
+        sink.write(chunk)
+        total += len(chunk)
+    return total
+
+
+with BytesIO(b"abcdefghij") as source, BytesIO() as sink:
+    print("copied:", copy_limited(source, sink, limit=10, chunk_size=4))
+    print(sink.getvalue())
+
+with BytesIO(b"abcdefghij") as source, BytesIO() as sink:
+    try:
+        copy_limited(source, sink, limit=9, chunk_size=4)
+    except ValueError as error:
+        print(error)
+    print("partial:", sink.getvalue())
+```
+
+```output
+copied: 10
+b'abcdefghij'
+file too large
+partial: b'abcdefgh'
+```
+
+**Common mistake.** Raising an exception does not undo earlier writes. The caller must discard partial output. The loop can read up to one extra chunk before detecting excess, but it never writes bytes beyond the limit.
+
+### Advanced: close an unfinished generator
+
+A download consumer can stop early. `closing` guarantees a call to the generator's `close()` method, which runs its `finally` block.
+
+```python run title="early_close.py"
+from collections.abc import Generator
+from contextlib import closing
+from io import BytesIO
+
+
+def pieces() -> Generator[bytes, None, None]:
+    with BytesIO(b"abcdefghij") as source:
+        try:
+            while chunk := source.read(4):
+                yield chunk
+        finally:
+            print("releasing source")
+    print("normal completion")
+
+
+with closing(pieces()) as stream:
+    print(next(stream))
+print("consumer stopped")
+```
+
+```output
+b'abcd'
+releasing source
+consumer stopped
+```
+
+**Execution flow.** Closing a suspended generator runs cleanup without reaching the normal-completion print. The code that connects your function to the web server needs the same guarantee when a client disconnects; do not rely on eventual garbage collection.
+
+### Real world: stage, check, then publish
+
+This receiving function assumes an already parsed, blocking binary source that raises an error if the network fails. `expected_size` is trusted application metadata, not an unchecked client claim. The caller supplies an authorized destination inside a private directory. The example intentionally replaces that destination; concurrent writers need separate destination names or coordination.
+
+```python run title="publish_upload.py"
+import os
+from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import BinaryIO
+
+
+def receive(source: BinaryIO, destination: Path,
+            expected_size: int, limit: int,
+            chunk_size: int = 65536) -> int:
+    if not 0 <= expected_size <= limit or chunk_size <= 0:
+        raise ValueError("invalid transfer settings")
+    pending: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="wb", dir=destination.parent,
+                                prefix=".upload-", delete=False) as sink:
+            pending = Path(sink.name)
+            total = 0
+            while chunk := source.read(chunk_size):
+                if len(chunk) > limit - total:
+                    raise ValueError("file too large")
+                sink.write(chunk)
+                total += len(chunk)
+            if total != expected_size:
+                raise ValueError("incomplete upload")
+        # Closing the file flushes it before publication.
+        os.replace(pending, destination)
+        return total
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+with TemporaryDirectory(dir=".") as directory:
+    target = Path(directory) / "report.bin"
+    with BytesIO(b"abcdefghij") as source:
+        print("published:", receive(source, target, 10, 10, 4))
+    with BytesIO(b"broken") as source:
+        try:
+            receive(source, target, 10, 10, 4)
+        except ValueError as error:
+            print(error)
+    print("still valid:", target.read_bytes() == b"abcdefghij")
+    print("temporary files:", len(list(target.parent.glob(".upload-*"))))
+```
+
+```output
+published: 10
+incomplete upload
+still valid: True
+temporary files: 0
+```
+
+**Execution flow.** The temporary file is on the destination filesystem. A successful [atomic replacement](https://docs.python.org/3.13/library/os.html#os.replace) changes the visible name in one operation; a failed receive leaves the previous file intact. This protects visibility, not crash durability, the guarantee that data survives a system failure. Content validation belongs before publication. The final `read_bytes()` checks a ten-byte fixture only; it is not part of the receiving path.
+
+### Backpressure: a bounded queue stalls the producer
+
+Here a fast producer feeds a slow consumer through a queue that holds at most 2 items. `await queue.put(n)` waits while the queue is full. The consumer takes three scheduler turns per item, so it is slower. The output order does not depend on the clock.
+
+```python run title="backpressure.py"
+import asyncio
+
+
+async def producer(queue: asyncio.Queue[int | None], log: list[str]) -> None:
+    for n in range(1, 6):
+        await queue.put(n)  # waits here while the queue is full
+        log.append(f"produced {n}")
+    await queue.put(None)  # end marker
+
+
+async def consumer(queue: asyncio.Queue[int | None], log: list[str]) -> None:
+    while (n := await queue.get()) is not None:
+        for _ in range(3):  # slow: three turns per item
+            await asyncio.sleep(0)
+        log.append(f"consumed {n}")
+
+
+async def main() -> None:
+    queue: asyncio.Queue[int | None] = asyncio.Queue(maxsize=2)
+    log: list[str] = []
+    await asyncio.gather(producer(queue, log), consumer(queue, log))
+    print("\n".join(log))
+
+
+asyncio.run(main())
+```
+
+```output
+produced 1
+produced 2
+produced 3
+consumed 1
+produced 4
+consumed 2
+produced 5
+consumed 3
+consumed 4
+consumed 5
+```
+
+**Execution flow.** The consumer grabs item 1 at once and works on it. The queue then holds items 2 and 3, so the producer cannot add item 4. Nothing is produced until `consumed 1` frees a slot: `produced 4` appears only after that line, and `produced 5` only after `consumed 2`. The producer never gets more than three items ahead (two queued, one in the consumer's hands). Change `maxsize=2` to `maxsize=0` (no limit) and the producer finishes all five items before the first `consumed` line.
+
+### Debugging demonstration: find hidden collection
+
+The two consumers below return the same first piece. Count how much input each has already requested.
+
+```python run title="hidden_collection.py"
+from collections.abc import Iterator
+
+
+def pieces(reads: list[int]) -> Iterator[bytes]:
+    for chunk in (b"abcd", b"efgh", b"ij"):
+        reads[0] += 1
+        yield chunk
+
+
+reads = [0]
+collected = list(pieces(reads))  # BUG: exhausts the source before sending.
+print("collected:", collected[0], "reads:", reads[0])
+
+reads = [0]
+stream = pieces(reads)
+print("on demand:", next(stream), "reads:", reads[0])
+```
+
+```output
+collected: b'abcd' reads: 3
+on demand: b'abcd' reads: 1
+```
+
+Debug in this order: hold the consumer after one piece, count upstream reads, inspect every collection or queue between them, and repeat with a larger input. Limited read-ahead is normal; growth with total file size reveals retention. Then test cancellation and check that resources return to their starting counts.
+
+**Alternative implementation.** For a plain file copy without limits or progress accounting, [shutil.copyfileobj](https://docs.python.org/3.13/library/shutil.html#shutil.copyfileobj) already performs chunked copying. A positive `length` selects its buffer size; a negative value requests copying without the chunk loop. Close or flush the destination before another reader uses it.
+
+## Mental model
+
+**Keep a bounded amount of work in flight, and give the receiver permission to slow the sender.**
+
+The single-cart picture is a simplification: real pipelines have several buffers and may overlap reading and writing. Count all those holding places, including any queue introduced by your own code.
+
+## How it works underneath
+
+A Python file object may buffer data above the operating system. The operating system also caches file pages and buffers outgoing network bytes. Finishing a write can mean only that a local buffer accepted data, not that the remote user saved it.
+
+A blocking `write()` is itself backpressure. It does not return until the operating system's socket or file buffer has room, so a slow client automatically slows a plain read-write loop.
+
+In asynchronous code (code that lets one thread juggle many transfers with `await`), waiting must be explicit. In Python 3.13 asynchronous network streams, `StreamWriter.write()` only adds bytes to an internal send buffer. Awaiting `drain()` pauses your code when that buffer grows past a size limit (its "high-water mark") and resumes when enough has been sent. This slows the sender when the receiver is slow, but it is not an acknowledgment from the remote user. [The stream documentation](https://docs.python.org/3.13/library/asyncio-stream.html#asyncio.StreamWriter.drain) specifies this behavior. Starting a new background task for every chunk defeats the bound, because the waiting chunks pile up inside those tasks.
+
+Blocking file operations still block when placed inside an `async def`. Use the web framework's file response, or run the disk work in a limited pool of helper threads. Adding asynchronous syntax alone changes neither disk behavior nor memory ownership.
+
+File-serving facilities can go further. On Linux and macOS, `os.sendfile` and `socket.sendfile` ask the kernel to copy bytes from the file straight to the socket. The bytes never pass through Python, so there is no chunk loop in your code and no copy into Python memory. This is what you gain by preferring the framework's file response for an unchanged file.
+
+<Callout type="deeper" title="Buffers, records, and retries">
+A chunk boundary has no inherent relationship to a line, a UTF-8 character, or a business record. An incremental decoder or parser preserves partial records between chunks. Likewise, a one-pass source cannot necessarily restart after failure: retries need a reopenable source or an explicit resume protocol. Streaming alone provides neither record boundaries nor resumability.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="I used `yield`, so memory is bounded">
+A consumer can still collect every yielded value. Inspect the complete path from source to sink, including any code that wraps every request ("middleware") and logs or changes response bodies.
+</Callout>
+
+<Callout type="misconception" title="A short read means the file ended">
+A nonempty short read is data. Process it and read again; use the source's documented EOF signal to stop.
+</Callout>
+
+<Callout type="misconception" title="Chunked HTTP means my app is streaming">
+Wire framing says how a receiver finds message boundaries. An application can buffer the entire body before sending a chunked response, or stream a body with a known length.
+</Callout>
+
+<Callout type="misconception" title="Streaming removes the need for upload limits">
+It bounds retained memory only if implemented throughout. An unlimited upload can still exhaust disk space or hold a connection indefinitely.
+</Callout>
+
+<Callout type="still-confused" title="Track produced minus consumed">
+After each step, subtract consumed bytes from produced bytes. If production can continue while consumption stays at zero, the difference grows. A bounded pipeline eventually refuses more production until consumption resumes. This accounting works whether the holding place is a list, a queue, or a network send buffer.
+</Callout>
+
+## In practice
+
+Start with a measured chunk size, such as 64 KiB, and tune against representative storage and clients. Larger chunks reduce per-call overhead but increase per-transfer memory. Test a slow client as well as a fast one; fast clients hide queue growth. Measure active transfers, byte counts, queue occupancy, memory, temporary disk use, and failures after response headers.
+
+Keep authorization ahead of file opening and use server-controlled paths. Enforce actual byte limits, disk quotas, and time limits. An idle timeout limits lack of progress; a total deadline bounds the entire transfer. Limit concurrency too: many individually bounded transfers can still exhaust a service. A killed process cannot run `finally`, so periodically remove abandoned staging files using an ownership and age policy.
+
+The real-world block is also included as `publish_upload.py` beside this lesson. If you have the course repository, run it from that folder. If you are reading on the website, copy the cell above into a file with that name.
+
+These commands test the lesson's claims on macOS or Linux. Each line says what it shows.
+
+```bash
+# 1. Run the staged-upload example. It prints the four lines shown above.
+python3 publish_upload.py
+
+# 2. Make a 200 MB test file. (macOS head does not accept "200M", so use a byte count.)
+head -c 200000000 /dev/urandom > big.bin
+
+# 3. Peak memory of a whole-file read. Use "time -l" on macOS, "time -v" on Linux.
+/usr/bin/time -l python3 -c "open('out.bin','wb').write(open('big.bin','rb').read())"
+
+# 4. Peak memory of a chunked copy. Compare "maximum resident set size" with step 3.
+/usr/bin/time -l python3 -c "import shutil; shutil.copyfileobj(open('big.bin','rb'), open('out.bin','wb'), 65536)"
+
+# 5. Serve the file (needs the FastAPI example below saved as app.py), then
+#    download it slowly: --limit-rate caps the client at 20 MB per second.
+uvicorn app:app --port 8791 &
+curl --limit-rate 20000k -o /dev/null -w "%{speed_download} bytes/s\n" localhost:8791/stream
+```
+
+On the test machine (macOS, CPython 3.13.1), step 3 reported a peak of about 215 MB (about the file size plus Python), while step 4 reported about 17 MB, for the same 200 MB file. Linux prints "Maximum resident set size" in kilobytes instead; the pattern is the same. The slow `curl` in step 5 averaged the limit (about 20 MB/s) while the server kept sending pieces, so memory stayed flat.
+
+### Streaming in a web framework
+
+[FastAPI](https://fastapi.tiangolo.com/) is built on Starlette. It offers all three tools from this lesson. This block needs a running server, so it is not a runnable cell. It was tested with FastAPI 0.136.3, Starlette 1.3.1, and uvicorn on Python 3.13.1.
+
+```python title="app.py"
+from collections.abc import Iterator
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+
+app = FastAPI()
+BIG = Path("big.bin")
+MAX_UPLOAD = 300 * 1024 * 1024
+
+
+def pieces(path: Path, chunk_size: int = 65536) -> Iterator[bytes]:
+    with path.open("rb") as source:  # closed even if the client leaves
+        while chunk := source.read(chunk_size):
+            yield chunk
+
+
+@app.get("/stream")  # you read and send the pieces yourself
+def stream() -> StreamingResponse:
+    return StreamingResponse(pieces(BIG),
+                             media_type="application/octet-stream")
+
+
+@app.get("/file")  # unchanged file: let the framework send it
+def file() -> FileResponse:
+    return FileResponse(BIG)
+
+
+@app.post("/upload")
+async def upload(request: Request) -> dict[str, int]:
+    total = 0
+    with Path("upload.tmp").open("wb") as sink:
+        async for chunk in request.stream():  # one piece at a time
+            total += len(chunk)
+            if total > MAX_UPLOAD:
+                raise HTTPException(413, "file too large")
+            sink.write(chunk)
+    return {"bytes": total}
+```
+
+`StreamingResponse` takes a generator and sends it with chunked coding (the server answers with `transfer-encoding: chunked`). `FileResponse` is the right choice for an unchanged file: it sets `Content-Length`, supports range requests, and can use the operating system's fast file-to-socket copy. `request.stream()` yields the upload one piece at a time, so the byte limit is enforced on what actually arrives. Test it with `curl -X POST --data-binary @big.bin localhost:8791/upload`, which returned `{"bytes":200000000}` here. This sketch only shows the limit: a real handler would also write to a temporary file and publish it as in `publish_upload.py`, and delete `upload.tmp` after the 413.
+
+The same ideas exist elsewhere. Django has `FileResponse` and `StreamingHttpResponse`. Behind nginx, an app can reply with an `X-Accel-Redirect` header so nginx sends the file itself using `sendfile`, and the Python process is free right away. Apache has the similar `X-Sendfile` header.
+
+Do not build custom streaming machinery for a tiny configuration file with a strict size bound. A whole-file read can be simpler there. For an existing download file, prefer `FileResponse` (FastAPI/Starlette or Django) or nginx `X-Accel-Redirect`, which handle protocol details without custom copying code.
+
+## Design perspective
+
+| Approach | Benefit | Cost or boundary |
+|---|---|---|
+| Whole-file read | Simple processing and retries | Memory grows with file size |
+| Application stream | Incremental transformation or counting | Own backpressure, cleanup, and limits |
+| Stage to disk | Validate before publication; reread later | Disk capacity and extra I/O |
+| Direct delivery from storage | Fewer long transfers through your app processes | Separate access and expiry policy |
+
+<Figure caption="Choose who owns the bytes" alt="Decision flow: small bounded data can be buffered; unchanged files can use direct delivery; validation needing a whole file uses staging; other processing can stream.">
+
+```mermaid alt="Questions about size, transformation, and validation lead to buffering, direct delivery, staging, or streaming."
+flowchart TB
+  A{"Small with a strict size bound?"} -->|yes| B["Whole-file read may suffice"]
+  A -->|no| C{"Unchanged download?"}
+  C -->|yes| D["File server or storage delivery"]
+  C -->|no| E{"Need whole-file validation?"}
+  E -->|yes| F["Stage privately, then publish"]
+  E -->|no| G["Stream with capacity limits"]
+```
+
+<Fragment slot="guide">
+Follow the questions from top to bottom. Each answer at the bottom says who holds the bytes: nobody (direct delivery), your disk (staging), or a small bounded buffer (streaming).
+</Fragment>
+</Figure>
+
+Staging trades disk space and latency for the ability to validate before exposure. Direct delivery separates the application's permission decision (is this user allowed?) from moving the bytes; the next lesson develops that design. Neither choice removes the need for access checks or operational limits.
+
+<Callout type="design" title="The review question">
+If the receiver stops for a minute, where do the next bytes wait, what bounds that space, and who releases resources when the transfer fails?
+</Callout>
+
+## Exercises
+
+Predict behavior first, then run the coding tests. Finish by calculating a memory budget and choosing a publication policy.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+Streaming concerns lifetime as much as size. A buffer holds pending bytes; backpressure limits production; EOF ends the source; publication makes an accepted result visible.
+
+| Operation | Meaning and pitfall |
+|---|---|
+| `read(n)` | Request at most `n` bytes on the binary interfaces used here; require positive `n`. |
+| `yield chunk` | Suspend until the consumer requests more; retained references still count. |
+| `write(chunk)` | Acceptance depends on the sink; raw writes may be partial. |
+| `await writer.drain()` | Wait until the send buffer has room, not client-side completion. |
+| `os.replace(temp, final)` | Publish by replacing a name; use the same filesystem. |
+
+**Rules.** Give every queue a capacity, every transfer a budget, and every resource an owner. Never equate successful headers with a successful complete download.
+
+**Interview checks.** Why can a generator still exhaust memory? Its consumer may retain everything. Why can an upload exception leave bytes on disk? Earlier writes are not rolled back. Why does lowering chunk size not fix unlimited concurrency? Total memory still grows with the number of transfers.
+
+**Connections.** File validation decides whether content is acceptable; streaming decides how much work remains in flight. The same capacity reasoning applies to database exports and background processing queues.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Transfer bytes with bounded reads, a checked byte count, and cleanup after failure.
+- Trace a stalled consumer through the pipeline and estimate retained memory at a stated concurrency.
+- Explain when a file becomes visible and how clients distinguish completion from a truncated transfer.
+
+</Checkpoint>
+
+<MasteryChecklist />

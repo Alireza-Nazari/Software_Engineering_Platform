@@ -47,6 +47,13 @@ def decode_product(payload: object, expected_sku: str) -> Product:
     return Product(sku=sku, stock=stock)
 
 
+# Failures that mean "no answer from the supplier". LocalProtocolError and
+# UnsupportedProtocol are our own bad request or URL, so they are NOT listed.
+PROVIDER_SIDE_FAILURES = (
+    httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError,
+)
+
+
 class CatalogClient:
     """Borrows an HTTP client. Its creator owns configuration and closing."""
 
@@ -60,7 +67,7 @@ class CatalogClient:
             response = self._http.get(
                 f"products/{sku}", params={"locale": "en-US"}
             )
-        except httpx.RequestError as exc:
+        except PROVIDER_SIDE_FAILURES as exc:
             raise CatalogUnavailable("catalog request failed") from exc
 
         if response.status_code == 404:

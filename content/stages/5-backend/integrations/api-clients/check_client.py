@@ -123,6 +123,19 @@ def check_network_failure() -> None:
             assert calls == 1
 
 
+    # Our own bad URL or request is a programming error, not a supplier outage.
+    for bug in [httpx.UnsupportedProtocol, httpx.LocalProtocolError]:
+        def provider(request: httpx.Request) -> httpx.Response:
+            raise bug("simulated caller bug", request=request)
+
+        with httpx.Client(
+            base_url="https://catalog.example/v1/",
+            timeout=2.0,
+            transport=httpx.MockTransport(provider),
+        ) as http:
+            expect_error(bug, lambda: CatalogClient(http).get_product("PEN-1"))
+
+
 if __name__ == "__main__":
     checks = [check_request_and_ownership, check_statuses,
               check_invalid_payloads, check_network_failure]

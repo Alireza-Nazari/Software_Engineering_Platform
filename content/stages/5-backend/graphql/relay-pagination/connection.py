@@ -32,7 +32,7 @@ def decode(cursor: str) -> int:
         if version != "v1" or not value.isascii() or not value.isdecimal():
             raise ValueError
         key = int(value)
-        if key <= 0:
+        if key <= 0 or str(key) != value:
             raise ValueError
         return key
     except (ValueError, Error, UnicodeError):

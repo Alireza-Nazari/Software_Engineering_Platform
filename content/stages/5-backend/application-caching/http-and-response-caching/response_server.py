@@ -1,10 +1,18 @@
-"""A tiny stdlib HTTP server for the catalog response cache; Python 3.13."""
+"""A tiny stdlib HTTP server for the catalog response cache; Python 3.13.
+
+Simplifications: the threaded server has no lock, so two simultaneous misses
+for one key can both build it; If-None-Match is an exact string comparison
+(no lists, no "*", no weak W/ tags, see RFC 9110 section 13.1.2); the price
+never changes while the server runs; the page number only selects the cache
+entry, because this demo has one product and every page has the same body.
+"""
 
 from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import time
+from urllib.parse import parse_qs, urlsplit
 
 
 @dataclass(frozen=True)
@@ -14,7 +22,7 @@ class Entry:
     expires_at: float
 
 
-ENTRIES: dict[str, Entry] = {}
+ENTRIES: dict[tuple[str, int, str], Entry] = {}
 BUILDS = 0
 TTL_SECONDS = 10
 
@@ -22,6 +30,12 @@ TTL_SECONDS = 10
 def resolve_language(header: str) -> str:
     """Map a raw Accept-Language value onto the two supported variants."""
     return "fr" if header.strip().lower().startswith("fr") else "en"
+
+
+def resolve_page(query: str) -> int:
+    """Clamp ?page= to 1..3 so a client cannot create unlimited keys."""
+    raw = parse_qs(query).get("page", ["1"])[0]
+    return min(max(int(raw), 1), 3) if raw.isdigit() else 1
 
 
 def render(language: str, price: int = 20) -> bytes:
@@ -40,7 +54,8 @@ class Handler(BaseHTTPRequestHandler):
         return  # keep the terminal quiet
 
     def do_GET(self) -> None:
-        if self.path == "/member":
+        parts = urlsplit(self.path)
+        if parts.path == "/member":
             body = render("en", price=18)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -49,18 +64,19 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path != "/catalog":
+        if parts.path != "/catalog":
             self.send_error(404)
             return
         language = resolve_language(self.headers.get("Accept-Language", ""))
+        key = ("/catalog", resolve_page(parts.query), language)
         now = time.monotonic()
-        entry = ENTRIES.get(language)
+        entry = ENTRIES.get(key)
         source = "HIT"
         if entry is None or now >= entry.expires_at:
             body = render(language)
             tag = '"' + sha256(body).hexdigest()[:12] + '"'
             entry = Entry(body, tag, now + TTL_SECONDS)
-            ENTRIES[language] = entry
+            ENTRIES[key] = entry
             source = "MISS"
         headers = {
             "Cache-Control": "public, no-cache",

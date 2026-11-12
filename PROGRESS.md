@@ -232,3 +232,14 @@ build ok. verify-code: only failure in these lessons is images-thumbnails-cdn ne
 Lessons complete: Stage 0 29/32, Stage 1 148/194, Stage 2 7/180, Stage 5 32/300, others none.
 Next: install pillow/django/fastapi/pydantic into the verify interpreter, remaining Stage 1 lessons (46), finish Stage 0,
 then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 3 number-representation and hardware wave)
+Merged 14 Stage 3 lesson branches (number-representation: bits-bytes-words, signed-integers-twos-complement,
+overflow-and-fixed-width-types, ieee-754-anatomy, float-special-values-and-rounding, ascii-latin1-code-points,
+utf-8-16-32-and-bom, endianness; hardware: von-neumann-architecture, cpu-alu-registers-program-counter, instruction-cycle,
+pipelining-and-branch-prediction, clock-speed-cores-hyperthreading, memory-hierarchy-and-latency-numbers). Lint 0 errors.
+Fixed a 10 s timeout in the memory-hierarchy optional timing cell (smaller workload). Remaining verify-code failures are
+environment only (pydantic/django not installed in the verify interpreter).
+Lessons complete: Stage 0 31/32, Stage 1 148/194, Stage 2 7/180, Stage 3 12/206, Stage 5 32/300, others none.
+Next: install pillow/django/fastapi/pydantic into the verify interpreter, remaining Stage 1 lessons (46), finish Stage 0,
+then Stage 2, the rest of Stage 3 and Stage 5.

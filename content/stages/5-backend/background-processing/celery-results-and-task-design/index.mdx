@@ -1,0 +1,618 @@
+---
+id: s5/background-processing/celery-results-and-task-design
+code: "5.16.04"
+title: "Result backends, small idempotent tasks and Celery in Django"
+description: "Choose a result backend, design tasks that tolerate repeated execution, and enqueue Django work after its database transaction commits."
+stage: 5
+module: background-processing
+slug: celery-results-and-task-design
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I016-08, S5-M08-I016-09, S5-M04-I016]
+prerequisites: [s5/background-processing/celery-workflows]
+related: [s5/background-processing/task-queues-and-celery, s5/background-processing/celery-routing-and-retries]
+usedLater: [s5/background-processing/scheduled-jobs, s5/background-processing/job-idempotency-and-dead-letters, s5/background-processing/outbox-pattern]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [celery, django, result-backends, idempotency, transactions, task-design]
+objectives:
+  - "Distinguish a broker message, a Celery result, and a durable application record."
+  - "Interpret task states without treating PENDING as proof of submission or readiness as success."
+  - "Choose result storage and cleanup policies for a concrete caller."
+  - "Implement a small task whose repeated execution preserves the intended database effect."
+  - "Integrate Celery with Django and publish work only after a successful commit."
+mastery:
+  recognize: ["Identify the broker, result backend, and application database in a deployment diagram."]
+  explain: ["Explain why PENDING, FAILURE, and a client wait timeout cannot prove that no side effect occurred."]
+  implement: ["Run the Celery and Django labs and preserve their outputs after a duplicate delivery."]
+  debug: ["Locate a publish-before-commit race and move publication to an on-commit callback."]
+  design: ["Choose a task boundary, stable operation key, result lifetime, and durable job record for an export service."]
+  evaluate: ["Evaluate whether a proposed idempotency guard remains safe across concurrent workers and process crashes."]
+references:
+  - title: "Tasks"
+    author: Celery Project
+    type: docs
+    url: https://docs.celeryq.dev/en/v5.7.0/userguide/tasks.html#states
+    section: "States; Tips and Best Practices: Granularity and Database transactions"
+    version: "Celery 5.7.0"
+    why: "Defines task states and explains why task boundaries and repeated execution matter."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Configuration and defaults"
+    author: Celery Project
+    type: docs
+    url: https://docs.celeryq.dev/en/v5.7.0/userguide/configuration.html#result-expires
+    section: "Task result backend settings; result_expires"
+    version: "Celery 5.7.0"
+    why: "Documents backend selection and the backend-dependent rules for expiring results."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "celery.result"
+    author: Celery Project
+    type: docs
+    url: https://docs.celeryq.dev/en/stable/reference/celery.result.html#celery.result.AsyncResult.get
+    section: "AsyncResult.get, ready, successful, state, and forget"
+    version: "Celery 5.7.0, stable page checked 2026-11-12"
+    why: "Specifies waiting, exception propagation, and result resource management."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "First steps with Django"
+    author: Celery Project
+    type: docs
+    url: https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html
+    section: "Using Celery with Django; Trigger tasks at the end of the database transaction; Extensions"
+    version: "Celery 5.7.0, stable page checked 2026-11-12"
+    why: "Shows app setup, shared tasks, on-commit publication, and Django result-storage extensions."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Database transactions"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/topics/db/transactions/#performing-actions-after-commit
+    section: "Performing actions after commit; Savepoints; Timing of execution"
+    version: "Django 5.2 LTS"
+    why: "Explains callback behavior on commit, rollback, and failure after commit."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A customer requests a report, closes the tab, and returns tomorrow. If the application keeps only a temporary Celery result, it may lose the report's status; if it repeats an unsafe task, it may add the same amount twice. In Django, publishing before the report row commits can also send a worker looking for data that does not exist yet.
+
+## Where it fits
+
+[Celery workflows](/learn/5-backend/background-processing/celery-workflows/) connected tasks into chains, groups, and chords. This lesson decides what each task owns and how callers observe its outcome. The next lesson adds [scheduled jobs](/learn/5-backend/background-processing/scheduled-jobs/), work triggered by a clock instead of a request.
+
+```mermaid caption="From composing tasks to operating them safely" alt="Task workflows lead to result storage and task boundaries, which lead to scheduled execution."
+flowchart TB
+  W["Task workflows"] -->|define each unit| T["Results and task design"]
+  T -->|repeat on a clock| S["Scheduled jobs"]
+```
+
+Read downward: workflow composition gives us units of work; this lesson gives each unit a safe effect and an observable outcome before scheduling repeats it.
+
+## Intuitive explanation
+
+Imagine a print shop. You submit order 42 for a report. The job tray holds instructions for the printer. A display announces which orders finished. The shop's order book records what you bought and where the finished report lives.
+
+These are three different responsibilities. Clearing yesterday's display must not erase your purchase. Printing the same order twice must not charge you twice. Handing the printer an order number before recording the order risks a lookup failure.
+
+In Celery, the **broker** carries task messages to **workers**, the processes that execute them. A **result backend** records or delivers execution outcomes. Your application's database holds durable business facts such as report ownership and completion. One server can host multiple responsibilities, but their meanings remain different.
+
+Here is the smallest repeated-effect example. The second assignment replaces the value for the same report instead of adding another report.
+
+```python run title="One report, two attempts"
+reports: dict[str, int] = {}
+for attempt in range(2):
+    reports["report-42"] = sum([1200, 800])
+print(reports)
+```
+
+```output
+{'report-42': 2000}
+```
+
+This dictionary is only an intuition aid. A production guarantee needs storage that survives restarts and coordinates competing workers.
+
+## Core explanation
+
+### Results answer a question about execution
+
+Calling `task.delay(...)` normally returns an **AsyncResult**, a handle containing the task ID and access to its backend. It does not contain the finished value immediately. Constructing `app.AsyncResult(task_id)` looks up an existing ID; it does not submit work.
+
+The **state** describes the latest execution information available to that backend. A **terminal state** means Celery considers that execution finished. It does not mean every possible business effect succeeded.
+
+| State | Interpretation | Is `ready()` true? |
+|---|---|---|
+| `PENDING` | Waiting, or no state is known for this ID | No |
+| `STARTED` | Execution started; requires `task_track_started=True` | No |
+| `RETRY` | Celery recorded a retry, another execution attempt | No |
+| `SUCCESS` | The task returned normally | Yes |
+| `FAILURE` | The task ended with an unhandled exception | Yes |
+| `REVOKED` | Execution was revoked; earlier effects may remain | Yes |
+
+An unknown ID and an expired result can both appear as `PENDING`. Keep your own job record to answer whether your application accepted a request. The state vocabulary comes from Celery's [task states](https://docs.celeryq.dev/en/v5.7.0/userguide/tasks.html#states).
+
+`get(timeout=10)` waits at most ten seconds for a result. By default it raises the task's exception on failure. A wait timeout stops the caller's wait; it does not stop the worker. Use `successful()` when success matters. `ready()` alone includes failures. These are separate questions in the [AsyncResult API](https://docs.celeryq.dev/en/stable/reference/celery.result.html#celery.result.AsyncResult.get).
+
+### Store only what a caller needs
+
+Returning a value from a task is not enough to make it available elsewhere: configure a result backend. Use `ignore_result=True` when no caller or workflow needs a task's result. A chord, which runs a callback after a group finishes, needs supported result storage and results enabled for its participating tasks.
+
+Choose a **retention period**, the time to keep execution metadata. `result_expires` defaults to one day; this lab's Django settings choose one hour. Cleanup depends on the backend: Redis can expire keys, while database cleanup needs a running cleanup schedule. `get()` does not universally delete stored data. Consume results deliberately and call `forget()` when no consumer needs them. Check the [backend settings](https://docs.celeryq.dev/en/v5.7.0/userguide/configuration.html#result-expires) for the selected implementation.
+
+Return a report ID or storage key, not a large report body. Store the report and its owner in application storage with its own retention policy. A task result is useful operational evidence, but it is a poor permanent receipt.
+
+### Idempotency belongs to the effect
+
+An operation is **idempotent** when repeating the same logical request leaves the intended persistent effect unchanged. Computing a report twice can be harmless. Incrementing a stored total twice is usually not. The return values may differ: the second attempt might report that the work was already done.
+
+A **side effect** is a change outside the function's local computation, such as writing a row or sending an email. A stable **operation key** identifies the intended business action across attempts. A report row's primary key works for one report request. A newly generated key on every retry does not.
+
+Use this procedure:
+
+1. Identify the logical operation and its stable input.
+2. Choose the persistent effect that should happen once.
+3. Enforce the guard and the effect in one database transaction or one conditional write.
+4. Repeat the operation, including after a simulated lost response, and check the stored effect.
+
+An **atomic** change happens as one indivisible unit. Checking a Python set and then updating a database is not atomic across workers. A result backend also does not generally prevent repeated execution when two messages carry the same task ID.
+
+### Small means a bounded responsibility
+
+**Task granularity** is how much work one message represents. Prefer a task with a bounded input, a clear completion condition, and one recoverable effect. Ten thousand customers in one task make a late failure expensive. One task per arithmetic addition wastes messaging overhead.
+
+For example, at an assumed two milliseconds of message overhead, ten thousand tiny tasks spend about twenty seconds on overhead alone. Batching a hundred records per task reduces that to a hundred messages, about 0.2 seconds of overhead. Those are illustrative inputs, not a Celery benchmark; larger batches also increase repeated work after failure.
+
+| Intention | Common wrong way | Better boundary |
+|---|---|---|
+| Prevent double counting | Increment again on every attempt | Store a result for one stable report ID |
+| Avoid duplicate execution | Remember IDs in a worker's set | Enforce a database constraint or conditional update |
+| Make Django data visible | Publish inside an uncommitted transaction | Publish through an on-commit callback |
+| Obtain a child result | Block a worker on `child.delay().get()` | Compose tasks with the workflows already learned |
+
+## Diagrams and flows
+
+<Figure caption="Deployment responsibilities for a report service" alt="An API host publishes to a broker, a worker host reads tasks, and both use distinct result and application stores.">
+
+```mermaid alt="API and worker processes communicate through a queue; execution metadata and durable reports go to different stores."
+flowchart TB
+  subgraph APIHost["API host"]
+    A("Django process")
+  end
+  subgraph QueueHost["Messaging host"]
+    Q[["Broker queue"]]
+  end
+  subgraph WorkerHost["Worker host"]
+    W("Celery worker")
+  end
+  subgraph DataHost["Data services"]
+    R[("Result backend")]
+    D[("Application database")]
+  end
+  A -.->|task ID and report ID| Q
+  Q -.->|delivery| W
+  W ==>|execution outcome| R
+  A -->|read outcome| R
+  A ==>|create report| D
+  W ==>|complete report| D
+```
+
+<Fragment slot="guide">
+Read the labeled arrows from API to queue to worker, then compare the two stores: one holds execution metadata, while the other preserves the report; the host boxes show possible deployment locations, not a requirement for four machines.
+</Fragment>
+</Figure>
+
+<Figure caption="Publish only after the report exists for other connections" alt="Numbered request flow commits a report before publishing its ID to a worker and storing the outcome.">
+
+```mermaid alt="The API commits first, an on-commit callback publishes second, and the worker reads and completes the report afterward."
+sequenceDiagram
+  participant A as Django API
+  participant D as App DB
+  participant Q as Broker
+  participant W as Worker
+  participant R as Results
+  A->>D: 1. Insert report in transaction
+  Note over A,D: Register on-commit callback
+  A->>D: 2. Commit
+  A-->>Q: 3. Publish report ID
+  Q-->>W: 4. Deliver task
+  W->>D: 5. Read and complete report
+  W->>R: 6. Store task outcome
+  A->>R: 7. Read execution status
+```
+
+<Fragment slot="guide">
+Follow the numbers: the API, database, broker, worker, and result backend participate in separate steps, and placing commit before publication prevents a worker from reading a row that the request later rolls back.
+</Fragment>
+</Figure>
+
+<Figure caption="Observable task states are a partial view" alt="Pending may lead directly to success or failure, or through started and retry; forgotten results appear unknown again.">
+
+```mermaid alt="Pending can become started, success, failure, or revoked; a started task can retry; removal of successful metadata leads back to an unknown lookup."
+stateDiagram-v2
+  PENDING --> STARTED: start tracking enabled
+  PENDING --> SUCCESS: success without start tracking
+  PENDING --> FAILURE: failure without start tracking
+  PENDING --> REVOKED: revocation recorded
+  STARTED --> RETRY: retry recorded
+  RETRY --> STARTED: next attempt tracked
+  STARTED --> SUCCESS: returns normally
+  STARTED --> FAILURE: raises unhandled error
+  SUCCESS --> Unknown: result removed
+  Unknown: Fresh lookup reports PENDING
+```
+
+<Fragment slot="guide">
+Read arrows as possible observations, not a mandatory history: intermediate writes may be missed, and the bottom transition removes metadata rather than restarting the task; retry completion and other revocation paths are omitted for clarity.
+</Fragment>
+</Figure>
+
+<Stepper title="One report survives a lost response">
+<Step title="1. Accept the request">
+The database contains report 42 with `ready=False`. The message carries `report_id=42`. The result backend has no completion record yet.
+</Step>
+<Step title="2. Complete the effect, lose the reply">
+The database now contains `ready=True, total_cents=2000`. Suppose the worker stops before recording its result. The caller still lacks success evidence, even though the report exists.
+</Step>
+<Step title="3. Repeat with the same report ID">
+Another attempt sees the same immutable input. Its conditional update finds no unfinished row, so the total stays 2000. It returns report ID 42, and the result backend can record success.
+</Step>
+</Stepper>
+
+Reading guide: compare the database and backend after each step; their disagreement explains why a missing response must not trigger an unguarded second effect.
+
+## Code laboratory
+
+These outputs were produced with **CPython 3.13.1, Celery 5.7.0, and Django 5.2.19**. The browser cells use the standard library. The files in `example/` run locally with installed dependencies; they use actual Celery worker threads, not eager execution. An **eager** task runs immediately in the calling process and cannot test message delivery.
+
+From the repository root, install the pinned dependencies and run the result lab. Installation output varies with the environment.
+
+```bash title="macOS or Linux terminal"
+cd content/stages/5-backend/background-processing/celery-results-and-task-design
+python3 -m venv .venv
+.venv/bin/python -m pip install -r example/requirements.txt
+.venv/bin/python example/results_lab.py
+```
+
+### Minimal: an idempotent report value
+
+Keep the calculation separate from transport. The input here is a fixed snapshot, meaning values captured for this particular report request.
+
+```python run title="Calculate the same snapshot twice"
+def total_cents(amounts: tuple[int, ...]) -> int:
+    return sum(amounts)
+
+snapshot = (1200, 800)
+print(total_cents(snapshot))
+print(total_cents(snapshot))
+```
+
+```output
+2000
+2000
+```
+
+**Execution flow.** Both calls read the same immutable input and return the same value. This makes computation repeatable; the next examples decide how to persist and observe it.
+
+### Intermediate: a real worker and a result handle
+
+`example/results_lab.py` creates a Celery app with `broker="memory://"` and `backend="cache+memory://"`. Both stores live in one process. The worker runs in another thread, so the caller still submits messages and reads results through Celery. This arrangement cannot connect separate processes or test Redis persistence.
+
+Here is the complete file. It submits each task, waits from the main thread, checks its state, and forgets its result.
+
+```python title="example/results_lab.py"
+from celery import Celery
+from celery.contrib.testing.worker import start_worker
+
+app = Celery("results_lab", broker="memory://", backend="cache+memory://")
+app.conf.update(task_serializer="json", result_serializer="json", accept_content=["json"])
+
+@app.task
+def add(left: int, right: int) -> int:
+    return left + right
+
+@app.task
+def reject() -> None:
+    raise ValueError("invalid report")
+
+def main() -> None:
+    unknown = app.AsyncResult("never-submitted")
+    print("unknown:", unknown.state, unknown.ready())
+    with start_worker(app, pool="solo", perform_ping_check=False, loglevel="CRITICAL"):
+        result = add.delay(2, 3)
+        value = result.get(timeout=10)
+        print("completed:", result.state, result.ready(), result.successful(), value)
+        failed = reject.delay()
+        try:
+            failed.get(timeout=10)
+        except ValueError as error:
+            print("caught:", str(error))
+        print("failed:", failed.state, failed.ready(), failed.successful())
+        result.forget()
+        failed.forget()
+        print("forgotten:", app.AsyncResult(result.id).state)
+
+if __name__ == "__main__":
+    main()
+```
+
+Running the command above prints:
+
+```text title="results_lab.py output"
+unknown: PENDING False
+completed: SUCCESS True True 5
+caught: invalid report
+failed: FAILURE True False
+forgotten: PENDING
+```
+
+**Debugging demonstration.** If a status page says “done” after a failure, reproduce the failing task and inspect `state`, `ready()`, and `successful()` together. The fourth line proves the bug: readiness includes failure. Render a failure outcome explicitly. The final line uses a fresh handle after `forget()`; an older handle may have cached a terminal result.
+
+### Advanced: keep the guard and effect together
+
+Suppose each logical credit should increase an account once. The operation key is a primary key, so the database rejects duplicates. Both the operation record and balance update participate in one transaction.
+
+```python run title="Atomic credit with a stable operation key"
+import sqlite3
+
+def credit(db: sqlite3.Connection, operation: str, cents: int) -> None:
+    with db:
+        inserted = db.execute(
+            "INSERT INTO operations VALUES (?, ?) "
+            "ON CONFLICT(operation) DO NOTHING",
+            (operation, cents),
+        )
+        if inserted.rowcount == 1:
+            db.execute("UPDATE account SET cents = cents + ?", (cents,))
+        else:
+            row = db.execute(
+                "SELECT cents FROM operations WHERE operation = ?", (operation,)
+            ).fetchone()
+            if row is None or row[0] != cents:
+                raise ValueError("operation key reused with different input")
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE operations (operation TEXT PRIMARY KEY, cents INTEGER)")
+db.execute("CREATE TABLE account (cents INTEGER)")
+db.execute("INSERT INTO account VALUES (0)")
+db.commit()
+credit(db, "credit-42", 500)
+credit(db, "credit-42", 500)  # A second attempt after a lost response.
+print("balance:", db.execute("SELECT cents FROM account").fetchone()[0])
+print("operations:", db.execute("SELECT COUNT(*) FROM operations").fetchone()[0])
+db.close()
+```
+
+```output
+balance: 500
+operations: 1
+```
+
+**Execution flow.** The first transaction inserts a key and changes the balance. The second inserts nothing and leaves the balance alone. A conflicting amount raises an error instead of silently reusing a key for a different operation.
+
+The cell uses an in-memory database so every run starts clean. Use durable database storage in a service; the uniqueness rule and transaction must still live there. Concurrent writers can encounter lock errors and need bounded retries. This sequential cell demonstrates the atomic design, not a concurrency benchmark.
+
+### Real world: wire the report task into Django
+
+The supplied `example/demo_project/` and `example/reports/` packages form a small Django project. Django's **ORM**, its object-to-database mapping layer, lets the task load a report by primary key. Pass that key in the message, rather than a model instance whose contents can become stale.
+
+The app setup follows Celery's [Django integration guide](https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html). This is the complete `example/demo_project/celery.py`:
+
+```python title="example/demo_project/celery.py"
+import os
+
+from celery import Celery
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "demo_project.settings")
+app = Celery("demo_project")
+app.config_from_object("django.conf:settings", namespace="CELERY")
+app.autodiscover_tasks()
+```
+
+The package's `__init__.py` imports `app` as `celery_app` and exports it through `__all__`. This loads Celery when Django imports the project. `settings.py` lists `reports` in `INSTALLED_APPS`; autodiscovery finds that app's `tasks.py`. The `CELERY` namespace turns settings such as `result_backend` into `CELERY_RESULT_BACKEND`.
+
+The report model stores the input snapshot, a nullable total, and a `ready` flag. Treat that snapshot as immutable: editing it later would change the meaning of a repeated attempt. Here is the complete task file:
+
+```python title="example/reports/tasks.py"
+from celery import shared_task
+
+from .models import Report
+
+@shared_task
+def build_report(report_id: int) -> int:
+    report = Report.objects.get(pk=report_id)
+    total = sum(report.amounts)
+    Report.objects.filter(pk=report_id, ready=False).update(
+        total_cents=total, ready=True
+    )
+    return report_id
+```
+
+`shared_task` registers the function without importing a particular project app. The update is one conditional database statement. Two attempts may both calculate a total, but only an unfinished row can transition to ready. This protects the persisted report; it would not protect an email inserted before the update.
+
+The complete service function creates the row and schedules its task:
+
+```python title="example/reports/services.py"
+from django.db import transaction
+
+from .models import Report
+from .tasks import build_report
+
+def request_report(amounts: list[int]) -> int:
+    with transaction.atomic():
+        report = Report.objects.create(amounts=amounts)
+        build_report.delay_on_commit(report.pk)
+    return int(report.pk)
+```
+
+`delay_on_commit()` uses Celery's Django task support, available since Celery 5.4. It registers publication after the outer transaction commits and returns no AsyncResult. With a custom task base, inherit from `celery.contrib.django.task.DjangoTask` to keep this helper. Our service returns the application report ID, which callers can use without knowing a Celery ID.
+
+The guard protects repeated task deliveries for the same report ID. Two calls to `request_report` create two reports; deduplicating repeated HTTP requests needs a separate, customer-scoped request key.
+
+**Alternative implementation.** `transaction.on_commit(partial(build_report.delay, report.pk))`, after importing `partial` from `functools`, expresses the same scheduling choice explicitly. `partial` binds the current ID immediately, avoiding a loop callback that accidentally reads a later variable value.
+
+Run the supplied verification driver from the lesson directory:
+
+```bash title="Run Django with an embedded Celery worker"
+.venv/bin/python example/django_lab.py
+```
+
+```text title="django_lab.py output"
+before commit: False
+after commit: True 2000
+after duplicate: 1 2000
+after rollback: 1
+```
+
+The driver creates a temporary SQLite database, starts a worker, and calls the service inside an outer transaction. It checks the committed report, deliberately delivers another task, and rolls back a second request. Django discards callbacks belonging to a rolled-back transaction. This behavior is specified in [performing actions after commit](https://docs.djangoproject.com/en/5.2/topics/db/transactions/#performing-actions-after-commit).
+
+## Mental model
+
+**The broker carries instructions, the backend reports execution, and the application database preserves meaning.** Make repeated instructions safe against that database.
+
+This is a simplification: a backend can also coordinate workflows, and external systems can own effects. The essential question remains where the authoritative fact lives.
+
+## How it works underneath
+
+Celery serializes a task's name, ID, and arguments into a message. **Serialization** converts values into transferable data; these examples use JSON. A worker resolves the registered name, reconstructs the arguments, and invokes the function. The producer's Python objects are not shared with a separate worker process.
+
+An **acknowledgment** tells the broker it may stop retaining a delivery. Acknowledgment timing affects loss and redelivery, but it is separate from saving a report and saving a result. Even late acknowledgments do not guarantee every worker termination causes redelivery. Revisit [routing and retries](/learn/5-backend/background-processing/celery-routing-and-retries/) when choosing delivery settings.
+
+Consider three writes: commit the report, store `SUCCESS`, acknowledge the message. They involve different services and do not form one transaction. A crash between them leaves partial evidence. This explains the stepper: a task can have a completed effect without a retrievable result.
+
+Django's `on_commit` fixes ordering, but it does not make publication atomic with the database commit. If publication fails after commit, the row stays. A later [outbox pattern](/learn/5-backend/background-processing/outbox-pattern/) stores a publication intention in the database transaction and lets another process deliver it. Until then, define how operators find and resubmit stranded jobs.
+
+## Misconceptions
+
+<Callout type="misconception" title="PENDING means my task is safely queued">
+It can also mean the backend knows nothing about the ID. Check your application's accepted-job record and publication evidence before diagnosing queue delay.
+</Callout>
+
+<Callout type="misconception" title="If get times out, the task was canceled">
+The caller stopped waiting. The worker may still finish, so an immediate repeat must use the same logical operation key and a safe effect.
+</Callout>
+
+<Callout type="misconception" title="The task ID makes my operation idempotent">
+An ID identifies execution metadata. Your database constraints, conditional writes, or external service's idempotency contract protect the business effect.
+</Callout>
+
+<Callout type="misconception" title="A small task cannot leave a partial effect">
+Even two lines can send an email and then crash before recording it. Small tasks reduce recovery scope; they do not create transactions across services.
+</Callout>
+
+<Callout type="misconception" title="on_commit guarantees that the broker gets the task">
+It guarantees when Django calls the callback after a successful transaction. Broker failure or process failure can still prevent publication.
+</Callout>
+
+<Callout type="still-confused" title="Keep three columns">
+Write three headings: “message,” “report row,” and “result.” After accepting report 42, write “published,” “unfinished,” and “unknown.” After the worker saves the report but loses its result, change only the middle column to “ready.” There is no contradiction: each column answers a different question. Decide whether repeating the effect is safe using the middle column, not an assumption about the last one.
+</Callout>
+
+## In practice
+
+Test the pure calculation first, then the task with a worker, then the deployed broker/backend combination. The supplied labs cover the first two. Memory transport is process-local; replacing it with Redis requires integration tests for connection failures, serialization, and retention under that deployment's configuration.
+
+For a conventional Django deployment, configure `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND` independently. Redis may serve both roles, but sharing a server also shares its capacity and failure risks. Django integration does not require `django-celery-results`; that optional extension adds ORM-backed result storage, installed through `INSTALLED_APPS`, migrations, and `CELERY_RESULT_BACKEND="django-db"`.
+
+Keep messages small. For a large export, store input and output in durable file or object storage and pass identifiers. Bound network calls with timeouts. Log both the application operation ID and task ID so two attempts can be related to one request.
+
+A result endpoint must check job ownership before exposing status or a download. A random-looking task ID is not authorization. Keep credentials and personal data out of arguments, results, and exception messages whenever possible. Accept JSON rather than enabling unsafe object deserialization for untrusted messages.
+
+When not to use Celery: a short, cheap calculation needed by the current response often belongs in a normal function. When work is already queued but nobody needs its return value, disable result storage if the surrounding workflow permits it. Neither decision removes the need to record important business outcomes.
+
+## Design perspective
+
+Choose storage by the readers and required lifetime, then choose tasks by recovery boundaries.
+
+| Result choice | Useful when | Main cost or limitation |
+|---|---|---|
+| No stored result | Only the application's durable effect matters | No result lookup; incompatible with result-dependent workflows |
+| Redis backend | Several processes need short-lived status | Memory, persistence, eviction, and expiry need operational choices |
+| Database backend | Relational querying and existing database operations fit | Writes, polling load, and cleanup consume database capacity |
+| RPC backend | The submitting client consumes its reply | Not a shared status store; results are tied to that client; chords unsupported |
+| Application job table, alongside any backend | Users need ownership, history, or durable completion | You must design status transitions and recovery |
+
+The RPC backend delivers result messages to the originating client, unlike a shared lookup store; Celery documents that distinction in [result backends](https://docs.celeryq.dev/en/v5.7.0/userguide/tasks.html#rpc-result-backend-rabbitmq-qpid).
+
+```mermaid caption="Choose storage from the consumer's need" alt="First preserve durable business facts; then decide whether callers or workflows need a shared result backend or no result storage."
+flowchart TB
+  A{"Need durable business history?"} -->|yes| D["Create an application job record"]
+  A -->|no| B{"Caller or workflow needs results?"}
+  D -->|then ask| B
+  B -->|no| N["Ignore task results"]
+  B -->|yes| C{"Several readers or a chord?"}
+  C -->|yes| S["Choose a supported shared backend"]
+  C -->|no| R["Shared backend or client reply"]
+```
+
+Read each labeled branch as a consumer requirement: the job table preserves business facts first, while the later branches choose how execution outcomes reach callers.
+
+For the report service, choose one task per bounded report snapshot. Keep the report row beyond result expiry. For very large reports, split into independently replaceable parts and combine them with the workflow tools from the prerequisite lesson. Smaller parts improve retry isolation but add messages and coordination.
+
+For email or payment effects, a local completion flag alone cannot close the gap between the external action and the flag update. Use the external service's stable idempotency key when available, or design reconciliation for ambiguous outcomes. [Job idempotency and dead letters](/learn/5-backend/background-processing/job-idempotency-and-dead-letters/) expands this recovery design; a dead-letter destination holds messages that need investigation after normal processing fails.
+
+<Callout type="design" title="The review question">
+“If this task takes effect and then loses its response, what prevents the next attempt from changing the business outcome twice?” Follow with: “Where can tomorrow's caller find the truth after the result expires?”
+</Callout>
+
+## Exercises
+
+Predict before running. The coding exercises use standard-library Python so you can practice the invariants without a broker.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** A broker delivers instructions; a result backend exposes execution metadata. Idempotency protects a logical operation's persistent effect. Granularity determines the work per message. An on-commit callback runs after the database transaction succeeds.
+
+| API or setting | Question it answers |
+|---|---|
+| `app.AsyncResult(task_id)` | How can I inspect this ID using this app's backend? |
+| `ready()` / `successful()` | Is execution terminal / did it succeed? |
+| `get(timeout=10)` | Can I obtain the value within this waiting budget? |
+| `forget()` / `result_expires` | When can execution metadata be removed? |
+| `ignore_result=True` | Can this task skip storing its normal result? |
+| `delay_on_commit(report_id)` | Can publication wait until this database transaction commits? |
+
+**Rules.** Keep operation keys stable across attempts. Persist the guard with the effect. Do not block worker tasks on child results. Keep report retention independent of result expiry.
+
+**Interview checks.** Why can `FAILURE` follow a database write? An exception can occur after that write. Why can a report exist without a published task? Publication follows commit and can fail separately. Why can a tiny task still be too expensive? Messaging overhead can dominate its computation.
+
+**Connections.** Database transactions supply the atomic guard; workflow composition avoids synchronous child waits; retry policy determines when another attempt happens. These mechanisms work together, but none replaces the others.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain the result lab's five output lines without equating readiness with success or PENDING with a known queued task.
+- Run the Django lab and explain why the duplicate preserves 2000 and the rollback leaves one report.
+- Design a task boundary and storage policy that survive a lost response and expired result metadata.
+</Checkpoint>
+
+<MasteryChecklist />

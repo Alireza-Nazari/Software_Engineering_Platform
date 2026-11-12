@@ -20,9 +20,23 @@ CHANNEL = "academy:local:room-events:v1"
 ROOMS = {"lobby", "garden"}
 
 
+def parse_event(payload: str) -> dict[str, str] | None:
+    """Return a valid event, or None for a malformed publication."""
+    try:
+        event = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    if not all(isinstance(event.get(key), str) for key in ("id", "room", "text")):
+        return None
+    return {key: event[key] for key in ("id", "room", "text")}
+
+
 @dataclass(eq=False)
 class Peer:
     room: str
+    close_code: int = 1013
     queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(16))
     stop: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -45,14 +59,18 @@ class Bridge:
                 if item["type"] != "message":
                     continue
                 payload = str(item["data"])
-                event = json.loads(payload)
+                event = parse_event(payload)
+                if event is None:
+                    # One bad publisher must not disable every worker.
+                    logging.warning("Skipped malformed room event (%d chars)", len(payload))
+                    continue
                 for peer in tuple(self.peers):
                     if peer.room == event["room"] and not peer.stop.is_set():
                         try:
                             peer.queue.put_nowait(payload)
                         except asyncio.QueueFull:
                             peer.stop.set()
-        except (RedisError, ValueError, KeyError, TypeError):
+        except RedisError:
             logging.exception("Room subscription failed; restart this worker")
         finally:
             self.healthy = False
@@ -89,10 +107,14 @@ app = FastAPI(lifespan=lifespan)
 @app.websocket("/ws/{room}")
 async def room_socket(websocket: WebSocket, room: str) -> None:
     bridge: Bridge = websocket.app.state.bridge
-    if room not in ROOMS or not bridge.healthy:
+    # Closing before accept() would reach the client as an HTTP 403, not a close code.
+    await websocket.accept()
+    if room not in ROOMS:
         await websocket.close(code=1008)
         return
-    await websocket.accept()
+    if not bridge.healthy:
+        await websocket.close(code=1013)
+        return
     peer = Peer(room)
     bridge.peers.add(peer)
     tasks: list[asyncio.Task[None]] = []
@@ -101,6 +123,7 @@ async def room_socket(websocket: WebSocket, room: str) -> None:
         while True:
             text = await websocket.receive_text()
             if len(text.encode("utf-8")) > 4096:
+                peer.close_code = 1009
                 peer.stop.set()
                 return
             event = {"id": uuid4().hex, "room": room, "text": text}
@@ -135,4 +158,4 @@ async def room_socket(websocket: WebSocket, room: str) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         with suppress(RuntimeError, OSError, TimeoutError):
-            await asyncio.wait_for(websocket.close(code=1013), 1)
+            await asyncio.wait_for(websocket.close(code=peer.close_code), 1)

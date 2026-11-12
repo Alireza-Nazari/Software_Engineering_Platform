@@ -207,3 +207,12 @@ Merged 2 Stage 5 lesson branches (graphql: strawberry, n-plus-one-and-dataloader
 Stage 2 7/180, Stage 5 24/300 (frontmatter count), others none. lint 0 errors; verify-code failures are only missing pydantic/django/fastapi
 in the interpreter (none in the graphql lessons). npm run build NOT verified this merge: disk full (ENOSPC) during build.
 Next: free disk space, re-run npm run build, then remaining Stage 1 lessons, last Stage 0 lesson, Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 fastapi and django wave)
+Merged 5 Stage 5 lesson branches (fastapi: routers-and-project-structure, background-tasks-and-lifespan, settings-in-fastapi;
+django: urls-and-views, django-admin). No scratch folders or stray files in any branch. lint 0 errors, build ok.
+verify-code: 15/20 blocks pass for the merged lessons; the 5 failures are exercises needing django/fastapi installed in the
+interpreter (ModuleNotFoundError), not lesson defects. Lessons complete (coverage report): Stage 0 31/32, Stage 1 140/194,
+Stage 2 7/180, Stage 5 27/300, others none (205 total).
+Next: install django/fastapi/pydantic into the verify interpreter, remaining Stage 1 lessons (54), last Stage 0 lesson,
+Stage 2 and the rest of Stage 5.

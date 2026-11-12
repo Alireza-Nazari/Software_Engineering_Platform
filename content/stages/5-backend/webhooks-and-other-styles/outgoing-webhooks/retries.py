@@ -1,7 +1,7 @@
 def classify(status: int | None) -> str:
     if status is not None and 200 <= status < 300:
         return "delivered"
-    if status is None or status in (408, 429) or 500 <= status < 600:
+    if status is None or status in (408, 429, 500, 502, 503, 504):
         return "retry"
     return "failed"
 

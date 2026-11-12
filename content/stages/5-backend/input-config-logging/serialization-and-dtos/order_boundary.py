@@ -14,8 +14,13 @@ def parse_request(body: str) -> CreateOrderDTO:
     value: object = json.loads(body)
     if not isinstance(value, dict):
         raise ValueError("expected an object")
-    if set(value) != {"sku", "quantity"}:
-        raise ValueError("expected only sku and quantity")
+    allowed = {"sku", "quantity"}
+    missing = allowed - set(value)
+    if missing:
+        raise ValueError(f"missing field(s): {', '.join(sorted(missing))}")
+    extra = set(value) - allowed
+    if extra:
+        raise ValueError(f"unexpected field(s): {', '.join(sorted(extra))}")
     sku = value["sku"]
     quantity = value["quantity"]
     if not isinstance(sku, str) or not sku.strip():
@@ -76,6 +81,7 @@ def main() -> None:
 
     for body in (
         '{"sku": "PEN", "quantity": 2, "unit_cents": 1}',
+        '{"sku": "PEN"}',
         '{"sku": "PEN", "quantity": true}',
         '{"sku": "PEN", "quantity": 4}',
     ):

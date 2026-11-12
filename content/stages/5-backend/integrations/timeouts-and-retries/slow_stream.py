@@ -32,14 +32,15 @@ async def main() -> None:
 
     start = time.monotonic()
     size = await download(url, timeout)
-    print(f"read timeout 0.3 s only: got {size} bytes after {time.monotonic() - start:.1f} s")
+    elapsed = time.monotonic() - start
+    print(f"read timeout 0.3 s only: got {size} bytes after {'more' if elapsed > 2 else 'less'} than 2 s")
 
     start = time.monotonic()
     try:
         async with asyncio.timeout(1.0):
             await download(url, timeout)
     except TimeoutError:
-        print(f"plus asyncio.timeout(1.0): TimeoutError after {time.monotonic() - start:.1f} s")
+        print(f"plus asyncio.timeout(1.0): TimeoutError after about {round(time.monotonic() - start)} s")
     server.close()
 
 

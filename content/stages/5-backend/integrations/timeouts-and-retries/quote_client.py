@@ -6,6 +6,9 @@ import random
 import httpx
 
 
+MIN_ATTEMPT_S = 0.1  # Less time than this cannot produce a useful answer.
+
+
 class RetryExhausted(Exception):
     """All permitted attempts failed."""
 
@@ -30,7 +33,7 @@ async def get_quote(
             if remaining <= 0:
                 raise TimeoutError("operation deadline reached")
             try:
-                # This attempt timeout covers the whole attempt, including all HTTP phases.
+                # This limit covers the whole attempt, including all HTTP phases.
                 async with asyncio.timeout(min(0.6, remaining)):
                     response = await client.get(
                         "https://quotes.example/quote", timeout=timeout
@@ -49,8 +52,8 @@ async def get_quote(
             if attempt == max_attempts:
                 raise RetryExhausted("attempt limit reached") from last_error
             delay = rng.uniform(0.0, min(0.5, 0.2 * 2 ** (attempt - 1)))
-            if delay >= deadline - loop.time():
-                raise TimeoutError("retry delay consumes remaining time") from last_error
+            if delay + MIN_ATTEMPT_S >= deadline - loop.time():
+                raise TimeoutError("too little time left for another attempt") from last_error
             await asyncio.sleep(delay)
 
     raise AssertionError("unreachable after a positive attempt limit")

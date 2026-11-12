@@ -25,6 +25,7 @@ async def get_quote(
     rng = random.Random() if rng is None else rng
     loop = asyncio.get_running_loop()
     deadline = loop.time() + total
+    last_error: Exception | None = None
     timeout = httpx.Timeout(0.3, connect=0.2, pool=0.1)
 
     async with asyncio.timeout_at(deadline):
@@ -45,8 +46,14 @@ async def get_quote(
                 if exc.response.status_code != 503 or "Retry-After" in exc.response.headers:
                     raise
                 await exc.response.aclose()
-                last_error: Exception = exc
-            except (TimeoutError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ReadError) as exc:
+                last_error = exc
+            except (
+                TimeoutError,
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadTimeout,
+                httpx.ReadError,
+            ) as exc:
                 last_error = exc
 
             if attempt == max_attempts:

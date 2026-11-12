@@ -164,3 +164,13 @@ choosing-a-concurrency-model; tooling: pep8-and-zen, formatters-and-linters, doc
 testing: why-test). Lessons complete (per coverage report): Stage 0 31/32, Stage 1 137/194, Stage 2 7/180, Stage 5 20/300,
 Stages 3-4 and 6-9 none. lint 0 errors (1 metaclasses warning), verify-code 80/80 blocks pass for merged lessons, build ok.
 Next: remaining Stage 1 lessons (57), finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 rest-api-design wave)
+Merged 15 Stage 5 lesson branches (rest-api-design: resources-and-representations, nesting-vs-flattening,
+methods-and-idempotency, status-codes-for-apis, envelopes-and-problem-details, offset-pagination, cursor-pagination,
+filtering-sorting-sparse-fields, partial-updates, http-caching-for-apis, rate-limiting, idempotency-keys,
+bulk-and-long-running-operations, file-endpoints, openapi-api-first). 14 of them are still `status: draft` awaiting review,
+so the coverage report still counts Stage 5 as 21/300 complete (Stage 0 31/32, Stage 1 137/194, Stage 2 7/180).
+lint 0 errors (1 metaclasses warning), build ok. verify-code: all rest-api-design blocks pass; the 31 remaining failures
+are other lessons that need django, fastapi, flask, pydantic or auth_lab installed.
+Next: review and promote the rest-api-design drafts, remaining Stage 1 lessons (57), finish Stage 0, then Stage 2 and the rest of Stage 5.

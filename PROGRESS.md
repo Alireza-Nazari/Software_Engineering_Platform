@@ -223,3 +223,12 @@ sessions-auth-timeouts-retries, http-error-handling, cpython-and-bytecode, refer
 performance, context-manager-protocol). Lint 0 errors; build ok. Lessons complete: Stage 0 29/32, Stage 1 148/194,
 Stage 2 7/180, Stage 5 27/300, Stages 3-4 and 6-9 none.
 Next: remaining Stage 1 lessons (46), finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 graphql/grpc/caching/real-time wave)
+Merged 12 Stage 5 lesson branches (graphql: relay-pagination, graphql-vs-rest; grpc: services-and-codegen, streaming-rpcs,
+deadlines-status-interceptors; email-and-files: images-thumbnails-cdn; application-caching: http-and-response-caching,
+function-level-caching, redis-cache-aside, cache-invalidation, cache-stampede; real-time: long-polling-and-sse). Lint 0 errors;
+build ok. verify-code: only failure in these lessons is images-thumbnails-cdn needing Pillow (environment, not a lesson defect).
+Lessons complete: Stage 0 29/32, Stage 1 148/194, Stage 2 7/180, Stage 5 32/300, others none.
+Next: install pillow/django/fastapi/pydantic into the verify interpreter, remaining Stage 1 lessons (46), finish Stage 0,
+then Stage 2 and the rest of Stage 5.

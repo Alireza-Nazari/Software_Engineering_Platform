@@ -30,7 +30,7 @@ async def get_quote(
             if remaining <= 0:
                 raise TimeoutError("operation deadline reached")
             try:
-                # This limit covers the whole attempt, including all HTTP phases.
+                # This attempt timeout covers the whole attempt, including all HTTP phases.
                 async with asyncio.timeout(min(0.6, remaining)):
                     response = await client.get(
                         "https://quotes.example/quote", timeout=timeout

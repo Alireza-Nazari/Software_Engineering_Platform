@@ -22,14 +22,22 @@ def describe(label: str, jpeg: bytes) -> None:
               "GPS:", bool(found.get_ifd(0x8825)))
 
 
-# Buggy worker: shrink the pixels but carry the original EXIF along.
+# Buggy worker 1: shrink the pixels, drop all metadata, never transpose.
+with Image.open(BytesIO(raw)) as source:
+    naive = source.copy()
+    naive.thumbnail((320, 320))
+    out = BytesIO()
+    naive.save(out, format="JPEG")
+describe("drop EXIF:   ", out.getvalue())
+
+# Buggy worker 2: shrink the pixels but carry the original EXIF along.
 with Image.open(BytesIO(raw)) as source:
     naive = source.copy()
     naive.thumbnail((320, 320))
     out = BytesIO()
     naive.save(out, format="JPEG", exif=source.getexif())
-describe("naive: ", out.getvalue())
+describe("copy EXIF:   ", out.getvalue())
 
 # Fixed worker: the bounded pipeline from the previous section.
 _, body = make_thumbnail(raw, "card")
-describe("fixed: ", body)
+describe("fixed:       ", body)

@@ -125,10 +125,38 @@ def draft(l):
             else:
                 log(f'FAIL {lid}: codex exit {rc}')
             raise RuntimeError('no draft')
+        # Second Codex pass: verify and simplify, so the Claude step only has to check (saves Claude usage).
+        verify = (f"Lesson {lid} in {folder}/ was just drafted per docs/codex-brief.md. Now VERIFY AND IMPROVE it, editing only that folder: "
+                  "1) run every code block and command and replace each shown output with the real output (keep RUN-OUTSIDE markers only where the sandbox truly blocks the command); "
+                  "2) run each exercise's tests against its solution (must pass) and its starter (must fail), and fix them; "
+                  "3) check every technical claim and reference URL, fixing or marking verified: false; "
+                  "4) beginner pass: rewrite abstract or qualifier-heavy paragraphs into short concrete sentences, example before the general idea, define each term at first use, keep prose near 70-110 words per planned minute, move caveats into a Deeper dive callout; "
+                  "5) run node scripts/lint-content.mjs until it reports zero errors for this lesson. "
+                  "At the end, print a short list of what you changed and anything you could not verify.")
+        if os.path.exists(os.path.join(wt, folder, 'index.mdx')):
+            with open(os.path.join(wt, 'codex-verify.log'), 'w') as out:
+                try:
+                    subprocess.run(
+                        ['codex', 'exec', '-m', 'gpt-6-astra', '-c', 'model_reasoning_effort="xhigh"',
+                         '-c', 'sandbox_workspace_write.network_access=true', '-s', 'workspace-write',
+                         '-C', wt, '-o', os.path.join(wt, 'codex-verify-last.txt'), verify],
+                        cwd=wt, stdout=out, stderr=subprocess.STDOUT, env=env, timeout=60 * 60)
+                except subprocess.TimeoutExpired:
+                    log(f'VERIFY TIMEOUT {lid}: keeping the first draft')
+            notes = ''
+            try:
+                notes = open(os.path.join(wt, 'codex-verify-last.txt'), errors='replace').read()[-1500:]
+            except OSError:
+                pass
+            if notes:
+                notes_dir = os.path.join(GIT, 'sea-verify-notes')
+                os.makedirs(notes_dir, exist_ok=True)
+                with open(os.path.join(notes_dir, br[len('team/l-'):] + '.txt'), 'w') as f:
+                    f.write(notes)
         files = git('ls-files', '--others', '--modified', '--exclude-standard', '--', folder, cwd=wt).stdout.split()
         keep = [f for f in files if not SCRATCH.search(f)]
         git('add', '--', *keep, cwd=wt, check=True)
-        git('commit', '-q', '-m', f"Codex draft {lid}: {l['title']}\n\nDrafted by Codex gpt-6-astra (xhigh) per docs/codex-brief.md; awaiting Claude verification and review.", cwd=wt, check=True)
+        git('commit', '-q', '-m', f"Codex draft {lid}: {l['title']}\n\nDrafted by Codex gpt-6-astra (xhigh) per docs/codex-brief.md, then self-verified and simplified by a second Codex pass; awaiting Claude check and Opus review.", cwd=wt, check=True)
         log(f'DONE {lid} ({len(keep)} files, {round((time.time() - t0) / 60)} min)')
         ok = True
     except Exception as e:

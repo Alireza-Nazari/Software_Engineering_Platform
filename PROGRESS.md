@@ -201,3 +201,9 @@ SVG text in rest-api-design/api-documentation). lint 0 errors, build ok. verify-
 are exercises needing fastapi/pydantic/django/flask installed in the interpreter (ModuleNotFoundError) plus 2 existing
 config-formats blocks. Lessons complete: Stage 0 31/32, Stage 1 140/194, Stage 2 7/180, Stage 5 23/300 (201 total).
 Next: last Stage 0 lesson, remaining Stage 1 lessons (54), then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 5 graphql)
+Merged 2 Stage 5 lesson branches (graphql: strawberry, n-plus-one-and-dataloader). Lessons complete: Stage 0 31/32, Stage 1 140/194,
+Stage 2 7/180, Stage 5 24/300 (frontmatter count), others none. lint 0 errors; verify-code failures are only missing pydantic/django/fastapi
+in the interpreter (none in the graphql lessons). npm run build NOT verified this merge: disk full (ENOSPC) during build.
+Next: free disk space, re-run npm run build, then remaining Stage 1 lessons, last Stage 0 lesson, Stage 2 and the rest of Stage 5.

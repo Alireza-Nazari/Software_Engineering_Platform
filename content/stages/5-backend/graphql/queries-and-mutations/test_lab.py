@@ -31,6 +31,13 @@ def test_quoted_int_is_a_request_error() -> None:
     result = execute(doc("task_list"), {"count": "1"})
     assert result.data is None
     assert result.errors and "Int cannot represent non-integer" in result.errors[0].message
+    assert result.errors[0].path is None  # a request error has no path
+
+
+def test_resolver_failure_is_an_execution_error_with_a_path() -> None:
+    result = execute(doc("task_list"), {"count": 0})
+    assert result.errors and result.errors[0].path == ["tasks"]
+    assert result.data is None  # tasks is non-null, so the null climbs to data
 
 
 def test_unknown_id_is_null_not_an_error() -> None:

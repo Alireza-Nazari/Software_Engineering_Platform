@@ -28,7 +28,7 @@ def verify(password: str, record: Record, keys: dict[str, bytes]) -> bool:
     candidate = derive(password, key, record.salt, record.iterations)
     return hmac.compare_digest(candidate, record.verifier)
 
-# Separate dictionaries model boundaries; production uses separate permissions.
+# `keys` stands in for the separate secret store; `record` stands in for the database row. Production uses separate permissions.
 keys = {"k1": secrets.token_bytes(32), "k2": secrets.token_bytes(32)}
 password = "violet rivers carry lanterns"
 record = create(password, "k1", keys)

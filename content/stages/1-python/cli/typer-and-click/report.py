@@ -18,8 +18,12 @@ def main(source: Path, output_format: str) -> None:
     """Count lines and words in a UTF-8 file."""
     try:
         counts = summarize(source.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError) as error:
-        raise click.ClickException("cannot read input as UTF-8") from error
+    except FileNotFoundError as error:
+        raise click.ClickException(f"input file disappeared: {source}") from error
+    except OSError as error:
+        raise click.ClickException(f"cannot read {source}: {error.strerror}") from error
+    except UnicodeError as error:
+        raise click.ClickException("input is not valid UTF-8") from error
     if output_format == "json":
         click.echo(json.dumps(counts, sort_keys=True))
     else:

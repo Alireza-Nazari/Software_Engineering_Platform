@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import respx
@@ -24,6 +25,7 @@ async def main() -> None:
                 httpx.ReadTimeout("simulated"),
                 httpx.Response(503, json={"error": "busy"}),
                 httpx.Response(200, text="not JSON"),
+                httpx.Response(200, json={"cents": -1}),
                 httpx.Response(200, json={"cents": 700}),
             ]
         )
@@ -34,10 +36,14 @@ async def main() -> None:
             print(await quote_or_unavailable(client))
             try:
                 await quote_or_unavailable(client)
-            except ValueError:
+            except json.JSONDecodeError:
                 print("invalid JSON surfaced")
+            try:
+                await quote_or_unavailable(client)
+            except ValueError as exc:
+                print("invalid cents surfaced:", exc)
             print(await quote_or_unavailable(client))
-        assert route.call_count == 4
+        assert route.call_count == 5
         print("calls:", route.call_count)
 
 

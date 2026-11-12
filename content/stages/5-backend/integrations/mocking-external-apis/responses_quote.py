@@ -31,8 +31,9 @@ with responses.RequestsMock(assert_all_requests_are_fired=True) as mock:
         session.trust_env = False
         try:
             quote(session, 5)  # BUG: wrong unit conversion in the caller.
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as exc:
             print("mismatch: sent 5 grams; expected 500")
+            print(exc)
         result = quote(session, 500)
     assert result == 700
     assert mock.calls[-1].request.headers["X-Account"] == "demo"

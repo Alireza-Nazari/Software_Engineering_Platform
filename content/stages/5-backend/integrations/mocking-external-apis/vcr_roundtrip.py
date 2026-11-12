@@ -25,6 +25,16 @@ def main() -> None:
     worker = Thread(target=server.serve_forever, daemon=True)
     worker.start()
     url = f"http://127.0.0.1:{server.server_port}/quote"
+    running = True
+
+    def stop() -> None:
+        nonlocal running
+        if running:  # Safe to call from both the replay step and `finally`.
+            server.shutdown()
+            worker.join()
+            server.server_close()
+            running = False
+
     recorder = vcr.VCR(
         filter_headers=["authorization"],
         filter_query_parameters=["api_key"],
@@ -46,9 +56,7 @@ def main() -> None:
                     assert response.json() == {"cents": 700}
                     print("recorded:", response.json()["cents"])
 
-                server.shutdown()
-                worker.join()
-                server.server_close()
+                stop()  # Replay below must be answered by the cassette alone.
                 saved = Path(cassette_path).read_text()
                 assert "demo-query-secret" not in saved
                 assert "demo-header-secret" not in saved
@@ -61,9 +69,7 @@ def main() -> None:
                     print("replayed with server stopped:", replay.json()["cents"])
                 print("saved secrets:", False)
     finally:
-        server.shutdown()
-        worker.join()
-        server.server_close()
+        stop()
 
 
 if __name__ == "__main__":

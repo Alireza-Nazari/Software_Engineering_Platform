@@ -47,6 +47,12 @@ def decode_product(payload: object, expected_sku: str) -> Product:
     return Product(sku=sku, stock=stock)
 
 
+def validate_sku(sku: str) -> None:
+    """Step 1 of every lookup: reject a bad identifier before any request exists."""
+    if re.fullmatch(r"[A-Z0-9][A-Z0-9-]{0,31}", sku) is None:
+        raise ValueError("sku must be 1-32 uppercase letters, digits or hyphens")
+
+
 # Failures that mean "no answer from the supplier". LocalProtocolError and
 # UnsupportedProtocol are our own bad request or URL, so they are NOT listed.
 PROVIDER_SIDE_FAILURES = (
@@ -61,8 +67,7 @@ class CatalogClient:
         self._http = http
 
     def get_product(self, sku: str) -> Product:
-        if re.fullmatch(r"[A-Z0-9][A-Z0-9-]{0,31}", sku) is None:
-            raise ValueError("sku must be 1-32 uppercase letters, digits or hyphens")
+        validate_sku(sku)
         try:
             response = self._http.get(
                 f"products/{sku}", params={"locale": "en-US"}

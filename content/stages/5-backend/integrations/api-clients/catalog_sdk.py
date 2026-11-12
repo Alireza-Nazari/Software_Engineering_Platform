@@ -17,6 +17,10 @@ class APIConnectionError(Exception):
     pass
 
 
+class APIDecodeError(Exception):
+    """The SDK's own error for a success body it cannot turn into an SDKProduct."""
+
+
 class SDKProduct:
     def __init__(self, item_code: str, units_available: int) -> None:
         self.item_code, self.units_available = item_code, units_available
@@ -36,7 +40,11 @@ class _Products:
             raise NotFoundError(404)
         if r.status_code != 200:
             raise APIError(r.status_code)
-        return SDKProduct(**r.json())  # trusts the body; no validation
+        try:
+            body = r.json()
+            return SDKProduct(body["item_code"], body["units_available"])  # ignores extra keys
+        except (ValueError, KeyError, TypeError) as exc:  # not JSON, missing key, not an object
+            raise APIDecodeError(str(exc)) from exc       # (it still does not check the types)
 
 
 class CatalogSDK:

@@ -5,9 +5,7 @@ import pyotp
 
 secret = pyotp.random_base32()
 pending = pyotp.TOTP(secret)
-uri = pending.provisioning_uri(
-    name="learner@example.test", issuer_name="Practice App"
-)
+uri = pending.provisioning_uri(name="learner@example.test", issuer_name="Practice App")
 query = parse_qs(urlparse(uri).query)
 print("secret length:", len(secret))
 print("URI contains secret:", query["secret"] == [secret])

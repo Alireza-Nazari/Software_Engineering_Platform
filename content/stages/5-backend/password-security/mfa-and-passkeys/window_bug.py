@@ -5,6 +5,7 @@ import pyotp
 totp = pyotp.TOTP("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
 last_step = 0  # in-memory watermark; the step 59 // 30 is 1
 
+
 def accept(code: str, now: int) -> bool:
     global last_step
     instant = datetime.fromtimestamp(now, UTC)
@@ -15,6 +16,7 @@ def accept(code: str, now: int) -> bool:
         return False
     last_step = step
     return True
+
 
 old = totp.at(59)  # step 1 code
 print("first, old step code at t=59:", accept(old, 59))

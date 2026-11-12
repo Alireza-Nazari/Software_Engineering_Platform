@@ -1,6 +1,5 @@
 import hmac
 import sqlite3
-from datetime import UTC, datetime
 
 import pyotp
 
@@ -25,9 +24,7 @@ def accept_code(
     if now < 0:
         return False
     if not (
-        len(submitted) == totp.digits
-        and submitted.isascii()
-        and submitted.isdigit()
+        len(submitted) == totp.digits and submitted.isascii() and submitted.isdigit()
     ):
         return False
     step = matched_step(totp, submitted, now, window)
@@ -49,16 +46,16 @@ def main() -> None:
             "credential_id TEXT PRIMARY KEY, last_step INTEGER NOT NULL)"
         )
         # A previously confirmed enrollment; state belongs to this credential.
-        db.execute("INSERT INTO factors VALUES (?, ?)", ("alice-phone", -1))
+        db.execute("INSERT INTO factors VALUES (?, ?)", ("maya-phone", -1))
         db.commit()
         totp = pyotp.TOTP("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
         code = totp.at(59)
-        print("first:", accept_code(db, "alice-phone", totp, code, 59))
-        print("replay:", accept_code(db, "alice-phone", totp, code, 59))
-        print("invalid:", accept_code(db, "alice-phone", totp, "abcdef", 60))
-        print("next:", accept_code(db, "alice-phone", totp, totp.at(60), 60))
+        print("first:", accept_code(db, "maya-phone", totp, code, 59))
+        print("replay:", accept_code(db, "maya-phone", totp, code, 59))
+        print("invalid:", accept_code(db, "maya-phone", totp, "abcdef", 60))
+        print("next:", accept_code(db, "maya-phone", totp, totp.at(60), 60))
         # Step 1's code is still inside the window at second 60, but step 2 won.
-        print("older:", accept_code(db, "alice-phone", totp, code, 60, window=1))
+        print("older:", accept_code(db, "maya-phone", totp, code, 60, window=1))
 
 
 if __name__ == "__main__":

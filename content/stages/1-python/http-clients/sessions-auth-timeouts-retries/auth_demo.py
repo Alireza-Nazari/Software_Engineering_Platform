@@ -1,4 +1,4 @@
-"""Basic and host-scoped bearer auth in Requests and HTTPX, without any network."""
+"""Host-scoped bearer auth versus a client-wide header, without any network."""
 
 from collections.abc import Generator
 from urllib.parse import urlparse
@@ -39,11 +39,6 @@ def requests_side() -> None:
     for url in ("https://catalog.example/items", "https://other.example/items"):
         prepared = session.prepare_request(requests.Request("GET", url))
         print("requests", urlparse(url).hostname, "->", "Authorization" in prepared.headers)
-    basic = requests.Request("GET", "https://catalog.example/", auth=("demo-user", "not-a-secret"))
-    print("requests Basic:", basic.prepare().headers["Authorization"][:5])
-    print("requests strips on cross-origin redirect:",
-          session.should_strip_auth(  # type: ignore[no-untyped-call]
-              "https://catalog.example/a", "https://other.example/b"))
     session.close()
 
 
@@ -62,10 +57,6 @@ def httpx_side() -> None:
     ) as client:
         client.get("https://other.example/direct")          # direct call: header IS sent
         client.get("https://catalog.example/redirect", follow_redirects=True)
-    basic = httpx.BasicAuth("demo-user", "not-a-secret")
-    request = httpx.Request("GET", "https://catalog.example/")
-    next(basic.auth_flow(request))
-    print("httpx Basic:", request.headers["Authorization"][:5])
     scoped = httpx.Request("GET", "https://other.example/")
     next(HostBearerHttpx("demo-token", "catalog.example").auth_flow(scoped))
     print("httpx scoped to other host:", "Authorization" in scoped.headers)

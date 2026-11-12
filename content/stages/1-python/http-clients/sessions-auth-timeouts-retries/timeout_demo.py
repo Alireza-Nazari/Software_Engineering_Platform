@@ -21,6 +21,7 @@ class SlowHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except OSError:
             pass  # The client already gave up and closed the socket.
+        self.close_connection = True  # Do not wait for a next request on a dead socket.
 
     def log_message(self, format: str, *args: object) -> None:
         pass

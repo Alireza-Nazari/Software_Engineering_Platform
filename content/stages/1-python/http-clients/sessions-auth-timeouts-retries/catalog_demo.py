@@ -2,6 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from typing import ClassVar
 
 from requests import Session
 from requests.adapters import HTTPAdapter
@@ -10,8 +11,8 @@ from urllib3.util import Retry
 
 class CatalogHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    attempts: int = 0
-    client_ports: set[int] = set()
+    attempts: ClassVar[int] = 0  # Shared on purpose: counters for the whole demo run.
+    client_ports: ClassVar[set[int]] = set()
 
     def do_GET(self) -> None:
         CatalogHandler.attempts += 1

@@ -252,3 +252,10 @@ full-text-search, autocomplete-and-faceting; password-security: authentication-v
 Lessons complete: Stage 0 31/32, Stage 1 148/194, Stage 2 7/180, Stage 3 12/206, Stage 5 35/300, others none.
 verify-code failures are environment only (httpx/pydantic/django/fastapi missing in the verify interpreter).
 Next: install those packages in the verify interpreter, remaining Stage 1 lessons (46), finish Stage 0, then Stage 2, Stage 3, rest of Stage 5.
+
+## Merge update (Stage 1 files-and-io/internals/cli wave)
+Merged 3 Stage 1 lesson branches (files-and-io: environment-variables; internals: version-differences; cli: typer-and-click).
+Lint 0 errors; build ok (core bundle 50.2 MB, slightly over the 50.0 MB budget warning). verify-code: no failures in these lessons.
+Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 12/206, Stage 5 35/300, others none.
+Next: install pydantic/django/fastapi/httpx/pillow in the verify interpreter, remaining Stage 1 lessons (44), finish Stage 0,
+then Stage 2, Stage 3, rest of Stage 5; trim core bundle under 50 MB.

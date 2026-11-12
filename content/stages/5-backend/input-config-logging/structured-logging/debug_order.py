@@ -16,7 +16,7 @@ broken: FilteringBoundLogger = structlog.get_logger()
 try:
     broken.info("order_completed", duration_ms=12)
 except TypeError as error:
-    print(type(error).__name__)
+    print(type(error).__name__, error)
 
 structlog.configure(
     processors=[

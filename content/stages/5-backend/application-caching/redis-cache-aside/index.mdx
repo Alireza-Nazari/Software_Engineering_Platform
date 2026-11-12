@@ -115,9 +115,11 @@ Imagine a shop assistant answering questions about a printed catalog. The offici
 
 When someone asks for product 7's name, the assistant checks the whiteboard. If the answer is there, the assistant uses it. Otherwise, the assistant opens the catalog, copies the answer onto the board, and answers the customer. The board never opens the filing cabinet itself.
 
+Give every answer on the board a note: "erase at 10:05". When the time passes, the answer is wiped and the next question goes back to the catalog. If the board fills up, someone may also wipe an answer early to make room. In Redis terms the note is the TTL and the early wipe is eviction. The analogy stops here: nobody walks around erasing at exactly 10:05. Redis removes expired answers lazily, as described later. Also, a note about when to erase says nothing about whether the catalog changed since the answer was written.
+
 The application is the assistant, Redis is the shared board, and the database is the catalog. The label beside an answer is its **cache key**: the identifier used to retrieve that particular copy. A **cache hit** finds a usable copy. A **cache miss** finds no copy to reuse.
 
-Now give two stores a product numbered 7. Writing just `product:7` on their shared board loses the store's identity. A faster answer is useless if it answers the wrong question. Key design is part of correctness, not merely organization.
+Now give two stores a product numbered 7. Writing just `product:7` on their shared board loses the store's identity. A faster answer is useless if it answers the wrong question. If the key forgets the store, two stores will receive each other's answers. Example: store A's `product:7` is a mug and store B's is a bottle, yet both would read the same entry.
 
 This small offline model shows the first two requests. A dictionary stands in for Redis; it has no network, expiration, or cross-process sharing.
 
@@ -149,7 +151,7 @@ hit: Ceramic mug
 
 The read algorithm is:
 
-1. Establish the caller's permitted scope and build the complete key.
+1. Establish the tenant the logged-in caller is allowed to see, and build the complete key from it.
 2. Ask Redis for the value with `GET`.
 3. If a valid value is present, decode it and return it.
 4. Otherwise, query the database using the same scope.
@@ -170,9 +172,9 @@ A TTL counts from the cache write, not from the last database change. Say the da
 
 ### Keys describe the answer
 
-A useful rule is: **requests with the same key must be allowed to share the same representation**. A representation is the particular form of a result, such as an English product name or a price expressed in euros. If changing an input changes that result, the key normally needs that input.
+A useful rule: if two requests build the same key, they get the same cached answer, so they must be requests that deserve the same answer. Example: an English and a French visitor must not share `...:product:7` if product names are translated. The answer's particular form, such as an English name or a price in euros, is its **representation**. If changing an input changes the result, the key needs that input.
 
-A **namespace** is an application-chosen prefix that groups keys by ownership or purpose. Redis has a flat collection of keys, called its **keyspace**. Colons are a naming convention, not directories or access-control boundaries; the [keyspace documentation](https://redis.io/docs/latest/develop/using-commands/keyspace/) makes this explicit.
+A **namespace** is an application-chosen prefix that groups keys by ownership or purpose. Redis has a flat collection of keys, called its **keyspace**. Colons are a naming convention, not directories; the [keyspace documentation](https://redis.io/docs/latest/develop/using-commands/keyspace/) makes this explicit. A prefix becomes an access boundary only when Redis ACL key patterns use it. For example, `ACL SETUSER catalog_app ~shop:prod:* +get +set` lets the Redis user `catalog_app` touch only keys that start with `shop:prod:`. The application must still authorize each tenant itself.
 
 Consider `shop:lab:catalog:v1:tenant:acme:product:7`:
 
@@ -242,7 +244,30 @@ sequenceDiagram
 ```
 
 <Fragment slot="guide">
-Follow messages from top to bottom: the first database reply supplies both the cache fill and the response; the second request stops at Redis, saving a database read. Dashed arrows are replies, and this successful trace omits failures to keep the two paths visible.
+Follow messages from top to bottom: the first database reply supplies both the cache fill and the response; the second request stops at Redis, saving a database read. Dashed arrows are replies, and this successful trace omits failures; the next diagram shows them.
+</Fragment>
+</Figure>
+
+<Figure caption="Failure paths inside Catalog.name" alt="Flowchart of Catalog.name. A Redis GET error is counted, skips the fill, and reads the database. An invalid payload is counted and reads the database. A missing database row returns None without a fill. A SET error is counted but the database value is still returned.">
+
+```mermaid alt="Catalog.name branches for GET error, invalid payload, missing row, and SET error."
+flowchart TB
+  S(["name(tenant, id)"]) --> G{"GET result"}
+  G -->|error| E1["Count cache error, skip fill"]
+  G -->|valid payload| H(["Return cached name"])
+  G -->|invalid payload| B["Count bad payload"]
+  G -->|missing| Q
+  E1 --> Q["Read database"]
+  B --> Q
+  Q --> M{"Row found?"}
+  M -->|no| N(["Return None, no fill"])
+  M -->|yes| F{"SET with EX"}
+  F -->|ok| V(["Return database value"])
+  F -->|error| E2["Count cache error"] --> V
+```
+
+<Fragment slot="guide">
+Start at the GET decision. Every cache problem leads to the database read, never to "not found". Only a missing database row returns None, and a failed SET still returns the database value after counting the error.
 </Fragment>
 </Figure>
 
@@ -397,7 +422,7 @@ An expiration would only make this leak intermittent. It would not repair the id
 
 ### Real world: Redis with a real SQL query
 
-Start an installed Redis server in a separate terminal on macOS or Linux. Use a disposable local instance. These flags bind it to loopback, choose the lab port, and disable persistence for the disposable copies:
+Start an installed Redis server in a separate terminal on macOS or Linux. Use a disposable local instance. These flags bind it to loopback (`127.0.0.1`, an address reachable only from this machine), choose the lab port, and disable persistence for the disposable copies:
 
 ```bash title="Terminal 1: local lab server"
 redis-server --bind 127.0.0.1 --port 6391 --save "" --appendonly no
@@ -417,6 +442,8 @@ Save the following complete program as `catalog_demo.py`, or use the accompanyin
 
 import json
 import sqlite3
+import sys
+import time
 from urllib.parse import quote
 
 from redis import Redis
@@ -482,12 +509,37 @@ class Catalog:
         return name
 
 
-def main() -> None:
-    cache = Redis(
+def make_client() -> Redis:
+    # protocol=2 pins RESP2 (redis-py 8 defaults to RESP3), so replies are
+    # plain strings and None, which is what Catalog.name checks for.
+    return Redis(
         host="127.0.0.1", port=6391, decode_responses=True, protocol=2,
         socket_connect_timeout=0.1, socket_timeout=0.1,
         retry=Retry(NoBackoff(), 0),
     )
+
+
+def outage() -> None:
+    """Run with the Redis server stopped: the database still answers."""
+    cache = make_client()
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE products (tenant TEXT, id INTEGER, name TEXT)")
+        db.execute("INSERT INTO products VALUES ('acme', 7, 'Ceramic mug')")
+        catalog = Catalog(db, cache)
+        started = time.perf_counter()
+        result = catalog.name("acme", 7)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        print(f"name: {result}, cache errors: {catalog.cache_errors}, "
+              f"database reads: {catalog.db_reads}")
+        print("returned quickly:", elapsed_ms < 500)
+    finally:
+        db.close()
+        cache.close()
+
+
+def main() -> None:
+    cache = make_client()
     db = sqlite3.connect(":memory:")
     keys = [product_key("acme", 7), product_key("beta", 7), product_key("acme", 99)]
     try:
@@ -519,7 +571,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--outage" in sys.argv[1:]:
+        outage()
+    else:
+        main()
 ```
 
 Run it from that directory:
@@ -540,19 +595,38 @@ bad payloads: 1
 
 **Execution flow.** The repeat hits Redis. The other tenant uses a different key. The deliberately corrupted value has valid JSON but the wrong field type, so the application reloads it. The absent product returns `None` without storing a false product. SQLite's in-memory database keeps setup reproducible; a deployed service uses its normal durable database.
 
+**Why `protocol=2`?** redis-py 8 speaks RESP3 by default. The lab pins RESP2, the older Redis wire format, so replies are plain strings and `None`, matching the type checks in `Catalog.name`. Removing the argument is a separate experiment, not something this lesson verified.
+
 **Failure behavior.** `Catalog.name` catches errors only around Redis calls. A failed read skips the cache fill and queries the source. A failed fill still returns the source result. Database failures propagate; they are not converted into “not found.” The setup and cleanup intentionally require a running disposable server; they are not part of the request path.
 
-The two timeout settings bound individual connection and socket waits; they do not establish a complete request deadline. `Retry(NoBackoff(), 0)` disables automatic retries for this optional dependency. A deployed request still needs an overall time budget and a bounded database fallback. Reuse the client and its connection pool, a set of reusable network connections, across requests.
+Now demonstrate the outage. Stop Terminal 1 with Ctrl-C, then run the `--outage` mode in Terminal 2:
+
+```bash
+.venv/bin/python catalog_demo.py --outage
+```
+
+```output
+name: Ceramic mug, cache errors: 1, database reads: 1
+returned quickly: True
+```
+
+The request still returns the database value. The failed `GET` counted one cache error, the fill was skipped, and the call finished in milliseconds because of the 0.1 s timeouts and zero retries. With default retries and timeouts it could wait much longer.
+
+The two timeout settings bound individual connection and socket waits; they do not establish a complete request deadline. `Retry(NoBackoff(), 0)` disables automatic retries for this optional dependency. A deployed request still needs an overall time budget and a bounded database fallback: for example, a semaphore that allows at most 20 concurrent fallback queries and returns HTTP 503 beyond that. A `Redis(...)` object creates a **connection pool**, a set of reusable network connections, behind the scenes. Create one client at startup and share it across requests instead of building one per request.
 
 ## Mental model
 
 **The database owns the answer; the cache owns a labeled, expiring copy.** Ask both “Is the label complete?” and “Am I allowed to reuse this copy?” before returning it.
 
-This is a simplification: expiration checks the copy's lifetime, not whether the source has changed. Freshness and authorization remain application responsibilities.
+This is a simplification: expiration checks the copy's lifetime, not whether the source has changed. Expiration will not tell you the source changed. Example: the database says "Travel mug" while Redis still says "Ceramic mug" for 40 more seconds, and only your code can decide that is acceptable. Likewise, Redis cannot know whether this caller may see this tenant.
 
 ## How it works underneath
 
-Redis runs in another process. redis-py encodes a command, sends it over a socket, and decodes the reply. By default replies can be bytes; `decode_responses=True` gives this program text. The Python dictionaries created by JSON decoding are new objects, not shared references to objects inside Redis.
+Redis runs in another process. redis-py encodes a command, sends it over a socket, and decodes the reply. Without `decode_responses=True`, redis-py returns string replies as bytes; with it, this program gets text. The `protocol=2` setting selects the RESP2 wire format described next. The Python dictionaries created by JSON decoding are new objects, not shared references to objects inside Redis.
+
+**Redis 8.10.3 details.** On the wire, `GET shop:lab:catalog:v1:tenant:acme:product:7` is sent as RESP bytes: `*2\r\n$3\r\nGET\r\n$41\r\nshop:lab:catalog:v1:tenant:acme:product:7\r\n`. That is an array of 2 items, then a 3-byte `GET`, then a 41-byte key. A hit replies `$<length>\r\n<payload>\r\n`. A miss replies `$-1\r\n` (RESP2 null), which redis-py turns into `None`. RESP3 would send `_\r\n` for null.
+
+Redis expires keys in two ways. It checks a key lazily when a command touches it, and it periodically samples keys that have expirations and deletes the expired ones it finds. An expired key nobody touches can therefore hold memory briefly. This is why a TTL is a deadline after which a copy must not be reused, not a scheduled refresh.
 
 A hit includes a network round trip, payload transfer, and decoding work. A miss adds a database query, encoding, and a cache write. Redis being memory-based does not make these costs disappear. Large values or a distant Redis server can erase the benefit of avoiding a small database query.
 
@@ -573,7 +647,7 @@ A copy can become stale immediately after it is stored. TTL limits that entry's 
 </Callout>
 
 <Callout type="misconception" title="Putting tenants in namespaces secures Redis">
-A prefix distinguishes keys. It does not stop a client with sufficient Redis permissions from reading another prefix. Application authorization and Redis access controls are separate requirements.
+A prefix distinguishes keys. It does not stop a client with sufficient Redis permissions from reading another prefix. Redis ACL key patterns such as `ACL SETUSER catalog_app ~shop:prod:* +get +set` can turn a prefix into an enforced boundary per Redis user, but the application must still authorize each tenant.
 </Callout>
 
 <Callout type="misconception" title="If Redis fails, returning no product is harmless">
@@ -594,7 +668,7 @@ Start with an expensive read that repeats. Measure the **hit ratio**, hits divid
 
 For a simple cost estimate, assume a cache lookup costs 1 ms, a database read costs 10 ms, and a fill costs 1 ms. At a 90% hit ratio, the estimated average is `1 + 0.10 × (10 + 1) = 2.1 ms`, ignoring other request work. At 0% hits it becomes 12 ms, worse than the 10 ms direct read. These are illustrative assumptions, not measured Redis timings.
 
-Capacity matters as much as latency. At 1,000 lookups per second and 90% hits, the source handles about 100 reads per second. During a cache outage, the same demand can become 1,000 source reads per second. Test fallback under load and limit how much work may enter the source at once. A cache error handler alone cannot create database capacity.
+Capacity matters as much as latency. At 1,000 lookups per second and 90% hits, the source handles about 100 reads per second. During a cache outage, the same demand can become 1,000 source reads per second. Test fallback under load and limit how much work may enter the source at once, for example with a semaphore that allows 20 concurrent fallback queries and returns HTTP 503 beyond that. A cache error handler alone cannot create database capacity.
 
 Inspect a disposable lab key with these commands. `--raw` removes presentation formatting; `-p` chooses the lab server. `SET` writes text with a lifetime, `GET` reads it, `TTL` checks remaining seconds, and `DEL` removes only this known key:
 
@@ -646,7 +720,7 @@ Follow each labeled answer downward: only costly, repeatable reads with acceptab
 </Fragment>
 </Figure>
 
-For the catalog, write a small contract before implementation: authorized tenant plus product ID identifies a name; `v1` stores JSON with a string `name`; copies expire after 60 seconds; cache failures attempt a bounded source read; missing rows are not cached. If the endpoint later returns translated names, both the source query and key contract must change together.
+For the catalog, write a small contract before implementation: authorized tenant plus product ID identifies a name; `v1` stores JSON with a string `name`; copies expire after 60 seconds; cache failures attempt a source read limited by a concurrency cap (see the semaphore example above); missing rows are not cached. If the endpoint later returns translated names, both the source query and key contract must change together.
 
 Keep cache access behind the catalog read function so request handlers do not each invent key formats or error policies. Record which write path removes which cached representation. A basic write path commits the database change before deleting its cached key; this still needs explicit treatment of failed deletions and concurrent refills, developed in the next lesson.
 

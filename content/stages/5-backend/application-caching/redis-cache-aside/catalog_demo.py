@@ -2,6 +2,8 @@
 
 import json
 import sqlite3
+import sys
+import time
 from urllib.parse import quote
 
 from redis import Redis
@@ -67,12 +69,37 @@ class Catalog:
         return name
 
 
-def main() -> None:
-    cache = Redis(
+def make_client() -> Redis:
+    # protocol=2 pins RESP2 (redis-py 8 defaults to RESP3), so replies are
+    # plain strings and None, which is what Catalog.name checks for.
+    return Redis(
         host="127.0.0.1", port=6391, decode_responses=True, protocol=2,
         socket_connect_timeout=0.1, socket_timeout=0.1,
         retry=Retry(NoBackoff(), 0),
     )
+
+
+def outage() -> None:
+    """Run with the Redis server stopped: the database still answers."""
+    cache = make_client()
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE products (tenant TEXT, id INTEGER, name TEXT)")
+        db.execute("INSERT INTO products VALUES ('acme', 7, 'Ceramic mug')")
+        catalog = Catalog(db, cache)
+        started = time.perf_counter()
+        result = catalog.name("acme", 7)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        print(f"name: {result}, cache errors: {catalog.cache_errors}, "
+              f"database reads: {catalog.db_reads}")
+        print("returned quickly:", elapsed_ms < 500)
+    finally:
+        db.close()
+        cache.close()
+
+
+def main() -> None:
+    cache = make_client()
     db = sqlite3.connect(":memory:")
     keys = [product_key("acme", 7), product_key("beta", 7), product_key("acme", 99)]
     try:
@@ -104,4 +131,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--outage" in sys.argv[1:]:
+        outage()
+    else:
+        main()

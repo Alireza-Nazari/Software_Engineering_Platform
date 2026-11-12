@@ -29,7 +29,8 @@ class _Products:
     def retrieve(self, sku: str) -> SDKProduct:
         try:
             r = self._http.get(f"products/{sku}", params={"locale": "en-US"})
-        except httpx.TransportError as exc:
+        except (httpx.TimeoutException, httpx.NetworkError,
+                httpx.RemoteProtocolError, httpx.ProxyError) as exc:
             raise APIConnectionError(str(exc)) from exc
         if r.status_code == 404:
             raise NotFoundError(404)
@@ -40,6 +41,16 @@ class _Products:
 
 class CatalogSDK:
     def __init__(self, api_key: str, transport: httpx.BaseTransport | None = None) -> None:
-        self.products = _Products(httpx.Client(
+        self._http = httpx.Client(
             base_url="https://catalog.example/v1/", timeout=2.0, transport=transport,
-            headers={"Authorization": f"Bearer {api_key}"}))
+            headers={"Authorization": f"Bearer {api_key}"})
+        self.products = _Products(self._http)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> "CatalogSDK":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()

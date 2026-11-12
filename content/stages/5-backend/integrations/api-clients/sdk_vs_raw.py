@@ -4,8 +4,8 @@ from collections.abc import Callable
 
 import httpx
 
-from catalog_client import (CatalogRejected, CatalogUnavailable, InvalidResponse,
-                            Product, ProductNotFound, decode_product)
+from catalog_client import (PROVIDER_SIDE_FAILURES, CatalogRejected, CatalogUnavailable,
+                            InvalidResponse, Product, ProductNotFound, decode_product)
 from catalog_sdk import APIConnectionError, APIError, CatalogSDK, NotFoundError
 
 
@@ -36,7 +36,7 @@ def get_product_sdk(sdk: CatalogSDK, sku: str) -> Product:
 def get_product_raw(http: httpx.Client, sku: str) -> Product:
     try:
         r = http.get(f"products/{sku}", params={"locale": "en-US"})   # YOU: URL and query
-    except httpx.TransportError as exc:
+    except PROVIDER_SIDE_FAILURES as exc:
         raise CatalogUnavailable("catalog request failed") from exc
     if r.status_code == 404:
         raise ProductNotFound(sku)
@@ -58,10 +58,10 @@ def show(label: str, call: Callable[[], Product]) -> None:
         print(label, type(exc).__name__)
 
 
-sdk = CatalogSDK("demo-only", transport=httpx.MockTransport(provider))
-with httpx.Client(base_url="https://catalog.example/v1/", timeout=2.0,
-                  headers={"Authorization": "Bearer demo-only"},
-                  transport=httpx.MockTransport(provider)) as http:
+with CatalogSDK("demo-only", transport=httpx.MockTransport(provider)) as sdk, \
+        httpx.Client(base_url="https://catalog.example/v1/", timeout=2.0,
+                     headers={"Authorization": "Bearer demo-only"},
+                     transport=httpx.MockTransport(provider)) as http:
     for sku in ["PEN-1", "OLD-9", "NOPE"]:
         show(f"{sku} sdk", lambda: get_product_sdk(sdk, sku))
         show(f"{sku} raw", lambda: get_product_raw(http, sku))

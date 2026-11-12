@@ -2,7 +2,7 @@ from django.conf import settings
 from django.http import HttpRequest, HttpResponse
 from django.test import RequestFactory
 
-settings.configure(DEFAULT_CHARSET="utf-8")
+settings.configure()
 
 
 def hello(request: HttpRequest) -> HttpResponse:

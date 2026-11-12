@@ -267,3 +267,11 @@ verify-code: no failures in these lessons (remaining failures are missing pydant
 Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 12/206, Stage 5 35/300, others none.
 Next: promote the two drafts to complete after review, install pydantic/django/fastapi/httpx in the verify interpreter,
 remaining Stage 1 lessons (44), Stage 2, Stage 3, rest of Stage 5; trim core bundle under 50 MB.
+
+## Merge update (Stage 3 batch)
+Merged 6 Stage 3 lesson branches (number-representation: positional-number-systems; hardware: cache-lines-locality-misses, buses-and-io-devices;
+program-execution: compile-and-link-pipeline, interpreters-and-bytecode-vms; process-memory: reference-counting-gc).
+Lint 0 errors (no warnings in these lessons); build ok (core bundle 51.3 MB, over the 50.0 MB budget warning). verify-code: no failures in Stage 3.
+Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 18/206, Stage 5 35/300, others none.
+Next: remaining Stage 3 lessons, install pydantic/django/fastapi/httpx in the verify interpreter, remaining Stage 1 lessons (44),
+Stage 2, rest of Stage 5; trim core bundle under 50 MB.

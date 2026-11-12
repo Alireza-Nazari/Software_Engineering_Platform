@@ -1,0 +1,550 @@
+---
+id: s3/process-memory/generational-gc
+code: "3.04.12"
+title: "Generational garbage collection and the generational hypothesis"
+description: "Trace a young collection, preserve references from older objects, and explain when generations reduce garbage collection work."
+stage: 3
+module: process-memory
+slug: generational-gc
+order: 12
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S3-M02-I025-03]
+prerequisites: [s3/process-memory/mark-and-sweep-gc]
+related: [s3/process-memory/reference-counting-gc, s3/process-memory/memory-leaks]
+usedLater: [s3/virtual-memory/why-virtual-memory]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [garbage-collection, generations, reachability, memory, cpython]
+objectives:
+  - "Explain the generational hypothesis using a batch of temporary objects."
+  - "Trace allocation, survival, promotion, and reclamation in a two-generation model."
+  - "Implement a young-generation trace that includes references from old objects."
+  - "Diagnose a missing remembered reference and distinguish delayed collection from reachable retention."
+  - "Evaluate collection frequency, survival, and memory costs before proposing a tuning change."
+mastery:
+  recognize:
+    - "Identify young objects, old objects, and old-to-young references in a heap diagram."
+  explain:
+    - "Explain why survival history changes collection frequency but does not prove future liveness."
+  implement:
+    - "Compute surviving young objects from direct roots and remembered old containers."
+  debug:
+    - "Reproduce a live object being missed when an old-to-young reference is omitted, then repair the starting set."
+  design:
+    - "Choose a retention or allocation change for a workload and state its cost."
+  evaluate:
+    - "Use survival rate and collection work to assess a proposed generation-size change without claiming a measured speedup."
+references:
+  - title: "gc — Garbage Collector interface"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/gc.html
+    section: "gc.collect, gc.get_stats, gc.set_threshold, and gc.disable"
+    version: "Python 3.13 documentation; experiment run on CPython 3.13.1 with the GIL"
+    why: "Defines the Python APIs used to inspect and control the cyclic collector."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "CPython cyclic collector implementation"
+    author: Python Software Foundation and CPython contributors
+    type: repo
+    url: https://github.com/python/cpython/blob/v3.13.1/Python/gc.c
+    section: "gc_refs commentary, subtract_refs, and deduce_unreachable"
+    version: "CPython v3.13.1, GIL-enabled implementation"
+    why: "Shows how temporary reference counts preserve references from outside the collected generations without a generational write barrier."
+    free: true
+    offline: true
+    license: "Python Software Foundation License Version 2"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Trash talk: the Orinoco garbage collector"
+    author: Peter Marshall, V8 project
+    type: article
+    url: https://v8.dev/blog/trash-talk
+    section: "Generational layout; Minor GC (Scavenger); Parallel, Incremental, and Concurrent"
+    version: "January 3, 2019 design account; not a claim about current V8 defaults"
+    why: "Connects the generational hypothesis to copying survivors, write barriers, and different ways to schedule collection work."
+    free: true
+    offline: true
+    license: "CC BY 3.0 for article text; BSD-style license for code samples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Orinoco: young generation garbage collection"
+    author: Ulan Degenbaev, Michael Lippautz, and Hannes Payer, V8 project
+    type: article
+    url: https://v8.dev/blog/orinoco-parallel-scavenger
+    section: "Single-threaded Cheney's Semispace Copy; Parallel Scavenge"
+    version: "November 29, 2017; V8 6.2 design account"
+    why: "Explains a production collector's treatment of old-to-young references and the trade-offs among young-collection algorithms."
+    free: true
+    offline: true
+    license: "CC BY 3.0 for article text; BSD-style license for code samples"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A service creates thousands of temporary objects while keeping a large configuration graph alive for hours. Rechecking that whole graph whenever temporary storage fills wastes work. Generational garbage collection can reduce that work, but overlooking one reference from an older container can make a collector reclaim an object the program still needs.
+
+## Where it fits
+
+[Mark-and-sweep](/learn/3-systems/process-memory/mark-and-sweep-gc/) established **reachability**: an object must stay if the program can reach it by following references from its starting points. Generations add a policy for choosing which objects to examine frequently. They can be combined with tracing; they do not replace its correctness rule.
+
+```mermaid caption="From finding garbage to choosing the collection scope" alt="Mark-and-sweep leads to generational collection, which leads to distinguishing object reclamation from virtual memory management."
+flowchart TB
+  T["Mark-and-sweep"] -->|preserve reachable objects| G["Generational collection"]
+  G -->|separate object and page lifetimes| V["Virtual memory"]
+```
+
+Read downward: the first arrow supplies the safety rule, and the second separates object storage from the operating system's view of memory.
+
+Next, [virtual memory](/learn/3-systems/virtual-memory/why-virtual-memory/) explains the private address space each process sees. Freeing an object and returning memory to the operating system are separate events.
+
+## Intuitive explanation
+
+Imagine a desk with an inbox for new forms and a cabinet for forms kept across several reviews. Most incoming forms become unnecessary quickly. Checking the inbox often and the cabinet occasionally saves repeated work.
+
+The inbox represents new objects, a review represents a collection, and moving a surviving form to the cabinet represents **promotion** into an older group. A form's age never means it is safe to throw away. You must still check whether someone needs it.
+
+Suppose one request creates 100 objects and keeps five in a shared container. The other 95 become unreachable when the request finishes. If the next request behaves similarly, repeatedly inspecting those five survivors and thousands of older objects is avoidable work.
+
+There is one catch: an old cabinet form may refer to a new inbox form. Ignoring the cabinet must not make that new form look unused. Recording that connection is the central safety problem of a partial collection.
+
+## Core explanation
+
+### Age predicts work, not correctness
+
+The **generational hypothesis**, often called the weak generational hypothesis, says that most allocated objects become unreachable soon after allocation. It describes a common workload pattern, not a guarantee for every program. The practical strategy is to spend collection effort on newcomers first.
+
+A **generation** groups objects by survival history. The **young generation**, also called a nursery in many collectors, holds recent allocations. An **old generation** holds objects selected for less frequent examination. Exact placement and promotion rules belong to the runtime; this lesson's model promotes after two survived young collections.
+
+Age here counts survived collections, not seconds or reference reads. A survivor is an object retained by a collection. Survival gives evidence about lifetime, but the object may become unreachable immediately afterward.
+
+| Operation | Scope in our model | Result |
+|---|---|---|
+| Allocation | New object | Enter young generation at age zero |
+| Minor collection | Young generation | Reclaim unreachable young objects; age survivors |
+| Promotion | Young survivor at age two | Join old generation |
+| Full collection | Young and old generations | Reconsider reachability across the whole graph |
+
+**Minor collection** means a young collection here. **Major collection** usually involves old objects, but its exact scope varies by collector. Use **full collection** when you specifically mean the whole managed heap, the memory area the runtime manages for objects.
+
+### Preserve every entrance into the young generation
+
+A **root** is a reference the collector uses as a starting point, such as a reference in an active stack frame or global variable. Following only roots that directly target young objects is insufficient: a root may lead to an old container that holds a young object.
+
+A **remembered set** records old locations that may refer to young objects. A **write barrier** is runtime bookkeeping associated with changing a reference; a generational barrier records a connection that a later young collection needs. It is unrelated to a thread synchronization barrier.
+
+Our collector records old container names. Its minor collection proceeds as follows:
+
+1. Start with directly rooted young objects and young targets found in remembered old containers.
+2. Follow references between young objects until no new young object is found.
+3. Reclaim unvisited young objects. Leave old objects alone.
+4. Increment survivor ages and promote those reaching the model's threshold.
+
+A retained young object may also point into old storage and back into young storage. Recording **every** old-to-young connection covers that reentry too. Real implementations must maintain this property during promotion as well as during ordinary writes.
+
+| Goal | Wrong approach | Correct approach |
+|---|---|---|
+| Skip scanning most old objects | Ignore all old-to-young references | Preserve their young targets through remembered information or another sound mechanism |
+| Promote survivors | Promote after elapsed wall-clock time | Follow the collector's survival and placement policy |
+| Recover old garbage | Repeat young collections indefinitely | Eventually collect a scope that includes the old garbage |
+
+### What work can disappear?
+
+Let `Y` be the number of young objects, `E` their outgoing references, `R` the root entries inspected, and `S` the remembered containers plus their reference slots inspected. Our model traces and sweeps in expected **O(Y + E + R + S)** time, using sets and dictionaries. Its extra traversal storage is bounded by **O(Y + E + R + S)** because its worklist can hold duplicate references. Old objects outside the remembered containers are not scanned.
+
+A whole-heap trace and sweep instead costs **O(N + E_all + R)** for `N` total objects and all their references. These bounds count operations, not milliseconds. A huge remembered set or high survival rate can remove much of the expected advantage.
+
+| Operation in the model | Expected time | What grows the work? |
+|---|---|---|
+| Minor trace and sweep | O(Y + E + R + S) | Young candidates, their edges, roots, remembered scan |
+| Survivor aging | O(Y) | Young candidates checked against the live set |
+| Whole-heap trace and sweep | O(N + E_all + R) | All candidates and edges, plus roots |
+
+```mermaid caption="Sweep work with 100 young objects and a growing old population" alt="Line chart: as old objects increase from zero to four thousand, full sweep visits increase from one hundred to forty-one hundred while young sweep visits stay at one hundred."
+xychart-beta
+  x-axis "Old objects" [0, 1000, 2000, 3000, 4000]
+  y-axis "Objects swept" 0 --> 4200
+  line [100, 1100, 2100, 3100, 4100]
+  line [100, 100, 100, 100, 100]
+```
+
+Read left to right: the rising line counts full-sweep candidates, and the flat line counts young-sweep candidates; this isolates sweep growth and omits roots, remembered scans, copying, and timings.
+
+## Diagrams and flows
+
+Predict the survivors before advancing each step. These are states of a teaching collector; the boxes are logical groups, not physical memory addresses.
+
+<Stepper title="A young collection with an old owner">
+<Step title="1. Allocate and store">
+<Figure caption="The old cache owns A, while B has no incoming reference" alt="A root points to old cache O. O points to young A at age one. Young B at age zero is disconnected.">
+<MemoryDiagram
+  alt="Root cache refers to old O, which refers to young A. Young B is disconnected."
+  frames={[{ label: 'Roots', names: [{ name: 'cache', ref: 'O' }] }]}
+  objects={[
+    { id: 'O', type: 'container', note: 'old', items: [{ ref: 'A', label: 'saved' }] },
+    { id: 'A', type: 'object', note: 'young · age 1', value: 'needed' },
+    { id: 'B', type: 'object', note: 'young · age 0', value: 'temporary', state: 'new' },
+  ]}
+/>
+<Fragment slot="guide">
+Follow the reference arrows from the root through old O to young A; separating the boxes exposes why a direct-root-only search would miss A.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Record the crossing reference">
+<Figure caption="The write barrier records the old container" alt="The remembered set records O, whose saved field refers to young A; B remains disconnected.">
+<MemoryDiagram
+  alt="Root cache and collector record remembered O both point to old O. O still points to young A."
+  frames={[
+    { label: 'Roots', names: [{ name: 'cache', ref: 'O' }] },
+    { label: 'Collector metadata, not a program root', names: [{ name: 'remembered O', ref: 'O', state: 'new' }] },
+  ]}
+  objects={[
+    { id: 'O', type: 'container', note: 'old · recorded', items: [{ ref: 'A', label: 'saved' }] },
+    { id: 'A', type: 'object', note: 'young · age 1', value: 'needed' },
+    { id: 'B', type: 'object', note: 'young · age 0', value: 'temporary' },
+  ]}
+/>
+<Fragment slot="guide">
+Read the lower entry as collector metadata: the next collection inspects O's fields without searching every old object, then follows the saved reference to A.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Trace and sweep young objects">
+<Figure caption="The remembered reference preserves A; B can be reclaimed" alt="A is marked as retained via O. B is marked as garbage because no root or remembered path reaches it.">
+<MemoryDiagram
+  alt="Cache root refers to old O, O refers to retained young A, and disconnected B is garbage."
+  frames={[{ label: 'Roots', names: [{ name: 'cache', ref: 'O' }] }]}
+  objects={[
+    { id: 'O', type: 'container', note: 'old · inspected', items: [{ ref: 'A', label: 'saved' }] },
+    { id: 'A', type: 'object', note: 'young · retained', value: 'needed', state: 'changed' },
+    { id: 'B', type: 'object', note: 'reclaim', value: 'temporary', state: 'garbage' },
+  ]}
+/>
+<Fragment slot="guide">
+Trace from the remembered field to A, then compare all young boxes with that visited set; only B lacks a preservation path, so only B is swept.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. Promote the survivor">
+<Figure caption="A reaches age two and joins the old generation" alt="O still refers to A, now labeled old. B is gone and no old-to-young connection remains.">
+<MemoryDiagram
+  alt="The cache root refers to old O, which refers to newly promoted old A."
+  frames={[{ label: 'Roots', names: [{ name: 'cache', ref: 'O' }] }]}
+  objects={[
+    { id: 'O', type: 'container', note: 'old', items: [{ ref: 'A', label: 'saved' }] },
+    { id: 'A', type: 'object', note: 'old · promoted at age 2', value: 'needed', state: 'changed' },
+  ]}
+/>
+<Fragment slot="guide">
+Compare labels with the previous step: A's group changes while the reference stays; with no remaining young target, this example's remembered entry can be removed.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+If O later becomes unreachable, a minor collection need not discover that fact. Its young targets can be conservatively retained until a broader collection establishes that O is garbage too. Delayed reclamation is safer than freeing a reachable object.
+
+## Code laboratory
+
+The examples were executed with **CPython 3.13.1 on macOS**. CPython is the standard Python interpreter implementation. The first three are deterministic simulations, also checked with browser-runtime **Pyodide, CPython 3.14.2**; their dictionaries describe an imaginary heap, not Python's actual generations. The final experiment targets CPython 3.13 with its **global interpreter lock (GIL)**, which serializes ordinary Python bytecode execution across threads, and runs in a terminal.
+
+### Minimal: count survivors, not seconds
+
+This synthetic batch makes the hypothesis measurable. Membership in `retained` stands for reachability already determined by a trace.
+
+```python run title="survival.py"
+allocated = set(range(100))
+retained = {2, 17, 30, 44, 91}
+survivors = allocated & retained
+print("survivors:", len(survivors))
+print("reclaimable:", len(allocated - survivors))
+print(f"survival rate: {len(survivors) / len(allocated):.0%}")
+```
+
+```output
+survivors: 5
+reclaimable: 95
+survival rate: 5%
+```
+
+**Execution flow.** Intersect allocations with retained objects, then subtract survivors. This counts objects, not bytes: five large survivors could occupy most of the batch's storage.
+
+### Intermediate: age only surviving objects
+
+Here A survives twice and B disappears at the first collection. `advance` receives the trace result; it does not determine reachability itself.
+
+```python run title="promotion.py"
+def advance(
+    ages: dict[str, int], live: set[str], threshold: int
+) -> tuple[dict[str, int], set[str]]:
+    young: dict[str, int] = {}
+    promoted: set[str] = set()
+    for name, age in ages.items():
+        if name not in live:
+            continue
+        if age + 1 >= threshold:
+            promoted.add(name)
+        else:
+            young[name] = age + 1
+    return young, promoted
+
+young, promoted = advance({"A": 0, "B": 0}, {"A"}, 2)
+print(young, sorted(promoted))
+young, promoted = advance(young, {"A"}, 2)
+print(young, sorted(promoted))
+```
+
+```output
+{'A': 1} []
+{} ['A']
+```
+
+**Common mistake.** Promotion does not mean deletion. The caller would transfer `promoted` objects into its old-generation inventory. This helper returns their names without building that inventory.
+
+### Advanced and debugging: repair the missing entrance
+
+`graph` maps object names to outgoing references. `young` lists the collection candidates. The function returns survivors without modifying the graph. Every referenced name exists in this closed model.
+
+```python run title="minor_trace.py"
+def minor_live(
+    graph: dict[str, list[str]],
+    young: set[str],
+    roots: set[str],
+    remembered: set[str],
+) -> set[str]:
+    todo = [name for name in roots if name in young]
+    for owner in remembered:
+        todo.extend(child for child in graph[owner] if child in young)
+    live: set[str] = set()
+    while todo:
+        name = todo.pop()
+        if name in live:
+            continue
+        live.add(name)
+        todo.extend(child for child in graph[name] if child in young)
+    return live
+
+graph = {
+    "cache": ["A"],
+    "A": ["B"],
+    "B": ["A"],
+    "trash": ["trash"],
+}
+young = {"A", "B", "trash"}
+roots = {"cache"}
+missing = minor_live(graph, young, roots, set())
+fixed = minor_live(graph, young, roots, {"cache"})
+print("missing record:", sorted(missing))
+print("fixed survivors:", sorted(fixed))
+print("reclaimable:", sorted(young - fixed))
+```
+
+```output
+missing record: []
+fixed survivors: ['A', 'B']
+reclaimable: ['trash']
+```
+
+**Debugging procedure.** Draw the known path `cache → A → B`. Compare it with the collector's starting set. The empty result contradicts the path, so inspect the old-to-young record before inspecting the sweep. Restoring that record preserves both A and B; their cycle does not prevent the trace from finishing because `live` records visited names.
+
+**Alternative implementation.** Scanning every old object's fields would find the missing entrance without remembered metadata, but increases each minor collection's work. The standard library has no generic collector for our string-labeled graph. Python's `gc` module controls its own runtime collector instead.
+
+### Real world: a young collection leaves an old cycle alone
+
+Save this complete example as `old_cycle.py`. A **weak reference** lets us observe an object without keeping it alive; calling `watch()` returns the object while it exists and `None` after reclamation. The self-reference keeps this object from reaching a reference count of zero.
+
+```python title="old_cycle.py — CPython 3.13.1, GIL-enabled"
+import gc
+import weakref
+
+class Node:
+    def __init__(self) -> None:
+        self.link: Node | None = None
+
+was_enabled = gc.isenabled()
+gc.disable()
+try:
+    gc.collect(2)
+    node = Node()
+    node.link = node
+    watch = weakref.ref(node)
+    gc.collect(0)
+    gc.collect(1)
+    del node
+    gc.collect(0)
+    print("After young collection:", watch() is not None)
+    gc.collect(2)
+    print("After full collection:", watch() is not None)
+finally:
+    if was_enabled:
+        gc.enable()
+```
+
+```output
+After young collection: True
+After full collection: False
+```
+
+**Execution flow.** Disable automatic cyclic collections so the experiment controls the order. While `node` is rooted, collections promote it through generations 1 and 2. After `del node`, the old cycle survives a generation-0 collection and disappears in the full collection. Restore the prior automatic-collection setting afterward.
+
+This is an isolated experiment, not a recommendation to collect after every request. Run it as a fresh script, where an interactive debugger cannot retain the object for inspection.
+
+## Mental model
+
+**Revisit newcomers often; revisit survivors less often; preserve every entrance into the group being checked.**
+
+The inbox analogy simplifies placement and scheduling. Age predicts where collection effort might pay off. Reachability, not age, decides what may be reclaimed.
+
+## How it works underneath
+
+### Generations do not require moving objects
+
+A **copying collector** relocates surviving objects and updates their references. It can reclaim an entire source area after preserving its survivors. **Compaction** packs live objects together to reduce gaps. Either can accompany generations, but neither defines them.
+
+The [V8 6.2 design account](https://v8.dev/blog/orinoco-parallel-scavenger) describes copying young survivors and promoting older survivors. Our graph model instead removes unvisited entries conceptually; its sweep still examines young candidates even when few survive. Do not transfer copying-cost claims directly to this model.
+
+Some remembered sets track individual reference slots. A **card table** instead marks small memory regions that may contain changed references; collection scans those marked regions. Coarser recording saves metadata but may require scanning more fields.
+
+### CPython preserves external references differently
+
+The GIL-enabled **CPython 3.13.1** collector groups tracked containers into three generations, numbered 0, 1, and 2. Its nonmoving cyclic collector supplements reference counting. A generation-1 collection includes generation 0; a generation-2 collection includes all three. These details are version-specific, not Python language guarantees. See the [3.13 interface documentation](https://docs.python.org/3.13/library/gc.html).
+
+This implementation does not need our model's old-to-young write barrier. It copies candidate objects' reference counts into temporary counters, then subtracts references originating inside the collection candidates. Remaining positive counts indicate incoming references from outside that set. The collector preserves those objects and candidates reachable from them. The [v3.13.1 source](https://github.com/python/cpython/blob/v3.13.1/Python/gc.c) documents this accounting.
+
+An old container's reference to a young candidate remains in that candidate's temporary count because the old container was not scanned and subtracted. This gives the necessary safety information through a different mechanism. It also explains why generational collection is a strategy shared by runtimes with quite different implementations.
+
+## Misconceptions
+
+<Callout type="misconception" title="Young objects are safe to delete">
+Youth predicts that collection may find garbage. A reachable young object must survive, even if it has never survived a previous collection.
+</Callout>
+
+<Callout type="misconception" title="Old objects can never be garbage">
+An object can become unreachable immediately after promotion. A broader collection must eventually reconsider it; repeated minor collections alone are insufficient.
+</Callout>
+
+<Callout type="misconception" title="A minor collection never looks at old storage">
+It can inspect remembered fields or regions in old storage. The saving comes from avoiding a complete old-generation scan, not from ignoring all connections across generations.
+</Callout>
+
+<Callout type="misconception" title="Generational means copying, with no pauses">
+Generation policy, object movement, and scheduling are separate choices. A generational collector may be nonmoving and may pause application work.
+</Callout>
+
+<Callout type="misconception" title="Calling the collector fixes a growing cache">
+A reachable cache keeps its contents alive. Collection cannot infer which entries the application no longer wants; the application needs a removal policy.
+</Callout>
+
+<Callout type="still-confused" title="List the entrances first">
+Draw a boundary around only the young boxes. List every reference crossing into that boundary, whether it starts at a root or an old object. Follow those entrances and all reachable young-to-young arrows. Erase only young boxes left unvisited. This boundary method explains the remembered set without needing an age analogy.
+</Callout>
+
+## In practice
+
+Measure the workload before tuning: allocation volume, surviving bytes, promotion volume, collection frequency, and application delays. **Throughput** is completed work per unit time; **pause time** is time application execution stops for collection. Improving one does not prove the other improved.
+
+For the terminal experiment, these macOS/zsh commands print the interpreter version and run the saved script in isolated mode (`-I` ignores user Python configuration):
+
+```bash
+python3 --version
+python3 -I old_cycle.py
+```
+
+```output
+Python 3.13.1
+After young collection: True
+After full collection: False
+```
+
+On CPython 3.13, `gc.get_stats()` provides cumulative per-generation counters; compare snapshots around a representative workload. `gc.get_threshold()` reports scheduling thresholds, not byte capacities. Neither API alone measures pauses. Repeatedly invoking full collections changes the workload you are trying to observe.
+
+**Performance and scale.** A growing backlog can keep temporary request objects alive across several collections, causing promotion. Reducing the backlog may help more than changing collection thresholds.
+
+**Security.** An unbounded input-driven cache can exhaust memory while every entry remains reachable. Bound retained data; garbage collection is not an input-size limit or a secure-erasure guarantee.
+
+**Concurrency.** Parallel collection uses multiple collector workers; concurrent collection overlaps collector work with application work. Generations imply neither. Concurrent collectors need additional coordination when references change during a trace, as the [V8 scheduling explanation](https://v8.dev/blog/trash-talk) illustrates.
+
+**When not to bother.** Keep defaults when memory and response-time targets are already met. Do not add manual collection calls or object pools without evidence that collection is the bottleneck.
+
+## Design perspective
+
+| Choice | Potential benefit | Cost or failure mode |
+|---|---|---|
+| Keep runtime defaults | Simple, representative baseline | May miss workload-specific opportunities |
+| Increase young capacity, if supported | More time for temporary objects to die | More reserved memory; individual collections may do more work |
+| Reduce batch size or backlog | Fewer objects survive simultaneously | More scheduling or per-batch overhead |
+| Bound a cache | Limits reachable retained data | More recomputation or cache misses |
+| Pool reusable objects | Fewer new allocations | Pool retains objects and may keep stale references alive |
+
+Read each row as a hypothesis to measure. Capacity settings apply only where the chosen runtime exposes them; CPython's cyclic-GC thresholds are not nursery-size settings.
+
+```mermaid caption="Choose the next experiment from evidence" alt="If retained live data keeps growing, bound ownership. Otherwise, if collection causes excessive delay, test one allocation or collector change. Without either problem, keep defaults."
+flowchart TB
+  A{"Live data keeps growing?"} -->|yes| B["Bound cache or backlog"]
+  A -->|no| C{"Measured collection cost too high?"}
+  C -->|yes| D["Test one allocation or GC change"]
+  C -->|no| E["Keep defaults"]
+```
+
+Follow the labeled branches: first separate retained data from collection work, then choose one intervention so its effect can be measured.
+
+Long-lived registries and caches connect otherwise short-lived request data to the old generation. Make ownership and removal rules visible in the design. A pool can reduce allocation while increasing retained memory; “fewer allocations” is not sufficient evidence of improvement.
+
+<Callout type="design" title="The review question">
+Which references make these objects survive, and what measurement shows that changing their lifetime or collection policy improves the workload?
+</Callout>
+
+## Exercises
+
+Work from recall through a broken trace to a workload decision. For the coding tasks, finish the entrance list before writing the traversal.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** Generation means a survival group; promotion changes the group; a remembered set records possible entrances from older storage; a write barrier maintains collection metadata when references change.
+
+| CPython 3.13 expression | Meaning |
+|---|---|
+| `gc.collect(0)` | Collect the youngest generation |
+| `gc.collect(2)` | Request a full cyclic collection |
+| `gc.get_stats()` | Read cumulative collection counters |
+| `gc.get_threshold()` | Read scheduling thresholds |
+| `gc.disable()` | Disable automatic cyclic collection; reference counting still operates |
+
+**Rules.** Do not equate object count with bytes, promotion with reclamation, or reclamation with memory immediately returning to the OS. Do not infer an object's generation merely from how long a process has run.
+
+**Interview checks.** Why does `root → old → young` defeat a direct-root-only minor trace? The old-to-young entrance is missing. Why can an unreachable old cycle survive a minor collection? It lies outside the collection scope.
+
+**Connection.** The [memory-leaks lesson](/learn/3-systems/process-memory/memory-leaks/) distinguishes unwanted retention from intended ownership. Generations change when garbage is found; they do not supply missing application ownership rules.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a minor collection, including an old-to-young reference and an unreachable young cycle.
+- Explain promotion and why an old unreachable object may need a broader collection.
+- Propose one measured improvement for a workload, naming its memory and execution costs.
+</Checkpoint>
+
+<MasteryChecklist />

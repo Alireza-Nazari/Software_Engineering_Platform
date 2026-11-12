@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import hmac
 import secrets
@@ -34,6 +34,12 @@ password = "violet rivers carry lanterns"
 record = create(password, "k1", keys)
 print(verify(password, record, keys))
 print(verify("a different long phrase", record, keys))
+relabeled = replace(record, key_id="k2")  # change only the label
+print(verify(password, relabeled, keys))
 if verify(password, record, keys):
     record = create(password, "k2", keys)
 print(record.key_id, verify(password, record, keys))
+try:
+    verify(password, replace(record, key_id="k9"), keys)
+except KeyError:
+    print("missing key: refused")

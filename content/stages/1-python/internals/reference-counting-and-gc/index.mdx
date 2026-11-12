@@ -1,0 +1,757 @@
+---
+id: s1/internals/reference-counting-and-gc
+code: "1.26.02"
+title: "Reference counting, the cyclic GC, sys.getrefcount and weakref"
+description: "Trace why Python objects stay alive, diagnose retained references, and choose explicit ownership or weak references for predictable cleanup."
+stage: 1
+module: internals
+slug: reference-counting-and-gc
+order: 2
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S1-M12-I005, S1-M12-I006, S1-M12-I007, S1-M07-I057]
+prerequisites: [s1/internals/cpython-and-bytecode]
+related: [s1/basics/mutability-and-aliasing]
+usedLater: [s1/internals/memory-model, s3/process-memory/reference-counting-gc]
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [cpython, reference-counting, garbage-collection, weakref, object-lifetime]
+objectives:
+  - "Trace the strong references that keep an object alive after a name is deleted."
+  - "Explain why an unreachable cycle needs more than reference counting."
+  - "Interpret a controlled sys.getrefcount experiment without treating its result as an ownership guarantee."
+  - "Use gc and a weak reference to distinguish delayed collection from a retained object."
+  - "Choose strong ownership, weak observation, or explicit cleanup for a concrete application."
+mastery:
+  recognize:
+    - "Identify names, container slots, and attributes as strong references in a six-line program."
+  explain:
+    - "Draw an unreachable two-object cycle and explain why both reference counts remain positive."
+  implement:
+    - "Implement a weak lookup that returns a live object or handles its absence."
+  debug:
+    - "Find and remove the registry entry that retains a completed job, and verify release with a weak reference."
+  design:
+    - "Choose an ownership policy for active tasks and an optional lookup index, including shutdown behavior."
+  evaluate:
+    - "Reject a proposed gc.collect fix when an unwanted strong path still exists, and explain the evidence needed before tuning GC."
+references:
+  - title: "The Python Language Reference: Objects, values and types"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/reference/datamodel.html#objects-values-and-types
+    section: "3.1 Objects, values and types; 3.3.1 object.__del__"
+    version: "Python 3.13"
+    why: "Separates language guarantees about reachability from CPython behavior and explains why external resources need explicit cleanup."
+    free: true
+    offline: true
+    license: PSF License Version 2
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sys — System-specific parameters and functions"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sys.html#sys.getrefcount
+    section: "sys.getrefcount(object)"
+    version: "Python 3.13"
+    why: "Documents the temporary argument reference and the limitations of counts for immortal objects."
+    free: true
+    offline: true
+    license: PSF License Version 2
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "gc — Garbage Collector interface"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/gc.html
+    section: "collect, disable, get_stats, get_count, get_referrers, is_tracked, and garbage"
+    version: "Python 3.13"
+    why: "The API reference for controlled collection experiments, generation statistics, and debugging traps."
+    free: true
+    offline: true
+    license: PSF License Version 2
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "weakref — Weak references"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/weakref.html
+    section: "ref, WeakValueDictionary, WeakMethod, finalize, and Weak Reference Objects"
+    version: "Python 3.13"
+    why: "Explains non-owning references, safe retrieval, supported types, and cleanup callbacks that accidentally retain their target."
+    free: true
+    offline: true
+    license: PSF License Version 2
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Garbage collector design"
+    author: CPython contributors
+    type: docs
+    url: https://github.com/python/cpython/blob/ff0ef0a54bef26fc507fbf9b7a6009eb7d3f17f5/InternalDocs/garbage_collector.md
+    section: "Identifying reference cycles; Optimization: generations"
+    version: "CPython commit ff0ef0a54bef26fc507fbf9b7a6009eb7d3f17f5, linked from the Python 3.13 gc documentation"
+    why: "Shows how subtracting internal references reveals unreachable groups; read the default-build explanation alongside this lesson."
+    free: true
+    offline: true
+    license: PSF License Version 2
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A worker finishes a job and deletes its local variable, but a global history still holds the job's large payload. Memory keeps growing, and adding `gc.collect()` changes nothing. Understanding which references keep objects alive lets you fix that ownership bug and recognize the different case where unreachable objects are waiting for cyclic collection.
+
+## Where it fits
+
+[CPython and bytecode](/learn/1-python/internals/cpython-and-bytecode/) explains how the interpreter runs your statements. [Mutability and aliasing](/learn/1-python/basics/mutability-and-aliasing/) established that several references can point to one object. Here the question becomes: **when can that object go away?**
+
+The next lesson covers the [memory model](/learn/1-python/internals/memory-model/): how the interpreter organizes memory for objects. Later, [reference counting in systems](/learn/3-systems/process-memory/reference-counting-gc/) compares this lifetime mechanism with explicit ownership in lower-level programs.
+
+```mermaid caption="From executing statements to managing object lifetime" alt="CPython execution leads to reference changes, which determine object lifetime; lifetime then connects to memory allocation."
+flowchart TB
+  E["Execute a statement"] -->|adds or removes| R["References"]
+  R -->|keep alive or release| O["Objects"]
+  O -->|use storage managed by| M["Memory allocator"]
+```
+
+**Reading guide.** Follow the labeled arrows downward: statements change references, references affect lifetime, and the allocator supplies or reuses the underlying storage.
+
+## Intuitive explanation
+
+Start with a job stored in two places. Predict whether removing the local name also empties the list.
+
+```python run title="one_name_removed.py"
+job = {"name": "thumbnail"}
+pending = [job]
+del job
+print(pending[0]["name"])
+pending.clear()
+print(pending)
+```
+
+```output
+thumbnail
+[]
+```
+
+The list still has the job after `del job`. Clearing the list removes its reference too. The job dictionary has no remaining reference in this example.
+
+Think of an equipment room. Every checkout card reserves one item. A card can be on your desk or inside a case. Throwing away your card cancels only your reservation. A list slot is a card inside a case. It counts even when the item has no name of its own.
+
+Now picture two cases. Each holds the only card for the other. Nobody outside can reach either case, yet each still has one reservation. Counting cards cannot spot this abandoned pair. A second check must find groups that nobody active can reach.
+
+A weak reference is a note that says, "If this item still exists, tell me where it is." The note reserves nothing.
+
+So: ordinary references keep objects alive, the cyclic collector finds abandoned groups, and weak references only watch. The analogy says nothing about closing files or returning memory to the operating system.
+
+## Core explanation
+
+### Strong references and reference counts
+
+A **strong reference** is a reference that keeps its target alive while that reference is held. Names, list elements, dictionary keys and values, and instance attributes normally hold strong references. A function parameter also keeps its argument available while the function uses it.
+
+**Reference counting** records how many owning references an object has. In the ordinary CPython 3.13 build, creating an additional strong reference to an ordinary object increments its count. Releasing that reference decrements it. When the count reaches zero, CPython begins **deallocation**, the process of dismantling the object and releasing its storage for reuse.
+
+For a list that is not part of a cycle, follow these steps:
+
+1. Creating the list and binding a name gives the program one reference to it.
+2. Assigning another name adds a reference; it creates no second list.
+3. Storing the list in a container adds another reference.
+4. Deleting a name removes that name's reference only.
+5. Releasing the final reference starts deallocation. Releasing the list's elements can in turn release other objects.
+
+These are counts between statements. Evaluating an expression can create temporary references that disappear before the next statement. The diagrams omit those temporary interpreter operations.
+
+**Scope** describes where a name can be used. **Lifetime** describes how long an object exists. They differ: returning a local object gives the caller a reference, so the object can survive the function's return. Conversely, rebinding a local can release its old object before the function finishes.
+
+`del name` deletes a binding. It does not command the interpreter to destroy the target regardless of other owners. This is the same reference model you already use for aliasing, now viewed from the object's lifetime.
+
+### Reachability and cycles
+
+An **object graph** is a drawing with objects as nodes and references as arrows. A **root** is a starting point the running program retains, such as an active function's locals or a module's globals. An object is **reachable** when a chain of strong references connects a root to it.
+
+A **reference cycle** is a chain of references that leads back to an object already on the chain. A list can contain itself. Two instances can store each other in attributes. Both arrangements are legal, and both can be useful.
+
+For a self-containing list, removing the external name leaves its internal self-reference. Its count is still positive, even though no root can reach it. **Garbage collection** means reclaiming objects the program can no longer reach; reference counting is one form of it. CPython's **cyclic garbage collector**, usually shortened to **GC**, supplements reference counting to handle unreachable groups containing cycles.
+
+A reachable cycle stays alive. So does every object reachable from it. The collector does not decide that an old object is “probably no longer needed.” If a global registry still points to it, the registry remains a valid reason to retain it. Fixing unwanted retention means changing that reference path.
+
+| Situation | Count can reach zero directly? | What releases it? |
+|---|---|---|
+| Ordinary object loses its last strong reference | Yes | Reference counting |
+| Cycle loses all strong paths from roots | Often no | Cyclic collection can reclaim the group |
+| Global dictionary retains an unwanted object | No | Application must remove the dictionary entry |
+| Only weak observations remain | Weak references add no ownership | The applicable lifetime mechanism can reclaim it |
+
+### Reading `sys.getrefcount` without fooling yourself
+
+`sys.getrefcount(obj)` reports CPython's reference count for an object. Calling it generally adds one temporary argument reference. A fresh list bound to one name therefore reports `2` in our standalone CPython 3.13.1 experiment. It has not secretly acquired a second long-lived application owner. The measurement itself needs access to it. See the [`sys.getrefcount` contract](https://docs.python.org/3.13/library/sys.html#sys.getrefcount).
+
+Use a fresh list and change one thing at a time. If adding a container slot raises the count by one and removing it lowers the count by one, you have learned something about that operation. The number cannot tell you *which* container owns the object. For that, follow the reference paths.
+
+Do not test `None`, small integers, or other shared constants. CPython 3.12 added **immortal objects**, whose counts are special and do not show ordinary ownership. A huge number there is not a leak. A debugger or an interactive shell can also hold extra references.
+
+So "subtract one" explains a small experiment. It is not a way to count owners in a real program, and no code should depend on it.
+
+For a reproducible test, use a script, note the Python version, and keep the object local. Save the *number* from `getrefcount`, not another alias to the object.
+
+### What the `gc` module controls
+
+The `gc` module exposes the cyclic collector. `gc.collect()` requests a full collection. Its return value counts collected plus uncollectable objects; it is neither bytes freed nor a measurement of one particular object's lifetime. Unrelated garbage can change the number.
+
+`gc.disable()` pauses **automatic cyclic collection**. Reference counting continues, and an explicit `gc.collect()` still works. This is useful for a short experiment that needs to hold an unreachable cycle between two observations. Save the previous enabled state and restore it in `finally`, so even an exception does not leave the runtime altered.
+
+`gc.is_tracked(obj)` answers whether the cyclic collector currently tracks the object. It does not answer whether the object is reachable or alive. An integer does not need cycle tracking, because it cannot contain an outgoing reference back to a container. Container tracking also has optimizations; do not use it to classify all Python types.
+
+### Weak references: observe without owning
+
+`weakref.ref(obj)` creates a **weak reference**. Calling that reference returns the target object if it is still available, or `None` once the weak reference has been cleared. The returned object is an ordinary object: assigning it to a local creates a strong reference for the duration of your work.
+
+Call the weak reference once, save the result in a local name, check it for `None`, then use that local. Do not check one call and use a second call. Another thread could release the last owner in between. The [`weakref` documentation](https://docs.python.org/3.13/library/weakref.html#weak-reference-objects) shows this pattern. The local keeps the object alive; it does not make changes to the object thread-safe.
+
+Ordinary instances of classes you define support weak references. Plain lists and dictionaries do not. We use small classes in the laboratory so lifetime is visible without introducing special container subclasses.
+
+### Wrong way and right way
+
+| Goal | Wrong assumption or action | Better approach |
+|---|---|---|
+| Release a completed job | Delete a local while a registry retains it | Remove the registry entry when its ownership ends |
+| Diagnose count changes | Compare counts from different debugger sessions | Use one fresh object in one controlled script |
+| Observe an object | Save it in a diagnostic list forever | Use a weak reference when observation must not retain it |
+| Close a resource promptly | Wait for collection or `__del__` | Use a context manager or explicit `close()` |
+| Reduce memory growth | Collect after every request | Identify the retaining path before changing GC settings |
+
+## Diagrams and flows
+
+The frames below contain names. The object boxes contain data or references to other boxes. Every arrow means “holds a strong reference.” Counts describe the illustrated list between statements, without debugger or expression temporaries.
+
+Predict the next count before advancing. The whole program appears in every step; the highlighted line has just finished.
+
+<Stepper title="Names disappear before their object does">
+<Step title="Create the inner list">
+
+```python {1}
+items: list[int] = [8]
+alias = items
+holder = [alias]
+del items, alias
+holder.clear()
+```
+
+<Figure caption="One name owns the inner list" alt="The name items points to list L, containing 8, with one illustrated strong reference.">
+<MemoryDiagram alt="items points to L; L contains 8." frames={[{ label: 'Script', names: [{ name: 'items', ref: 'L' }] }]} objects={[{ id: 'L', type: 'list', note: 'L: count 1', items: ['8'], state: 'new' }]} />
+<Fragment slot="guide">
+Read from the name to the new list box: one incoming arrow gives L one illustrated strong reference; the integer is drawn inline because its lifetime is not the question.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Add an alias">
+
+```python {2}
+items: list[int] = [8]
+alias = items
+holder = [alias]
+del items, alias
+holder.clear()
+```
+
+<Figure caption="Two names own the same inner list" alt="items and alias both point to L, which now has two illustrated strong references.">
+<MemoryDiagram alt="items and alias point to L." frames={[{ label: 'Script', names: [{ name: 'items', ref: 'L' }, { name: 'alias', ref: 'L', state: 'new' }] }]} objects={[{ id: 'L', type: 'list', note: 'L: count 2', items: ['8'] }]} />
+<Fragment slot="guide">
+Follow both name arrows to the same box: assignment added a reference, so L's count rose without copying its contents.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Add a container owner">
+
+```python {3}
+items: list[int] = [8]
+alias = items
+holder = [alias]
+del items, alias
+holder.clear()
+```
+
+<Figure caption="The outer list contributes another reference" alt="holder points to outer list H; its first slot points to L, along with items and alias, giving L three references.">
+<MemoryDiagram alt="items, alias, and H's slot point to L; holder points to H." frames={[{ label: 'Script', names: [{ name: 'items', ref: 'L' }, { name: 'alias', ref: 'L' }, { name: 'holder', ref: 'H' }] }]} objects={[{ id: 'H', type: 'list', note: 'H', items: [{ ref: 'L', label: 'slot 0' }], state: 'new' }, { id: 'L', type: 'list', note: 'L: count 3', items: ['8'] }]} />
+<Fragment slot="guide">
+Follow holder through H's slot to L: the slot adds the third incoming arrow, making container ownership visible separately from names.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Delete both direct names">
+
+```python {4}
+items: list[int] = [8]
+alias = items
+holder = [alias]
+del items, alias
+holder.clear()
+```
+
+<Figure caption="No direct name, but still reachable" alt="Only holder remains in the script frame; holder reaches L through H's slot, so L still has one reference.">
+<MemoryDiagram alt="holder points to H, and H's slot points to L." frames={[{ label: 'Script', names: [{ name: 'holder', ref: 'H' }] }]} objects={[{ id: 'H', type: 'list', note: 'H', items: [{ ref: 'L', label: 'slot 0' }] }, { id: 'L', type: 'list', note: 'L: count 1', items: ['8'] }]} />
+<Fragment slot="guide">
+Trace the remaining two-arrow path from the script to L: deleting both direct names removed two references but left the container's ownership intact.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Clear the container">
+
+```python {5}
+items: list[int] = [8]
+alias = items
+holder = [alias]
+del items, alias
+holder.clear()
+```
+
+<Figure caption="The last reference to L is released" alt="holder still points to H, which is empty; L has been deallocated in this ordinary untraced CPython execution.">
+<MemoryDiagram alt="holder points to the empty list H; L is absent." frames={[{ label: 'Script', names: [{ name: 'holder', ref: 'H' }] }]} objects={[{ id: 'H', type: 'list', note: 'H', items: [], state: 'changed' }]} />
+<Fragment slot="guide">
+Read the empty H box: clearing its slot removed L's final reference, so L is gone while the outer list itself remains available.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+<Figure caption="Trace the same reference operations" alt="Interactive Python trace of the five statements that create aliases, store a reference, delete names, and clear a list.">
+<PyViz title="Watch names and containers change" code={`items: list[int] = [8]
+alias = items
+holder = [alias]
+del items, alias
+holder.clear()
+`} />
+<Fragment slot="guide">
+Step through each statement and compare the names and list contents with the five drawings; use this trace to inspect bindings, because tracing can retain extra references and cannot establish exact deallocation timing.
+</Fragment>
+</Figure>
+
+Now change the structure: a node's `link` attribute points back to itself. After the last strong path from the script disappears, a weak observer can still exist without owning the node.
+
+```mermaid caption="An unreachable cycle before collection" alt="The script owns a weak-reference object, whose dashed observation points to a Node; the Node has a strong link to itself and no strong path from the script."
+flowchart TB
+  S["Script"] -->|owns| W["Weak reference"]
+  W -.->|observes; does not retain| N["Node"]
+  N -->|strong link attribute| N
+```
+
+**Reading guide.** The solid self-arrow explains the positive count, while the dashed observation cannot make the node reachable through a strong path; separating the arrow types shows why collection is allowed.
+
+## Code laboratory
+
+The outputs were produced with **CPython 3.13.1, GIL enabled**, using isolated script runs. The GIL is CPython's global interpreter lock, which limits simultaneous Python execution in this build. Exact counts and immediate deallocation are implementation observations, not portable Python guarantees. The browser uses its own Python version; run these outside the visualizer when studying lifetime.
+
+All seven runnable examples also produced the same output in **Pyodide, CPython 3.14.2**. The examples and exercise solutions pass **mypy 2.4.1 with `--strict`**; the intentionally retained job in example 4 is a lifecycle bug that type checking cannot detect.
+
+### 1. Minimal: measure one reference at a time
+
+This fresh list avoids shared constants. Notice that adding an element to `owners` changes the count of `item`, not the number of elements in `item`.
+
+```python run title="count_changes.py"
+import sys
+
+item: list[int] = []
+print(sys.getrefcount(item))
+alias = item
+print(sys.getrefcount(item))
+owners = [item]
+print(sys.getrefcount(item))
+del alias
+print(sys.getrefcount(item))
+owners.clear()
+print(sys.getrefcount(item))
+```
+
+```output
+2
+3
+4
+3
+2
+```
+
+**Execution flow.** The extra argument reference appears in every measurement, so the changes isolate the alias and the list slot. The final `2` still includes `item` itself; there is no way to call `getrefcount` on an already deallocated list.
+
+### 2. Intermediate: a weak observation and a temporary owner
+
+The `Label` class supplies a weak-referenceable object. Its text is ordinary application data. `saved` deliberately takes ownership of the object returned by the weak reference.
+
+```python run title="weak_observation.py"
+import weakref
+
+class Label:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+label = Label("preview")
+watch = weakref.ref(label)
+saved = watch()
+del label
+print(watch() is not None)
+if saved is not None:
+    print(saved.text)
+del saved
+print(watch() is None)
+```
+
+```output
+True
+preview
+True
+```
+
+**Common mistake.** Blaming `watch` for keeping the label alive. The strong reference in `saved` does that. An observer that saves every retrieved object permanently has rebuilt the retention problem it meant to investigate.
+
+### 3. Advanced: make cyclic collection visible
+
+Pause automatic collection so the self-cycle remains available for the middle observation. The `finally` block restores the previous setting, including when automatic collection was already disabled.
+
+```python run title="cycle_collection.py"
+import gc
+import weakref
+
+class Node:
+    def __init__(self) -> None:
+        self.link: Node | None = None
+
+was_enabled = gc.isenabled()
+gc.disable()
+try:
+    node = Node()
+    node.link = node
+    watch = weakref.ref(node)
+    print(gc.is_tracked(node))
+    del node
+    print(watch() is not None)
+    gc.collect()
+    print(watch() is None)
+finally:
+    if was_enabled:
+        gc.enable()
+```
+
+```output
+True
+True
+True
+```
+
+**Execution flow.** Deleting `node` removes the external reference, but `link` keeps the count positive. The explicit collection reclaims this ordinary self-cycle and clears the weak reference. No `__del__` method, resurrection, or special debug flags are involved.
+
+We ignore the collection's numerical return because this interpreter may contain unrelated garbage. The weak reference answers the narrower question we actually asked: is *this* node still available? In a shared session, prior code using GC debugging flags can change the experiment; start a fresh process for a clean comparison.
+
+### 4. Debugging: the collector cannot empty your registry
+
+Suppose jobs remain alive after completion. Reproduce the problem with a registry containing only one job, then remove the suspected owner. The bug here is lifecycle policy, not an exception or a type error.
+
+```python run title="retained_job.py"
+import gc
+import weakref
+
+class Job:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+registry: dict[str, Job] = {}
+job = Job("resize")
+registry[job.name] = job  # BUG: completion never removes this entry.
+watch = weakref.ref(job)
+del job
+gc.collect()
+print("retained:", watch() is not None)
+print("registry entries:", len(registry))
+
+del registry["resize"]
+gc.collect()
+print("released:", watch() is None)
+```
+
+```output
+retained: True
+registry entries: 1
+released: True
+```
+
+**Debugging procedure.** First confirm the symptom without saving a new strong alias. Next draw `registry → job`. Remove that one entry and repeat the lifetime check. Finally, put removal in the application's completion path and add a regression test. Calling `gc.collect()` before the fix demonstrates that collection cannot override reachable ownership.
+
+If the registry must keep job history, retain a small immutable summary after completion instead of the whole live job and its payload. That changes the design to match what the history actually needs.
+
+### 5. Real world: an optional lookup index
+
+A **cache** stores results for possible reuse. A `WeakValueDictionary` is a dictionary-like index whose values are weakly held. It is useful when another component already owns each object and a lookup may legitimately miss.
+
+```python run title="weak_index.py"
+import gc
+import weakref
+
+class Preview:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+index: weakref.WeakValueDictionary[str, Preview] = weakref.WeakValueDictionary()
+preview = Preview("cover")
+index[preview.name] = preview
+found = index.get("cover")
+print(found is preview)
+del found
+del preview
+gc.collect()
+print(index.get("cover") is None)
+print(len(index))
+```
+
+```output
+True
+True
+0
+```
+
+**Alternative implementations.** A normal dictionary keeps previews until you evict them explicitly. A bounded cache limits retention by a chosen policy. A weak index retains nothing by itself, so it cannot promise that a costly result will still be available next time. Choose based on that promise, not because “weak” sounds more memory-efficient.
+
+### 6. Real world: close a resource before its object dies
+
+Object lifetime and resource lifetime are different. This in-memory stream demonstrates the context-manager protocol without creating a file. A real file or network client should similarly use its documented cleanup interface.
+
+```python run title="explicit_cleanup.py"
+from io import StringIO
+
+stream = StringIO("ready")
+try:
+    with stream:
+        print(stream.read())
+        raise ValueError("processing failed")
+except ValueError:
+    print("handled")
+print("closed:", stream.closed)
+```
+
+```output
+ready
+handled
+closed: True
+```
+
+**Execution flow.** The `with` statement closes the stream while the exception leaves the block. The name `stream` still exists afterward, proving that closing a resource does not require destroying its Python wrapper.
+
+## Mental model
+
+**Strong arrows retain; missing paths permit collection; weak arrows observe.**
+
+Count incoming strong arrows to explain ordinary deallocation. Trace strong paths from roots to explain why a cycle stays or goes. Ask who is responsible for releasing each long-lived path.
+
+This is a simplification: interpreter temporaries, native extension code, immortal objects, and finalization add details. The useful invariant is that a reachable object cannot be discarded merely because your application would prefer the memory back.
+
+## How it works underneath
+
+### Two cooperating mechanisms
+
+In the default CPython build, an ordinary object's header includes `ob_refcnt`, its reference count, and a pointer to its type. The C API operations `Py_INCREF` and `Py_DECREF` acquire and release strong references. Releasing the last one invokes type-specific deallocation; a container also releases the references it holds. See the [C API reference-counting documentation](https://docs.python.org/3.13/c-api/refcounting.html).
+
+The cyclic collector looks only at **tracked objects**: containers and instances registered for cycle analysis. Each type reports the references it holds. The collector never scans raw memory to guess at pointers.
+
+Here is the core idea, leaving finalizers aside:
+
+1. Take a candidate group of tracked objects and copy their counts into temporary bookkeeping.
+2. Subtract references originating inside that group from the temporary counts.
+3. Any positive remainder means a reference enters from outside the group. Preserve that object and everything reachable from it within the group.
+4. Objects left over have no supporting path from outside. Clear their internal references so ordinary deallocation can proceed.
+
+These trial counts are bookkeeping, not destructive edits to the live reference counts. Consider two candidate objects A and B, with A pointing to B and B pointing to A. Each starts with count one. Subtracting the internal arrows leaves zero for both. With no outside path, the pair can be collected.
+
+Now add a global reference to A. A starts at two and B at one. Subtraction leaves one for A and zero for B. Preserving A also preserves B through A's outgoing arrow. **A temporary zero alone does not prove garbage.** The reachability propagation is essential. This is the distinction illustrated by CPython's [collector design](https://github.com/python/cpython/blob/ff0ef0a54bef26fc507fbf9b7a6009eb7d3f17f5/InternalDocs/garbage_collector.md).
+
+```mermaid caption="Conceptual cycle detection for one candidate group" alt="Copy candidate reference counts, subtract internal references, preserve outside-supported objects and their descendants, then clear only the unreachable remainder."
+flowchart TB
+  C["Choose tracked candidates"] -->|copy counts| T["Temporary bookkeeping"]
+  T -->|subtract internal arrows| R["Outside-reference counts"]
+  R -->|positive count seeds traversal| K["Preserve reachable candidates"]
+  K -->|exclude preserved objects| U["Unreachable remainder"]
+  U -->|clear internal strong links| D["Reference counts can fall to zero"]
+```
+
+**Reading guide.** Follow the labeled stages downward: temporary arithmetic finds outside support, traversal propagates that support, and only the remaining group has its links cleared; this avoids discarding a live neighbor whose temporary count was zero.
+
+### Scheduling is different from correctness
+
+The default CPython 3.13 collector groups tracked objects into generations `0`, `1`, and `2`. A **generation** is a collection-age group, not a wall-clock age. Survivors move toward older generations, which are examined less often. This reduces repeated work on objects that tend to remain alive.
+
+Allocation and deallocation activity helps trigger automatic collections. `gc.get_count()` reports collection counters, `gc.get_threshold()` reports configured thresholds, and `gc.get_stats()` reports per-generation statistics. None is a total count of all live Python objects. A collection of a younger generation need not reclaim an unreachable cycle that has aged into an older one. The no-argument `gc.collect()` used above requests all generations. Consult the [Python 3.13 GC API](https://docs.python.org/3.13/library/gc.html) before interpreting these measurements.
+
+This scheduling policy changes across versions and build modes. Keep “reference counting plus cycle detection” as the mechanism; look up the target interpreter's policy when tuning. The separate free-threaded build, which permits parallel Python execution without the GIL, changes reference-count bookkeeping too; [PEP 703](https://peps.python.org/pep-0703/#reference-counting) describes those changes.
+
+### Finalization complicates the last step
+
+A **finalizer** is code run as an object is being disposed of, such as `__del__`. A finalizer can create a new strong reference to its object, called **resurrection**. Therefore “unreachable” is not an unconditional promise of immediate destruction.
+
+Modern Python can collect ordinary cycles containing `__del__`; the blanket claim that these cycles always leak is obsolete. [PEP 442](https://peps.python.org/pep-0442/) introduced safe cyclic finalization in Python 3.4. Still, finalization order and timing make it a poor primary interface for required cleanup.
+
+<Callout type="deeper" title="Cleanup callbacks must not retain their target">
+`weakref.finalize(obj, callback, *args)` registers a callback for disposal. The callback and its arguments must not retain `obj`, directly or indirectly. Passing a bound method of `obj` retains its instance and defeats the intended lifetime relationship. Prefer explicit cleanup for files and locks; use a finalizer only as a carefully designed fallback. This is an awareness point, not a requirement to write custom finalizers.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="I deleted the variable, so I freed the object">
+You removed one binding. A container, another name, or an attribute may still own the object. Look for remaining strong paths before blaming the collector.
+</Callout>
+
+<Callout type="misconception" title="A positive reference count proves my object is reachable">
+A self-cycle keeps its own count positive after every outside strong path disappears. Counting local arrows cannot by itself establish a path from the running program.
+</Callout>
+
+<Callout type="misconception" title="Turning off GC stops all object cleanup">
+`gc.disable()` pauses automatic cyclic collection. Reference counting continues, and explicit collection remains available. The name “GC” here refers to one part of the overall memory-management system.
+</Callout>
+
+<Callout type="misconception" title="Subtract one and getrefcount tells me exactly how many owners I have">
+That explains our controlled fresh-list experiment. It does not remove debugger references, reveal owner identities, or make immortal-object counts meaningful. Never make application correctness depend on this arithmetic.
+</Callout>
+
+<Callout type="misconception" title="A weak cache keeps an object until I need it again">
+It supplies no owning reference. If all real owners release the object, the lookup may miss. Use strong retention with an eviction policy when future reuse is part of the requirement.
+</Callout>
+
+<Callout type="misconception" title="If process memory stays high, GC failed">
+An object can be deallocated while its storage remains available inside the process for reuse. A process-memory measurement answers a different question from a weak-reference lifetime check. The next lesson separates those allocation layers.
+</Callout>
+
+<Callout type="still-confused" title="Use two questions, not one count">
+Draw a circle for each object. First count strong arrows *into each circle*. Then start at the script's names and color every circle you can reach by following strong arrows.
+
+For A → B → A with no script arrow, both circles have count one, but neither gets colored. Add script → A: now A has count two, and both circles get colored. The count asks “Who points here?” The coloring asks “Can the running program get here?” Cyclic collection needs the second answer.
+</Callout>
+
+## In practice
+
+### Investigate a lifetime problem in a controlled order
+
+Begin with a repeated action: create a job, finish it, and remove its intended owner. Track whether representative jobs disappear using weak references. Compare batches after warmup, so initial imports and deliberately populated caches do not look like steady growth.
+
+When a job remains, inspect likely owners: registries, caches, stored callbacks, unfinished tasks, exception tracebacks, and diagnostic histories. A stored bound method owns its instance. A traceback can retain execution frames and their local objects. These paths often explain more than changing a collector threshold.
+
+`gc.get_referrers(obj)` can help find containers referring to an object, but it is a debugging aid with incomplete visibility. It finds participating GC containers, not every possible native reference. Its returned list also retains the containers it found. Discard inspection results when finished, and never make production ownership decisions from that list.
+
+Use this complete terminal command to inspect the runtime before reproducing a problem:
+
+```bash title="Terminal: verify the experiment's runtime"
+python3 -I - <<'PY'
+import gc
+import platform
+print(platform.python_implementation(), platform.python_version())
+print("automatic cyclic GC:", gc.isenabled())
+print("fresh list tracked:", gc.is_tracked([]))
+PY
+```
+
+```text title="Observed output, CPython 3.13.1"
+CPython 3.13.1
+automatic cyclic GC: True
+fresh list tracked: True
+```
+
+`-I` uses isolated mode, ignoring user-specific Python settings that could alter a reproduction. The first line identifies the interpreter, the second checks whether automatic collection is enabled, and the third confirms tracking for this fresh list. Version output varies with the installed interpreter.
+
+Do not turn on `gc.DEBUG_SAVEALL` in an ordinary lifetime test. It deliberately saves unreachable objects in `gc.garbage` instead of freeing them. `gc.DEBUG_LEAK` includes that flag. Likewise, an empty `gc.garbage` list does not prove that your application has no retained objects; live registry entries do not belong there.
+
+### Costs, concurrency, and security
+
+Reference counting spreads bookkeeping across reference changes. Releasing a large container can trigger a cascade of deallocations. Cyclic collection adds traversal work and can introduce pauses. Calling a full collection after every request can increase latency without releasing a single object held by a cache. Measure allocation patterns and pauses before tuning.
+
+Garbage collection manages lifetime; it does not coordinate concurrent updates. Use the saved-local weak-reference pattern for lifetime, and the application's synchronization rules for shared state. An unbounded registry can also let repeated user requests exhaust memory. Put limits and eviction rules at the owning component.
+
+Deallocation is not a secure-erasure guarantee. Do not assume deleting a variable overwrites sensitive data or removes copies held elsewhere. Keep retention short and explicit instead of treating the collector as a security boundary.
+
+**When not to bother.** Most application code needs neither manual `del` nor explicit collection. Use normal local variables, context managers, and bounded owners. Reach for `gc` controls when a measured problem or controlled experiment requires them, and restore any setting you change.
+
+## Design perspective
+
+Suppose a preview service has active work, completed metadata, and an optional lookup by name. Those roles need different lifetimes. The active-work owner must retain work until completion. History needs only a summary. The optional index may observe objects owned elsewhere.
+
+<Comparison
+  caption="Choose retention according to the component's promise"
+  columns={['Lifetime promise', 'Cost or risk', 'Suitable role']}
+  rows={[
+    { label: 'Strong dictionary with explicit removal', cells: ['Available until the owner removes it', 'Forgotten removal retains data indefinitely', 'Active jobs with defined completion'] },
+    { label: 'Bounded strong cache', cells: ['Retained until eviction under a stated policy', 'Extra memory; eviction can require recomputation', 'Reusable expensive results'] },
+    { label: 'WeakValueDictionary', cells: ['Available only while some other owner retains it', 'Misses at any time after owners release it', 'Optional lookup index'] },
+    { label: 'Context manager', cells: ['Resource released when the block exits', 'Scope must match the work', 'Files, streams, and client sessions'] },
+  ]}
+/>
+
+```mermaid caption="Choose ownership before choosing a cleanup tool" alt="Required cleanup at a known boundary uses a context manager; otherwise required retention uses a strong owner with removal or eviction, and optional observation can use weak references."
+flowchart TB
+  Q{"Resource must close<br/>at a known boundary?"} -->|yes| C["Context manager<br/>or explicit close"]
+  Q -->|no| R{"Must this component<br/>keep the object available?"}
+  R -->|yes| O["Strong owner with<br/>removal or eviction"]
+  R -->|no; absence is valid| W["Weak observation"]
+```
+
+**Reading guide.** Read the questions from top to bottom: cleanup timing chooses an explicit protocol, while availability requirements decide whether the component needs an owning reference.
+
+Weak references trade retention for uncertainty. Explicit strong ownership trades memory for availability. Neither removes the need to specify what happens when work completes, a lookup misses, or shutdown begins. A weak index is especially misleading if callers assume it behaves like a durable cache.
+
+For parent-child structures, a strong child-to-parent link may create a perfectly collectable cycle. A weak parent link is useful only if the child may outlive the parent and can handle that absence. Do not weaken every relationship simply to eliminate cycles; that can turn valid objects into unexpected missing values.
+
+<Callout type="design" title="The design-review question">
+“Which component promises to keep this object alive, and exactly which event ends that promise?” Require a separate answer for closing any resource the object wraps. If an optional index accidentally owns active work, the architecture has hidden its lifetime policy in a data structure.
+</Callout>
+
+## Exercises
+
+Predict before running. Then fix the registry bug, implement weak retrieval, and defend an ownership policy. Each coding task includes tests; use the hints in order if you get stuck.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+A strong reference owns lifetime; a weak reference observes it. Reachability describes a path from a root, while a cycle describes a path back to an object. Deallocation releases object storage for reuse; finalization runs disposal code and may complicate that release. These definitions also appear in the lesson glossary.
+
+| Operation | Question or action |
+|---|---|
+| `del name` | Remove this binding |
+| `sys.getrefcount(obj)` | Inspect a CPython count, including measurement effects |
+| `gc.collect()` | Request a full cyclic collection |
+| `gc.isenabled()` / `gc.disable()` / `gc.enable()` | Inspect, pause, or enable automatic cyclic collection |
+| `gc.is_tracked(obj)` | Is this object currently in cycle tracking? |
+| `gc.get_stats()` | Read cumulative per-generation collection statistics |
+| `weakref.ref(obj)` | Make a non-owning observation |
+| `watch()` | Retrieve a target or `None`; save it once before use |
+
+### Rules, pitfalls, and interview checks
+
+Keep GC controls out of ordinary business logic. Restore experiment settings in `finally`. Avoid exact collection totals as assertions about one object. Use resource protocols independently of Python object lifetime.
+
+1. **Why can count one still describe garbage?** The sole reference can come from the object itself, with no root path.
+2. **Why can a temporary trial count of zero still describe a live object?** Another candidate with outside support may reach it.
+3. **Why did adding a diagnostic variable change the result?** The variable became a strong owner of what you retrieved.
+4. **Why did collection fail to release a completed job?** A global registry may still provide a strong path; collection cannot know that the entry violates your policy.
+
+The connection to aliasing is direct: the same extra arrow that makes mutation visible elsewhere also extends lifetime. The next [memory-model lesson](/learn/1-python/internals/memory-model/) explains why releasing an object and reducing process memory are separate observations.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the remaining strong paths after deleting names, and distinguish a retained object from an unreachable cycle.
+- Reproduce one lifetime problem with a weak reference, remove the actual owner, and verify that the fix changes the result.
+- Choose strong retention, weak observation, and explicit resource cleanup for three components with different lifetime promises.
+</Checkpoint>
+
+<MasteryChecklist />

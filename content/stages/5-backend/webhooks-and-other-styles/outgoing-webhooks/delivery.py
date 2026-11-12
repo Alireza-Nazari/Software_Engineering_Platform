@@ -59,34 +59,44 @@ def fake_post(subscription: str, payload: bytes, timestamp: int,
     return None if lose_reply else 204
 
 
+def show(label: str) -> None:
+    state, attempts = sender.execute(
+        "SELECT state, attempts FROM deliveries"
+    ).fetchone()
+    notices = receiver.execute("SELECT COUNT(*) FROM notices").fetchone()[0]
+    print(f"{label:<28} state={state:<9} attempts={attempts} notices={notices}")
+
+
+show("1. committed")
 for attempt in (1, 2):
     row = sender.execute(
-        "SELECT subscription, event_id, body FROM deliveries WHERE state='pending'"
+        "SELECT subscription, event_id, body FROM deliveries "
+        "WHERE state IN ('pending', 'waiting')"
     ).fetchone()
     if row is None:
         break
     subscription, event_id, payload = row
     timestamp = 1794477600 + (attempt - 1) * 60
+    # Claim: count the attempt before sending, so a crash cannot hide it.
     with sender:
         sender.execute(
-            "UPDATE deliveries SET attempts=attempts+1 "
+            "UPDATE deliveries SET state='sending', attempts=attempts+1 "
             "WHERE subscription=? AND event_id=?", (subscription, event_id),
         )
+    show(f"claimed for attempt {attempt}")
     status = fake_post(
         subscription, payload, timestamp, sign(secret, timestamp, payload),
         lose_reply=attempt == 1,
     )
-    if status == 204:
-        with sender:
-            sender.execute(
-                "UPDATE deliveries SET state='delivered' "
-                "WHERE subscription=? AND event_id=?", (subscription, event_id),
-            )
-    print(f"attempt={attempt} event={event_id} status={status}")
+    # No answer (None) is recorded as 'waiting', not as failure.
+    new_state = "delivered" if status == 204 else "waiting"
+    with sender:
+        sender.execute(
+            "UPDATE deliveries SET state=? WHERE subscription=? AND event_id=?",
+            (new_state, subscription, event_id),
+        )
+    show(f"attempt {attempt} observed {status}")
 
-print("delivery:", sender.execute(
-    "SELECT event_id, state, attempts FROM deliveries"
-).fetchone())
 print("business effects:", receiver.execute("SELECT COUNT(*) FROM notices").fetchone()[0])
 sender.close()
 receiver.close()

@@ -9,7 +9,7 @@ def classify(status: int | None) -> str:
 def delay(attempt: int, jitter_unit: float) -> float:
     if attempt < 1 or not 0 <= jitter_unit <= 1:
         raise ValueError("invalid attempt or jitter")
-    ceiling = float(min(8, 2 ** min(attempt, 3)))
+    ceiling = float(min(8, 2 ** attempt))
     return ceiling * (0.5 + 0.5 * jitter_unit)
 
 

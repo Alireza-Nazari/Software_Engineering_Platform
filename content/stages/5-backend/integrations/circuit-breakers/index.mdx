@@ -1,0 +1,619 @@
+---
+id: s5/integrations/circuit-breakers
+code: "5.20.03"
+title: "Circuit breakers with tenacity and pybreaker"
+description: "Protect a third-party API with a reusable circuit breaker, compose it with bounded retries, and test failure and recovery without a live service."
+stage: 5
+module: integrations
+slug: circuit-breakers
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I056]
+prerequisites: [s5/integrations/timeouts-and-retries]
+related: [s5/integrations/api-clients]
+usedLater: [s5/integrations/third-party-rate-limits-and-caching, s6/patterns-beyond-gof/resilience-patterns]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [circuit-breaker, pybreaker, tenacity, resilience, integrations]
+objectives:
+  - "Predict closed, open, and half-open transitions from a sequence of calls."
+  - "Configure a reusable pybreaker instance and distinguish provider failures from invalid requests."
+  - "Compose Tenacity retries with a breaker and calculate which failures it counts."
+  - "Test rejection, cooldown expiry, and recovery with deterministic inputs."
+  - "Choose a breaker boundary and an honest response when an integration is unavailable."
+mastery:
+  recognize:
+    - "Identify a call rejected locally before it reaches the provider."
+  explain:
+    - "Explain why cooldown expiry permits a probe rather than proving recovery."
+  implement:
+    - "Wrap an integration with a reusable breaker and bounded, selective retries."
+  debug:
+    - "Use provider-attempt counts to distinguish a tripping call from an open-state rejection."
+  design:
+    - "Choose breaker scope, counted errors, and a safe unavailable response for a quote service."
+  evaluate:
+    - "Compare counting individual attempts with counting exhausted retry sequences."
+references:
+  - title: "PyBreaker README"
+    author: "Daniel F. Melo and PyBreaker contributors"
+    type: repo
+    url: https://github.com/danielfm/pybreaker/tree/v1.4.1
+    section: "Usage; What Does a Circuit Breaker Do?; Excluding Exceptions; Event Listening"
+    version: "1.4.1"
+    why: "Documents breaker lifetime, configuration, exception exclusions, and state listeners."
+    free: true
+    offline: true
+    license: "BSD-3-Clause"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Tenacity README"
+    author: "Julien Danjou and Tenacity contributors"
+    type: repo
+    url: https://github.com/jd/tenacity/tree/9.1.2
+    section: "Stopping; Waiting before retrying; Whether to retry; Error Handling"
+    version: "9.1.2"
+    why: "Explains how to bound retries, select exceptions, and preserve the final exception."
+    free: true
+    offline: true
+    license: "Apache-2.0"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "PyBreaker state implementation"
+    author: "PyBreaker contributors"
+    type: repo
+    url: https://raw.githubusercontent.com/danielfm/pybreaker/v1.4.1/src/pybreaker/__init__.py
+    section: "CircuitBreaker.call; CircuitBreakerState; CircuitOpenState; CircuitHalfOpenState"
+    version: "1.4.1"
+    why: "Shows the locking, exception classification, and call-triggered recovery behavior tested here."
+    free: true
+    offline: true
+    license: "BSD-3-Clause"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Circuit Breaker pattern"
+    author: "Microsoft Azure Architecture Center"
+    type: docs
+    url: https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker
+    section: "Solution; Problems and considerations; When to use this pattern"
+    version: "Living documentation, accessed 2026-11-12"
+    why: "Connects the state machine to resource exhaustion and operational trade-offs."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+Your checkout asks a shipping provider for a quote, but the provider stops replying. Even with a timeout on every call, each new customer starts another wait and another set of retries. A circuit breaker remembers recent failures across requests and temporarily stops sending more work, preserving capacity for the rest of your application.
+
+## Where it fits
+
+[Timeouts and retries](/learn/5-backend/integrations/timeouts-and-retries/) bounded the work for one request. This lesson adds memory across requests. The next lesson covers [rate limits and caching](/learn/5-backend/integrations/third-party-rate-limits-and-caching/): respecting a provider's request allowance and reusing earlier responses.
+
+```mermaid caption="Three decisions around one integration" alt="A timeout bounds each attempt, retries repeat selected attempts, and a circuit breaker decides whether another attempt may start."
+flowchart TB
+  T["Timeout: bound an attempt"] -->|limits waiting| R["Retry: try again selectively"]
+  R -->|consult on each attempt| B["Breaker: admit or reject"]
+  B -->|when admitted| P["Provider call"]
+```
+
+Read downward: the timeout bounds waiting, the retry policy requests another attempt, and the breaker can refuse that attempt before it reaches the provider.
+
+## Intuitive explanation
+
+Imagine a shipping clerk calling a warehouse. After two unanswered calls, the clerk posts “warehouse unavailable” for ten minutes. Customers still receive an answer from the clerk, but the clerk stops dialing the warehouse. After the pause, the next customer's inquiry triggers one trial call.
+
+The clerk is your API client. The warehouse is a **dependency**, a service your operation relies on. The notice is shared breaker state. The trial call is a **probe**, an attempt used to check whether normal calls can resume. The pause is a **cooldown**, a period during which new attempts are rejected.
+
+The electrical names can feel backward: a **closed** circuit conducts, so calls pass; an **open** circuit breaks the connection, so calls stop. **Half-open** means testing recovery. The clerk's phone still needs a timeout: the notice cannot interrupt a call already underway.
+
+Here is only the failure-counting part. Predict whether the fourth customer reaches the warehouse.
+
+```python run title="Remember failures across customers"
+failures = 0
+threshold = 2
+for outcome in ["failure", "success", "failure", "failure", "success"]:
+    if failures >= threshold:
+        print("rejected locally")
+        continue
+    failures = failures + 1 if outcome == "failure" else 0
+    print(outcome, "streak:", failures)
+```
+
+```output
+failure streak: 1
+success streak: 0
+failure streak: 1
+failure streak: 2
+rejected locally
+```
+
+The fourth customer reaches the warehouse and trips the breaker; the fifth does not. This tiny model deliberately omits recovery. It shows why the state must survive longer than one customer request.
+
+## Core explanation
+
+A **circuit breaker** is a state machine around an operation: it records outcomes and uses its current state to decide whether to call that operation. A **state machine** has named states and rules for moving between them. To **trip** a breaker means to open it after enough counted failures.
+
+| State | What happens on a new call? | What changes the state? |
+|---|---|---|
+| Closed | Run the operation and record its outcome | The failure threshold opens it |
+| Open | Reject locally during the cooldown | The first call after the cooldown starts a probe |
+| Half-open | Evaluate a recovery probe | Success closes it; counted failure reopens it |
+
+For this lesson, one successful probe is enough. Some policies require several successes before closing.
+
+### Two libraries, two jobs
+
+**Tenacity** supplies retry policies: which failures to retry, how many attempts to allow, and how long to wait. **PyBreaker** supplies persistent breaker state and admission decisions. Tenacity's attempt counter alone does not remember that previous customer requests failed. Use both when you need both behaviors. These roles are documented by the [Tenacity](https://github.com/jd/tenacity/tree/9.1.2) and [PyBreaker](https://github.com/danielfm/pybreaker/tree/v1.4.1) projects.
+
+With PyBreaker 1.4.1, `fail_max=2` means two **consecutive counted failures**, not two failures over the application's lifetime. An ordinary success resets the count. `reset_timeout=10` is ten seconds of cooldown; it is not a network timeout. Unless configured otherwise, the call that reaches the threshold raises `CircuitBreakerError`, replacing the provider exception. Later blocked calls raise the same exception class without contacting the provider.
+
+The sequence is:
+
+1. Check admission before invoking the operation.
+2. If admitted, call it with the transport's own timeout.
+3. Classify the result. Count an outage-related failure, or reset the streak after success.
+4. Open when the threshold is reached and record the opening time.
+5. After cooldown, let an arriving call test recovery. Restart cooldown if that probe fails.
+
+### Decide what a failure means
+
+A **business error** means the provider processed a request but rejected its meaning, such as an invalid destination. It differs from an inability to reach the provider. Excluding `InvalidDestination` keeps one customer's mistake from disabling quotes for everyone.
+
+PyBreaker sees Python returns and exceptions. An HTTP response with status 503 does not become a failure merely because the status number is present: the client adapter must classify the response and raise the chosen exception. A **client adapter** translates a provider's protocol and errors into your application's interface.
+
+<Callout type="deeper" title="Excluded is not always neutral">
+In version 1.4.1, an excluded exception still propagates, but breaker accounting follows the success path: it resets the failure streak and can satisfy a half-open success threshold. Exclude only outcomes that justify that health interpretation. This behavior is visible in `CircuitBreakerState._handle_error` in the [versioned source](https://raw.githubusercontent.com/danielfm/pybreaker/v1.4.1/src/pybreaker/__init__.py).
+</Callout>
+
+| Goal | Common wrong way | Right way |
+|---|---|---|
+| Remember an outage | Construct a breaker inside each request | Keep it on a reused integration client |
+| Count provider trouble | Count every invalid customer request | Classify errors explicitly |
+| Stop work while open | Retry every exception | Retry only selected provider failures |
+| Report unavailability | Return a successful empty quote inside the breaker | Let the breaker see the error, then translate outside |
+
+## Diagrams and flows
+
+<Figure caption="The quote client owns the policies; the provider supplies the outcome" alt="QuoteClient holds Retrying and CircuitBreaker. Retrying invokes CircuitBreaker, which invokes Provider only for admitted attempts.">
+
+```mermaid alt="Structure diagram: the client holds the retry policy and breaker, with calls flowing from retry policy through breaker to provider."
+classDiagram
+  QuoteClient --> Retrying : holds
+  QuoteClient --> CircuitBreaker : holds
+  Retrying --> CircuitBreaker : invokes per attempt
+  CircuitBreaker --> Provider : admits calls
+```
+
+<Fragment slot="guide">
+Read the labeled arrows from `QuoteClient`: the two policy objects live with the client, and the invocation path passes through the breaker before reaching the provider. These are Python objects, not separate deployed services; `quote_client.py` below implements this structure.
+</Fragment>
+</Figure>
+
+<Figure caption="Two failures open the gate; the next request never reaches the provider" alt="A client makes three calls through a breaker. The provider times out twice. The breaker opens on the second failure and rejects the third call locally.">
+
+```mermaid alt="Sequence showing two provider timeouts followed by a local circuit-breaker rejection."
+sequenceDiagram
+  participant C as Client
+  participant B as Breaker
+  participant P as Provider
+  C->>B: 1. Request quote
+  B->>P: Admitted attempt
+  P-->>B: TimeoutError
+  B-->>C: TimeoutError, count 1
+  C->>B: 2. Request quote
+  B->>P: Admitted attempt
+  P-->>B: TimeoutError
+  B-->>C: CircuitBreakerError, open
+  C->>B: 3. Request quote
+  B-->>C: CircuitBreakerError, no attempt
+```
+
+<Fragment slot="guide">
+Read top to bottom: solid arrows invoke operations and dashed arrows carry outcomes; the missing third arrow to `Provider` is the protection the breaker provides. `trip.py` below produces exactly this sequence.
+</Fragment>
+</Figure>
+
+<Figure caption="Recovery needs evidence from a call" alt="Closed moves to open at the failure threshold. Open admits a probe after cooldown into half-open. Probe success closes the breaker; probe failure reopens it.">
+
+```mermaid alt="State transitions: closed to open at threshold, open to half-open on a call after cooldown, and half-open to closed or open depending on the probe."
+stateDiagram-v2
+  direction TB
+  Closed --> Open: failure threshold reached
+  Open --> Open: call during cooldown rejected
+  Open --> HalfOpen: call after cooldown
+  HalfOpen --> Closed: probe succeeds
+  HalfOpen --> Open: probe fails, restart cooldown
+```
+
+<Fragment slot="guide">
+Follow each labeled event: time alone does not prove recovery, so there is no direct cooldown arrow from `Open` to `Closed`. `HalfOpen` represents the interval while the recovery result is being evaluated.
+</Fragment>
+</Figure>
+
+Step through this trace before running the recovery example. Times are simulated seconds; the threshold is one failure and the cooldown is ten seconds.
+
+<Stepper title="A failed probe earns another cooldown">
+<Step title="At 0 seconds: first failure">
+
+State after the call: **open**. Opening time: **0**. Earliest probe: **10**. The failure came from the provider.
+
+</Step>
+<Step title="At 9 seconds: rejected locally">
+
+State after the call: **open**. Opening time remains **0**. A rejection supplies no new evidence about the provider and does not postpone the probe.
+
+</Step>
+<Step title="At 10 seconds: probe fails">
+
+State during the call: **half-open**. State afterward: **open**. Opening time becomes **10**, so the next probe is eligible at **20**.
+
+</Step>
+<Step title="At 20 seconds: probe succeeds">
+
+State during the call: **half-open**. State afterward: **closed**. The failure streak resets to zero and normal calls resume.
+
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Verified with **CPython 3.13.1, pybreaker 1.4.1, and tenacity 9.1.2**. The browser cell above uses only Python built-ins. The library examples below run locally; each is complete and also supplied as a `.py` file beside this lesson. All provider behavior is simulated, so no account, credentials, or network service is needed.
+
+In a new practice directory, create an isolated environment and install the pinned packages:
+
+```bash title="macOS or Linux terminal"
+python3 -m venv .venv
+.venv/bin/python -m pip install 'pybreaker==1.4.1' 'tenacity==9.1.2'
+.venv/bin/python -c 'from importlib.metadata import version; print(version("pybreaker"), version("tenacity"))'
+```
+
+The first command creates the environment, the second installs the dependencies, and the third checks them. Installation progress varies; the version check prints:
+
+```output
+1.4.1 9.1.2
+```
+
+### Minimal: prove that a call was skipped
+
+Save this as `trip.py` and run it with `.venv/bin/python trip.py`. A provider-attempt counter distinguishes the call that trips the breaker from a rejected call.
+
+```python title="trip.py"
+import pybreaker
+
+breaker = pybreaker.CircuitBreaker(fail_max=2, reset_timeout=60)
+attempts = 0
+
+
+def provider() -> str:
+    global attempts
+    attempts += 1
+    raise TimeoutError("provider did not reply")
+
+
+for request in range(1, 4):
+    try:
+        breaker.call(provider)
+    except (TimeoutError, pybreaker.CircuitBreakerError) as error:
+        print(request, type(error).__name__, breaker.current_state)
+print("provider attempts:", attempts)
+```
+
+```output
+1 TimeoutError closed
+2 CircuitBreakerError open
+3 CircuitBreakerError open
+provider attempts: 2
+```
+
+**Execution flow.** Request 2 reaches the provider before opening the breaker. Request 3 stops inside the breaker. Both surface `CircuitBreakerError`, so that exception alone cannot tell you whether a provider attempt happened.
+
+### Intermediate: test recovery without sleeping
+
+Save as `recovery.py`. `patch` temporarily replaces the library's clock; it is a test technique, not production clock configuration. Run with `.venv/bin/python recovery.py`.
+
+```python title="recovery.py"
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
+import pybreaker
+
+breaker = pybreaker.CircuitBreaker(fail_max=1, reset_timeout=10)
+start = datetime(2030, 1, 1, tzinfo=UTC)
+
+
+def provider(healthy: bool) -> str:
+    print("provider sees:", breaker.current_state)
+    if not healthy:
+        raise TimeoutError("provider did not reply")
+    return "quote ready"
+
+
+# Replace the library's clock only inside this deterministic test.
+with patch("pybreaker.datetime") as clock:
+    for seconds, healthy in [(0, False), (9, True), (10, False), (19, True), (20, True)]:
+        clock.now.return_value = start + timedelta(seconds=seconds)
+        try:
+            result = breaker.call(provider, healthy)
+        except pybreaker.CircuitBreakerError:
+            result = "unavailable"
+        print(seconds, result, breaker.current_state)
+```
+
+```output
+provider sees: closed
+0 unavailable open
+9 unavailable open
+provider sees: half-open
+10 unavailable open
+19 unavailable open
+provider sees: half-open
+20 quote ready closed
+```
+
+**Execution flow.** At 9 and 19 seconds there is no “provider sees” line. The failed probe at 10 starts a new cooldown. At 20, the successful probe closes the breaker. The test checks the exact boundary without relying on scheduler timing.
+
+### Advanced: decide what the breaker counts
+
+Save as `composition.py` and run with `.venv/bin/python composition.py`. Here a **logical request** means one caller operation, including all its retry attempts.
+
+```python title="composition.py"
+import pybreaker
+from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_none
+
+
+def compare(breaker_inside: bool) -> None:
+    breaker = pybreaker.CircuitBreaker(fail_max=2, reset_timeout=60)
+    retries = Retrying(
+        retry=retry_if_exception_type(TimeoutError),
+        stop=stop_after_attempt(3),
+        wait=wait_none(),  # No waiting in this simulation.
+        reraise=True,
+    )
+    attempts = 0
+
+    def provider() -> str:
+        nonlocal attempts
+        attempts += 1
+        raise TimeoutError("provider did not reply")
+
+    print("breaker inside" if breaker_inside else "breaker outside")
+    for request in range(1, 3):
+        try:
+            if breaker_inside:
+                retries(breaker.call, provider)
+            else:
+                breaker.call(retries, provider)
+        except (TimeoutError, pybreaker.CircuitBreakerError) as error:
+            print(request, type(error).__name__, "attempts:", attempts,
+                  "failures:", breaker.fail_counter)
+
+
+compare(True)
+compare(False)
+```
+
+```output
+breaker inside
+1 CircuitBreakerError attempts: 2 failures: 2
+2 CircuitBreakerError attempts: 2 failures: 2
+breaker outside
+1 TimeoutError attempts: 3 failures: 1
+2 CircuitBreakerError attempts: 6 failures: 2
+```
+
+With the breaker inside retries, two failed attempts open it during the first request. Tenacity does not retry `CircuitBreakerError` because the predicate selects only `TimeoutError`. With the breaker outside, each exhausted three-attempt sequence counts as one failure: two requests produce six provider attempts.
+
+**Alternative implementations.** Decorators can express the same nesting; the outer decorator is entered first. Explicit calls make the accounting boundary easier to see. Neither arrangement is universally correct: document whether your threshold counts attempts or logical requests. With the breaker outside, a recovery probe can itself contain several provider attempts.
+
+### Real world: an honest quote response
+
+Save as `quote_client.py` and run with `.venv/bin/python quote_client.py`. This client keeps the breaker across requests, excludes an invalid destination, and translates failures only after the breaker observes them.
+
+```python title="quote_client.py"
+import pybreaker
+from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_none
+
+
+class InvalidDestination(Exception):
+    """The request needs correction; this is not a provider outage."""
+
+
+class QuoteClient:
+    def __init__(self) -> None:
+        self.attempts = 0
+        self.breaker = pybreaker.CircuitBreaker(
+            fail_max=2, reset_timeout=60, exclude=[InvalidDestination], name="quotes"
+        )
+        self.retries = Retrying(
+            retry=retry_if_exception_type(TimeoutError),
+            stop=stop_after_attempt(3), wait=wait_none(), reraise=True,
+        )
+
+    def _send(self, destination: str) -> int:
+        self.attempts += 1
+        if destination == "invalid":
+            raise InvalidDestination("correct the destination")
+        # A deterministic stand-in for an HTTP client with its own timeout.
+        raise TimeoutError("provider did not reply")
+
+    def quote(self, destination: str) -> str:
+        try:
+            cents = self.retries(self.breaker.call, self._send, destination)
+        except InvalidDestination:
+            return "correct destination"
+        except (TimeoutError, pybreaker.CircuitBreakerError):
+            return "quote unavailable"
+        return f"quote: {cents} cents"
+
+
+client = QuoteClient()  # Reuse this client across application requests.
+for destination in ["invalid", "valid", "valid"]:
+    print(client.quote(destination), client.breaker.current_state, client.attempts)
+```
+
+```output
+correct destination closed 1
+quote unavailable open 3
+quote unavailable open 3
+```
+
+The invalid destination reaches the adapter once and receives no retry. Two timeouts on the next request open the breaker. The final request leaves the attempt count unchanged. “Quote unavailable” does not invent a shipping price or imply an order was accepted.
+
+**Common mistake.** Catching `TimeoutError` inside `_send` and returning zero would turn a failed call into a normal return. The breaker would record success, and the caller might offer free shipping.
+
+### Debugging demonstration: follow the evidence
+
+Suppose monitoring reports many `CircuitBreakerError` exceptions but you cannot tell whether traffic stopped. Reproduce the `trip.py` sequence and inspect two facts: the state after each request and the number of provider invocations.
+
+1. If the attempt count keeps growing while requests each start closed, locate breaker construction. A fresh object per request forgets the outage.
+2. If the count grows despite repeated provider errors but state stays closed, inspect error translation. A caught exception returned as ordinary data hides failure.
+3. If attempts stop but the application keeps waiting, inspect Tenacity's predicate. Retrying the open-state exception adds waits without useful work.
+4. Keep a regression test asserting that a blocked call does not invoke the provider. Checking only the exception class misses the distinction.
+
+## Mental model
+
+**A timeout bounds one wait; a retry repeats an attempt; a breaker remembers whether another attempt should start.**
+
+Think of the breaker as a gate with memory. This is a simplification: the gate does not know the provider's true health. It makes decisions from the outcomes your adapter reports, and a successful probe is evidence from one operation, not a guarantee of future availability.
+
+## How it works underneath
+
+The breaker wraps a callable. Its storage keeps state, counters, and the opening time. The open-state handler compares the current time with opening time plus cooldown before invoking anything. No background timer needs to wake up: with no incoming requests, there is no probe.
+
+The synchronous `CircuitBreaker.call` in 1.4.1 holds a reentrant lock through the protected call. A **reentrant lock** lets the same thread acquire its lock again during nested calls. Threads using that same instance therefore serialize protected execution. This protects local state, but it can also create waiting before a network attempt begins. Measure that waiting separately from provider time. See the [implementation](https://raw.githubusercontent.com/danielfm/pybreaker/v1.4.1/src/pybreaker/__init__.py).
+
+An in-memory breaker belongs to one process. Four server processes usually have four independent histories and can each send a probe. Shared storage can coordinate recorded state, but sharing a state value does not by itself guarantee that only one process probes. Admission across processes requires its own coordination policy.
+
+These examples wrap synchronous functions. Calling an `async def` function returns a coroutine object before its work finishes. A synchronous wrapper can mistake that return for completion. Tenacity supports asynchronous retries, but PyBreaker's documented asynchronous interface targets Tornado; do not assume it is an `asyncio` breaker. Choose and test an implementation that observes the awaited result.
+
+## Misconceptions
+
+<Callout type="misconception" title="An open circuit lets requests through">
+The names come from electrical circuits: closed conducts, open interrupts. Open means local rejection until recovery testing is allowed.
+</Callout>
+
+<Callout type="misconception" title="The reset timeout also stops slow HTTP calls">
+Cooldown controls when a new probe may start. The HTTP client still needs its own timeout, and an overall request deadline must account for retries and waiting.
+</Callout>
+
+<Callout type="misconception" title="After ten seconds the provider must be healthy">
+Ten seconds supplies permission to test, not evidence of health. A failed probe starts another cooldown.
+</Callout>
+
+<Callout type="misconception" title="Every exception proves an outage">
+An invalid destination may prove the provider answered correctly. Classify failures before configuring what counts and what gets retried.
+</Callout>
+
+<Callout type="misconception" title="Swapping the wrappers cannot change anything">
+An inner breaker observes attempts; an outer breaker observes complete retry sequences. The same numeric threshold can permit very different amounts of traffic.
+</Callout>
+
+<Callout type="still-confused" title="Keep two counters">
+Draw two columns: caller requests and provider attempts. In `trip.py`, write requests 1, 2, and 3 in the first column, but only attempts 1 and 2 in the second. The second request failed after doing work; the third failed without doing that work. That missing attempt is the breaker's entire purpose.
+</Callout>
+
+## In practice
+
+Create the breaker when constructing the integration client and reuse that client. Scope it around operations that share a failure mode. A broken shipping quote service should not disable a healthy address lookup merely because both use the same vendor.
+
+Tune thresholds using observed traffic and the cost of failure. A small threshold reacts quickly but can reject healthy work after a short burst. A long cooldown saves attempts but delays rediscovery of recovery. The values two and ten here make traces short; they are not production defaults.
+
+Replace `wait_none()` with bounded backoff and jitter for real retries, within the budget taught in the prerequisite. **Jitter** adds randomness to waits so clients do not all retry together. Retain the HTTP timeout. A retry stop condition does not interrupt an attempt already executing.
+
+Record state transitions, rejected calls, provider attempts, and operation duration separately. PyBreaker's listener hooks can expose transitions. Avoid labeling every `CircuitBreakerError` as a skipped attempt: the tripping call may have contacted the provider. Log the integration name and error category, without credentials or request bodies containing private data.
+
+A failure to receive a reply also does not prove that a remote write failed. Repeating a payment still requires the duplicate-prevention policy from the retry lesson. A breaker makes no promise about whether that payment was processed.
+
+**When not to bother.** A short local calculation has no remote outage to remember. A rare administrative call may need only a timeout and a clear error. Adding breaker state is useful when repeated dependency failures waste enough shared resources to justify the complexity. [Microsoft's pattern discussion](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker) explains how those waits can exhaust application capacity.
+
+## Design perspective
+
+| Choice | What it controls | Cost or limitation |
+|---|---|---|
+| Timeout alone | Time spent waiting on a transport operation | Every new request can still hit the outage |
+| Bounded retry | Extra chances for one request | Adds load and delay |
+| Breaker around each attempt | Traffic after counted attempt failures | Can reject requests that would have succeeded |
+| Breaker around a retry sequence | Failed logical requests | Permits more provider attempts before opening |
+
+```mermaid caption="Choose a policy from the failure you need to contain" alt="Start with transport timeouts. If repeated failures do not threaten capacity, keep the policy simple. Otherwise choose whether the breaker counts attempts or whole retry sequences."
+flowchart TB
+  T["Set transport timeouts"] -->|then assess| Q{"Repeated failures<br/>waste shared capacity?"}
+  Q -->|no| S["Keep a simpler policy"]
+  Q -->|yes| C{"Which unit should count?"}
+  C -->|provider attempts| A["Breaker inside retries"]
+  C -->|logical requests| R["Breaker outside retries"]
+```
+
+Read from the timeout downward: first justify cross-request state, then choose the unit your threshold measures; both breaker placements still need selective, bounded retries.
+
+For a quote service, you might reject new quotes quickly while keeping the cart editable. That is **graceful degradation**: providing a smaller, honest service when a dependency fails. It trades immediate functionality for continued usefulness. A stored quote would require a freshness policy; the next lesson develops that choice.
+
+<Callout type="design" title="The review question">
+“Which failures does this shared breaker remember, how many provider attempts can one request create, and what does the customer see while it is open?” Answer all three before tuning the threshold.
+</Callout>
+
+## Exercises
+
+Start with the state trace. The coding exercises use small standard-library models so their tests run in the browser; the library laboratory above verifies the actual integration behavior.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A **failure streak** counts consecutive classified failures. A **probe** tests recovery. A **local rejection** stops before invoking the provider. These terms distinguish observed failures from deliberate protection.
+
+| Setting or call | Meaning in these examples |
+|---|---|
+| `fail_max=2` | Open on the second consecutive counted failure |
+| `reset_timeout=10` | Permit recovery testing after ten seconds |
+| `success_threshold=1` | Close after one successful probe |
+| `exclude=[InvalidDestination]` | Propagate this exception through success accounting |
+| `breaker.call(function, argument)` | Admit, invoke, and record the outcome |
+| `stop_after_attempt(3)` | At most three attempts, including the first |
+| `retry_if_exception_type(TimeoutError)` | Only this exception family triggers retry |
+| `reraise=True` | Preserve the final retryable exception on exhaustion |
+
+Keep the breaker alive, keep failures visible to it, and keep the unavailable response outside it. Test the cooldown boundary, failed recovery, and a success between failures.
+
+**Interview check:** Why can a caller receive `CircuitBreakerError` even though the provider was contacted? Because that call can be the one that reaches the threshold. Why does a breaker need an HTTP timeout? Because it controls admission, not cancellation of the admitted operation.
+
+Later, [resilience patterns](/learn/6-design/patterns-beyond-gof/resilience-patterns/) compares this gate with a **bulkhead**, a separate capacity limit that prevents one integration from consuming all available workers.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace a failure, local rejection, failed probe, and successful recovery with exact state changes.
+- Run the composition example and explain why one ordering makes two provider attempts and the other makes six.
+- Design a reusable quote client whose failure policy and unavailable response remain correct across requests.
+
+</Checkpoint>
+
+<MasteryChecklist />
+
+{/*
+Author verification: the sandbox blocked the dev server and browser launch.
+<!-- RUN-OUTSIDE: npm run dev -- --host 127.0.0.1 --port 4387 -->
+Open /learn/5-backend/integrations/circuit-breakers/ at 1440px and 390px in light
+and dark themes. Check diagrams, step through all four trace steps, and run the
+introductory cell. All displayed Python outputs and exercise solutions were
+verified locally; no lesson example has a missing output.
+*/}

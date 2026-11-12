@@ -60,6 +60,9 @@ class BookHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
+        if self.path == "/redirect":
+            self.reply(302, {"message": "moved"}, {"Location": "/books/7"})
+            return
         if self.path != "/books":
             self.reply(404, {"error": "route not found"})
             return
@@ -79,9 +82,12 @@ class BookHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def local_api() -> Iterator[str]:
-    """Yield the server's base URL; clean up even when client code raises."""
-    with HTTPServer(("127.0.0.1", 0), BookHandler) as server:
+def local_api(port: int = 0) -> Iterator[str]:
+    """Yield the server's base URL; clean up even when client code raises.
+
+    The default port 0 asks the operating system for a free port.
+    """
+    with HTTPServer(("127.0.0.1", port), BookHandler) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

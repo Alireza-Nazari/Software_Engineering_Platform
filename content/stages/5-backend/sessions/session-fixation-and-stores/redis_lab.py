@@ -1,11 +1,12 @@
 """Run an isolated session-store demonstration with Redis and redis-cli installed.
 
-Run from any directory with Python 3.13. No Python packages are required.
-Temporary files stay beside this script; Redis opens no TCP port and saves no data.
+Run from any directory with Python 3.13 on macOS or Linux (not Windows). No Python
+packages are required. The socket lives in a short-named temporary directory under the
+system temp location, so the source tree is never written to. Redis opens no TCP port
+and saves no data.
 """
 
 import json
-import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -29,10 +30,13 @@ return 'rotated'
 
 
 def main() -> None:
-    os.chdir(Path(__file__).resolve().parent)
-    # A relative socket path stays within macOS's socket-path length limit.
-    with tempfile.TemporaryDirectory(prefix=".redis-lab-", dir=".") as work:
-        socket_path = str(Path(Path(work).name) / "redis.sock")
+    # Unix socket paths are limited to about 100 characters, so keep the name short
+    # and fall back to /tmp when the system temp directory path is long (macOS).
+    base = tempfile.gettempdir()
+    if len(base) > 60:
+        base = "/tmp"
+    with tempfile.TemporaryDirectory(prefix="rl-", dir=base) as work:
+        socket_path = str(Path(work) / "redis.sock")
         with subprocess.Popen(
             [
                 "redis-server", "--port", "0", "--unixsocket", socket_path,
@@ -74,7 +78,7 @@ def main() -> None:
                 assert result == "rotated"
                 print("login:", result)
                 print("old key missing:", command("EXISTS", old) == "0")
-                print("worker B user:", json.loads(command("GET", new))["user_id"])
+                print("separate client reads new record:", json.loads(command("GET", new))["user_id"])
                 print("positive TTL:", 0 < int(command("TTL", new)) <= 300)
 
                 # Reusing the consumed anonymous session cannot mint another login.

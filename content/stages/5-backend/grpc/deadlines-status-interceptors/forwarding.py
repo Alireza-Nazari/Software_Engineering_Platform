@@ -7,8 +7,7 @@ import grpc
 from rpc_lab import serve
 
 
-def child_timeout(remaining: float | None, cap: float = 0.2) -> float:
-    reserve = 0.01
+def child_timeout(remaining: float | None, cap: float = 0.2, reserve: float = 0.02) -> float:
     if remaining is None:
         return cap
     budget = min(cap, remaining - reserve)
@@ -52,11 +51,13 @@ def main() -> None:
                     # This read-only teaching proxy preserves the child's code.
                     context.abort(error.code(), "catalog request failed")
 
-            with serve(checkout) as parent_target:
+            with serve(checkout, service="lesson.Checkout", name="Place") as parent_target:
                 with grpc.insecure_channel(parent_target) as parent_channel:
                     grpc.channel_ready_future(parent_channel).result(timeout=5.0)
                     checkout_call = parent_channel.unary_unary(
-                        "/lesson.Catalog/Get", request_serializer=None, response_deserializer=None
+                        "/lesson.Checkout/Place",
+                        request_serializer=None,
+                        response_deserializer=None,
                     )
                     print(checkout_call(b"tea", timeout=2.0).decode())
 

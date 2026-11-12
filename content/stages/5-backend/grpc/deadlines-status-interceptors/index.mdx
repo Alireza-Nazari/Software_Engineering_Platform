@@ -124,7 +124,7 @@ Read downward: first you pick how messages flow, then you add rules for how long
 
 ## Intuitive explanation
 
-You order tea before a train leaves. You have 300 milliseconds left in this miniature example. The cashier spends 80 milliseconds taking the order. The kitchen does not receive a fresh 300 milliseconds: the same departure time still applies. Leaving 20 milliseconds to hand over the cup gives the kitchen 200 milliseconds.
+You order tea before a train leaves. You have 300 milliseconds left in this miniature example. The cashier spends 80 milliseconds taking the order. The kitchen does not receive a fresh 300 milliseconds: the same departure time still applies. Leaving 20 milliseconds to hand over the cup gives the kitchen 200 milliseconds. That 20-millisecond **reserve** is a choice, not a constant of gRPC; this lesson uses 20 ms everywhere.
 
 The departure time is a **deadline**, a point after which you no longer want to wait. A **timeout** is a duration, such as 300 milliseconds. Python's gRPC API accepts a timeout in seconds and uses it to establish the call's deadline.
 
@@ -150,7 +150,21 @@ Python timeout: 0.2 seconds
 
 ## Core explanation
 
+Several words appear in the next sections. Skim this table now and return to it when a term shows up in code.
+
+| Term | Plain meaning | Where you meet it |
+|---|---|---|
+| Stub | Client-side object whose methods send RPCs | `channel.unary_unary(...)` in the lab |
+| Handler | Server function that processes one request | `lookup` in `rpc_lab.py` |
+| Context | Server-side view of the call: time left, active or not, abort | `context.time_remaining()` |
+| Cancellation | A request that the call stop | `future.cancel()`, or deadline expiry |
+| Metadata | Key-value labels sent beside the message | Request identifiers |
+| Serializers | Functions turning messages into bytes and back | Copied into the wrapped handler |
+| Continuation | Interceptor's way to ask for the next handler description | `continuation(handler_call_details)` |
+
 ### A deadline belongs to the whole call
+
+**Catalog example.** A client calls `Get` with `timeout=0.3`, and the handler needs 0.5 seconds. At 300 ms the client stops waiting and sees `DEADLINE_EXCEEDED`. The handler may still be running unless it checks.
 
 A client **stub** is the local object that exposes remote methods. Calling a synchronous stub with `timeout=0.3` allows roughly 300 milliseconds for that RPC, including connection readiness, network travel, and server work. It is not a timer that begins only when the handler starts. A **handler** is the server function that processes the request.
 
@@ -159,7 +173,7 @@ The default call timeout is `None`: there is no application deadline unless anot
 For a request that calls another service, use this procedure:
 
 1. Read the incoming call's remaining duration immediately before starting downstream work.
-2. Subtract time reserved for local finishing work and returning a response.
+2. Subtract time reserved for local finishing work and returning a response. The reserve is a per-service tuning choice (this lesson uses 20 ms throughout). Measure how long your service needs after a child returns to build and send its reply, then add a margin.
 3. Cap the result at the downstream method's own maximum allowance.
 4. If no positive allowance remains, fail without starting another RPC.
 5. Pass the allowance as the downstream call's `timeout`.
@@ -173,6 +187,8 @@ If several calls happen in sequence, recalculate before each. For concurrent cal
 A database driver or external HTTP request also needs its own bounded wait. Checking activity before an unbounded blocking operation cannot interrupt that operation. When the caller leaves, clean up resources and cancel downstream work where possible. Cancellation does not reverse a committed database transaction.
 
 ### Status is a contract between services
+
+**Catalog example.** A client sends `Get` with an empty identifier. The handler aborts with `INVALID_ARGUMENT`. The client's call raises `RpcError`, and `error.code()` is `INVALID_ARGUMENT`: it should fix the request, not retry it. A request for an item that is absent gets `NOT_FOUND` instead. The general rule follows.
 
 A gRPC status combines a standardized code with explanatory details. The application can choose a code, and the runtime can also produce one when communication fails. A synchronous Python client catches `grpc.RpcError` and reads `error.code()` and `error.details()`.
 
@@ -204,11 +220,64 @@ An **invariant** is a condition the program requires to stay true. Reserve `INTE
 
 On the server, `context.abort(code, details)` ends normal handler execution by raising an exception that gRPC handles. `context.set_code(code)` only sets the eventual status: it does not stop subsequent statements. That distinction matters if later statements change data. Do not catch an intentional abort and turn it into success.
 
+The mechanism is a trap for beginners. In grpcio, `context.abort` ends the handler by raising a plain `Exception`, not an `RpcError`. A broad `except Exception:` therefore catches the abort, and the handler keeps running. Save this as `abort_trap.py` next to `rpc_lab.py` (it imports the `serve` helper from section 1 of the lab) and run it:
+
+```python title="abort_trap.py"
+import grpc
+from rpc_lab import serve
+
+written = []
+
+
+def broad_except(request: bytes, context: grpc.ServicerContext) -> bytes:
+    try:
+        if request == b"":
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "item id is required")
+    except Exception as error:  # WRONG: abort raised this exception
+        print("swallowed:", type(error).__name__)
+    written.append("row")  # still runs for the rejected request
+    return b"tea"
+
+
+def narrow_except(request: bytes, context: grpc.ServicerContext) -> bytes:
+    if request == b"":
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, "item id is required")
+    try:
+        written.append("row")
+    except KeyError:  # RIGHT: catch only what the guarded line can raise
+        context.abort(grpc.StatusCode.INTERNAL, "lookup failed")
+    return b"tea"
+
+
+for behavior in (broad_except, narrow_except):
+    written.clear()
+    with serve(behavior) as target, grpc.insecure_channel(target) as channel:
+        get = channel.unary_unary("/lesson.Catalog/Get")
+        try:
+            get(b"", timeout=2.0)
+        except grpc.RpcError as error:
+            print(behavior.__name__, error.code().name, "rows written:", len(written))
+```
+
+```sh
+.venv/bin/python abort_trap.py
+```
+
+```text title="abort_trap output"
+swallowed: Exception
+broad_except INVALID_ARGUMENT rows written: 1
+narrow_except INVALID_ARGUMENT rows written: 0
+```
+
+In grpcio 1.78.0 the status the client sees is still `INVALID_ARGUMENT`, because `abort` records it before raising. The damage is the code after the `except`: it wrote a row for a request that was rejected. Calling a second `context.abort(INTERNAL, ...)` inside that broad `except` would also replace the code the caller sees. The fix is to catch only exceptions your own lines can raise, or to re-raise whatever you did not mean to handle. Never wrap an `abort` call in `except Exception:`.
+
 Details are for people and must be safe to disclose. Do not put SQL text, credentials, or stack traces in them. Client logic should branch on the code, not parse English wording that may change.
 
 A **retry** is another attempt at an operation. `UNAVAILABLE` can justify considering one, but cannot prove the first attempt had no effect. An operation is **idempotent** if repeating it has the same intended effect as doing it once. For writes, [idempotency keys](/learn/5-backend/rest-api-design/idempotency-keys/) let a server recognize repeated logical requests. Any retry also needs remaining budget and a bounded attempt policy.
 
 ### Interceptors surround behavior
+
+**Catalog example.** A request arrives for `Get`. An outer observer prints `enter`, an inner authentication wrapper checks the caller, and only then does the handler run. If authentication rejects the call, the client sees `UNAUTHENTICATED`, and the observer still prints `leave`. The figure in the next section draws this. The general rule follows.
 
 Suppose twenty handlers must record their start and finish. Copying two logging statements into every handler makes omissions likely. A server interceptor can install a wrapper around each selected handler. A client interceptor can apply shared outgoing-call behavior, such as adding a request identifier in **metadata**, the key-value information sent alongside RPC messages.
 
@@ -247,7 +316,50 @@ sequenceDiagram
 ```
 
 <Fragment slot="guide">
-Read from top to bottom: the client starts the budget, checkout subtracts elapsed time and a reserve, and catalog returns within its smaller allowance. The three lifelines identify separate participants; labeled arrows distinguish requests from replies. The numbers are a teaching example, not measured network timings.
+**Components.** Three lifelines: the client, the checkout service, and the catalog service. Each vertical line is one participant over time.
+
+**How information moves.** Arrows go down the page in time order. Solid arrows are requests that carry a timeout; dashed arrows are replies. The note marks time spent inside checkout.
+
+**What each step means.** The client starts with 300 ms. Checkout spends 80 ms, so 220 ms remain. It keeps a 20 ms reserve and gives catalog 200 ms. Catalog replies inside that allowance, and checkout replies to the client.
+
+**Why it is drawn this way.** One sequence shows the timeout shrinking at each hop, which is the central rule. **Simplification:** the numbers are teaching values, not measured timings, and the drawing omits network delay and retries.
+</Fragment>
+</Figure>
+
+<Figure caption="Interceptor nesting: the outer observer sees a call the inner auth wrapper rejects" alt="Sequence diagram with four participants: client, outer observer, inner auth wrapper, handler. In the accepted call, the client request enters the outer observer, then the auth wrapper, then the handler, and replies leave in reverse order. In the rejected call, the auth wrapper replies UNAUTHENTICATED and the handler is never called, but the outer observer still records the call leaving.">
+
+```mermaid alt="Accepted call passes through outer, inner, handler and back; rejected call stops at the inner auth wrapper while the outer observer still leaves."
+sequenceDiagram
+  participant C as Client
+  participant O as Outer observer
+  participant A as Inner auth wrapper
+  participant H as Handler
+  Note over C,H: Accepted call
+  C->>O: Get
+  Note over O: enter
+  O->>A: Get
+  A->>H: Get
+  H-->>A: tea
+  A-->>O: tea
+  Note over O: leave
+  O-->>C: OK tea
+  Note over C,H: Rejected call
+  C->>O: Get without credentials
+  Note over O: enter
+  O->>A: Get
+  A-->>O: abort UNAUTHENTICATED
+  Note over O: leave, records the rejection
+  O-->>C: UNAUTHENTICATED
+```
+
+<Fragment slot="guide">
+**Components.** The client, an outer observer interceptor, an inner authentication interceptor, and the handler. The two interceptors nest like layers of an onion, with the observer outside.
+
+**How information moves.** A request travels inward through each layer to the handler; the reply travels back out in reverse order. Notes mark when the observer enters and leaves.
+
+**What each step means.** In the accepted call the order is outer enter, inner, handler, inner leave, outer leave. In the rejected call the auth wrapper stops the request, so the handler never runs, yet the observer still enters and leaves and so can record the failure.
+
+**Why it is drawn this way.** Nesting is easier to see as vertical time than in prose. It shows why an observer belongs outside an authorizer: an observer placed inside would never run for a rejection. **Simplification:** the drawing treats both wrappers as simple pass-throughs and omits streaming handlers and per-call state.
 </Fragment>
 </Figure>
 
@@ -258,7 +370,7 @@ stateDiagram-v2
   [*] --> Active: start RPC
   Active --> Success: receive OK
   Active --> Failed: receive non-OK status
-  Active --> Expired: local deadline passes
+  Active --> Expired: deadline passes or DEADLINE_EXCEEDED arrives
   Active --> Canceled: caller cancels
   Success --> [*]: deliver result
   Failed --> [*]: report error
@@ -267,7 +379,13 @@ stateDiagram-v2
 ```
 
 <Fragment slot="guide">
-Follow one arrow out of Active: this drawing tracks the client's observation, while the server must separately stop work or reconcile effects. Deadline and response arrival can race; neither endpoint's local state is a complete history of the other endpoint.
+**Components.** Five states from the client's point of view: Active, Success, Failed, Expired, Canceled.
+
+**How information moves.** Each arrow is something the client observes, such as an OK status, a non-OK status, a deadline outcome, or its own cancel call. Exactly one arrow leaves Active.
+
+**What each step means.** Success and Failed come from the server's final status. Expired means the client received `DEADLINE_EXCEEDED`; Canceled means the caller asked for the stop.
+
+**Why it is drawn this way.** It separates what the caller learned from what the server did. **Simplification:** a response and the deadline can race, the server or a proxy can itself produce `DEADLINE_EXCEEDED`, and server cleanup and committed effects are not shown.
 </Fragment>
 </Figure>
 
@@ -304,7 +422,13 @@ The 70 milliseconds belong to finishing this request. Another dependency would n
 </Step>
 </Stepper>
 <Fragment slot="guide">
-Move through the steps and compare the state tables: elapsed time grows while the original allowance shrinks, so no handoff can restart the clock.
+**Components.** Three step tables holding the same quantities: elapsed, remaining, and the child's allowance.
+
+**How information moves.** Time flows from step to step. Elapsed time only grows, and the remainder only shrinks; no step adds time back.
+
+**What each step means.** Step 1 starts at 300 ms with a 20 ms reserve. Step 2 shows 80 ms elapsed, 220 ms remaining and 200 ms available to the child. Step 3 shows the child used 150 ms, leaving 70 ms for finishing.
+
+**Why it is drawn this way.** Tables make the subtraction explicit so you can predict each next value. **Simplification:** the values ignore scheduling and transport overhead, which would reduce the remainder further.
 </Fragment>
 </Figure>
 
@@ -314,15 +438,55 @@ The terminal examples were run on **CPython 3.13.1 with grpcio 1.78.0**. Browser
 
 ### 1. Minimal: one bounded request
 
-Save the complete source below as `rpc_lab.py`. It contains a reusable server, a catalog handler, and five selectable demonstrations. The server listens only on loopback, the address for this machine, using a free port chosen by the operating system. Plaintext transport is suitable for this local lab; deployed services need an appropriate secure channel.
+Start with the smallest complete program: one server, one client, one call with `timeout=`. The handler sleeps 0.5 seconds but the client allows only 0.1. Save it as `tiny.py`.
 
-<CodeBlock lang="python" title="rpc_lab.py — complete local lab" code={labSource} />
+```python title="tiny.py"
+from concurrent import futures
+import time
+import grpc
 
-In that file's directory, create a virtual environment, install the pinned dependency, and run the smallest case. Package installation needs internet access once; subsequent runs are local. Installer progress varies and is omitted.
+def get(request, context):
+    time.sleep(0.5)  # a slow catalog lookup
+    return b"tea"
+
+server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+handler = grpc.unary_unary_rpc_method_handler(get)
+server.add_generic_rpc_handlers(
+    (grpc.method_handlers_generic_handler("lesson.Catalog", {"Get": handler}),)
+)
+port = server.add_insecure_port("127.0.0.1:0")
+server.start()
+
+with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+    call = channel.unary_unary("/lesson.Catalog/Get")
+    try:
+        print(call(b"tea", timeout=0.1))
+    except grpc.RpcError as error:
+        print(error.code().name)
+server.stop(0)
+```
+
+Install the pinned dependency first (internet needed once), then run it:
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install grpcio==1.78.0
+.venv/bin/python tiny.py
+```
+
+```text title="tiny output"
+DEADLINE_EXCEEDED
+```
+
+The client stopped waiting after 100 ms and read the status from `RpcError`. That is the whole idea; everything else in this lesson builds on it.
+
+Now the lab harness. Later sections reuse one file, `rpc_lab.py`. It adds a reusable `serve` helper, a catalog handler, a trace interceptor, and five selectable demonstrations. The server listens only on loopback, the address for this machine, using a free port chosen by the operating system. Plaintext transport is suitable for this local lab; deployed services need an appropriate secure channel. You do not need to read it all now; section 3 points at the interceptor and section 2 at the handler.
+
+<CodeBlock lang="python" title="rpc_lab.py — complete local lab" code={labSource} />
+
+In that file's directory, run the smallest case (the virtual environment from `tiny.py` is reused):
+
+```sh
 .venv/bin/python rpc_lab.py basic
 ```
 
@@ -331,6 +495,8 @@ OK tea
 ```
 
 **Execution flow.** `serve` registers the method and starts the server. The client waits for channel readiness, then invokes the method with a separate RPC timeout. The server returns bytes; the client reads the final status and prints the reply. Context managers close both channel and server.
+
+**Common mistake.** Omitting `timeout=` as `tiny.py` shows it: the default is no deadline, so a stuck server leaves the caller waiting forever.
 
 ### 2. Intermediate: errors, expiry, and cancellation
 
@@ -345,7 +511,9 @@ INVALID_ARGUMENT item id is required
 NOT_FOUND item not found
 ```
 
-The empty request and missing record reach different `abort` calls. Both failures become `RpcError` on the client; neither produces a normal response. Now compare expiry with explicit cancellation:
+**Execution flow.** The empty request and missing record reach different `abort` calls. Both failures become `RpcError` on the client; neither produces a normal response.
+
+**Common mistake.** Catching `FutureCancelledError` as if it were `RpcError(CANCELLED)`, or the reverse. They are different exceptions, explained below, so handle both when you cancel a future. Now compare expiry with explicit cancellation:
 
 ```sh
 .venv/bin/python rpc_lab.py deadline
@@ -381,6 +549,8 @@ OK tea
 
 Find `Trace.intercept_service` in the source. It first obtains a handler, then returns a replacement whose inner function performs the logging. The `finally` block runs on successful returns and exceptions; it does not replace either result. Serializers travel with the replacement handler.
 
+**Execution flow.** `outer` is listed first, so its wrapper encloses `inner`'s: outer enter, inner enter, handler, inner leave, outer leave. (The lab handler prints nothing itself.)
+
 **Common mistake.** Moving the logging around `continuation` records handler lookup. It misses most application work. Another mistake is treating a wrapper's return as proof the client received success: transport failure or expiry may still win.
 
 This wrapper deliberately passes streaming methods through unchanged. A streaming wrapper must preserve the appropriate callable shape and observe message iteration. Creating a response generator does not execute its body. The example's `print` calls make order visible; production logging should avoid blocking the request path.
@@ -395,7 +565,7 @@ def buggy_timeout(original_ms: int, elapsed_ms: int) -> int:
 
 
 def fixed_timeout(original_ms: int, elapsed_ms: int) -> int:
-    return max(0, original_ms - elapsed_ms - 10)
+    return max(0, original_ms - elapsed_ms - 20)
 
 
 original, elapsed = 300, 260
@@ -410,14 +580,18 @@ print("fix:", good, "fits:", good <= remaining)
 ```output
 remaining: 40
 bug: 300 fits: False
-fix: 30 fits: True
+fix: 20 fits: True
 ```
+
+**Execution flow.** The buggy helper returns the original 300 ms whatever time was spent, so the child outlives its parent. The fixed helper subtracts elapsed time and a 20 ms reserve, so 20 ms fits in the remaining 40.
+
+**Common mistake.** Raising every timeout when a call expires. That hides a reset budget or abandoned work; see the debugging order below.
 
 Debug in this order: record the client's original allowance, read the parent's remaining allowance at the handoff, inspect the child's actual `timeout`, then check cancellation and cleanup. If the child allowance exceeds the parent's remainder, the budget was reset. If allowances are correct but work continues, investigate blocking operations and activity checks. Do not “fix” either problem by increasing every timeout.
 
 ### 5. Real world: bound a downstream call
 
-Save this adjacent file as `forwarding.py`. It imports the local server helper and runs two real services: checkout calls catalog. Both use the same tiny method registration helper, so their addresses, rather than different method names, distinguish them in this lab.
+Save this adjacent file as `forwarding.py`. It imports the local server helper and runs two real services: checkout calls catalog. `serve` takes a service name and method name, so checkout registers `lesson.Checkout/Place` and catalog keeps `lesson.Catalog/Get`; the client calls checkout by its own method name.
 
 <CodeBlock lang="python" title="forwarding.py — remaining budget and cancellation" code={forwardingSource} />
 
@@ -429,9 +603,11 @@ Save this adjacent file as `forwarding.py`. It imports the local server helper a
 checkout: tea
 ```
 
-**Execution flow.** Checkout caps its child at 200 milliseconds and reserves 10 milliseconds from any incoming remainder. Without an incoming deadline, the local cap still applies. An exhausted budget starts no child call. The termination callback cancels a child if the parent ends; cancellation after child completion is harmless. A failed callback registration also triggers cancellation.
+**Execution flow.** Checkout caps its child at 200 milliseconds and reserves 20 milliseconds from any incoming remainder (the same reserve as the walkthrough; tune it per service). Without an incoming deadline, the local cap still applies. An exhausted budget starts no child call. The termination callback cancels a child if the parent ends; cancellation after child completion is harmless. A failed callback registration also triggers cancellation.
 
-The example forwards the child's code with safe generic details because it is a read-only proxy. A real checkout must translate dependency failures according to its own contract; a missing inventory record does not automatically mean the entire checkout resource is missing. The successful run demonstrates the path, while the exercises check exhausted and absent budgets deterministically.
+The example forwards the child's code with safe generic details because it is a read-only proxy. A real checkout must translate dependency failures according to its own contract; a missing inventory record does not automatically mean the entire checkout resource is missing. The successful run demonstrates the path. The exercise "Test the lab's child_timeout helper" checks the pure budget function deterministically: an absent deadline returns the cap, an exhausted budget raises `TimeoutError`, and a normal remainder returns the smaller of the cap and remainder minus reserve.
+
+**Common mistake.** Forwarding the incoming status to the caller as if checkout owned it; or calling `child.result()` without a `timeout` on the child call, which waits unbounded.
 
 **Alternative implementations.** A direct timeout argument is clearest for a few call sites. Shared helpers or client interceptors can supply defaults at scale, but must preserve shorter caller budgets and all other call options. An AsyncIO implementation can await child calls without occupying one waiting worker thread; it requires its own cancellation and interceptor APIs.
 
@@ -482,6 +658,72 @@ Write two columns: **client observation** and **server effects**. Put “deadlin
 Start with a user-visible latency target, then account for local work and dependency calls. Measure the slow end of the latency distribution, not only its average. Unrealistically short budgets create avoidable failures; extremely long ones retain waiting workers and memory during outages. Deadlines limit duration, but admission limits are still needed to control how many requests run concurrently.
 
 Record method name, final observed code, duration, and which endpoint recorded the event. Add a correlation identifier, a value linking records from the same logical request. Keep identifiers in logs rather than unbounded metric labels: one new metric series per request consumes memory rapidly. Never log authentication metadata or entire sensitive messages by default.
+
+Each command below is explained after the block.
+
+```sh
+grpcurl -plaintext -max-time 0.2 -d '{"id":"tea"}' localhost:50051 lesson.Catalog/Get
+GRPC_VERBOSITY=debug GRPC_TRACE=call_error,http .venv/bin/python rpc_lab.py deadline
+.venv/bin/python -m pytest -q test_lab.py
+```
+
+- `grpcurl -plaintext -max-time 0.2 ...` calls a method from the shell with a 0.2-second limit. Use it against a service with server reflection enabled, or pass `-proto`; the lab's raw-bytes service has no schema, so grpcurl needs one. `-plaintext` skips TLS for local testing only.
+- `GRPC_VERBOSITY=debug GRPC_TRACE=call_error,http` makes the gRPC runtime print call errors and HTTP/2 transport events to standard error. It is verbose; use it for one reproduction, not in production.
+- The pytest command runs a test that launches `rpc_lab.py` in a subprocess and checks its output. Save this as `test_lab.py` first (`pip install pytest`):
+
+```python title="test_lab.py"
+import subprocess
+import sys
+
+
+def run(mode: str) -> str:
+    done = subprocess.run(
+        [sys.executable, "rpc_lab.py", mode], capture_output=True, text=True, timeout=20
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_deadline_stops_the_worker():
+    out = run("deadline")
+    assert "client: DEADLINE_EXCEEDED" in out
+    assert "worker stopped: True" in out
+
+
+def test_cancel_stops_the_worker():
+    assert "worker stopped: True" in run("cancel")
+```
+
+**Concurrency consequence.** Abandoned work still holds a worker thread. The lab server has `max_workers=4`. With a slow handler that never checks `is_active()`, four calls whose clients have already given up keep all four threads busy for the rest of their sleep. This script starts four such calls with `timeout=0.1`, then makes a fifth:
+
+```python title="pool.py"
+import time
+import grpc
+from rpc_lab import serve
+
+
+def behavior(request: bytes, context: grpc.ServicerContext) -> bytes:
+    if request == b"slow":
+        time.sleep(2.0)  # never checks context.is_active()
+    return b"tea"
+
+
+with serve(behavior) as target, grpc.insecure_channel(target) as channel:
+    get = channel.unary_unary("/lesson.Catalog/Get")
+    abandoned = [get.future(b"slow", timeout=0.1) for _ in range(4)]
+    time.sleep(0.3)  # all four callers have given up
+    start = time.monotonic()
+    try:
+        get(b"tea", timeout=1.0)
+    except grpc.RpcError as error:
+        print(error.code().name, f"after {time.monotonic() - start:.1f}s")
+```
+
+```text title="pool output"
+DEADLINE_EXCEEDED after 1.0s
+```
+
+The fifth call waited in the queue the whole second and expired without running. A deadline limits one call, not the pool; checking activity and bounding blocking work is what frees threads.
 
 When reviewing a slow-call incident, run the lab's `deadline` and `cancel` modes as a baseline for expected cleanup. In your service, inspect both the caller and dependency records. Separate connection-readiness time from handler time, and make sure monitoring distinguishes application aborts from transport failures.
 
@@ -540,7 +782,7 @@ A deadline is a stop-waiting point; a timeout is a duration. A status code categ
 | Python API | Meaning |
 |---|---|
 | `method(request, timeout=seconds)` | Start an RPC with a time limit |
-| `context.time_remaining()` | Read incoming seconds left, or no deadline |
+| `context.time_remaining()` | Seconds left as a float, or None if the caller set no deadline |
 | `context.is_active()` | Check whether the incoming call is still active |
 | `context.abort(code, details)` | End normal handler execution with a non-OK status |
 | `error.code()` / `error.details()` | Read the caller's failure category and description |

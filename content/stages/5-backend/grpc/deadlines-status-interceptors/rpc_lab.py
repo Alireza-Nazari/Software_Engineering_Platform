@@ -46,12 +46,14 @@ class Trace(grpc.ServerInterceptor):  # type: ignore[type-arg]
 def serve(
     behavior: Callable[[bytes, grpc.ServicerContext], bytes],
     interceptors: Sequence[grpc.ServerInterceptor[bytes, bytes]] = (),
+    service: str = "lesson.Catalog",
+    name: str = "Get",
 ) -> Iterator[str]:
     with ThreadPoolExecutor(max_workers=4) as pool:
         server = grpc.server(pool, interceptors=list(interceptors))
         method = grpc.unary_unary_rpc_method_handler(behavior)
         server.add_generic_rpc_handlers(
-            (grpc.method_handlers_generic_handler("lesson.Catalog", {"Get": method}),)
+            (grpc.method_handlers_generic_handler(service, {name: method}),)
         )
         port = server.add_insecure_port("127.0.0.1:0")
         if port == 0:

@@ -1,5 +1,3 @@
-"""Run beside the telemetry_pb2 modules generated from the lesson's schema."""
-
 import asyncio
 from collections.abc import AsyncIterator
 

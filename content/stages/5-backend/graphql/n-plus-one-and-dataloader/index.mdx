@@ -1,0 +1,657 @@
+---
+id: s5/graphql/n-plus-one-and-dataloader
+code: "5.07.06"
+title: "The N+1 problem and DataLoader"
+description: "Measure repeated GraphQL backend reads and replace them with ordered, request-scoped DataLoader batches."
+stage: 5
+module: graphql
+slug: n-plus-one-and-dataloader
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M06-I037]
+prerequisites: [s5/graphql/strawberry]
+related: [s5/graphql/resolvers]
+usedLater: [s5/graphql/relay-pagination, s5/graphql/graphql-errors-and-security]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [graphql, strawberry, dataloader, batching, caching, n-plus-one]
+objectives:
+  - "Count backend reads for a parent list and its nested author fields."
+  - "Distinguish batching different keys from caching repeated keys."
+  - "Implement a batch function that preserves order, duplicates, and missing positions."
+  - "Attach one loader to each request context and use it from Strawberry resolvers."
+  - "Diagnose small batches, stale values, and unsafe cache scope."
+mastery:
+  recognize:
+    - "Identify the parent read and the repeated child reads in an N+1 trace."
+  explain:
+    - "Explain why sequential awaits can separate independent loads into different batches."
+  implement:
+    - "Return one ordered result per input key and share a loader across sibling resolvers."
+  debug:
+    - "Fix a shuffled-result bug and demonstrate that missing IDs do not shift later results."
+  design:
+    - "Choose loader scope and key fields that preserve tenant and permission boundaries."
+  evaluate:
+    - "Compare DataLoader with eager loading using query counts, data volume, and invalidation cost."
+references:
+  - title: "Strawberry GraphQL: DataLoaders"
+    author: Strawberry GraphQL contributors
+    type: docs
+    url: https://strawberry.rocks/docs/guides/dataloaders
+    section: "Basic usage, Errors, and cache operations"
+    version: "Documentation viewed 2026-11-12; examples tested with strawberry-graphql 0.341.2"
+    why: "Explains the Python loader API used in the runnable examples."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "DataLoader README"
+    author: GraphQL Foundation and DataLoader contributors
+    type: repo
+    url: https://github.com/graphql/dataloader/tree/v2.2.3
+    section: "Batch Function, Caching Per-Request, and Clearing Cache"
+    version: "JavaScript DataLoader 2.2.3"
+    why: "Defines the original positional batch contract and explains why caches belong to individual requests; JavaScript API details differ from Strawberry."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Coroutines and tasks"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-task.html#asyncio.gather
+    section: "Running tasks concurrently"
+    version: "Python 3.13"
+    why: "Explains how gather starts independent awaitables and returns their results in argument order."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A page asks for three posts and each post's author in one GraphQL operation, yet the server runs four database queries. Increase the page to 100 posts and that same resolver design runs 101 queries. DataLoader can combine related reads, but a misplaced cache or incorrectly ordered batch can return the wrong person's data.
+
+## Where it fits
+
+[Strawberry](/learn/5-backend/graphql/strawberry/) introduced Python schema types and field functions. A **resolver** is the function that supplies a field's value; here we change how those functions fetch related records, while keeping the response shape familiar.
+
+<Figure caption="From field resolution to bounded backend work" alt="Strawberry resolvers lead to DataLoader batching, which supports pagination and resource limits.">
+<Mermaid alt="Strawberry resolvers lead to DataLoader batching, which supports pagination and resource limits." code={`flowchart TB
+  S(["Strawberry resolvers"]) -->|request related records| D(["DataLoader batches"])
+  D -->|bound parent count| P(["Pagination"])
+  D -->|measure remaining work| L(["Resource limits"])
+`} />
+<Fragment slot="guide">
+Read downward: field resolvers generate reads, DataLoader groups them, and later lessons limit how much data a request may ask for.
+</Fragment>
+</Figure>
+
+The next lesson, [Relay pagination](/learn/5-backend/graphql/relay-pagination/), teaches how to split a collection into bounded pages. [GraphQL errors and security](/learn/5-backend/graphql/graphql-errors-and-security/) adds policies for failures, permissions, and resource use. Batching helps those policies; it does not replace them.
+
+## Intuitive explanation
+
+Three coworkers ask you to collect library books. Their requests are book 7, book 9, and book 7 again. Walking to the desk for each request makes three trips. Writing down the requests first lets you make one trip for books 7 and 9, then give each coworker the right answer.
+
+Each coworker corresponds to a field resolver. The book number is a **key**, the identifier used to fetch a record. Your list of requests is a **batch**, a group submitted together. Remembering that you already fetched book 7 is **caching**, reusing a previous lookup.
+
+There are two separate savings. Combining books 7 and 9 saves trips even though the keys differ. Remembering book 7 saves repeated work even when its second request arrives later. Neither saving changes which coworker requested which book.
+
+For posts, the server first reads the post list. It then discovers the author keys `7, 9, 7`. A straightforward implementation makes one author query per post. The arithmetic is small enough to predict before running:
+
+```python run title="Count reads, not HTTP requests"
+posts = [7, 9, 7]
+print("naive queries:", 1 + len(posts))
+print("cache-only queries:", 1 + len(set(posts)))
+print("one author batch:", 1 + int(bool(posts)))
+```
+
+```output
+naive queries: 4
+cache-only queries: 3
+one author batch: 2
+```
+
+The `1` is the parent-list query. The last line assumes all author keys are available together and one bulk query can fetch them. This is a counting model; the laboratory measures actual SQLite statements.
+
+## Core explanation
+
+### What N+1 counts
+
+The **N+1 problem** occurs when one read obtains N parent records and another read runs separately for each parent. Here N counts posts, not distinct authors. Three posts sharing one author can still cause four queries if every resolver goes directly to the database.
+
+A **backend** is the database or service your server calls to obtain data. A **round trip** is one request to that backend and its response. GraphQL describes the data the client wants; a single client request places no automatic limit on backend round trips.
+
+For this one relationship, let U be the number of distinct uncached author keys. If all keys arrive in one collection window and the maximum batch size is B, the expected query count is `1 + ceil(U / B)`. The ceiling rounds a fraction upward: five keys in batches of two require three author queries, plus the parent query. With no author keys, there is only the parent query.
+
+This formula assumes each batch performs one backend read. Additional relationships, separate scheduling windows, or a batch function that loops over single-row queries add more work. Always name these assumptions when reporting a query budget.
+
+### The loader's two jobs
+
+**DataLoader** is a helper that collects keyed reads and memoizes their results. **Memoization** means remembering a function's result by its input. Strawberry's loader works with asynchronous code: `async def` defines a coroutine function, and `await` lets its caller wait without blocking the event loop, the scheduler that advances ready tasks.
+
+A **Future** is an awaitable handle for a result that may not be ready yet. In the tested Strawberry version, calling `load(key)` creates or reuses this handle. The loader can therefore reuse a pending lookup before its value has arrived.
+
+The normal process is:
+
+1. A resolver calls `load(7)`. The loader records the key and returns a Future.
+2. Other ready resolvers call `load(9)` and `load(7)` on the same loader.
+3. The duplicate key reuses the existing Future when caching is enabled.
+4. The scheduled dispatch calls the **batch function**, your function that fetches a list of keys together.
+5. The loader assigns each returned value to its corresponding Future, and the waiting resolvers continue.
+
+A **batch window** is the interval during which loads join the same pending batch. It is shorter than the whole request. If a resolver must first fetch an author to learn a manager's ID, the manager lookup cannot join the earlier author batch. It belongs to a later dependency step.
+
+| Goal | Common wrong way | Working approach |
+|---|---|---|
+| Combine sibling reads | Construct a new loader inside every resolver | Share one loader through the request context |
+| Combine known independent keys | Await each key before submitting the next | Submit them together with `load_many` |
+| Reduce backend queries | Loop over single-row queries inside `load_fn` | Issue a genuine bulk query |
+| Keep results attached to keys | Return database rows in database order | Map rows by ID, then walk the input keys |
+| Reuse a value safely | Store one global loader for every user | Create loaders for the current request's permissions |
+
+### The positional contract
+
+The batch function must return exactly one position for every input position. Position i must describe key i. This rule applies even when the backend returns rows in a different order, omits missing rows, or receives duplicate keys with caching disabled. The original [DataLoader contract](https://github.com/graphql/dataloader/tree/v2.2.3) specifies the same length and order requirements.
+
+For keys `[9, 404, 7]`, a successful nullable lookup might return `[Omar, None, Mina]`. **Nullable** means a field permits the absence of a value; Python uses `None`, and GraphQL sends `null`. Removing the missing position would attach Mina to key 404 and leave key 7 without a result.
+
+An SQL `IN` condition filters which rows qualify. It does not promise the order of its input list or create rows for missing IDs. Build a dictionary from returned rows, then emit values by walking the original keys. Sorting the rows cannot restore omitted positions or repeated keys.
+
+### Scope is part of correctness
+
+The **request context** is the object shared by resolvers during one operation. Put the loader there. Its **cache scope** is the set of calls allowed to reuse its cached results. Our default scope is one authenticated request executing one operation.
+
+A **tenant** is a customer or organization whose records must remain separate from others. If author 7 means Mina for tenant blue and Luz for tenant green, the integer alone is not a globally valid cache key. A loader fixed to one tenant may safely use that tenant's local author ID. A loader that intentionally handles several tenants needs a composite key, such as `(tenant, author_id)`, and must still enforce access rules in its backend query.
+
+The same principle applies to language, filters, and other arguments that change the answer. A loader for a person's filtered posts cannot key only by person ID if one caller requests drafts and another requests published posts. Define what a key means before caching it.
+
+## Diagrams and flows
+
+<Figure caption="One request owns one author loader" alt="A request context holds an author loader. Three post resolvers call that shared loader, which invokes a bulk repository function and receives ordered author results.">
+<Mermaid alt="A request context holds an author loader. Three post resolvers call that shared loader, which invokes a bulk repository function and receives ordered author results." code={`flowchart TB
+  C(["Request context: tenant blue"]) -->|owns| L(["Author DataLoader"])
+  R1(["Post 1 resolver"]) -->|load 7| L
+  R2(["Post 2 resolver"]) -->|load 9| L
+  R3(["Post 3 resolver"]) -->|load 7| L
+  L -->|keys 7 and 9| F(["Batch function"])
+  F -->|bulk read with tenant filter| DB[("Authors")]
+  DB -->|matching rows| F
+  F -->|values in key order| L
+`} />
+<Fragment slot="guide">
+Follow the resolver arrows into one shared loader, then the batch function's database trip and ordered return; the context owns the loader so unrelated requests cannot reuse these answers.
+</Fragment>
+</Figure>
+
+<Figure caption="One client operation, two backend reads" alt="The client requests posts and authors. GraphQL reads posts, queues author loads 7, 9, and 7, and DataLoader sends one bulk author read before GraphQL returns the response.">
+<Mermaid alt="The client requests posts and authors. GraphQL reads posts, queues author loads 7, 9, and 7, and DataLoader sends one bulk author read before GraphQL returns the response." code={`sequenceDiagram
+  participant C as Client
+  participant G as GraphQL
+  participant L as Loader
+  participant D as Backend
+  C->>G: posts with authors
+  G->>D: 1. read posts
+  D-->>G: author IDs 7, 9, 7
+  G->>L: 2. load 7, load 9, load 7
+  Note over L: reuse pending key 7
+  L->>D: 3. bulk read 7 and 9
+  D-->>L: matching authors
+  L-->>G: 4. resolve each waiting field
+  G-->>C: 5. assembled response
+`} />
+<Fragment slot="guide">
+Read top to bottom: the client, executor, loader, and backend exchange labeled calls; the gap between queuing and dispatch lets independent author fields share the second backend read.
+</Fragment>
+</Figure>
+
+<Figure download={false} caption="Predict the pending keys before dispatch" alt="A three-step trace shows pending key 7, then keys 7 and 9 with a repeated waiter, then an empty queue with both values cached.">
+<Stepper title="Keys, waiting callers, and cached answers">
+<Step title="First load: 7">
+
+| Pending keys | Waiting callers | Cached handles |
+|---|---|---|
+| `[7]` | Post 1 | `7: pending` |
+
+The first caller has a Future. The backend has not been called yet.
+
+</Step>
+<Step title="Two more loads: 9, then 7">
+
+| Pending keys | Waiting callers | Cached handles |
+|---|---|---|
+| `[7, 9]` | Posts 1, 2, 3 | `7: pending`, `9: pending` |
+
+There are three callers but only two keys to fetch. Predict which posts will receive Mina.
+
+</Step>
+<Step title="The batch finishes">
+
+| Pending keys | Resolved callers | Cached handles |
+|---|---|---|
+| `[]` | Posts 1 and 3: Mina; Post 2: Omar | `7: Mina`, `9: Omar` |
+
+The queue is empty, but the request cache still remembers both results. A later load of 7 can reuse its answer.
+
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Advance through the tables: pending keys track backend work, callers track response positions, and cached handles explain why duplicate callers need no duplicate read.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These outputs were produced on **CPython 3.13.1**, with **strawberry-graphql 0.341.2** and **graphql-core 3.3.2** for the asynchronous examples. The first two laboratory examples use only the standard library. The final two require a local Python environment; they do not use the browser's Python runner.
+
+### 1. Minimal: measure actual database queries
+
+Save this as `count_queries.py`. SQLite stores the example database in memory. Its trace callback records the statements after setup, so table creation and inserts do not inflate our read counts.
+
+```python title="count_queries.py"
+import sqlite3
+
+
+def main() -> None:
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL);
+        INSERT INTO authors VALUES (7, 'Mina'), (9, 'Omar');
+        INSERT INTO posts VALUES (1, 7), (2, 9), (3, 7);
+    """)
+    queries: list[str] = []
+    db.set_trace_callback(queries.append)
+
+    posts = db.execute("SELECT id, author_id FROM posts ORDER BY id").fetchall()
+    naive = [
+        db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()[0]
+        for _, author_id in posts
+    ]
+    print("naive:", naive, "SELECTs:", len(queries))
+
+    queries.clear()
+    posts = db.execute("SELECT id, author_id FROM posts ORDER BY id").fetchall()
+    keys = [author_id for _, author_id in posts]
+    unique = list(dict.fromkeys(keys))
+    names: dict[int, str] = {}
+    if unique:
+        placeholders = ",".join("?" for _ in unique)
+        rows = db.execute(
+            f"SELECT id, name FROM authors WHERE id IN ({placeholders})", unique
+        ).fetchall()
+        names = dict(rows)
+    batched = [names.get(key) for key in keys]
+    print("batched:", batched, "SELECTs:", len(queries))
+    assert naive == batched
+    db.close()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+naive: ['Mina', 'Omar', 'Mina'] SELECTs: 4
+batched: ['Mina', 'Omar', 'Mina'] SELECTs: 2
+```
+
+**Execution flow.** Both paths read the same posts. The first fetches an author inside the loop; the second collects distinct keys, sends one parameterized query, and reconstructs the original positions. Only the number of `?` placeholders enters the SQL string; the IDs remain bound parameters.
+
+**Alternative implementation.** A database join could retrieve these posts and authors in one statement. This manual two-query version isolates what DataLoader's batch function must accomplish. It already works without any GraphQL library.
+
+### 2. Intermediate: debug results attached to the wrong keys
+
+The backend returned two valid rows, yet the caller requested three positions. Run this standalone cell to see why returning the rows directly is wrong.
+
+```python run title="Inspect the batch boundary"
+keys = [9, 404, 7]
+rows = [(7, "Mina"), (9, "Omar")]
+wrong = [name for _, name in rows]
+by_id = dict(rows)
+fixed = [by_id.get(key) for key in keys]
+print("keys:", keys)
+print("wrong:", wrong)
+print("fixed:", fixed)
+assert fixed == ["Omar", None, "Mina"]
+```
+
+```output
+keys: [9, 404, 7]
+wrong: ['Mina', 'Omar']
+fixed: ['Omar', None, 'Mina']
+```
+
+**Debugging procedure.** Inspect the input keys at the batch boundary, then compare result length and each key/result pair. Test with shuffled rows and a missing ID instead of sequential IDs that happen to hide the bug. Repair the mapping there, then check duplicate keys and an empty input. A matching result count alone cannot detect swapped authors.
+
+### 3. Advanced: observe batch windows and stale cache entries
+
+Save this as `loader_windows.py`. The in-memory `fetch` function records each batch; its calls represent bulk backend reads, not measured SQL statements. Fresh loaders keep the serial and concurrent experiments independent.
+
+```python title="loader_windows.py"
+import asyncio
+
+from strawberry.dataloader import DataLoader
+
+
+async def main() -> None:
+    names = {7: "Mina", 9: "Omar", 11: "Luz"}
+    calls: list[list[int]] = []
+
+    async def fetch(keys: list[int]) -> list[str | None]:
+        calls.append(keys.copy())
+        return [names.get(key) for key in keys]
+
+    serial: DataLoader[int, str | None] = DataLoader(load_fn=fetch)
+    for key in [7, 9, 7]:
+        await serial.load(key)
+    print("serial batches:", calls)
+
+    calls.clear()
+    loader: DataLoader[int, str | None] = DataLoader(load_fn=fetch)
+    values = await loader.load_many([7, 9, 7])
+    print("together:", values, "batches:", calls)
+
+    names[7] = "Mina updated"
+    print("cached:", await loader.load(7))
+    loader.clear(7)
+    print("after clear:", await loader.load(7))
+
+    calls.clear()
+    limited: DataLoader[int, str | None] = DataLoader(
+        load_fn=fetch, max_batch_size=2
+    )
+    await limited.load_many([7, 9, 11])
+    print("limited batches:", calls)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+```output
+serial batches: [[7], [9]]
+together: ['Mina', 'Omar', 'Mina'] batches: [[7, 9]]
+cached: Mina
+after clear: Mina updated
+limited batches: [[7, 9], [11]]
+```
+
+**Execution flow.** Each serial await finishes before the next distinct key is submitted. `load_many` submits all its keys together, so two distinct keys share a batch. Updating the backing dictionary does not change the string already cached; `clear(7)` removes that cached lookup so the next call fetches again.
+
+**Common mistake.** Assuming `max_batch_size=2` caps the total number of keys in a request. It only splits batches. Three keys still produce three values, through two batch calls.
+
+### 4. Real world: wire the loader into Strawberry
+
+Save this as `graphql_demo.py`. It executes a complete GraphQL query without opening a network socket. The repository is an in-memory stand-in with counters at its bulk-read boundaries. The earlier SQLite example demonstrates the database implementation of that boundary.
+
+```python title="graphql_demo.py"
+import asyncio
+import json
+from dataclasses import dataclass
+
+import strawberry
+from strawberry.dataloader import DataLoader
+from strawberry.types import Info
+
+
+@strawberry.type
+class Author:
+    id: int
+    name: str
+
+
+class Repository:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.people = {
+            ("blue", 7): Author(id=7, name="Mina"),
+            ("blue", 9): Author(id=9, name="Omar"),
+            ("green", 7): Author(id=7, name="Luz"),
+        }
+
+    async def posts(self, tenant: str) -> list[tuple[int, int]]:
+        self.calls.append("posts")
+        return [(1, 7), (2, 9), (3, 7)] if tenant == "blue" else [(4, 7)]
+
+    async def authors(self, tenant: str, keys: list[int]) -> list[Author | None]:
+        self.calls.append(f"authors:{keys}")
+        # A bulk backend may return records in any order or omit missing IDs.
+        rows = [
+            person for (owner, key), person in self.people.items()
+            if owner == tenant and key in keys
+        ]
+        by_id = {person.id: person for person in reversed(rows)}
+        return [by_id.get(key) for key in keys]
+
+
+@dataclass
+class Context:
+    tenant: str
+    repo: Repository
+    authors: DataLoader[int, Author | None]
+
+
+def make_context(tenant: str, repo: Repository) -> Context:
+    async def load_authors(keys: list[int]) -> list[Author | None]:
+        return await repo.authors(tenant, keys)
+
+    return Context(tenant, repo, DataLoader(load_fn=load_authors))
+
+
+@strawberry.type
+class Post:
+    id: int
+    author_id: strawberry.Private[int]
+
+    @strawberry.field
+    async def author(self, info: Info[Context, None]) -> Author | None:
+        return await info.context.authors.load(self.author_id)
+
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    async def posts(self, info: Info[Context, None]) -> list[Post]:
+        rows = await info.context.repo.posts(info.context.tenant)
+        return [Post(id=post_id, author_id=author_id) for post_id, author_id in rows]
+
+
+schema = strawberry.Schema(query=Query)
+
+
+async def main() -> None:
+    repo = Repository()
+    query = "{ posts { id author { name } } }"
+    for tenant in ["blue", "green"]:
+        repo.calls.clear()
+        # Treat each execution as a fresh authenticated request.
+        result = await schema.execute(query, context_value=make_context(tenant, repo))
+        assert result.errors is None, result.errors
+        print(tenant, json.dumps(result.data, sort_keys=True))
+        print("backend calls:", repo.calls)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+```output
+blue {"posts": [{"author": {"name": "Mina"}, "id": 1}, {"author": {"name": "Omar"}, "id": 2}, {"author": {"name": "Mina"}, "id": 3}]}
+backend calls: ['posts', 'authors:[7, 9]']
+green {"posts": [{"author": {"name": "Luz"}, "id": 4}]}
+backend calls: ['posts', 'authors:[7]']
+```
+
+**Execution flow.** Each execution creates a context and loader. `Private[int]` keeps the internal author ID off the public schema. The three blue author resolvers share `info.context.authors`, while the green execution gets its own instance and its own value for ID 7.
+
+In an HTTP integration, create this context after authenticating the request. Supply the tenant from trusted authentication data. The tenant-only fixture is not a full permission system: a real repository must also restrict rows to those the current viewer may read.
+
+**Common mistake.** Moving `make_context(...)` outside the request boundary to save allocations. That changes the lifetime of the cache and the identity under which its fetch function runs. Keep the schema reusable; create contexts and their loaders for each execution scope.
+
+## Mental model
+
+**Collect keys together, return answers by position, forget them at the request boundary.**
+
+The collection basket is a simplification: a loader may dispatch several baskets during one request, and the cache can hold pending results as well as completed ones. A later dependency cannot go into a basket whose keys have already been sent.
+
+## How it works underneath
+
+In the installed Strawberry 0.341.2 implementation, a cache miss creates a Future and queues a key/Future pair. Dispatch is scheduled with the event loop. When the batch function completes, Strawberry checks the result count and matches results to waiting Futures by position. This explains why order is a correctness requirement rather than a performance preference.
+
+With the cache enabled, another load of the same key can obtain its existing Future. Caching therefore prevents duplicate reads both while the backend is working and after it finishes. Disabling caching removes that reuse; a batch function must then handle repeated keys as separate output positions.
+
+Independent loads can progress together using `load_many` or `asyncio.gather`. The latter waits for several awaitables and returns values in their argument order. It does not discover unknown keys or turn several SQL queries into one. [Python's asyncio documentation](https://docs.python.org/3.13/library/asyncio-task.html#asyncio.gather) describes this concurrency boundary.
+
+### Cost and dependency depth
+
+Suppose each database round trip has a fixed overhead of 4 milliseconds. For 100 posts, 101 serial round trips contribute about 404 milliseconds of overhead; two contribute about 8 milliseconds. These are illustrative calculations, not benchmark measurements. Query execution, returned bytes, and serialization still take time.
+
+Parallel single-row queries may reduce waiting time, but they still send 101 queries and occupy database connections. Batching reduces the number of requests. It does not make fetching and assembling N posts constant-time work.
+
+With K requested positions and R returned rows, constructing the lookup dictionary and result list costs expected `O(R + K)` time. The dictionary uses `O(R)` additional space, and the result list uses `O(K)`. A request cache also grows with the distinct keys it retains. Database execution cost depends on indexes and data distribution; these Python costs do not describe the database plan.
+
+### Missing data and failures
+
+Choose an explicit missing-data policy. Our author field allows `None`, so an absent or hidden author becomes `null`. A required field needs a different schema decision; silently treating every missing author as valid would misrepresent the API contract.
+
+Strawberry also allows a returned exception in one batch position to fail that key's load. Raising from the batch function fails the whole batch instead. Its [DataLoader guide](https://strawberry.rocks/docs/guides/dataloaders) distinguishes these cases. A database outage should not be disguised as a list of absent authors.
+
+Error retention is implementation-specific. In the installed Strawberry version, failed Futures remain cached until cleared. Do not assume that the JavaScript reference implementation has identical failure-caching behavior. If a retry is appropriate, clear the affected entries deliberately; keep retries bounded and avoid retrying permanent permission failures.
+
+## Misconceptions
+
+<Callout type="misconception" title="One GraphQL request means one database query">
+The client sends one operation, but each resolver can perform backend work. Count reads at the repository or database boundary, not at the HTTP endpoint.
+</Callout>
+
+<Callout type="misconception" title="Caching solves N+1">
+Caching helps repeated keys. A page with 100 different authors still needs 100 author reads with a cache-only design. Batching combines those distinct keys.
+</Callout>
+
+<Callout type="misconception" title="A DataLoader always makes one batch per request">
+Batch boundaries depend on when keys become available, when dispatch occurs, and the batch-size limit. Nested dependencies and serial awaits can produce several batches.
+</Callout>
+
+<Callout type="misconception" title="The database already knows the right order">
+The backend knows records, not your waiting callers. Return one slot per input key, including missing and repeated positions, before the loader distributes the answers.
+</Callout>
+
+<Callout type="misconception" title="A global loader is a better cache">
+It can reuse a value fetched for a different user, retain stale values, and accumulate entries indefinitely. A shared application cache needs separate rules for authorization, expiration, and invalidation.
+</Callout>
+
+<Callout type="still-confused" title="Count callers, keys, and trips separately">
+Write three columns. For posts requesting authors `7, 9, 7`, the caller column contains three entries. With caching enabled, the pending-key column contains two entries. If both keys reach one dispatch, the author-trip column contains one entry. Add one trip for fetching the posts, giving two backend reads overall. The response still has three author positions: fewer trips do not mean fewer answers.
+</Callout>
+
+## In practice
+
+Run the files from this lesson directory using the following commands on macOS or Linux. The virtual environment isolates the dependencies; the pinned versions reproduce the laboratory. Installation output varies by machine, so compare the program output with the blocks above.
+
+```bash title="Install and reproduce the laboratory"
+python3 -m venv .venv
+.venv/bin/python -m pip install strawberry-graphql==0.341.2 graphql-core==3.3.2
+.venv/bin/python count_queries.py
+.venv/bin/python loader_windows.py
+.venv/bin/python graphql_demo.py
+```
+
+Start performance investigation with a fixed operation and controlled fixtures. Record parent count, backend query count, batch sizes, and total rows returned. Compare pages of 1, 10, and 100 parents. Include repeated authors and distinct authors; a repeated-only fixture can make caching look like successful batching.
+
+Set a regression budget for a specific query shape. For the three blue posts here, expect one post read and one author read. Also assert the returned names and ordering. A change that returns two queries' worth of incorrect data has not passed a useful performance test.
+
+For a successful mutation, remove stale entries after the write succeeds. If you already have the final authorized object, you may clear the key and then `prime(key, value)` to seed the new value. In Strawberry these are separate statements, not a chained JavaScript expression. Invalidate any other loader views affected by that write, such as a cached list of the author's posts.
+
+Use an asynchronous database client in asynchronous resolvers, or the framework's documented bridge for synchronous database work. Declaring a function `async` does not make blocking I/O asynchronous. Batch size also differs from concurrency: many small batches may still run together and exhaust a connection pool.
+
+For long-lived subscriptions, choose a fresh loader scope for each event execution when the framework supports it, rather than preserving an ordinary request cache for the connection's lifetime. That lifetime can outlast both the cached data and the viewer's permissions.
+
+**When not to bother.** If an endpoint retrieves one record, or an existing join already fetches the exact relationship efficiently, adding a loader may introduce scheduling and invalidation work without reducing backend calls. Measure the repeated-read problem first.
+
+## Design perspective
+
+**Eager loading** means fetching related data ahead of individual field requests. It works well when the needed relationships are known. DataLoader preserves independent field resolvers while combining the reads they actually request.
+
+| Approach | Backend work for this relationship | Main trade-off |
+|---|---|---|
+| Direct author lookup per post | One parent read plus N author reads | Simple locally; costly as the list grows |
+| Request cache without batching | One parent read plus U author reads | Removes duplicate keys, not distinct-key trips |
+| Join or eager loading | Often one join or a small fixed set of bulk queries | Requires advance knowledge; may fetch unused data |
+| Request-scoped DataLoader | One parent read plus the required batches | Keeps resolvers independent; requires scope and ordering discipline |
+
+<Figure caption="Choose the simplest effective fetching strategy" alt="A decision flow asks whether reads repeat, whether a known join or eager load fits, and whether the backend supports bulk access before choosing a loader.">
+<Mermaid alt="A decision flow asks whether reads repeat, whether a known join or eager load fits, and whether the backend supports bulk access before choosing a loader." code={`flowchart TB
+  A{"Repeated related reads?"} -->|no| D["Keep direct lookup"]
+  A -->|yes| B{"Known relation fits eager loading?"}
+  B -->|yes| E["Measure join or prefetch"]
+  B -->|no| C{"Bulk backend API available?"}
+  C -->|yes| L["Use a scoped loader"]
+  C -->|no| F["Add bulk access or bound calls"]
+`} />
+<Fragment slot="guide">
+Follow the labeled questions from repeated reads to a fetching choice; the bulk-API check prevents a loader wrapper from hiding the same per-key backend loop.
+</Fragment>
+</Figure>
+
+Consider a dashboard that always displays each post's author name. A join is a reasonable starting point. Now consider an API where some clients request authors and others request only titles. A loader can fetch authors only when selected, while the repository remains responsible for access checks. Neither choice is universally faster; compare rows transferred as well as query counts.
+
+The public DataLoader project describes its origins in Facebook's data-loading layer. The transferable design idea is a keyed interface in front of several backend implementations. You can preserve small resolver functions while moving the responsibility for bulk fetching into the data-access layer. The [project README](https://github.com/graphql/dataloader/tree/v2.2.3) provides that historical context.
+
+A one-to-many relationship needs special care: a loader may return one list per parent key, including an empty list for a parent with no children. A global limit across all returned rows is not a per-parent pagination limit. Include pagination arguments in the lookup contract and design the backend query accordingly.
+
+<Callout type="design" title="The review question">
+“For this key, whose answer may we reuse, until when, and how many backend calls remain when the parent list grows?” A complete answer identifies the viewer or tenant, the loader lifetime, invalidation after writes, and the measured query budget.
+</Callout>
+
+## Exercises
+
+Work from the query-count model to the batch contract, then make a cache-scope decision. The coding exercises use standard-library functions so their automatic tests run without installing Strawberry.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A batch combines keys; a cache reuses a keyed result; a context defines which resolvers share a loader. Keep those three responsibilities separate when reading a trace.
+
+| Strawberry operation | Meaning |
+|---|---|
+| `DataLoader(load_fn=fetch)` | Create a loader around an asynchronous bulk fetch function |
+| `await loader.load(key)` | Wait for one keyed result |
+| `await loader.load_many(keys)` | Submit keys together and preserve caller order |
+| `loader.clear(key)` | Remove the cached handle for a later reload |
+| `loader.prime(key, value)` | Seed a value; clear a stale entry first |
+| `max_batch_size=B` | Limit each batch, not total request work |
+
+**Rules to carry into review.** Keep returned positions aligned. Keep access checks in the fetch path. Keep loaders inside their intended lifetime. Measure actual backend calls instead of counting only loader invocations.
+
+**Interview check.** Why can `load_many([7, 9, 7])` return three values after fetching two keys? There are three caller positions but one reusable Future for key 7. Why can a correctly batched query still be expensive? It can return too many rows, traverse many dependency levels, or perform costly database work inside each batch.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain the four-query trace for three posts and reproduce the two-query bulk version with unchanged results.
+- Implement and test positional mapping for shuffled, missing, repeated, and empty keys.
+- Put a loader in a fresh request context and justify its key, permission scope, and invalidation policy.
+</Checkpoint>
+
+<MasteryChecklist />

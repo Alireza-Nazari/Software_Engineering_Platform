@@ -1,0 +1,734 @@
+---
+id: s5/application-caching/cache-stampede
+code: "5.18.05"
+title: "Cache stampede protection"
+description: "Prevent simultaneous cache misses from overwhelming a backend by coordinating refreshes and choosing bounded waiting and staleness policies."
+stage: 5
+module: application-caching
+slug: cache-stampede
+order: 5
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I042]
+prerequisites: [s5/application-caching/cache-invalidation, s1/concurrency/threading, s1/concurrency/asyncio-coordination]
+related: [s5/application-caching/function-level-caching, s5/application-caching/redis-cache-aside]
+usedLater: [s5/real-time/long-polling-and-sse]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [caching, concurrency, cache-stampede, singleflight, stale-while-revalidate]
+objectives:
+  - "Trace how overlapping misses for one key produce duplicate backend work."
+  - "Implement a bounded local refresh lock that checks the cache after acquisition."
+  - "Distinguish request coalescing, stale-while-revalidate, and TTL jitter."
+  - "Choose a refresh policy with explicit failure behavior and coordination scope."
+mastery:
+  recognize: ["Identify simultaneous regeneration of the same key in a request trace."]
+  explain: ["Explain why a lock without a cache recheck can serialize duplicate work."]
+  implement: ["Protect a local cache refresh and release its lock on success or failure."]
+  debug: ["Reproduce a missing-recheck bug using a controlled request schedule."]
+  design: ["Specify freshness deadlines, wait limits, and coordination across application workers."]
+  evaluate: ["Assess whether jitter alone addresses the observed traffic pattern."]
+references:
+  - title: "threading — Thread-based parallelism"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/threading.html#lock-objects
+    section: "Lock objects; Barrier objects"
+    version: "Python 3.13; examples executed on CPython 3.13.1"
+    why: "Defines lock acquisition, timeouts, and the synchronization tools used in the local laboratory. The lesson also links the Python functools documentation inline for the duplicate-call behavior of lru_cache."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for documentation code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Distributed Locks with Redis"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/
+    section: "Correct Implementation with a Single Instance; Why Failover-based Implementations Are Not Enough"
+    version: "Living documentation, checked 2026-11-12"
+    why: "Explains expiring ownership, owner-specific release, and the limits of coordination during failures."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "RFC 5861: HTTP Cache-Control Extensions for Stale Content"
+    author: Mark Nottingham
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc5861.html#section-3
+    section: "3. The stale-while-revalidate Cache-Control Extension"
+    version: "RFC 5861, May 2010, Informational"
+    why: "Defines the bounded stale-serving behavior that inspires the application-level policy."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions Relating to IETF Documents"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Sometimes I cache: implementing lock-free probabilistic caching"
+    author: Thibault Meunier, Cloudflare
+    type: article
+    url: https://blog.cloudflare.com/sometimes-i-cache/
+    section: "Background; The usual solution: a cache lock; Optimal cache stampede solution; Conclusion"
+    version: "December 26, 2024"
+    why: "Provides a public engineering case study of probabilistic refresh and its trade-off against a lock service."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Optimal Probabilistic Cache Stampede Prevention"
+    author: Andrea Vattani, Flavio Chierichetti, Keegan Lowenstein
+    type: paper
+    url: https://www.vldb.org/pvldb/vol8/p886-vattani.pdf
+    section: "Pseudocode of function XFetch (PDF page 6)"
+    version: "Proceedings of the VLDB Endowment, vol. 8, no. 8, 2015"
+    why: "Defines the XFetch rule used in the probabilistic early recomputation cell."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A shop's cached catalog expires while hundreds of customers open the home page. Each request sees the missing value and runs the same expensive database query. The cache saved work for a minute, then concentrated it into a burst that slows the entire shop.
+
+## Where it fits
+
+[Cache invalidation](/learn/5-backend/application-caching/cache-invalidation/) decides when an old value stops being usable. This lesson decides who rebuilds it. You already know threads and locks from [Threading](/learn/1-python/concurrency/threading/) and how coroutines coordinate from [asyncio coordination](/learn/1-python/concurrency/asyncio-coordination/). This lesson applies both to one cache problem. We keep the [cache-aside](/learn/5-backend/application-caching/redis-cache-aside/) pattern: the application checks the cache and loads from the authoritative source on a miss.
+
+<Figure caption="From expiration to a controlled refresh" alt="Three boxes in a column. Invalidation says the catalog entry has expired. Refresh coordination picks one request to rebuild it. The response policy decides what the other requests get meanwhile.">
+
+```mermaid alt="Invalidation, refresh coordination, and response policy in order."
+flowchart TB
+  I["Invalidation:<br/>the catalog entry expired"] -->|then| C["Refresh coordination:<br/>one request rebuilds it"]
+  C -->|meanwhile| R["Response policy:<br/>what the other requests get"]
+```
+
+<Fragment slot="guide">
+Read downward: the entry expires, one request is chosen to rebuild it, and the other requests receive whatever the policy allows while they wait.
+</Fragment>
+</Figure>
+
+Next, [long polling and Server-Sent Events](/learn/5-backend/real-time/long-polling-and-sse/) introduces requests that wait for changes and connections that stream updates. Both make limits on waiting work important.
+
+## Intuitive explanation
+
+Imagine a restaurant's menu board is temporarily blank. Three servers notice before anyone finishes copying the new menu. Without coordination, all three walk to the kitchen for the same information.
+
+The board is the cache, the kitchen is the database, and each server is a request. A sign saying “Mina is updating this board” lets the others wait. Keeping yesterday's menu visible is another option, but only when yesterday's information is acceptable.
+
+This tiny program models the bad schedule. All reads happen before any write:
+
+```python run title="overlapping_misses.py"
+cache: dict[str, str] = {}
+requests = ["A", "B", "C"]
+misses = [name for name in requests if "catalog" not in cache]
+loads = 0
+for name in misses:
+    loads += 1
+    cache["catalog"] = "new menu"
+print("misses:", len(misses))
+print("backend loads:", loads)
+```
+
+```output
+misses: 3
+backend loads: 3
+```
+
+All three requests looked at the cache before anyone wrote to it. A's write does not undo what B and C already saw, so B and C still load. Coordination has to make B and C look again after A finishes.
+
+## Core explanation
+
+### One missing key, many loaders
+
+Take the shop's catalog again. Many requests miss at once and each one rebuilds it. That is a **cache stampede**: overlapping misses cause duplicate rebuilds that overload the source. A **hot key** is a cache key that many requests want. A **loader** is the function that fetches or computes a missing value. The **origin** is where the true data lives, such as a database or another service.
+
+A **time to live**, or **TTL**, is how long an entry may be reused. When it runs out, the entry expires. Expiry is one trigger for a stampede. Deleting the entry, evicting it to free space, or starting with an empty cache can cause the same burst.
+
+Here is a size estimate. A key gets 200 requests per second and a rebuild takes 0.5 seconds. About 100 requests arrive while the rebuild runs. That assumes steady traffic. It also gets worse: duplicate work slows the database, rebuilds take longer, and more requests join the burst.
+
+<Figure caption="The stampede: N misses, N origin loads" alt="Four requests all find the cache empty at the same moment. Each sends its own query to the origin, so the origin receives four identical queries.">
+
+```mermaid alt="Four requests each find the cache empty and each send the same query to the origin."
+flowchart TB
+  A["Request A: miss"] -->|load catalog| O[("Origin database")]
+  B["Request B: miss"] -->|load catalog| O
+  C["Request C: miss"] -->|load catalog| O
+  D["Request D: miss"] -->|load catalog| O
+```
+
+<Fragment slot="guide">
+Read top to bottom: four requests all missed, so four identical queries reach the origin at once. The next section changes this so only one arrow remains.
+</Fragment>
+</Figure>
+
+### Give one request the work
+
+**Request coalescing**, also called **singleflight**, merges overlapping loads of the same key into one. The first request is the **leader**. The others are **followers**. The tool for this is a **lock**: only one holder at a time may own it.
+
+Two more words. A **coordination scope** is the group of callers that share one lock or one in-flight load. Threads in one process are one scope. Ten web workers on three servers are a wider scope that a local lock does not cover. To **publish** is to write the loaded value into the cache so other callers can read it.
+
+A cache-fill lock uses this sequence, often called double-checked locking (check, lock, check again):
+
+1. Read the cache without taking the lock; return a usable value if present (the fast path).
+2. On a miss, acquire the lock for that key, with a wait limit.
+3. Read the cache again. Another request may have filled it while you waited.
+4. If still unusable, load and publish the new entry before releasing the lock.
+5. Release on every exit path, including exceptions. Each follower then takes the lock in turn and repeats step 3.
+
+The fast path in step 1 matters for a hot key. Without it, every hit would queue on the key's lock, so 2,000 fresh hits per second would line up behind one lock. Hits would even raise `TimeoutError` while a slow loader holds the lock, although the value they want is fine. Step 3 is the check that prevents duplicate loads. Step 1 keeps hits fast. The lab below uses both.
+
+| Goal | Common wrong way | Working approach |
+|---|---|---|
+| Avoid duplicate work | Lock only the cache write | Coordinate before loading |
+| Reuse the leader's result | Load immediately after acquiring | Recheck after acquiring |
+| Keep unrelated keys moving | Hold one global lock during every load | Use a separate lock per key |
+| Handle waiting requests | Let every timed-out follower load | Return a permitted stale value or a controlled error |
+
+### Decide what followers receive
+
+A **fresh** entry is within its normal reuse deadline. A **stale** entry has passed that deadline but may remain available under an explicit policy. **Stale-while-revalidate** serves such an entry while a refresh runs. Its HTTP form has a bounded stale window; an application cache must implement its own equivalent behavior. [RFC 5861, section 3](https://www.rfc-editor.org/rfc/rfc5861.html#section-3)
+
+Use two deadlines: `fresh_until` and `stale_until`. Before the first, return normally. Between them, return the retained value and arrange one refresh. At or beyond the second, refuse the old value. If storage deletes the entry at the first deadline, there is nothing left to serve stale. Never extend the second deadline merely because refresh failed.
+
+**TTL jitter** adds random variation to expiration times. It spreads different keys' refreshes across time. It does not divide one hot key's readers into independent caches: they still see the same entry expire.
+
+Example: the shop caches 500 product pages, all written at startup with a 60-second TTL. All 500 expire together. Give each page a TTL between 50 and 60 seconds and the expiries spread out. Keep the longest TTL at or below the longest age you allow, here 60 seconds.
+
+## Diagrams and flows
+
+<Figure caption="Containers and numbered request flow" alt="Requests enter an application process. Its handler uses a per-key coordinator, reads and writes a shared cache, and the elected leader loads from the database.">
+
+```mermaid alt="A request handler, local coordinator, shared cache, and database show where coordination occurs."
+flowchart TB
+  U["Client requests"] -->|1 request catalog| A
+  subgraph P["Application process: Python"]
+    A("Request handler") -->|3 on miss: elect leader| G("Per-key coordinator")
+  end
+  A -->|2 lookup, no lock| C[("Shared cache")]
+  G -->|4 take lock, recheck cache| C
+  G -->|5 if still missing: load| D[("Database: origin")]
+  D -->|6 return result| G
+  G -->|7 publish result| C
+  G -->|8 wake followers| A
+```
+
+<Fragment slot="guide">
+Follow the numbered arrows from the handler through the coordinator: the database receives a load only after the protected recheck, while the process boundary shows who shares this local coordinator.
+</Fragment>
+</Figure>
+
+<Figure caption="The successful refresh, in time order" alt="Both read a miss without the lock. The leader then takes the lock, rechecks, and loads the database. A follower waits for that lock, then rereads the value published by the leader without querying the database.">
+
+```mermaid alt="Leader and follower share a cache protected by one key's lock; only the leader contacts the origin."
+sequenceDiagram
+  participant L as Leader
+  participant F as Follower
+  participant C as Cache + lock
+  participant O as Origin
+  L->>C: Read without lock
+  C-->>L: Missing
+  F->>C: Read without lock
+  C-->>F: Missing
+  L->>C: Acquire key lock (wins)
+  L->>C: Recheck: still missing
+  L->>O: Load catalog
+  F->>C: Acquire same lock
+  Note over F,C: Wait, with a deadline
+  O-->>L: Catalog
+  L->>C: Store value; release lock
+  C-->>F: Lock acquired
+  F->>C: Recheck entry
+  C-->>F: Fresh catalog
+  F->>C: Release lock
+```
+
+<Fragment slot="guide">
+Read from top to bottom: both callers miss without the lock, one wins the lock and loads, and the follower's recheck turns waiting into reuse instead of another origin call.
+</Fragment>
+</Figure>
+
+<Stepper title="Predict the state after each event">
+<Step title="1. A notices the missing catalog">
+
+| Cache | Owner | Origin loads started |
+|---|---|---|
+| Missing | A | 1 |
+
+A saw the miss, took the key's lock, rechecked, and started loading. Predict whether B should load too.
+</Step>
+<Step title="2. B arrives while A is loading">
+
+| Cache | Owner | Origin loads started |
+|---|---|---|
+| Missing | A; B waits | 1 |
+
+B's miss does not grant permission to load. Its wait has a deadline.
+</Step>
+<Step title="3. A publishes; B acquires and rechecks">
+
+| Cache | Owner | Origin loads started |
+|---|---|---|
+| Fresh catalog | B, then nobody | 1 |
+
+B returns A's published value and releases the lock.
+</Step>
+<Step title="3b. Failure branch: A's load raises">
+
+| Cache | Owner | Origin loads started |
+|---|---|---|
+| Missing | A releases; B acquires | 1, then B decides |
+
+A's `finally` releases the lock without publishing. B acquires, rechecks, still finds nothing, and must now choose: load itself (a second origin call, but one at a time), or return a controlled error. With a future-based singleflight (lab 4), B would instead receive A's exception directly.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Outputs were produced on **CPython 3.13.1** (`threaded_cache.py` is also `mypy --strict` clean, mypy 2.4.1); every browser cell was re-run for this lesson on Pyodide (CPython 3.14.2) and printed the same output. Browser cells model schedules explicitly, so they need neither threads nor a database. The final example runs local threads in a terminal on macOS or Linux.
+
+### 1. Minimal: estimate the exposed work
+
+Change the rate or rebuild duration and predict the result before running:
+
+```python run title="overlap_budget.py"
+requests_per_second = 200
+rebuild_seconds = 0.5
+overlapping_arrivals = requests_per_second * rebuild_seconds
+print("estimated arrivals during rebuild:", int(overlapping_arrivals))
+print("successful coalesced loads for that key:", 1)
+```
+
+```output
+estimated arrivals during rebuild: 100
+successful coalesced loads for that key: 1
+```
+
+**Execution flow.** Multiplication estimates arrivals while the value is unavailable. The second line assumes one coordination scope, a successful loader, and publication before followers proceed. It is a design target, not a measured benchmark.
+
+### 2. Intermediate: debug the missing recheck
+
+Suppose A and B both saw a miss. A finishes before B acquires the lock. This simulation runs the two lock holders in that order:
+
+```python run title="recheck_schedule.py"
+def replay(recheck: bool) -> int:
+    cache: dict[str, str] = {}
+    loads = 0
+    initial_misses = ["A", "B"]
+    for request in initial_misses:
+        # Each iteration represents the interval holding the key's lock.
+        if recheck and "catalog" in cache:
+            continue
+        loads += 1
+        cache["catalog"] = "menu"
+    return loads
+
+print("lock without recheck:", replay(False))
+print("lock with recheck:", replay(True))
+```
+
+```output
+lock without recheck: 2
+lock with recheck: 1
+```
+
+**Debugging procedure.** Record key, initial cache result, lock acquisition, loader start, and publication. Force both initial reads before the first publication. If B starts loading after A publishes, inspect B's protected read. Add that read and replay the same schedule; checking only the returned menu would miss the bug because both versions return correct data.
+
+### 3. Advanced: make the stale policy explicit
+
+This function decides what to do. It does not schedule a background task. `refreshing` records whether a refresh already owns this key.
+
+```python run title="stale_policy.py"
+def action(now: int, fresh_until: int, stale_until: int,
+           refreshing: bool) -> str:
+    if now < fresh_until:
+        return "fresh"
+    if now < stale_until:
+        return "stale" if refreshing else "stale + request refresh"
+    return "wait with deadline" if refreshing else "request foreground load"
+
+for now, refreshing in [(9, False), (10, False), (12, True), (15, True)]:
+    print(now, action(now, 10, 15, refreshing))
+```
+
+```output
+9 fresh
+10 stale + request refresh
+12 stale
+15 wait with deadline
+```
+
+**Common mistake.** Two callers can both observe `refreshing=False`. Only one of them may start the refresh, so the choice needs a **compare-and-set**: one step that says "set this flag to mine only if nobody has set it yet", and that no other caller can split. In Redis this is `SET refresh:catalog <my-token> NX PX 5000`: it succeeds for exactly one caller and expires after 5 seconds. In one Python process, `Lock.acquire(blocking=False)` gives the same one-winner exclusion (but no expiry or owner token). The policy function alone supplies no exclusion. An absent entry always needs a load or a controlled error, regardless of these timestamps.
+
+### 4. Realistic local example: three strategies under real overlap
+
+Save this complete program as `threaded_cache.py`; the lesson folder also contains that file. It is still a local, in-memory demo (two fixed keys, so the lock table cannot grow with user input), but the loader now takes 200 ms like a real origin. That delay matters. With an instant loader the threads never overlap inside the miss window, so even the unprotected cache prints one load and proves nothing.
+
+New tools used here, in one line each:
+
+- `Barrier(4)`: each thread calls `wait()` and blocks until four threads have arrived, then all are released together. It lines up the burst.
+- `ThreadPoolExecutor.map(fn, items)`: runs `fn` on each item in worker threads and returns results in input order.
+- `Lock.acquire(timeout=1.0)`: waits up to one second for the lock; returns `True` if it got it, `False` if time ran out. (Threads and locks: see [Threading](/learn/1-python/concurrency/threading/).)
+- `Future`: a box that is empty until one thread calls `set_result` or `set_exception`; any thread can then read it with `result()`.
+
+```python title="threaded_cache.py — run locally"
+import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Barrier, Lock
+from typing import Protocol
+from time import monotonic
+
+KEYS = ("catalog", "offers")
+
+
+class Cache(Protocol):
+    """Anything with a `get(key)` method: all three caches below."""
+
+    def get(self, key: str) -> str: ...
+
+
+class NoCoordinationCache:
+    """Cache-aside with no coordination: check, load, store."""
+
+    def __init__(self, loader: Callable[[str], str]) -> None:
+        self.loader = loader
+        self.entries: dict[str, tuple[str, float]] = {}
+
+    def get(self, key: str) -> str:
+        entry = self.entries.get(key)
+        if entry is not None and monotonic() < entry[1]:
+            return entry[0]
+        value = self.loader(key)
+        self.entries[key] = (value, monotonic() + 60.0)
+        return value
+
+
+class LockedCache:
+    """Double-checked per-key lock: fast read, lock, recheck, load, publish."""
+
+    def __init__(self, loader: Callable[[str], str]) -> None:
+        self.loader = loader
+        self.locks = {key: Lock() for key in KEYS}
+        self.entries: dict[str, tuple[str, float]] = {}
+
+    def _fresh(self, key: str) -> str | None:
+        entry = self.entries.get(key)
+        if entry is not None and monotonic() < entry[1]:
+            return entry[0]
+        return None
+
+    def get(self, key: str) -> str:
+        value = self._fresh(key)              # 1. fast path: no lock for hits
+        if value is not None:
+            return value
+        lock = self.locks[key]
+        if not lock.acquire(timeout=1.0):     # 2. wait, but only so long
+            raise TimeoutError("refresh wait budget exhausted")
+        try:
+            value = self._fresh(key)          # 3. recheck: someone may have filled it
+            if value is not None:
+                return value
+            value = self.loader(key)          # 4. load and publish before release
+            self.entries[key] = (value, monotonic() + 60.0)
+            return value
+        finally:
+            lock.release()                    # 5. release on every exit path
+
+
+class SingleflightCache:
+    """Future-based singleflight: followers share the leader's result or error."""
+
+    def __init__(self, loader: Callable[[str], str]) -> None:
+        self.loader = loader
+        self.guard = Lock()                   # protects only the dict below
+        self.inflight: dict[str, Future[str]] = {}
+        self.entries: dict[str, tuple[str, float]] = {}
+
+    def get(self, key: str) -> str:
+        entry = self.entries.get(key)
+        if entry is not None and monotonic() < entry[1]:
+            return entry[0]
+        with self.guard:                      # elect: first caller creates the Future
+            # recheck: a leader may have published while we waited for the guard
+            entry = self.entries.get(key)
+            if entry is not None and monotonic() < entry[1]:
+                return entry[0]
+            future = self.inflight.get(key)
+            leader = future is None
+            if future is None:
+                future = self.inflight[key] = Future()
+        if leader:
+            try:
+                value = self.loader(key)
+                self.entries[key] = (value, monotonic() + 60.0)
+                future.set_result(value)
+            except BaseException as error:
+                future.set_exception(error)   # followers see the same failure
+            finally:
+                with self.guard:
+                    del self.inflight[key]    # a later call may retry
+        return future.result(timeout=1.0)     # raises the leader's exception, if any
+
+
+def run_four(cache: Cache, key: str = "catalog") -> list[str]:
+    """Release four threads at once and collect each outcome."""
+    ready = Barrier(4)
+
+    def request(number: int) -> str:
+        ready.wait(timeout=5.0)
+        try:
+            return cache.get(key)
+        except Exception as error:
+            return f"{type(error).__name__}: {error}"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(request, range(4)))
+
+
+def demo() -> None:
+    calls: list[str] = []
+
+    def slow_load(key: str) -> str:
+        calls.append(key)
+        time.sleep(0.2)                       # the origin takes 200 ms
+        return "menu-v2"
+
+    variants: list[tuple[str, Callable[[Callable[[str], str]], Cache]]] = [
+        ("without coordination", NoCoordinationCache),
+        ("with per-key lock", LockedCache),
+        ("with singleflight", SingleflightCache),
+    ]
+    for label, make in variants:
+        calls.clear()
+        results = run_four(make(slow_load))
+        print(f"{label}: origin calls: {len(calls)}, results: {set(results)}")
+
+    # Failure: the first load raises. Followers share that one failure.
+    attempts: list[str] = []
+
+    def failing_load(key: str) -> str:
+        attempts.append(key)
+        time.sleep(0.2)
+        raise RuntimeError("origin down")
+
+    results = run_four(SingleflightCache(failing_load))
+    print(f"singleflight, origin down: origin calls: {len(attempts)}")
+    print("every caller saw:", set(results))
+
+
+if __name__ == "__main__":
+    demo()
+```
+
+```bash title="From the repository root"
+python3 content/stages/5-backend/application-caching/cache-stampede/threaded_cache.py
+```
+
+```output
+without coordination: origin calls: 4, results: {'menu-v2'}
+with per-key lock: origin calls: 1, results: {'menu-v2'}
+with singleflight: origin calls: 1, results: {'menu-v2'}
+singleflight, origin down: origin calls: 1
+every caller saw: {'RuntimeError: origin down'}
+```
+
+Five runs on CPython 3.13.1 (macOS) printed identical output. The counts depend on timing in principle, but here the `Barrier` releases all four threads together and the loader sleeps 200 ms, so the threads overlap by a wide margin; thread start-up differences are microseconds. The data is correct in all three variants, which is why checking only the returned menu would miss the bug. Only the origin-call count shows it.
+
+**Execution flow.** `LockedCache` follows the five steps from the core explanation: a lock-free read, then acquire, recheck, load, publish, release. The first thread to win the lock loads for 200 ms. The other three wait on the lock, then find the published entry at step 3. TTL starts after loading completes. `monotonic()` measures elapsed time without depending on wall-clock adjustments.
+
+**Alternative: future-based singleflight.** `SingleflightCache` keeps a dict of key to `Future`. The first caller for a key creates the Future and becomes the leader. Later callers find it and wait on `future.result()`. They get the leader's value, or the leader's exception, without a second origin call. The leader removes the Future when done, so the next call can retry. This variant needs the same recheck as the lock: a caller that missed before taking `guard` may arrive after the leader has published and removed the Future, so it rechecks `entries` inside `guard` and returns the fresh value instead of becoming a second leader. In an asyncio server, the same pattern uses `asyncio.Task` (or `asyncio.Future`) in the dict, and `await task` for followers. The lock-based variant becomes `asyncio.Lock`: use `async with lock:` so waiting yields to the event loop instead of blocking it, and bound the wait with `asyncio.timeout(1.0)` (Python 3.11+).
+
+**Limits.** This lab has no invalidation and no stale-serving path; stale windows are modeled in lab 3. A loader failure in `LockedCache` releases the lock and propagates; each waiting follower then tries the load itself, one at a time. Singleflight avoids that by sharing the failure, then permitting a later retry. The lock timeout cannot interrupt a hung loader, so give the origin client its own timeout.
+
+## Mental model
+
+**A miss says “we need a value”; ownership says “I should fetch it.”** Keep those two decisions separate.
+
+“One load per key” is a simplification. It holds only while the refresh succeeds and only for callers in the same coordination scope. Say the catalog loader succeeds once inside one process: one load. If that loader fails, or the entry expires again, or a second web worker runs the same code, there are more loads.
+
+## How it works underneath
+
+A cache read and an origin request are separate operations. Another request can run between them. Making the dictionary safe for concurrent access does not make that whole sequence indivisible. Python 3.13's `cache` and `lru_cache` explicitly allow duplicate wrapped calls before a result is cached. [Python's functools documentation](https://docs.python.org/3.13/library/functools.html#functools.lru_cache)
+
+Two application processes have separate Python locks. If both use one shared Redis cache, they can still each elect a local leader. Four processes can therefore perform four loads for one missing key. Decide whether the origin can afford that before adding coordination across processes.
+
+A distributed **lease** grants temporary ownership through a shared service. Redis documents atomic acquisition with an expiry and a unique owner token. Release must atomically check the token before deleting ownership; otherwise a delayed owner could delete a newer owner's lease. Lease expiry enables recovery after a crash, but an old loader can keep running after expiry. Token-safe release alone does not stop it publishing an outdated value. Use a **fencing token** (a number that grows with each lease) or a **version check on write** (compare-and-set: store only if the version is still the one you read) to reject obsolete results when that matters. Example: A holds token 41, its lease expires, B gets token 42 and publishes. When A finishes late, the cache sees 41 is older than 42 and refuses A's write. Failover adds further limits. [Redis's locking guidance](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/)
+
+Stampede protection limits redundant work. It does not replace the previous lesson's invalidation rules when a write races with a refresh.
+
+## Misconceptions
+
+<Callout type="misconception" title="My cache is thread-safe, so it loads only once">
+Thread safety protects internal state. Coalescing protects the larger read, load, publish sequence. Verify both properties separately.
+</Callout>
+
+<Callout type="misconception" title="I added a lock, so the duplicate work is gone">
+Without a recheck, each follower can repeat the load after waiting its turn. The lock reduces simultaneous work but may preserve all redundant work.
+</Callout>
+
+<Callout type="misconception" title="Random TTLs protect my hottest key">
+Jitter spreads expiration across different entries. Readers of one entry still share one expiration, so that entry needs its own refresh policy.
+</Callout>
+
+<Callout type="misconception" title="Serving stale means I can ignore refresh failures">
+A stale window buys time. Once it ends, return an explicit failure or wait within a deadline; silently resetting the window can preserve an obsolete value indefinitely.
+</Callout>
+
+<Callout type="misconception" title="My Python lock coordinates all web workers">
+Only callers sharing that lock object coordinate through it. Separate processes need shared coordination or an origin budget that tolerates one leader per process.
+</Callout>
+
+<Callout type="still-confused" title="Track permission separately from data">
+Write two columns: “usable value?” and “refresh owner?” A missing value with owner A means B needs data but lacks permission to fetch it. A usable stale value with owner A means B can return immediately while A works. Those are different response choices with the same ownership rule.
+</Callout>
+
+## In practice
+
+Measure origin loads per key during refresh, refresh duration, waiting requests, wait timeouts, and stale responses. An average hit rate can hide a short, expensive burst. Reproduce cold starts and simultaneous expiry with a controlled schedule like the laboratory, then test loader errors and missing publications.
+
+Real commands for a Redis-backed refresh lock. Run them in a terminal against a local Redis:
+
+```bash title="Inspect a refresh lock"
+redis-cli SET lock:catalog worker-7-token NX PX 5000
+redis-cli GET lock:catalog
+redis-cli PTTL lock:catalog
+redis-cli --latency
+```
+
+- `SET ... NX PX 5000` takes the lock only if nobody holds it, and expires it after 5 seconds. It prints `OK` for the winner and `(nil)` for everyone else.
+- `GET lock:catalog` shows the owner token, so you can see who holds the lock.
+- `PTTL lock:catalog` shows the milliseconds left before the lock expires on its own.
+- `--latency` samples round-trip time to Redis until you press Ctrl+C. It tells you whether the cache itself is slow. For origin loads per key, count them in your own metrics (one counter per key, incremented each time the loader runs), because Redis cannot see database queries.
+
+Set separate limits for lock waiting and origin work. The demo's one-second lock timeout cannot interrupt a hung loader. Configure the database or HTTP client's own timeout. **Backoff**, delaying retries after failure, helps prevent a stream of failed leaders from hammering an unhealthy origin. Bound how many requests may wait too; a small origin load count does not imply a small queue.
+
+For many keys loaded together, choose a TTL independently per write. This deterministic set of sample draws illustrates a 50–60 second policy with a strict 60-second ceiling:
+
+```python run title="jitter_bounds.py"
+sample_draws = [0.0, 0.25, 0.5, 0.75]
+ttls = [50.0 + 10.0 * draw for draw in sample_draws]
+print(ttls)
+```
+
+```output
+[50.0, 52.5, 55.0, 57.5]
+```
+
+These are illustrative draws, not a random generator. Production draws vary independently. Jitter reduces alignment; it does not guarantee that expirations never collide.
+
+Cache keys must preserve account and permission boundaries. Coalescing different users under an incorrect shared key can return another user's data. Permit staleness for an approved catalog summary, not automatically for permission revocations or a purchase decision. Limit cache entries and coordination records when keys come from user input.
+
+For cheap, infrequent loads, ordinary cache-aside may be enough. Compare expected overlapping loads with the origin's capacity before adding a shared coordination service. When the cache is unavailable, allowing every request to bypass it can recreate the overload; cap fallback work and reject excess requests.
+
+## Design perspective
+
+Choose response behavior and coordination scope together:
+
+| Technique | Benefit | Cost or limit |
+|---|---|---|
+| Per-key coalescing | Reuses one successful refresh | Followers wait; scope must match workers |
+| Stale-while-revalidate plus coalescing | Returns quickly during refresh | Requires retained data and acceptable staleness |
+| TTL jitter | Spreads many keys' expiration times | Does not suppress one key's duplicate loads |
+| Refresh before expiry | Can avoid an empty-cache interval | Refresh work still needs coordination or probabilistic control |
+
+<Figure caption="Choose the response during a refresh" alt="If retained data is acceptable, serve it within its stale deadline and coordinate refresh. Otherwise wait within a deadline if budget remains, or return a controlled error.">
+
+```mermaid alt="Decision tree for bounded stale serving, bounded waiting, and controlled failure."
+flowchart TB
+  S{"Retained value still<br/>allowed by policy?"} -->|yes| R["Serve it; coordinate refresh"]
+  S -->|no| W{"Wait budget remains?"}
+  W -->|yes| C["Elect or follow; recheck"]
+  W -->|no| E["Return controlled error"]
+```
+
+<Fragment slot="guide">
+Start with whether the existing data is allowed: each labeled branch chooses a response, and every refresh still uses the same ownership mechanism.
+</Fragment>
+</Figure>
+
+### Refresh before expiry: XFetch
+
+"Refresh before expiry" avoids the empty-cache moment: some request rebuilds the value while the old one is still fresh. The question is which request. The XFetch rule from Vattani, Chierichetti and Lowenstein (VLDB 2015) lets each request decide on its own with a random draw. A request refreshes early when:
+
+`now - delta * beta * ln(rand()) >= expiry`
+
+Here `delta` is how long a rebuild takes, `beta` is a knob (1.0 is the default; larger refreshes earlier), and `rand()` is a random number between 0 and 1. Its logarithm is negative, so the left side is `now` plus a random head start. Far from expiry the head start rarely matters. Close to expiry, more requests cross the line. Usually one request refreshes first and pushes the expiry forward for the rest, with no lock.
+
+```python run title="xfetch.py"
+import math
+import random
+
+def should_refresh(now: float, expiry: float, delta: float,
+                   beta: float, rng: random.Random) -> bool:
+    return now - delta * beta * math.log(rng.random()) >= expiry
+
+expiry, delta = 100.0, 2.0   # expires at t=100; a rebuild takes about 2 s
+for now in (80, 90, 96, 99):
+    rng = random.Random(7)   # fixed seed: same output every run
+    early = sum(should_refresh(now, expiry, delta, 1.0, rng) for _ in range(1000))
+    print(f"t={now}: {early} of 1000 requests would refresh early")
+```
+
+```output
+t=80: 0 of 1000 requests would refresh early
+t=90: 12 of 1000 requests would refresh early
+t=96: 151 of 1000 requests would refresh early
+t=99: 634 of 1000 requests would refresh early
+```
+
+Change `beta` to 2.0 and predict whether the t=90 count rises or falls. Probability is not exclusion: at t=99, many requests would refresh at once if they arrived together, so this reduces duplicate loads but does not guarantee one.
+
+**Public case study.** Cloudflare's 2024 engineering article describes probabilistic refresh (the same idea as XFetch) in a production Worker where built-in stale-while-revalidate was unavailable. Random selection reduces refresh traffic without introducing a separate lock service. The trade-off is probabilistic selection rather than a promise of exactly one winner. Our design lesson: lower coordination cost can be worthwhile when occasional duplicate work is acceptable. [Cloudflare's implementation discussion](https://blog.cloudflare.com/sometimes-i-cache/)
+
+<Callout type="design" title="The review question">
+“For one expired hot key, who may load, what do followers receive, and what happens if that loader never finishes?” Include process boundaries, freshness limits, and the origin budget in the answer.
+</Callout>
+
+## Exercises
+
+Move from recognizing a stampede to implementing ownership and designing failure behavior. The debugging exercise uses a fixed schedule so a passing test cannot depend on lucky timing.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** A stampede is redundant regeneration under overlapping misses. Coalescing combines work; a lease limits ownership in time (elected with compare-and-set, e.g. Redis `SET NX PX`); a fencing token or version check rejects a late owner's write; jitter varies expiration; a stale window limits permitted reuse after freshness ends.
+
+| Operation or boundary | Rule |
+|---|---|
+| `lock.acquire(timeout=1.0)` | Failure to acquire must not silently authorize a load |
+| Protected cache read | Reuse a fill published while this caller waited |
+| Lock-free first read | Keeps hits off the lock; never skip it for a hot key |
+| `finally: lock.release()` | Give up acquired ownership on success and exceptions |
+| `now == fresh_until` | Entry is no longer fresh |
+| `now == stale_until` | Entry is no longer allowed by this stale policy |
+
+**Interview check.** Why can a lock reduce concurrency without reducing total loads? Because serialized followers still load unless they inspect the newly cached value. Why can a larger TTL postpone but not eliminate a stampede? Because it changes when the shared miss occurs, not who responds to it.
+
+**Connection.** Invalidation controls data correctness; refresh coordination controls duplicate work. Keep both policies visible in a cache review.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace two simultaneous misses and show exactly where the follower reuses the leader's result.
+- Run the local example, then explain its behavior on a loader exception and in two separate processes.
+- Design a policy for a hot catalog key with explicit stale, wait, and origin-work limits.
+</Checkpoint>
+
+<MasteryChecklist />

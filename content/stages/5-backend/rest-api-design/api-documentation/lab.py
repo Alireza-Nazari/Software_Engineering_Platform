@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 SPEC = {
     "openapi": "3.0.3",
     "info": {"title": "Readiness API", "version": "1.0.0",
-             "description": "Read the service's readiness. No credentials are needed."},
+             "description": "Read the service's readiness. No credentials are needed.",
+             "license": {"name": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0"}},
     "servers": [{"url": "/", "description": "This local lab"}],
     "tags": [{"name": "Operations", "description": "Service readiness checks."}],
     "paths": {
@@ -16,6 +17,7 @@ SPEC = {
             "get": {
                 "tags": ["Operations"],
                 "operationId": "getStatus",
+                "security": [],
                 "summary": "Read service readiness",
                 "description": "Returns ready for this demonstration. Does not change data.",
                 "responses": {

@@ -1,0 +1,642 @@
+---
+id: s1/internals/memory-model
+code: "1.26.03"
+title: "Python's memory model"
+description: "Trace objects across function calls, measure retained memory correctly, and choose representations that keep memory use bounded."
+stage: 1
+module: internals
+slug: memory-model
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S1-M12-I008]
+prerequisites: [s1/internals/reference-counting-and-gc]
+related: [s1/basics/mutability-and-aliasing, s1/collections/lists-fundamentals]
+usedLater: [s1/internals/performance]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [memory-model, frames, heap, object-layout, getsizeof, tracemalloc]
+objectives:
+  - "Draw the references that keep a returned object alive after its function finishes."
+  - "Distinguish a Python call frame from the objects its local names reference."
+  - "Explain why shallow object size, traced allocations, and process memory differ."
+  - "Diagnose retained data by locating the container that still references it."
+  - "Choose a bounded representation and explain its memory trade-offs."
+mastery:
+  recognize:
+    - "Identify local bindings, container references, and separate objects in a memory diagram."
+  explain:
+    - "Explain why returning a list does not require copying it out of a function's stack."
+    - "Explain why reclaiming objects need not immediately lower process memory."
+  implement:
+    - "Count unique byte buffers without counting shared references twice."
+  debug:
+    - "Repair a history collector that keeps full payloads after processing them."
+  design:
+    - "Specify a history limit and decide whether to retain raw data or summaries."
+  evaluate:
+    - "Choose getsizeof, tracemalloc, or a process metric for a stated memory question."
+references:
+  - title: "The Python Language Reference: Objects, values and types"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/reference/datamodel.html#objects-values-and-types
+    section: "3.1 Objects, values and types"
+    version: "Python 3.13"
+    why: "Separates language guarantees about objects and reachability from CPython implementation details."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Memory Management"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/c-api/memory.html#the-pymalloc-allocator
+    section: "Overview; Default Memory Allocators; The pymalloc allocator"
+    version: "CPython 3.13"
+    why: "Explains the private heap and the allocator layers behind small object storage."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sys.getsizeof"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sys.html#sys.getsizeof
+    section: "sys.getsizeof(object[, default])"
+    version: "Python 3.13"
+    why: "Defines what a shallow size includes and why referred-to objects are excluded."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "tracemalloc — Trace memory allocations"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/tracemalloc.html
+    section: "Compute differences; Record the current and peak size; API"
+    version: "Python 3.13"
+    why: "Shows how to compare allocation snapshots and distinguish current use from a past peak."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "CPython interpreter frame layout"
+    author: CPython contributors
+    type: repo
+    url: https://github.com/python/cpython/blob/v3.13.1/Include/internal/pycore_frame.h
+    section: "_PyInterpreterFrame; frame ownership; localsplus"
+    version: "CPython v3.13.1"
+    why: "Exposes the distinction between internal execution frames and Python frame objects."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A worker finishes processing requests, but its memory keeps growing because a history list still holds every request body. Deleting a local variable does not fix that history. Understanding where references live helps you find the retained data and measure whether your fix works.
+
+## Where it fits
+
+[Reference counting and cyclic collection](/learn/1-python/internals/reference-counting-and-gc/) explains how CPython reclaims objects. This lesson asks where those objects and their references sit, what storage costs, and what a memory measurement includes. Revisit [references and aliasing](/learn/1-python/basics/mutability-and-aliasing/) if assigning a second name still feels like making a copy.
+
+The next lesson, [Python performance](/learn/1-python/internals/performance/), studies execution cost and alternative implementations. Here, **memory model** means object storage, references, and lifetime; it does not mean the rules for ordering operations between threads.
+
+```mermaid caption="From object lifetime to memory cost" alt="Reference counting leads to frames and object storage, which leads to measuring costs and choosing representations."
+flowchart TB
+  GC["Reference counting and GC"] -->|explains reclamation| MM["Frames and object storage"]
+  MM -->|reveals retained data| MEASURE["Measure memory"]
+  MEASURE -->|guides choices| PERF["Performance and representation"]
+```
+
+**Reading guide.** Follow the arrows downward: lifetime explains which objects remain, measurement estimates their cost, and representation determines what you keep.
+
+## Intuitive explanation
+
+Imagine a workshop with job cards and a shelf of boxes. Each job card lists the boxes a worker is using. When the job ends, its card is thrown away. A box stays on the shelf if another card or a storage register still lists it.
+
+A function call has such a card: a **frame**, the execution record containing its local bindings and progress. A **binding** connects a name to an object. The **heap** is memory managed for objects whose lifetimes need not match a particular function call. The card is not the box.
+
+Watch a list survive the function that created it:
+
+```python run title="returned_batch.py"
+def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+```
+
+```output
+[3, 5]
+```
+
+`batch` starts as a local name. `return` hands its object to the caller, which binds `result`. The outer list then stores a reference to that same object. Deleting `result` removes one binding, while `archive[0]` still reaches the list.
+
+Nothing copies the list out of a dying stack. The object already has a lifetime separate from the call. That distinction is the foundation for explaining both useful returned results and unwanted retained payloads.
+
+## Core explanation
+
+### Calls and objects are different structures
+
+The **call stack** is the ordered chain of active function calls. When `main` calls `parse`, the caller waits while `parse` runs. Returning resumes the caller. This describes execution order, not a promise that all frame storage occupies the operating system's native stack.
+
+An **object graph** draws objects as boxes and references as arrows. A container, such as a list, contributes arrows from its slots. An object is **reachable** when the running program can follow a chain of references to it. Active local bindings and module globals are useful places to start tracing those chains.
+
+| Structure | What it records | What happens at return? |
+|---|---|---|
+| Function frame | Local bindings, execution position, temporary evaluation state | Its active execution ends |
+| List object | Length and references to elements | It can remain reachable from the caller |
+| Module namespace | Global name bindings | It normally remains available across calls |
+| Object graph | All the reference paths you are considering | Only paths affected by the return change |
+
+The diagrams show only the references that matter here. They do not show exact reference counts. The interpreter also holds short-lived references while it evaluates an expression. Python promises how objects behave. How they are stored is up to the implementation. [The data model](https://docs.python.org/3.13/reference/datamodel.html#objects-values-and-types) describes this split.
+
+### Follow a return in four steps
+
+1. The call starts with its own local bindings.
+2. Evaluating `[3, 5]` creates a list, and `batch` refers to it.
+3. `return batch` provides that object as the call's result; assigning the result creates the caller's binding.
+4. Ordinary call cleanup releases local references. References outside the call can keep the object alive.
+
+There is no automatic deep copy at the return boundary. There is also no rule that every object made inside a function dies with it. A returned object, a stored callback, or a container entry can preserve a reference path.
+
+<Callout type="deeper" title="Frames can also remain alive">
+A suspended generator retains execution state so it can resume. A saved traceback, the record of calls attached to an exception, can retain frames and their local objects. Thus even the job card may survive. Diagnose actual reference paths instead of assuming every return immediately erases every frame.
+</Callout>
+
+### One memory question, three different measurements
+
+A **shallow size** counts storage directly attributed to one object. For a CPython list, that includes its element-reference array, but not the objects reached through those references. `sys.getsizeof` reports this view; it calls the object's size method and adds applicable garbage-collector overhead. [The API documentation](https://docs.python.org/3.13/library/sys.html#sys.getsizeof) defines its limits.
+
+A **retained graph estimate** counts the objects reached from chosen starting objects, under a stated traversal rule. Shared objects must be counted once. It is an estimate, not a universal bill: another part of the program may also share those objects.
+
+**Resident set size**, or **RSS**, measures process memory currently resident in physical RAM. It includes more than your payload objects: interpreter storage, native allocations, and other resident pages also contribute. It answers a process question, not “how large is this list?”
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Size a list and its payloads | Treat `getsizeof(items)` as the total | State which objects are included and account for sharing |
+| Release a processed payload | Delete one local and assume success | Find the container or callback still retaining it |
+| Explain growing memory | Compare one process reading before and after | Repeat the workload and compare live allocations and owners |
+| Reduce peak use | Delete a huge temporary after building it | Avoid building it, or process smaller batches |
+
+A **peak** is the highest usage during a measurement interval. A program can finish with little live data and still exceed its memory limit while building a temporary list. Measure the phase that fails, not only the final state.
+
+## Diagrams and flows
+
+Predict the surviving reference before advancing each step. The complete program is repeated so you can relate every snapshot to the same call.
+
+<Stepper title="A local list becomes an archived result">
+<Step title="Inside the call: batch is bound">
+
+```python {2}
+def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+```
+
+<Figure caption="The active call holds a local reference" alt="The module is waiting for make_batch; its active function frame binds batch to list L.">
+<MemoryDiagram
+  alt="The make_batch frame has batch pointing to list L containing 3 and 5. The module has no result binding yet."
+  frames={[{ label: 'Module: waiting for call', names: [] }, { label: 'make_batch: active', names: [{ name: 'batch', ref: 'L' }] }]}
+  objects={[{ id: 'L', type: 'list', items: ['3', '5'], state: 'new' }]}
+/>
+<Fragment slot="guide">
+**Reading guide.** The caller waits while the local arrow reaches the new list; separate frame and object boxes show that the call record is not the list's storage.
+</Fragment>
+</Figure>
+</Step>
+<Step title="After return: result keeps the list">
+
+```python {3,5}
+def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+```
+
+<Figure caption="The caller receives the same list" alt="The make_batch call has finished and the module name result points to list L.">
+<MemoryDiagram
+  alt="Only the module frame remains active. Its new result binding refers to the same list L containing 3 and 5."
+  frames={[{ label: 'Module: resumed', names: [{ name: 'result', ref: 'L', state: 'new' }] }]}
+  objects={[{ id: 'L', type: 'list', items: ['3', '5'] }]}
+/>
+<Fragment slot="guide">
+**Reading guide.** Follow `result` to the unchanged list after the call returns; removing the local frame does not remove an object now reachable from the caller.
+</Fragment>
+</Figure>
+</Step>
+<Step title="archive stores another reference">
+
+```python {6}
+def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+```
+
+<Figure caption="A container introduces a second path" alt="result points directly to L, and archive points to outer list A whose first slot also points to L.">
+<MemoryDiagram
+  alt="Module names result and archive reach list L directly and through list A respectively."
+  frames={[{ label: 'Module', names: [{ name: 'result', ref: 'L' }, { name: 'archive', ref: 'A', state: 'new' }] }]}
+  objects={[{ id: 'A', type: 'list', items: [{ ref: 'L', label: 'slot 0' }], state: 'new' }, { id: 'L', type: 'list', items: ['3', '5'] }]}
+/>
+<Fragment slot="guide">
+**Reading guide.** Trace both paths to L: the new outer list adds a reference without copying the inner list, which is why counting names does not count objects.
+</Fragment>
+</Figure>
+</Step>
+<Step title="del result removes only the direct path">
+
+```python {7}
+def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+```
+
+<Figure caption="The archived reference survives deletion of a name" alt="result is absent; archive still points to A, whose slot zero points to L.">
+<MemoryDiagram
+  alt="The module name archive refers to outer list A, and A refers to list L containing 3 and 5."
+  frames={[{ label: 'Module', names: [{ name: 'archive', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'list', items: [{ ref: 'L', label: 'slot 0' }] }, { id: 'L', type: 'list', items: ['3', '5'] }]}
+/>
+<Fragment slot="guide">
+**Reading guide.** Start at `archive` and follow two arrows to L; the surviving chain explains retention even though the original local and `result` are gone.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Reading the archived object">
+
+```python {8}
+def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+```
+
+<Figure caption="Printing does not remove the stored reference" alt="After printing, archive still reaches L through A, exactly as before.">
+<MemoryDiagram
+  alt="After print, module binding archive still reaches list A and its child list L containing 3 and 5."
+  frames={[{ label: 'Module', names: [{ name: 'archive', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'list', items: [{ ref: 'L', label: 'slot 0' }] }, { id: 'L', type: 'list', items: ['3', '5'] }]}
+/>
+<Fragment slot="guide">
+**Reading guide.** Read L by following the existing arrows; output is `[3, 5]`, and the unchanged graph shows why merely using a result does not release it.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+**Simplification.** Integer objects are written inside list cells for readability; actual list slots refer to them. The function object, built-ins, and temporary interpreter references are omitted. None of those omissions changes the shown retention path.
+
+<Figure caption="Trace the same call and return in Python" alt="An interactive trace of make_batch returning a list that remains reachable through archive.">
+<PyViz title="Follow a returned object" code={`def make_batch() -> list[int]:
+    batch = [3, 5]
+    return batch
+
+result = make_batch()
+archive = [result]
+del result
+print(archive[0])
+`} />
+<Fragment slot="guide">
+**Reading guide.** Step into the call and back to the module, following the list through its local, returned, and stored references; use the static snapshots to distinguish state before and after a traced line.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These examples were run with **64-bit CPython 3.13.1 on macOS**. All three runnable cells also produced the shown outputs in the site's Pyodide runtime, **CPython 3.14.2**. Byte sizes depend on implementation, version, and build, so comparisons below test relationships rather than hard-coded byte totals. The profiling script runs in a fresh local Python process; tracing can itself change allocation patterns.
+
+### 1. Minimal: local does not mean temporary object
+
+The opening example is the minimal runnable experiment. Change its last line to `archive.clear()` and then inspect `archive`: clearing removes the slot that held the returned list. Contrast that with `del result`, which leaves the slot intact.
+
+**Execution flow.** The object survives because of a reference path, not because the name `batch` somehow becomes global. The caller cannot use `batch`; it can use the object reached through `archive[0]`.
+
+### 2. Intermediate: a small container can retain a large buffer
+
+A **buffer** is a region of storage for data. A `bytearray` is Python's mutable sequence of bytes. Growing the buffer changes its own size, while a one-element holder still has just one slot.
+
+```python run title="shallow_size.py"
+import sys
+
+payload = bytearray(8)
+holder = [payload]
+holder_before = sys.getsizeof(holder)
+payload_before = sys.getsizeof(payload)
+payload.extend(bytearray(100_000))
+
+print(len(holder), len(payload))
+print(sys.getsizeof(holder) == holder_before)
+print(sys.getsizeof(payload) > payload_before)
+```
+
+```output
+1 100008
+True
+True
+```
+
+**Common mistake.** The second line does not mean the retained data stayed small. `holder` still owns one reference, and its child grew. A budget based only on the holder's shallow size misses that growth.
+
+### 3. Advanced: count objects once, even through a cycle
+
+A **cycle** is a reference path that leads back to an object already on that path. This deliberately limited estimator follows exact built-in lists and counts exact `bytearray` leaves. It rejects other types rather than pretending to measure every possible Python object.
+
+```python run title="list_graph_size.py"
+import sys
+
+
+def list_graph_size(root: object) -> int:
+    pending: list[object] = [root]
+    seen: set[int] = set()
+    total = 0
+    while pending:
+        current = pending.pop()
+        identity = id(current)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if type(current) not in (list, bytearray):
+            raise TypeError("expected only lists and bytearrays")
+        total += sys.getsizeof(current)
+        if isinstance(current, list):
+            pending.extend(current)
+    return total
+
+
+payload = bytearray(100)
+root: list[object] = [payload, payload]
+root.append(root)
+expected = sys.getsizeof(root) + sys.getsizeof(payload)
+print(root[0] is root[1], root[2] is root)
+print(list_graph_size(root) == expected)
+```
+
+```output
+True True
+True
+```
+
+**Execution flow.** A pending list holds work still to inspect. `seen` records identities already counted. Recording an identity before following its children prevents an infinite walk around the cycle and prevents charging the shared buffer twice.
+
+Here, the entire graph remains reachable from `root` and is not modified during traversal, so objects cannot disappear and have their identities reused. The answer excludes the estimator's own working storage. It is also not the memory freed by deleting `root`, since the separate `payload` binding still exists.
+
+**Alternative implementations.** For a known flat collection, count unique buffers directly, as in the coding exercise. A general graph walk costs more and requires a policy for attributes, extension objects, and shared infrastructure. Start with the smallest measurement that answers your question.
+
+### 4. Real world and debugging: the history that retains payloads
+
+Save this example as `memory_probe.py`, or use the adjacent lesson file. Run it in a fresh CPython process. `tracemalloc` records Python-tracked allocation blocks; its **current** total describes blocks still allocated, and its **peak** remembers the largest total since tracing started or the peak was reset.
+
+```python title="memory_probe.py"
+import tracemalloc
+
+
+def main() -> None:
+    history: list[bytearray] = []
+
+    def receive() -> None:
+        payload = bytearray(200_000)
+        history.append(payload)  # Retains the request body after this call.
+        del payload
+
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        for _ in range(3):
+            receive()
+        retained, peak = tracemalloc.get_traced_memory()
+        print("retained entries:", len(history))
+        print("traced memory grew:", retained > before)
+        history.clear()
+        released, _ = tracemalloc.get_traced_memory()
+        print("after clear:", len(history))
+        print("traced memory fell:", released < retained)
+        print("peak covered retained:", peak >= retained)
+    finally:
+        tracemalloc.stop()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+From the repository root, this command runs the included script. `-I` isolates it from user site packages and Python environment settings.
+
+```bash
+python3 -I content/stages/1-python/internals/memory-model/memory_probe.py
+```
+
+```text title="Output, CPython 3.13.1"
+retained entries: 3
+traced memory grew: True
+after clear: 0
+traced memory fell: True
+peak covered retained: True
+```
+
+Use a repeatable debugging procedure:
+
+1. Reproduce growth with a fixed workload: three equal request bodies.
+2. Check ownership: `history` gains one reference per request even though `payload` is deleted locally.
+3. Remove that retention path and rerun the same workload. Clearing the history lowers the traced total here.
+4. Fix the policy: retain bounded summaries if raw bodies are unnecessary. The debugging exercise implements that change.
+
+Clearing everything is an experiment, not automatically the right production behavior. If the product needs history, choose what to retain and for how long. A garbage-collection call cannot remove intentionally reachable entries.
+
+## Mental model
+
+**Calls organize execution; references organize lifetime; allocators organize reusable storage.**
+
+When a function returns, first cross out its ordinary local arrows. Then ask which objects are still reachable elsewhere. Only after determining object lifetime should you ask whether the allocator returned storage to the operating system.
+
+This is a simplification: generators, tracebacks, and debugging tools can preserve frames. It remains useful because it makes you examine retained paths before blaming the collector.
+
+## How it works underneath
+
+### Headers, pointers, and separate element storage
+
+Every CPython object starts with a small header. In the standard 3.13 build, which has the Global Interpreter Lock (GIL), the header holds a reference count and a pointer to the object's type. A **pointer** stores a memory location. After the header come fields that depend on the type: an integer stores its digits, and a list stores its length and slots. The optional free-threaded build uses a different header. [CPython's object definitions](https://raw.githubusercontent.com/python/cpython/v3.13.1/Include/object.h) make those differences explicit.
+
+A list stores three things: its length, its capacity, and a pointer to a separate array of element pointers. **Capacity** is how many slots the array can hold before it must grow. Appending may resize that array, but the list object keeps its identity. The elements are separate objects. That is why one list can hold different types, or the same object many times. [The list structure](https://github.com/python/cpython/blob/v3.13.1/Include/cpython/listobject.h) exposes these fields.
+
+That gives a useful cost sketch: list metadata plus reserved pointer slots plus whichever distinct element objects your accounting includes. On the 64-bit interpreter used here, pointers occupy eight bytes. This is not a portable formula for every Python implementation or an exact process-memory total.
+
+### A call stack is not a map of physical addresses
+
+CPython 3.13 has internal interpreter frames with local slots and temporary evaluation storage. A Python-visible frame object can be created when inspection requires it. Frame ownership also differs for generators. Thus “locals are on the stack, objects are on the heap” is a teaching shortcut, not a literal storage specification. [The frame definitions](https://github.com/python/cpython/blob/v3.13.1/Include/internal/pycore_frame.h) distinguish these structures.
+
+Local integers are objects too. Calling a function does not move its arguments into private object storage, and returning a list does not move that list into global storage. References cross those boundaries.
+
+### Freeing an object and releasing RAM are separate events
+
+An **allocator** provides and reuses blocks of memory. CPython's usual `pymalloc` allocator handles small requests, up to 512 bytes, using larger regions called **arenas**. Larger requests follow a different allocation path. These are CPython configuration details, not language guarantees. [Memory Management](https://docs.python.org/3.13/c-api/memory.html#the-pymalloc-allocator) documents the boundaries.
+
+```mermaid caption="Reclamation can leave reusable storage inside the process" alt="An unreachable object may be reclaimed; its storage becomes reusable, and some storage may later return to the operating system."
+flowchart TB
+  U["Object becomes unreachable"] -->|reclamation occurs| R["Storage is reusable"]
+  R -->|later allocation| N["Another object uses storage"]
+  R -->|allocator can release region| OS["Storage returned to OS"]
+```
+
+**Reading guide.** Follow the two outgoing arrows from reusable storage: reuse and release are different outcomes, so object reclamation alone does not predict a process-memory drop.
+
+**Fragmentation** means free space is scattered among occupied regions. Remaining objects can keep regions in use even after many neighbors disappear. A stable high process reading therefore does not prove objects are leaking; repeated growth in retained live objects is stronger evidence to investigate.
+
+## Misconceptions
+
+<Callout type="misconception" title="A local list dies when its function returns">
+The local binding can disappear while a returned result or container slot keeps the list reachable. Trace references beyond the function boundary.
+</Callout>
+
+<Callout type="misconception" title="Integers are on the stack; lists are on the heap">
+Both are Python objects. Mutability changes which operations are possible; it does not divide values into local-stack objects and shared-heap objects.
+</Callout>
+
+<Callout type="misconception" title="getsizeof tells me everything my list retains">
+It reports the list's direct size, including its own slot storage. It does not recursively add the sizes of the objects those slots reference.
+</Callout>
+
+<Callout type="misconception" title="del forces Python to give RAM back">
+Deleting a name removes that binding. Another reference may preserve the object; even reclaimed storage may remain available for reuse inside the process.
+</Callout>
+
+<Callout type="misconception" title="A high peak means those objects are still alive">
+A peak records a past maximum. Compare current traced allocations after equivalent work to investigate ongoing retention; inspect the peak to investigate temporary pressure.
+</Callout>
+
+<Callout type="still-confused" title="Try two separate ledgers">
+Make one ledger for references and another for memory blocks. In the first, write `archive → outer list → returned list`. Erase `result`; the chain still exists. Erase the outer list's slot; that particular chain disappears.
+
+Only then update the second ledger: if no other reference preserves the object and reclamation occurs, mark its storage reusable. Do not automatically cross it out of the process's reserved storage. Two ledgers prevent one word, “deleted,” from standing for several different events.
+</Callout>
+
+## In practice
+
+Start with the symptom and choose a measurement. Use `getsizeof` for the direct cost of a specific object. Use `tracemalloc` for Python-tracked allocation growth and peaks. Use process metrics when the operational problem is total resident memory.
+
+For a larger application, start tracing before the workload, take a snapshot before and after it, and call `after.compare_to(before, "lineno")`. A **snapshot** records currently traced blocks with allocation locations. Those locations tell you where storage was allocated, not which reference keeps it alive today. Follow the data from the allocation site to its lasting owner. [The tracemalloc guide](https://docs.python.org/3.13/library/tracemalloc.html) explains snapshot comparisons and tracing overhead.
+
+**Performance and scale.** Test realistic batch sizes and concurrency. If one job retains a large buffer, ten overlapping jobs may retain ten buffers. Streaming reduces simultaneous retention only when downstream code also consumes and releases data; collecting a stream into a list defeats that benefit.
+
+**Concurrency.** Separate calls have separate local bindings but can reference the same objects. A memory diagram does not establish thread safety. Coordinate shared mutation, and measure overlapping lifetimes rather than multiplying a single request's final memory reading.
+
+**Security.** A history of raw request bodies can retain credentials or private data long after processing. Keep only needed summaries and bound their lifetime. `del` is not secure erasure; it does not promise to overwrite the underlying storage.
+
+**When not to bother.** For a small bounded collection, a clear lifetime rule is usually enough. Do not build a universal recursive size calculator or tune allocator settings before a measured memory problem justifies the work. Native extensions can allocate outside the traced Python blocks, so an unexplained process total may require tools specific to that extension.
+
+## Design perspective
+
+Choose what must remain available after processing. This is an ownership decision before it is an allocator decision.
+
+| Representation | Memory behavior | Main trade-off |
+|---|---|---|
+| Keep every raw payload | Retained data grows with history | Easy replay, increasing memory and privacy cost |
+| Keep a bounded raw history | Growth is bounded only if payload sizes are also bounded | Loses older history; preserves recent detail |
+| Keep bounded summaries | Retains only selected information | Cannot reconstruct the original payload |
+| Process one item or batch at a time | Limits working data when consumers release it | Harder random access and repeated processing |
+
+```mermaid caption="Choose a retention policy from the required behavior" alt="If replay is unnecessary, retain bounded summaries. If replay is required and bounded raw data fits the budget, keep a bounded history; otherwise persist data externally and process in batches."
+flowchart TB
+  Q{"Need raw-data replay?"} -->|no| S["Keep bounded summaries"]
+  Q -->|yes| B{"Bounded raw history fits?"}
+  B -->|yes| H["Limit count and payload size"]
+  B -->|no| D["Store externally; process batches"]
+```
+
+**Reading guide.** Each branch asks what the consumer needs, then chooses what references should survive; memory limits follow from behavior rather than from arbitrary deletion calls.
+
+For a worker that needs only status and payload length, store those summaries and discard the body after processing. A count limit of 100 entries is insufficient if each entry can hold an arbitrarily large body. Bound both the number of entries and the data retained per entry, then measure overhead under a representative workload.
+
+<Callout type="design" title="The review question">
+“Which reference keeps each large object alive, and what event or limit removes that reference?” A useful answer names the owner, the policy, and how the team will verify the resulting memory bound.
+</Callout>
+
+## Exercises
+
+Start with a paper trace, then fix retention and implement identity-aware accounting. Finish by defending a history policy with an explicit budget.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to keep handy
+
+A frame records execution; the heap stores managed objects; a reference connects a binding or object slot to another object. Shallow size measures one object's direct storage, while a retained graph estimate follows selected references. Current traced usage, historical peak, and RSS answer different questions.
+
+| Expression | Question it answers |
+|---|---|
+| `a is b` | Are these two references to the same object? |
+| `sys.getsizeof(obj)` | What is this object's reported shallow size? |
+| `tracemalloc.get_traced_memory()` | What are current and peak traced totals? |
+| `after.compare_to(before, "lineno")` | Which allocation lines changed between snapshots? |
+| `history.clear()` | Remove every entry from this specific container |
+
+### Rules and interview checks
+
+Never sum one child size per reference without considering sharing. Never infer secure erasure or operating-system release from `del`. Keep fixed-size observations separate from workload-dependent byte totals in tests.
+
+1. **Why can a returned local list survive?** The caller receives a reference to the object; the local binding is not its storage.
+2. **Why might memory stay high after cleanup?** Check remaining references first, then allocator reuse and other process allocations.
+3. **Why can recursive size calculations overcount or loop?** Shared objects and cycles require identity-based bookkeeping and an explicit traversal policy.
+
+This connects the earlier aliasing diagrams to resource budgeting: the same arrows that explain shared mutations also explain retained memory. The next performance lesson uses object and allocation costs to reason about representation choices.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the data-model reference for guarantees, the allocator and frame references for CPython details, and the measurement APIs when investigating a real program.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a returned list through its local binding, caller binding, and container slot, explaining which reference survives each deletion.
+- Demonstrate why a shallow list size misses a growing payload, and explain current usage versus peak usage.
+- Fix the history collector, pass its tests, and justify a retention policy that bounds both entry count and retained data.
+</Checkpoint>
+
+<MasteryChecklist />

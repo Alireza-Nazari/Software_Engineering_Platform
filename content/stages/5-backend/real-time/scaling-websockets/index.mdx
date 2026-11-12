@@ -1,0 +1,899 @@
+---
+id: s5/real-time/scaling-websockets
+code: "5.19.03"
+title: "Scaling WebSockets across processes with Redis pub/sub"
+description: "Route room messages across FastAPI workers with Redis pub/sub, and diagnose missing, duplicate, or delayed delivery."
+stage: 5
+module: real-time
+slug: scaling-websockets
+order: 3
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I043, S5-M08-I043-04]
+prerequisites: [s5/real-time/websocket-connections-and-rooms]
+related: [s5/fastapi/websocket-endpoints]
+usedLater: [s5/real-time/presence-and-push]
+forwardRefs: []
+estimatedMinutes: 60
+difficulty: intermediate
+tags: [websockets, fastapi, redis, pubsub, broadcasting, backpressure]
+objectives:
+  - "Explain why an in-memory room manager stops reaching every member when a second worker starts."
+  - "Trace a room event from its publishing worker through Redis to each receiving worker."
+  - "Run two FastAPI processes and verify cross-process delivery without duplicate local messages."
+  - "Diagnose subscription gaps and slow clients using explicit delivery boundaries."
+  - "Choose between transient pub/sub and a retained event history for a stated product requirement."
+mastery:
+  recognize:
+    - "Identify sockets and local room membership as process-owned state."
+  explain:
+    - "Explain why a successful PUBLISH does not prove that a browser displayed an event."
+  implement:
+    - "Connect two independent FastAPI workers through a shared Redis subscription channel."
+  debug:
+    - "Locate a missing or duplicate event by tracing its ID through publication, subscription, queueing, and sending."
+  design:
+    - "Specify a queue limit, an overflow action, and a reconnect recovery policy for a room service."
+  evaluate:
+    - "Reject a pub/sub-only design when disconnected users must recover every event."
+references:
+  - title: "Redis Pub/sub"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/pubsub/
+    license: "CC BY-NC-SA 4.0"
+    section: "Delivery semantics; Database & Scoping; Sharded Pub/Sub"
+    version: "Living documentation; ordinary Pub/Sub tested with Redis 8.10.3"
+    why: "Defines transient delivery, channel scope, and the distinction between ordinary and sharded pub/sub."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Asyncio Examples"
+    author: redis-py contributors
+    type: docs
+    url: https://redis.readthedocs.io/en/v8.1.0/examples/asyncio_examples.html
+    license: "MIT"
+    section: "Connecting and Disconnecting; Pub/Sub Mode"
+    version: "redis-py 8.1.0"
+    why: "Shows the asynchronous subscription API and explicit connection cleanup used by the lab."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "WebSockets"
+    author: FastAPI contributors
+    type: docs
+    url: https://fastapi.tiangolo.com/advanced/websockets/
+    license: "MIT"
+    section: "Handling disconnections and multiple clients"
+    version: "Living documentation; lab uses FastAPI 0.136.3 and Starlette 1.3.1"
+    why: "Explains connection management and explicitly identifies the single-process limit of an in-memory client list."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Redis adapter"
+    author: Socket.IO contributors
+    type: docs
+    url: https://socket.io/docs/v4/redis-adapter/
+    license: "MIT"
+    section: "How it works; Supported features; Common questions"
+    version: "Socket.IO 4.x documentation"
+    why: "A public implementation of room broadcasting across servers, with explicit recovery and failure limits."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "PUBLISH"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/publish/
+    license: "CC BY-NC-SA 4.0"
+    section: "Syntax; complexity; Return information"
+    version: "Command available since Redis 2.0; lab uses Redis 8.10.3"
+    why: "Defines the subscriber count returned by PUBLISH, including its Redis Cluster caveat."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+import roomAppCode from './room_app.py?raw';
+import roomAppUrl from './room_app.py?url';
+import probeCode from './probe.py?raw';
+import probeUrl from './probe.py?url';
+import redisProbeCode from './redis_probe.py?raw';
+import redisProbeUrl from './redis_probe.py?url';
+
+## Why this matters
+
+Alice and Bob chat happily while your app runs one worker. You add a second worker, and they stop hearing each other. Every connection still works. But a message reaches only the clients stored in its own worker's memory. A shared message channel fixes that. It also adds new ways to fail that a one-process test never shows.
+
+## Where it fits
+
+[Connection management, broadcasting, and rooms](/learn/5-backend/real-time/websocket-connections-and-rooms/) established the local manager: accept, record the room, send to members, remove on disconnect. A **WebSocket** is a persistent connection that carries messages in both directions. A **room** is an application-defined group of connections.
+
+Here, the same room spans several processes. The next lesson covers [presence and push](/learn/5-backend/real-time/presence-and-push/).
+
+<Figure caption="From one room manager to several cooperating workers" alt="Local connection management leads to cross-process delivery, which supports presence updates.">
+```mermaid alt="Three boxes in a column: local room manager, shared event channel, presence and push."
+flowchart TB
+  Local([Local room manager]) -->|add a process boundary| Shared([Shared event channel])
+  Shared -->|carry online status changes| Presence([Presence and push])
+```
+<Fragment slot="guide">
+**Components.** Three boxes: the local room manager from the last lesson, the shared event channel this lesson adds, and presence and push, the next lesson.
+
+**How to read it.** Top to bottom is a learning path. Several processes need a shared channel, and presence is built on that same channel.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a school with two classrooms. Alice sits in classroom A; Bob sits in classroom B. The teacher in A can read a notice aloud, but Bob cannot hear it. Adding another teacher does not make sound travel between rooms.
+
+Give both teachers a radio tuned to the same channel. Teacher A transmits the notice once. Both radios receive it, and each teacher reads it to the relevant students in their own classroom. The radio carries the notice; students stay where they are.
+
+Now suppose teacher B steps into the corridor for a minute while the notice is broadcast. When B returns, nothing replays it: the radio keeps no recording, so B's class never hears that notice. This is the failure this lesson keeps returning to. A live channel delivers to whoever is listening right now, and only to them.
+
+Map classrooms to processes, students to connections, teachers to room managers, and the radio channel to Redis pub/sub. **Redis** is a server that offers data storage and messaging features. **Publish/subscribe**, shortened to **pub/sub**, lets a sender publish to a named channel and listeners subscribe to that channel.
+
+Here is the smallest code that shows the problem. This is the local broadcast loop from the previous lesson, running in worker A:
+
+```python
+# Worker A's memory. Bob's socket lives in worker B, so it is not here.
+rooms = {"lobby": ["Alice"]}
+for name in rooms["lobby"]:
+    print("send to", name)   # prints only: send to Alice
+```
+
+Read the output: Alice is served and Bob is missing. Nothing is wrong with the loop. It visits everything worker A owns, and Bob's socket is not in worker A. No loop over A's own dictionary can discover B's sockets, so a second path between the processes is needed. Redis supplies that path.
+
+## Core explanation
+
+### Keep ownership local; share events
+
+Suppose you start `uvicorn` on port 8001 and again on port 8002. Those are two **workers**: independently running server processes with separate memory, so a Python list in one is invisible to the other. Adding workers or machines to share the load is **horizontal scaling**.
+
+A client reaches a worker through a **load balancer**, which picks a backend for each new connection. Say Alice lands on port 8001 and Bob on 8002. An established WebSocket stays on its backend for its lifetime.
+
+Putting a connection ID into Redis does not move the connection: the socket and the Python WebSocket object stay with the owning process. What Redis carries is an **event**, a record of something that happened. For example, `{"id": "e1", "room": "lobby", "text": "hello"}` is an event for one room message. Turning that record into text such as JSON so it can be sent is **serialization**.
+
+Assign each piece of state an owner:
+
+| State or operation | Owner | Reason |
+|---|---|---|
+| Live WebSocket and outgoing buffer | One worker | That worker performs the network writes. |
+| Local room membership | One worker | It needs to find only its own recipients. |
+| Room event distribution | Redis and all subscribed workers | It crosses process boundaries. |
+| History that must survive disconnects | A database or retained event log | A live notification channel is insufficient. |
+
+**Fan-out** means delivering one event to multiple recipients. There are two fan-out steps: Redis sends to workers, then each worker sends to its local room members. A worker with no matching members does nothing.
+
+### Choose one path to local delivery
+
+For this lesson, every worker subscribes to one channel, `academy:local:room-events:v1`. Each event contains an ID, room, and text. The room selects the local recipients; the ID lets us trace one event through the system.
+
+1. At worker startup, subscribe and read Redis's subscription confirmation.
+2. Accept a client and record its local room membership.
+3. Validate an incoming message and publish the event once.
+4. Every subscriber, including the publishing worker, receives the event.
+5. Each subscriber queues it for its own matching connections.
+6. Each connection's sender writes its queued messages in order.
+
+The publishing worker must receive its own publication because its local clients also need the event. This design performs local delivery only in the subscriber. An immediate local broadcast followed by the subscriber's broadcast would deliver twice.
+
+### Separate distribution from delivery guarantees
+
+Redis Pub/Sub uses **at-most-once delivery**: a publication may arrive once or may be lost; Redis does not replay it after a subscriber disconnects. Reconnecting restores future traffic, not the missing interval. This is the documented [Pub/Sub delivery contract](https://redis.io/docs/latest/develop/pubsub/).
+
+On a standalone Redis server, `PUBLISH` returns how many subscriber clients received the publication. Like `PUBSUB NUMSUB` and `CLIENT LIST TYPE pubsub`, that number counts subscribed Redis connections, not healthy listeners. It does not count browsers behind those subscribers or acknowledge their application processing. Redis Cluster adds a node-local counting caveat; see the [command reference](https://redis.io/docs/latest/commands/publish/).
+
+Neither is an end-to-end promise. A subscriber can receive an event and crash before sending it, and a retry in your code can publish a second copy; an event ID helps you spot duplicates.
+
+### Wrong way, right way
+
+| Wrong way | Right way | Why |
+|---|---|---|
+| Broadcast locally, then publish | Publish only; deliver through the subscriber | The publisher also subscribes, so a local broadcast delivers twice. |
+| `await` a socket send inside the Redis listener | `put_nowait` into a bounded per-peer queue | One slow browser must not stall every other peer on the worker. |
+| `sleep` after `SUBSCRIBE` and hope | Read the subscribe confirmation | Only the confirmation proves Redis registered this worker. |
+| Retry and reconnect silently | Fail closed and mark the worker unhealthy | A silent gap means missed events with no visible symptom. |
+| Treat `PUBLISH`'s count as an acknowledgment | Trace the event ID to the send | The count is subscribed connections, not browsers that displayed it. |
+
+> **Rule that predicts every row:** each event takes exactly one path to each socket, no step on that path may wait on a slow peer, and any step that cannot prove it saw the event must say so instead of continuing.
+
+## Diagrams and flows
+
+### Containers and deployment boundaries
+
+A reverse proxy is the front server that relays a client's connection to a worker. Boxes are processes or services, not necessarily Docker containers.
+
+<Figure caption="Workers keep sockets; Redis connects their message paths" alt="Two browsers connect through a reverse proxy to workers on two hosts. Both workers publish to and subscribe from a Redis service on a private network.">
+```mermaid alt="Deployment diagram with browser clients, an edge proxy, two independent worker hosts, and a Redis broker."
+flowchart TB
+  A([Alice browser]) -->|WebSocket| Edge([Reverse proxy])
+  B([Bob browser]) -->|WebSocket| Edge
+  subgraph H1[Application host 1]
+    W1([FastAPI worker A])
+  end
+  subgraph H2[Application host 2]
+    W2([FastAPI worker B])
+  end
+  subgraph Private[Private service network]
+    R([Redis Pub/Sub])
+  end
+  Edge -->|Alice connection| W1
+  Edge -->|Bob connection| W2
+  W1 -->|PUBLISH| R
+  W2 -->|PUBLISH| R
+  R -.->|subscribed events| W1
+  R -.->|subscribed events| W2
+```
+<Fragment slot="guide">
+**Components.** Two browsers, a reverse proxy, two hosts each running one FastAPI worker, and a Redis service.
+
+**How information moves.** Solid arrows are connections: the proxy hands each connection to one worker, and each worker publishes to Redis. Dashed arrows come back: Redis pushes events to every subscribed worker.
+</Fragment>
+</Figure>
+
+### Numbered request flow
+
+<Figure caption="One publication reaches both sides of the room" alt="Alice sends to worker A, which publishes once; Redis forwards to A and B, and both workers deliver to their respective browser.">
+```mermaid alt="Sequence with Alice, worker A, Redis, worker B, and Bob; subscriptions are confirmed before publication."
+sequenceDiagram
+  participant Alice
+  participant A as Worker A
+  participant R as Redis
+  participant B as Worker B
+  participant Bob
+  A->>R: SUBSCRIBE
+  R-->>A: Confirmed
+  B->>R: SUBSCRIBE
+  R-->>B: Confirmed
+  Note over A,B: Clients join their local room
+  Alice->>A: 1. Send hello
+  A->>R: 2. PUBLISH event e1
+  R-->>A: 3a. Event e1
+  R-->>B: 3b. Event e1
+  A-->>Alice: 4a. Local queued send
+  B-->>Bob: 4b. Local queued send
+```
+<Fragment slot="guide">
+**Components.** Lifelines for Alice, worker A, Redis, worker B and Bob; time runs downward.
+
+**How information moves.** Both workers subscribe first. Alice sends to A (1), A publishes `e1` (2), Redis forwards it to both workers (3a, 3b), and each worker sends to its own browser (4a, 4b).
+
+**What to notice.** A hears its own publication, which is how Alice receives her own message. Subscriptions come first because an event published earlier is lost to that worker.
+</Fragment>
+</Figure>
+
+### Inside one worker
+
+<Figure caption="One worker: the chain for one peer (repeated for every peer)" alt="Redis feeds one listener task, which puts events into a bounded queue for each local peer. Each peer's sender task drains its queue to its socket. A receive task publishes to Redis. The chain is drawn once for Alice and repeats for every peer; a stop event ends her tasks.">
+```mermaid alt="Flowchart of one peer's chain inside a worker: the Redis listener puts events into Alice's queue, her sender drains it to her socket, her receive task publishes back to Redis, and her stop event ends both tasks."
+flowchart TB
+  Redis([Redis channel]) -->|events| L[Listener task]
+  L -->|put_nowait| Q[[Alice queue, max 16]]
+  Q --> S[Sender task]
+  S -->|send_text| K([Alice socket])
+  K -->|receive_text| R[Receive task]
+  R -->|PUBLISH| Redis
+  L -.->|queue full: set| Stop{{Alice stop Event}}
+  Stop -.->|ends| S
+  Stop -.->|ends| R
+```
+<Fragment slot="guide">
+**Components.** One shared listener task reads from Redis. Each peer owns a bounded queue, a sender task, a socket, a receive task and a stop Event. Only Alice's chain is drawn; every peer has the same one.
+
+**How information moves.** Solid arrows carry data: Redis, listener, queue, sender, socket. The return path runs from the socket to the receive task and back to Redis as a PUBLISH. Dashed arrows are control signals: a full queue sets the stop Event, which ends the peer's tasks.
+
+**Why it matters.** `put_nowait` never waits, so a slow browser stalls only its own sender.
+</Fragment>
+</Figure>
+
+Now follow one event through two workers. Predict each step before pressing Next.
+
+<Stepper title="Follow event e1 from Alice to Alice and Bob">
+<Step title="1. Alice sends text to worker A">
+
+Alice is in lobby on worker A. Bob is in lobby on worker B. Before you continue, predict how many queues will hold `e1` after Redis delivers it, and whether worker A's queue is one of them. Step 3 answers it.
+
+| Place | State |
+|---|---|
+| Worker A receive task | holds `"hello"`, creates event `e1` |
+| Redis | nothing published yet |
+| Queues on A and B | both empty |
+
+</Step>
+<Step title="2. Worker A publishes once">
+
+The receive task calls PUBLISH and does not touch any queue. Redis counts two subscriber clients (A's and B's) and returns 2. That is a count of subscribed connections, not proof that both listeners are healthy.
+
+| Place | State |
+|---|---|
+| Worker A receive task | waiting for the next message |
+| Redis | `e1` in flight to 2 subscribers |
+| Queues on A and B | still empty |
+
+</Step>
+<Step title="3. Both listeners queue e1">
+
+Each worker's listener receives `e1`, checks the room, and calls `put_nowait`. Worker A queues it for Alice even though A published it.
+
+| Place | State |
+|---|---|
+| Worker A queue for Alice | `[e1]` |
+| Worker B queue for Bob | `[e1]` |
+| Worker B queue for any garden member | empty (wrong room) |
+
+**Answer to the step-1 prediction.** Two queues hold `e1`: Alice's on A and Bob's on B. A's queue is one of them, because A receives its own publication.
+
+</Step>
+<Step title="4. Each sender writes to its own socket">
+
+Each sender takes `e1` from its queue and writes it. That is the only point where a browser can see the event.
+
+| Place | State |
+|---|---|
+| Alice's socket (on A) | received `e1` |
+| Bob's socket (on B) | received `e1` |
+| Both queues | empty |
+
+</Step>
+</Stepper>
+
+## Code laboratory
+
+The examples use **CPython 3.13.1**. Browser cells are deterministic models, not Redis emulators. The network lab uses **Redis 8.10.3, redis-py 8.1.0, FastAPI 0.136.3, Starlette 1.3.1, Uvicorn 0.49.0, and websockets 16.0**. These are reproducibility pins, not a claim that each is the newest release. The displayed outputs were captured from real runs; the three browser cells also produced identical output on Pyodide's CPython 3.14.2.
+
+### 1. Minimal: relay to every worker
+
+Predict who receives the message before running. Both dictionaries coexist only to make the boundary visible in one browser cell.
+
+```python run title="fanout_model.py"
+workers = {
+    "A": {"lobby": ["Alice"]},
+    "B": {"lobby": ["Bob"], "garden": ["Eve"]},
+}
+event = {"id": "e1", "room": "lobby", "text": "hello"}
+for worker, rooms in workers.items():
+    for name in rooms.get(event["room"], []):
+        print(worker, "->", name, event["id"], event["text"])
+```
+
+```output
+A -> Alice e1 hello
+B -> Bob e1 hello
+```
+
+**Execution flow.** The outer loop models Redis distribution. The inner loop models a local broadcast. Eve receives nothing because she joined a different room. A real process never reads another worker's dictionary.
+
+### 2. Intermediate: observe the actual Redis hop
+
+Download <a href={redisProbeUrl} download="redis_probe.py">redis_probe.py</a>, <a href={roomAppUrl} download="room_app.py">room_app.py</a>, and <a href={probeUrl} download="probe.py">probe.py</a> into one directory. Run the following setup there on macOS or Linux; Redis must already be installed.
+
+```bash title="Create the Python environment"
+python3 -m venv .venv
+.venv/bin/python -m pip install 'redis==8.1.0' 'fastapi==0.136.3' 'starlette==1.3.1' 'uvicorn==0.49.0' 'websockets==16.0'
+```
+
+The first command isolates Python dependencies; the second installs the pinned lab stack. Start a dedicated local Redis in another terminal:
+
+```bash title="Terminal 1: a disposable Redis instance"
+redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no
+```
+
+This binds only to loopback (127.0.0.1, reachable only from this computer) and disables disk persistence. If that port already serves another project, choose a free port and set `REDIS_URL` for every lab process. Do not stop someone else's Redis server.
+
+The probe creates two subscriber connections, waits for both confirmations, publishes once, then closes its connections:
+
+<CodeBlock lang="python" title="redis_probe.py" code={redisProbeCode} />
+
+```bash title="Terminal 2: test Redis distribution"
+.venv/bin/python redis_probe.py
+```
+
+```text title="Redis probe output on the dedicated lab instance"
+Redis subscribers: 2
+A received: hello
+B received: hello
+```
+
+**Common mistake.** Treating the printed `2` as two end users. The two Redis clients could each represent thousands of local WebSockets.
+
+### 3. Advanced: bound each client's backlog
+
+An outgoing **queue** holds events waiting to be sent. **Backpressure** is how a system responds when work arrives faster than it can be completed. Here the chosen policy is to disconnect a client when its queue fills, rather than slow every recipient.
+
+```python run title="bounded_queue.py"
+from queue import Full, Queue
+
+outgoing: Queue[str] = Queue(maxsize=2)
+for event_id in ("e1", "e2", "e3"):
+    try:
+        outgoing.put_nowait(event_id)
+        print("queued", event_id)
+    except Full:
+        print("disconnect slow client at", event_id)
+        break
+print("waiting:", outgoing.qsize())
+```
+
+```output
+queued e1
+queued e2
+disconnect slow client at e3
+waiting: 2
+```
+
+**Execution flow.** No sender drains this queue, so the third event triggers the policy. The real application uses `asyncio.Queue` and one sender task per connection. A **task** is an asynchronously scheduled operation; one blocked socket write must not block the shared Redis listener.
+
+### 4. Real world: two FastAPI processes
+
+The server below connects FastAPI's local WebSocket manager to Redis. FastAPI uses Starlette's WebSocket interface. Its **lifespan** context runs startup before serving traffic and cleanup at shutdown. The whole file is short enough to download and run, but read it in four excerpts, each with its own flow.
+
+**Excerpt 1: startup, subscription confirmation, shutdown.**
+
+```python title="room_app.py (lifespan)"
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    bridge = Bridge()
+    app.state.bridge = bridge
+    try:
+        async with bridge.redis.pubsub() as subscription:
+            await subscription.subscribe(CHANNEL)
+            # Read Redis's confirmation before accepting application traffic.
+            async with asyncio.timeout(5):
+                async for item in subscription.listen():
+                    if item["type"] == "subscribe" and item["channel"] == CHANNEL:
+                        break
+            bridge.healthy = True
+            listener = asyncio.create_task(bridge.listen(subscription))
+            try:
+                yield
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+    finally:
+        await bridge.redis.aclose()
+```
+
+The worker subscribes, then reads until Redis answers with a `subscribe` confirmation. Only then does it set `healthy` and start the listener. Without that read, a client could publish before Redis registered this worker, and the worker would miss its own event. A timeout or Redis error before `healthy` makes startup fail instead of serving a deaf worker. After the `yield`, the listener is cancelled and awaited before the Redis client closes.
+
+The client that `Bridge` creates has options that matter for what follows:
+
+```python title="room_app.py (Bridge client options)"
+        self.redis = Redis.from_url(
+            os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
+            decode_responses=True,
+            protocol=2,
+            socket_connect_timeout=2,
+            retry=Retry(NoBackoff(), 0),
+        )
+```
+
+`decode_responses=True` returns text instead of bytes. `protocol=2` is explained under "How it works underneath". `socket_connect_timeout=2` gives up connecting after 2 seconds instead of hanging. `Retry(NoBackoff(), 0)` allows zero retries, so a dropped Redis connection raises an error immediately instead of being silently retried. The lab depends on that: the error lets the listener notice and mark the worker unhealthy. This is **failing closed**: stop serving when you cannot be sure you see every event, rather than carry on and miss some.
+
+**Excerpt 2: the listener selects peers and queues without waiting.**
+
+```python title="room_app.py (Bridge.listen)"
+    async def listen(self, subscription: PubSub) -> None:
+        try:
+            async for item in subscription.listen():
+                if item["type"] != "message":
+                    continue
+                payload = str(item["data"])
+                event = parse_event(payload)
+                if event is None:
+                    # One bad publisher must not disable every worker.
+                    logging.warning("Skipped malformed room event (%d chars)", len(payload))
+                    continue
+                for peer in tuple(self.peers):
+                    if peer.room == event["room"] and not peer.stop.is_set():
+                        try:
+                            peer.queue.put_nowait(payload)
+                        except asyncio.QueueFull:
+                            peer.stop.set()
+        except RedisError:
+            logging.exception("Room subscription failed; restart this worker")
+        finally:
+            self.healthy = False
+            for peer in self.peers:
+                peer.stop.set()
+            # redis-py's PubSub would quietly reconnect and resubscribe; close it
+            # so a failed worker does not leave an orphaned subscription behind.
+            with suppress(Exception):
+                await subscription.aclose()  # type: ignore[no-untyped-call]
+```
+
+Every item from Redis is a confirmation or a message. A malformed message is logged and skipped, so one bad publisher cannot end the listener. The loop copies the peer set (peers can leave while it runs), keeps peers in the event's room, and calls `put_nowait`; a full queue stops only that peer, and the listener never awaits a socket write. Only a Redis failure ends the listener. Its `finally` marks the worker unhealthy, stops every peer, and runs `subscription.aclose()`. That is cleanup: if anything later read from the PubSub object, redis-py would silently reconnect and resubscribe, and a worker that looks alive could resume with a gap in its events. Closing it first rules that out.
+
+
+**Excerpt 3: three tasks per connection.**
+
+```python title="room_app.py (room_socket, the tasks)"
+    async def receive() -> None:
+        while True:
+            text = await websocket.receive_text()
+            if len(text.encode("utf-8")) > 4096:
+                peer.close_code = 1009
+                peer.stop.set()
+                return
+            event = {"id": uuid4().hex, "room": room, "text": text}
+            # The subscriber is the ONLY path to local delivery.
+            await asyncio.wait_for(bridge.redis.publish(CHANNEL, json.dumps(event)), 3)
+
+    async def send() -> None:
+        while True:
+            payload = await peer.queue.get()
+            await asyncio.wait_for(websocket.send_text(payload), 5)
+
+    async def stopped() -> None:
+        await peer.stop.wait()
+
+    try:
+        await asyncio.wait_for(websocket.send_json({"ready": room}), 5)
+        if not bridge.healthy:
+            return
+        tasks = [asyncio.create_task(fn()) for fn in (receive, send, stopped)]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+```
+
+Each connection runs three tasks: `receive` publishes browser text as an event, `send` drains this peer's queue, and `stopped` ends when the stop Event is set. The first to finish ends the connection, and `task.result()` re-raises any exception into the handlers below.
+
+**Excerpt 4: cleanup in `finally`.**
+
+```python title="room_app.py (cleanup)"
+    except WebSocketDisconnect:
+        pass
+    except (RedisError, TimeoutError, OSError):
+        logging.exception("Room connection interrupted")
+    finally:
+        bridge.peers.discard(peer)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        with suppress(RuntimeError, OSError, TimeoutError):
+            await asyncio.wait_for(websocket.close(code=peer.close_code), 1)
+```
+
+Whatever ended the connection, `finally` removes the peer, cancels the other tasks, and closes the socket.
+
+Download the complete file to run it: <a href={roomAppUrl} download="room_app.py">room_app.py</a>. It also contains the `Peer` dataclass, `parse_event`, and the `room_socket` entry that checks room and health. Here it is in full:
+
+<CodeBlock lang="python" title="room_app.py (complete file)" code={roomAppCode} />
+
+**Close codes and size checks.** After `accept()` the client can see a close code. If the app closed before `accept()`, the handshake (the HTTP request that upgrades a connection to a WebSocket) would be rejected with HTTP 403 and no code.
+
+| Code | Meaning | Sent when |
+|---|---|---|
+| 1008 | policy | the room does not exist |
+| 1009 | message too big | a message is over 4,096 UTF-8 bytes |
+| 1013 | try again later | the bridge is unhealthy or the client's queue overflowed |
+
+Two layers check size. Uvicorn, started with `--ws-max-size 4096`, runs first and closes with 1009 before the app sees the message. Without the flag, the app's own check closes with 1009 (checked with Uvicorn 0.49.0 and websockets 16.0, using a 4,200-character message). Keeping both is **defense in depth**: independent protections, so one forgotten setting does not leave you exposed.
+
+
+This is a local teaching service with no authentication. Before external deployment, add authentication, per-room authorization, origin checks (which website's page opened the connection), and rate limits.
+
+A bad event is different from a Redis error: the loop validates and skips it, because every worker sees the same channel and one malformed publication must not make all workers unhealthy at once.
+
+Its bounded queues hold at most 16 messages each. Incoming text is limited to 4,096 UTF-8 bytes; JSON adds overhead. These limits illustrate policy choices, not universal production defaults.
+
+Start two independent processes in separate terminals. Explicit ports make the process boundary certain:
+
+```bash title="Terminal 2: worker A"
+.venv/bin/python -m uvicorn room_app:app --host 127.0.0.1 --port 8001 --ws-max-size 4096
+```
+
+```bash title="Terminal 3: worker B"
+.venv/bin/python -m uvicorn room_app:app --host 127.0.0.1 --port 8002 --ws-max-size 4096
+```
+
+Wait for both servers to report startup. The test client waits for each room's `ready` message, sends across the two ports, and checks that the other room stays quiet:
+
+<CodeBlock lang="python" title="probe.py" code={probeCode} />
+
+```bash title="Terminal 4: verify the boundary"
+.venv/bin/python probe.py
+```
+
+```text title="Two-process probe output"
+Cross-process delivery: Alice and Bob received the same event
+Room isolation and no duplicate: passed
+Reverse direction: passed
+```
+
+The 0.2-second quiet check is a local regression check, not proof that no delayed duplicate can ever arrive. Stop the two workers with Ctrl-C, then stop only the dedicated Redis process.
+
+### Debugging demonstration: count delivery paths
+
+A handler is meant to publish and let the subscriber deliver locally. This buggy version also broadcasts to its own worker's peers after publishing. The cell simulates two workers and records one trace line per stage: event ID, stage, worker, and peer. It then runs the fixed handler and applies the same check to both traces.
+
+```python run title="duplicate_trace.py"
+from collections import Counter
+
+Record = tuple[str, str, str, str]  # (event id, stage, worker, peer)
+members = {"A": ["Alice"], "B": ["Bob"]}
+
+
+def run(subscriber_only: bool) -> list[Record]:
+    log: list[Record] = []
+
+    def subscriber(worker: str, event_id: str) -> None:
+        for peer in members[worker]:
+            log.append((event_id, "send", worker, peer))
+
+    def handle_message(origin: str, event_id: str) -> None:
+        log.append((event_id, "publish", origin, "-"))
+        if not subscriber_only:
+            for peer in members[origin]:  # the bug: a second local path
+                log.append((event_id, "send", origin, peer))
+        for worker in members:  # Redis delivers to every subscribed worker
+            subscriber(worker, event_id)
+
+    handle_message("A", "e1")
+    return log
+
+
+for label, fixed in (("before", False), ("after", True)):
+    print(label)
+    log = run(fixed)
+    for record in log:
+        print("  ", record)
+    sends = Counter((e, w, p) for e, stage, w, p in log if stage == "send")
+    print("  duplicates:", [key for key, n in sends.items() if n > 1])
+```
+
+```output
+before
+   ('e1', 'publish', 'A', '-')
+   ('e1', 'send', 'A', 'Alice')
+   ('e1', 'send', 'A', 'Alice')
+   ('e1', 'send', 'B', 'Bob')
+  duplicates: [('e1', 'A', 'Alice')]
+after
+   ('e1', 'publish', 'A', '-')
+   ('e1', 'send', 'A', 'Alice')
+   ('e1', 'send', 'B', 'Bob')
+  duplicates: []
+```
+
+**Procedure.** 1) Pick one event ID. 2) Count its `send` records per worker and peer: Alice has two on worker A, Bob has one. 3) Name where the extra record comes from: the direct broadcast inside `handle_message`, which runs before the subscriber path that also serves Alice. Bob has only the subscriber path. 4) Remove the direct broadcast and read the trace again: one `send` per peer. In a real service, record the same four fields at publication, subscription receipt, queue insertion, and sending, and avoid logging private message text.
+
+
+### Alternative implementations
+
+This lab is one honest design among several. Each alternative trades something away.
+
+- **Origin-aware echo filtering.** Put a `worker_id` in each event and skip your own echo, broadcasting locally before publishing. Local clients get the message a little sooner, but you now have two delivery paths to keep consistent, and a worker that restarts with the same ID can swallow events. The lab's single path is easier to reason about.
+- **One Redis channel per room.** Instead of one shared channel, a worker issues `SUBSCRIBE room:lobby` when its first local member joins and `UNSUBSCRIBE` when the last leaves. Workers stop receiving events for rooms they do not host, at the cost of dynamic subscription bookkeeping and a gap between a join and its confirmation.
+- **Sharded Pub/Sub on Redis Cluster.** `SSUBSCRIBE` and `SPUBLISH` route a channel to the cluster shard that owns its key slot, so messages are not broadcast to every node. The channel name now decides which shard carries the traffic, and subscriber counts are per shard. It matters when ordinary Pub/Sub's cluster-wide fan-out becomes the bottleneck.
+- **Redis Streams or the Socket.IO Redis adapter.** `XADD` and `XREAD` keep events with IDs, so a reconnecting consumer resumes from its last position instead of losing the gap. This costs retention, consumer-progress tracking, and trimming policy. The Socket.IO adapter packages the Pub/Sub version of this lesson, and its streams adapter packages the resumable one.
+
+## Mental model
+
+**Sockets stay with their worker; events travel to every worker that needs them.** Redis is the announcement system, not the room's memory of everything ever said.
+
+This is a simplification. Redis Cluster and sharded Pub/Sub change how subscriber counts and channel scope behave, and Socket.IO-style adapters can filter by room on the Redis side instead of making each worker discard events for rooms it does not host. The rule about ownership still holds in all of them.
+
+
+## How it works underneath
+
+The browser connection and the Redis subscription are separate network connections. The listener reads Redis messages and reconstructs events. A local send writes through Starlette and Uvicorn to the browser's socket. Completion of that write does not prove that browser code processed or displayed the message.
+
+RESP is Redis's wire protocol, the format of the bytes between client and server. The lab pins version 2 (RESP2) with `protocol=2`. redis-py 8 defaults to RESP3 (checked on 8.1.0), so the lab pins `protocol=2` to make the subscribed-connection behaviour match this lesson. In RESP2 a subscribed connection can run only subscription commands plus `PING`, `RESET` and `QUIT`; in RESP3 it can also run ordinary commands. redis-py reserves one connection for the PubSub object and publishes on another from its pool. One subscription per worker, not per browser, keeps broker connections few.
+
+You can watch this from a terminal. A `redis-cli SUBSCRIBE` session shows what a subscribed connection receives: first a confirmation triple, then one triple per message. Run it in one terminal and the two-process probe in another:
+
+```text title="redis-cli 8.10.3: SUBSCRIBE academy:local:room-events:v1"
+Reading messages... (press Ctrl-C to quit)
+1) "subscribe"
+2) "academy:local:room-events:v1"
+3) (integer) 1
+1) "message"
+2) "academy:local:room-events:v1"
+3) "{\"id\": \"f6c8b30c06114f5c913e9ccf48e18d80\", \"room\": \"lobby\", \"text\": \"hello\"}"
+```
+
+The first triple is the confirmation that `lifespan` waits for: kind, channel, and how many channels this connection now has. The second is a message: kind, channel, payload. The event ID will differ on every run. Two more observation commands show the subscriber side while both workers run:
+
+```text title="redis-cli 8.10.3: who is subscribed"
+$ redis-cli PUBSUB NUMSUB academy:local:room-events:v1
+1) "academy:local:room-events:v1"
+2) (integer) 2
+
+$ redis-cli CLIENT LIST TYPE pubsub
+id=7 addr=127.0.0.1:57466 ... flags=P db=0 sub=1 psub=0 ... obl=0 oll=0 omem=0 ... cmd=subscribe ...
+id=8 addr=127.0.0.1:57467 ... flags=P db=0 sub=1 psub=0 ... obl=0 oll=0 omem=0 ... cmd=subscribe ...
+```
+
+`NUMSUB` returns the channel and its subscriber count: 2 means two Redis connections are subscribed. It counts connections, not healthy listeners: a dropped Redis connection is already gone from the count, and the lab's `aclose()` only stops redis-py from silently reconnecting and resubscribing later, but a process that merely stopped reading would still be counted. In `CLIENT LIST`, `flags=P` marks a Pub/Sub client, `sub=1` one channel, and `omem` the bytes Redis holds waiting to send to that client: 0 here, climbing for a subscriber that cannot keep up. Ports and IDs differ on each run.
+
+Redis has its own backpressure for these connections. Each subscriber has an output buffer on the Redis side, limited by `client-output-buffer-limit pubsub`:
+
+```text title="redis-cli 8.10.3: the default limit"
+$ redis-cli CONFIG GET client-output-buffer-limit
+1) "client-output-buffer-limit"
+2) "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60"
+```
+
+For `pubsub`, the three numbers are a hard limit of 32 MiB, a soft limit of 8 MiB, and 60 seconds (1 MiB = 1,048,576 bytes). Redis closes a subscriber immediately when its buffer passes the hard limit, or when it stays above the soft limit for 60 seconds. A worker whose listener falls behind is disconnected this way. That can happen when the **event loop**, the single scheduler that runs all of a worker's async tasks, is blocked, or when the process is paused or the network saturated. The listener then raises a Redis error and the worker becomes unhealthy. This is the second backpressure boundary: the per-browser queue protects the worker from a slow browser, and this limit protects Redis from a slow worker.
+
+Costs add up. With 5,000 clients, 16 queued events each, and an assumed 1 KiB (1,024 bytes) event, queues hold up to about 78 MiB, and 8 workers each receive every event. At 200 events per second that is about 200 KiB/s per worker, and about 1.56 MiB/s of total egress from Redis across the 8 workers. A count limit alone is inadequate if message sizes are unbounded.
+
+## Misconceptions
+
+<Callout type="misconception" title="Sticky sessions fix cross-worker broadcasting">
+Sticky sessions route a client's later connections to the same backend. Alice and Bob can still belong to different backends. Affinity may serve other session requirements, but room messages still need a path between workers.
+</Callout>
+
+<Callout type="misconception" title="Redis saves missed publications until I reconnect">
+Ordinary Pub/Sub has no replay history. Persisting Redis keys does not turn publications into stored records. Reconnect and fetch a fresh snapshot, or build recovery from retained events.
+</Callout>
+
+<Callout type="misconception" title="A successful publish means every user got the message">
+Publication, subscription receipt, socket write, and application processing are separate milestones. Measure the milestone your product actually promises.
+</Callout>
+
+<Callout type="misconception" title="The publishing worker must broadcast locally because Redis only tells the other workers">
+Redis tells every subscriber, including the publisher, because the publisher is subscribed to the same channel. A local broadcast on top of that sends the message twice. Let the subscriber be the only local path.
+</Callout>
+
+<Callout type="misconception" title="A bigger browser queue fixes missed events after a Redis blip">
+The queue sits after the subscription. An event lost while the worker was disconnected from Redis never reached the queue, so no queue size can hold it. Fix the gap with a snapshot or retained history.
+</Callout>
+
+<Callout type="misconception" title="Awaiting send_text inside the Redis listener is fine">
+It works with one fast client. With one slow browser, the listener waits on that socket and every other peer on the worker stops receiving events. Queue without waiting and give each peer its own sender.
+</Callout>
+
+<Callout type="misconception" title="Separate Redis database numbers isolate Pub/Sub channels">
+Pub/Sub is global to the Redis server: a message published on `db 1` reaches subscribers on `db 0`. Prefix channel names by application and environment instead.
+</Callout>
+
+<Callout type="still-confused" title="Re-read the two fan-outs as a ledger">
+Follow event `e1` with one column per worker. Alice is on worker A, Bob on worker B.
+
+| Row | Worker A | Worker B |
+|---|---|---|
+| Publish | Alice's message becomes `e1`; A calls `PUBLISH` | nothing |
+| Receive | A's listener gets `e1` | B's listener gets `e1` |
+| Queue | `put_nowait` into Alice's queue | `put_nowait` into Bob's queue |
+| Send | A's sender writes to Alice | B's sender writes to Bob |
+
+The first fan-out is the Receive row: Redis copies the event to both columns. The second is the Queue and Send rows: each worker copies it to its own local members. Publish happens in one column only; every other row happens in all of them.
+</Callout>
+
+## In practice
+
+Test with clients deliberately placed on different workers: a load balancer can put both on the same worker and hide the bug. Also test disconnect cleanup, a slow receiver, and a Redis interruption.
+
+These commands cover most investigations. Add `-u "$REDIS_URL"` if you use a non-default port.
+
+```bash
+redis-cli PUBSUB NUMSUB academy:local:room-events:v1   # how many connections are subscribed (should equal the workers)
+redis-cli CLIENT LIST TYPE pubsub                      # one line per subscriber; watch omem for a backlog
+redis-cli INFO clients                                 # connected_clients and blocked clients
+redis-cli CONFIG GET client-output-buffer-limit        # when Redis disconnects a slow subscriber
+```
+
+`NUMSUB` should equal the number of workers, but each worker's own `healthy` flag is the real readiness signal. Use `SUBSCRIBE` only on a test Redis, because it shows message contents.
+
+Alert on queue overflows per worker, Redis disconnecting a subscriber, and malformed-event warnings. Expose `healthy` from a production health endpoint: a process can be alive while its subscriber is dead.
+
+During deployment, **draining** means stopping new connections while existing ones finish or reconnect. After a deadline, close them. Reconnecting clients should wait with increasing, randomized delays so thousands do not retry at once.
+
+Authorize room membership on the server: a room string from a browser is a request, not permission. Keep Redis on a private network, and prefix channels by application and environment, because Pub/Sub is not isolated by database number.
+
+**When not to add Redis.** A small service that intentionally runs one process can keep local broadcasting. If clients only need server-to-browser updates, revisit [SSE](/learn/5-backend/real-time/long-polling-and-sse/), a streamed HTTP response for one-way events. Distribution across processes is a separate question from the client transport.
+
+## Design perspective
+
+Choose the delivery contract before the transport. A typing indicator can disappear harmlessly; a stored chat message must still exist when its recipient reconnects.
+
+| Approach | Useful when | Main cost or limitation |
+|---|---|---|
+| Local manager | One process is enough | Other workers cannot reach its clients. |
+| Redis Pub/Sub | Live updates can tolerate gaps or refresh state | No retained history; broker availability matters. |
+| Database plus Pub/Sub | Chat history must survive disconnects | Save history first; handle the gap between saving and publishing. |
+| Retained event log | Consumers need resumable event history | Retention, consumer progress, ordering, and duplicate handling need design. |
+
+A retained event log stores events so a reader can resume from a recorded position; Redis Streams is one option.
+
+<Figure caption="Choose recovery before choosing the live channel" alt="If there is one worker, local delivery can suffice. With multiple workers, choose pub/sub for replaceable updates or retained history when gaps must be recoverable.">
+```mermaid alt="Decision tree with two questions and three outcomes: local manager, pub/sub with refresh, history plus live delivery."
+flowchart TB
+  Workers{Multiple workers?} -->|no| Local([Local manager])
+  Workers -->|yes| Recover{Must recover missed events?}
+  Recover -->|no or snapshot suffices| PubSub([Pub/Sub with refresh policy])
+  Recover -->|yes| History([Retain history plus live delivery])
+```
+<Fragment slot="guide">
+**Components.** Two diamond questions and three outcomes.
+
+**How information moves.** Start at the top and follow the answers. If a fresh snapshot is enough after a gap, use Pub/Sub plus a refresh on reconnect. If every event matters, keep history in durable storage and use live delivery only as a notification.
+</Fragment>
+</Figure>
+
+**Architectural consequence.** Persist durable facts before notifying about them. If saving succeeds and publishing fails, history still exists but live delivery needs repair. Socket.IO's Redis adapter shows the same limit: its 4.x documentation says the Pub/Sub adapter has no connection state recovery ([adapter documentation](https://socket.io/docs/v4/redis-adapter/)).
+
+<Callout type="design" title="The review question">
+“If this worker misses ten seconds of events, what should its connected users see, and where can we recover that state?” Specify the answer alongside queue limits and the action taken when a client falls behind.
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Worker**: an independently running server process with its own memory and sockets.
+- **Fan-out**: delivering one event to many recipients; here Redis to workers, then worker to local members.
+- **At-most-once**: a publication may arrive once or be lost; there is no replay.
+- **Backpressure**: how a system responds when work arrives faster than the next stage completes it.
+- **Failing closed**: stopping service when you cannot be sure you see every event, instead of carrying on with gaps.
+- **Defense in depth**: independent protections, so one forgotten setting is not fatal.
+- **RESP**: Redis's wire protocol; versions 2 and 3 differ in what a subscribed connection may do.
+- **Draining**: refusing new connections while existing ones finish or reconnect.
+- **Sticky sessions**: routing a client's later connections to the same backend; it does not move messages between workers.
+
+### Syntax reference
+
+| Command or call | Meaning |
+|---|---|
+| `PUBLISH channel message` | Send to current subscribers; returns the subscriber-connection count. |
+| `SUBSCRIBE channel` | Put this connection in subscribed mode and receive its confirmation. |
+| `PUBSUB NUMSUB channel` | Count subscribed connections for a channel. |
+| `CLIENT LIST TYPE pubsub` | List Pub/Sub clients with their `omem` output-buffer usage. |
+| `CONFIG GET client-output-buffer-limit` | Show when Redis disconnects a slow subscriber. |
+| `redis.pubsub()` | redis-py: create a PubSub object (an async context manager). |
+| `await sub.subscribe(ch)` / `sub.listen()` | Subscribe, then iterate confirmations and messages. |
+| `await redis.publish(ch, data)` | Publish on a pooled connection; returns the count. |
+| `await sub.aclose()` | Close the subscription so redis-py cannot silently reconnect it. |
+| `queue.put_nowait(x)` / `asyncio.QueueFull` | Enqueue without waiting; raises `QueueFull` at the limit. |
+
+### Rules and pitfalls
+
+Use one local delivery path, one sender per connection, and bounded queues. Include event IDs in diagnostics. Never interpret subscriber counts as user acknowledgments. Do not retry a failed publish blindly if duplicates matter: a lost reply can leave the publisher unsure whether Redis already accepted it.
+
+### Interview questions
+
+1. Why does an in-memory room manager fail with two workers? *(Sockets and room tables are process memory; no worker can write to another's sockets.)*
+2. Why must the publishing worker not also broadcast locally? *(It subscribes to the same channel, so it gets its own event and would deliver twice.)*
+3. Does a `PUBLISH` return of 2 mean two users got the message? *(No. It counts subscribed Redis connections, not browsers or processing.)*
+4. What happens to events published while a worker is disconnected from Redis? *(They are lost to that worker; Pub/Sub has no replay, so recover from a snapshot or retained history.)*
+5. Why `put_nowait` into a bounded queue rather than awaiting the send? *(A slow socket must not stall the shared listener; a full queue is a policy trigger such as disconnecting that peer.)*
+
+### Connections
+
+This lesson extends the local manager from [connection management, broadcasting and rooms](/learn/5-backend/real-time/websocket-connections-and-rooms/) across process boundaries. The same channel carries online-status changes in [presence and push](/learn/5-backend/real-time/presence-and-push/), and when only server-to-browser updates are needed, [long polling and SSE](/learn/5-backend/real-time/long-polling-and-sse/) are a lighter transport question separate from distribution.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the path of one room message across two workers, including the publishing worker's own subscriber.
+- Run the two-process probe and diagnose either a missing remote delivery or a duplicate local delivery by event ID.
+- Specify how your service handles a slow client and how it recovers after a subscription gap.
+</Checkpoint>
+
+<MasteryChecklist />

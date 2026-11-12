@@ -212,7 +212,7 @@ def self_test(uploads: Uploads) -> None:
         "Access-Control-Request-Headers": "content-type,if-none-match"})
     with urlopen(preflight, timeout=5) as response:
         assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
-    print("CORS preflight: allowed")
+    print("CORS preflight: origin allowed")
     put = Request(ticket["url"], data=b"hello\n", method="PUT", headers=ticket["headers"])
     with urlopen(put, timeout=5) as response:
         assert response.status == 200

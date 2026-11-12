@@ -1,4 +1,9 @@
-"""Create the lesson's complete project beside this file, without overwriting it."""
+"""Create the lesson's demo project in the current directory, without overwriting it.
+
+Run from an empty scratch folder: python3 path/to/prepare_demo.py
+"""
+
+import sys
 
 from pathlib import Path
 from textwrap import dedent
@@ -61,8 +66,12 @@ FILES = {
 
 
 def main() -> None:
-    destination = Path(__file__).resolve().parent / "entry_demo"
-    destination.mkdir()  # Refuse to replace an existing learner project.
+    destination = Path.cwd() / "entry_demo"
+    try:
+        destination.mkdir()
+    except FileExistsError:
+        print("entry_demo already exists; not overwriting.")
+        sys.exit(1)
     for relative, source in FILES.items():
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)

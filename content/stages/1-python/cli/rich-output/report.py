@@ -16,12 +16,13 @@ def main() -> None:
         payload = [{"name": name, "bytes": size} for name, size in records]
         print(json.dumps(payload))
     else:
-        table = Table("File", "Bytes", box=box.ASCII)
-        table.columns[1].justify = "right"
+        table = Table(box=box.ASCII)
+        table.add_column("File")
+        table.add_column("Bytes", justify="right")
         for name, size in records:
             table.add_row(Text(name), str(size))
         Console().print(table)
-    Console(stderr=True, highlight=False).print("Reported 2 files")
+    Console(stderr=True, highlight=False).print(f"Reported {len(records)} files")
 
 
 if __name__ == "__main__":

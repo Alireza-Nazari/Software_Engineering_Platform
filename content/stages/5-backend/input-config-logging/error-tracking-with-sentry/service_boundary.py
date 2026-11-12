@@ -8,7 +8,7 @@ import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
 from filter_capture import before_send
-from local_capture import MemoryTransport
+from local_capture import SAFE_COLLECTION, MemoryTransport
 
 
 def handle_request(quantity: int, request_id: str) -> int:
@@ -34,10 +34,7 @@ def main() -> None:
         transport=recorder,
         environment="lesson" if args.local else os.getenv("SENTRY_ENVIRONMENT", "development"),
         release="checkout@1.0.0" if args.local else os.getenv("SENTRY_RELEASE", "checkout@dev"),
-        send_default_pii=False,
-        include_local_variables=False,
-        include_source_context=False,
-        max_request_body_size="never",
+        data_collection=SAFE_COLLECTION,
         before_send=before_send,
         sample_rate=1.0,
         traces_sample_rate=0.0,

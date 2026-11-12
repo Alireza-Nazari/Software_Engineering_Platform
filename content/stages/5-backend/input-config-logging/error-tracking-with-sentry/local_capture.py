@@ -1,11 +1,26 @@
 """Inspect real SDK events without sending network requests."""
 
 from collections.abc import Callable
+from typing import Any
 
 import sentry_sdk
 from sentry_sdk.envelope import Envelope
 from sentry_sdk.transport import Transport
 from sentry_sdk.types import Event, Hint
+
+
+# Every collection category is set explicitly, so no permissive default applies.
+SAFE_COLLECTION: dict[str, Any] = {
+    "user_info": False,
+    "cookies": {"mode": "off"},
+    "http_headers": {"request": {"mode": "off"}},
+    "http_bodies": [],
+    "url_query_params": {"mode": "off"},
+    "database_query_data": False,
+    "queues": False,
+    "stack_frame_variables": False,
+    "frame_context_lines": 0,
+}
 
 
 class MemoryTransport(Transport):
@@ -30,9 +45,7 @@ def start_local(
         transport=recorder,
         default_integrations=False,
         auto_enabling_integrations=False,
-        send_default_pii=False,
-        include_local_variables=False,
-        include_source_context=False,
+        data_collection=SAFE_COLLECTION,
         release="catalog@1.0.0",
         environment="lesson",
         before_send=before_send,
@@ -40,13 +53,27 @@ def start_local(
     return recorder
 
 
+def lookup_price(prices: dict[str, int], item: str) -> int:
+    sentry_sdk.add_breadcrumb(category="catalog", message="price lookup started")
+    return prices[item]
+
+
 if __name__ == "__main__":
     recorder = start_local()
+    sentry_sdk.set_tag("feature", "catalog")
     try:
-        prices: dict[str, int] = {}
-        print(prices["book"])
+        lookup_price({}, "book")
     except KeyError as error:
         event_id = sentry_sdk.capture_exception(error)
         print("ID assigned:", event_id is not None)
     print("local events:", len(recorder.events))
-    print("exception:", recorder.events[0]["exception"]["values"][-1]["type"])
+    event = recorder.events[0]
+    last = event["exception"]["values"][-1]
+    print("exception:", last["type"], repr(last["value"]))
+    for frame in last["stacktrace"]["frames"]:
+        print("frame:", frame["function"], "line", frame["lineno"])
+    print("tags:", event["tags"])
+    print("contexts:", sorted(event["contexts"]))
+    print("release:", event["release"], "| environment:", event["environment"])
+    for crumb in event["breadcrumbs"]["values"]:
+        print("breadcrumb:", crumb["category"], "-", crumb["message"])

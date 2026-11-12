@@ -1,0 +1,627 @@
+---
+id: s3/virtual-memory/swapping
+code: "3.05.04"
+title: "Swapping and thrashing"
+description: "Trace a page through swap, distinguish memory occupancy from paging activity, and choose a remedy when a working set no longer fits in RAM."
+stage: 3
+module: virtual-memory
+slug: swapping
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S3-M02-I030]
+prerequisites: [s3/virtual-memory/page-faults]
+related: [s3/virtual-memory/pages-and-page-tables]
+usedLater: [s3/virtual-memory/memory-mapped-files]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [virtual-memory, swapping, thrashing, working-set, memory-pressure]
+objectives:
+  - "Trace an anonymous page from RAM to swap and back without changing its virtual address or contents."
+  - "Distinguish swap occupancy, swap traffic, and thrashing from a short observation."
+  - "Simulate page replacement and explain how access order changes reloads."
+  - "Choose a memory budget and concurrency limit for a workload that exceeds RAM."
+mastery:
+  recognize:
+    - "Identify which of three example pages needs preserved swap backing before its RAM frame can be reused."
+  explain:
+    - "Explain why repeated access to three pages can thrash with two frames."
+  implement:
+    - "Implement a counter-to-rate function with explicit page size and interval units."
+  debug:
+    - "Repair a replacement simulator that forgets to refresh recency on a hit."
+  design:
+    - "Propose a bounded worker count with memory reserved for the OS and other services."
+  evaluate:
+    - "Evaluate a swap alert using interval traffic and application progress, not occupancy alone."
+references:
+  - title: "Concepts overview"
+    author: The Linux kernel development community
+    type: docs
+    url: https://docs.kernel.org/6.12/admin-guide/mm/concepts.html#reclaim
+    section: "Anonymous Memory; Reclaim; OOM killer"
+    version: "Linux 6.12 documentation"
+    why: "Explains which pages can be reclaimed and why allocation itself can stall."
+    free: true
+    offline: true
+    license: "GPL-2.0 (kernel documentation; retain notices)"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Operating Systems: Three Easy Pieces — Beyond Physical Memory: Policies"
+    author: Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau
+    type: book
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/vm-beyondphys-policy.pdf
+    section: "Chapter 22, replacement policies and section 22.11 Thrashing"
+    version: "1.10"
+    why: "Connects reference patterns, replacement choices, and admission control."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "vmstat(8)"
+    author: procps-ng contributors
+    type: docs
+    url: https://gitlab.com/procps-ng/procps/-/raw/v4.0.5/man/vmstat.8
+    section: "DESCRIPTION; FIELD DESCRIPTION FOR VM MODE"
+    version: "procps-ng 4.0.5, manual dated 2024-07-19"
+    why: "Defines swap occupancy, transfer rates, and the first report's averaging interval."
+    free: true
+    offline: true
+    license: "GPL-2.0-or-later"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Documentation for /proc/sys/vm/"
+    author: The Linux kernel development community
+    type: docs
+    url: https://www.kernel.org/doc/html/v6.12/admin-guide/sysctl/vm.html#swappiness
+    section: "swappiness"
+    version: "Linux 6.12 documentation"
+    why: "Corrects the idea that swappiness is a percentage of RAM or a swap on/off switch."
+    free: true
+    offline: true
+    license: "GPL-2.0 (kernel documentation; retain notices)"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+One photo-processing worker runs fast. Start ten copies and every job crawls. The operating system may now be busy moving memory to disk and back instead of letting the workers do their jobs. Swapping is the mechanism behind that slowdown. Once you understand it, you can tell harmless overflow storage from a workload that needs more active memory than the machine has.
+
+## Where it fits
+
+[Page faults](/learn/3-systems/virtual-memory/page-faults/) explained how a memory access can transfer control to the operating system. Here we follow data that has left RAM, the computer's physical working memory. Next, [memory-mapped files](/learn/3-systems/virtual-memory/memory-mapped-files/) will connect a region of virtual addresses directly to file contents.
+
+```mermaid caption="From a missing page to a capacity decision" alt="Page faults lead to swapping, which leads to working-set sizing and comparison with file mappings."
+flowchart TB
+  F["Page faults"] -->|recover missing data| S["Swapping"]
+  S -->|repeated reloads| W["Working-set sizing"]
+  S -->|compare backing sources| M["Memory-mapped files"]
+```
+
+Read downward: the arrows turn the earlier fault mechanism into a question about where bytes live and how often they move.
+
+## Intuitive explanation
+
+Imagine a desk with room for two worksheets and a cabinet beside it. You can work only on sheets on the desk. Keeping an old sheet in the cabinet is harmless until you need it again.
+
+Now use sheets A, B, and C repeatedly in that order. After A and B fill the desk, bringing C over requires putting something away. If you put away the least recently used sheet, A leaves. Next you need A again, then B, then C. You keep walking to the cabinet.
+
+The desk represents RAM; each worksheet represents a **page**, a fixed-size chunk of virtual memory. A **frame** is the space in RAM that holds a page. The cabinet represents **swap space**, an area on disk where the kernel can park pages that do not fit in RAM. Swap may be a file or a dedicated disk partition. Not every page can go there: kernel memory and pages a program pinned with `mlock` must stay in RAM, so only the other pages are candidates for swapping.
+
+One extra desk slot would let all three sheets stay nearby. A larger cabinet would not. That difference is the central capacity decision.
+
+## Core explanation
+
+### Preserving data while freeing RAM
+
+**Swapping** means moving single pages out of RAM into swap and bringing them back when needed. Some older texts use the word for moving a whole process. Modern systems move individual pages instead.
+
+A page is **resident** when its contents are in a physical frame. **Reclaim** frees frames for reuse; **eviction** removes a page from its current frame. Reclaim does not mean the application has deleted its data.
+
+An **anonymous page** holds data without an ordinary file as its backing, such as modified heap memory. A **file-backed page** has an associated file. A page is **dirty** when its current contents differ from its backing copy; a **clean** page has an up-to-date copy elsewhere.
+
+| Example page | Kind | How its frame can become reusable |
+|---|---|---|
+| The machine code of a running program, never changed | Clean file-backed | Discard the RAM copy; the program file can supply it again. |
+| A memory-mapped file that your program edited | Dirty shared file-backed | Write the changes to the file, then discard the RAM copy. |
+| A Python list you just filled with numbers | Modified anonymous (no copy anywhere yet) | Write its bytes to a swap slot first, then release the frame. |
+| That same list after it was swapped out, read back, and not changed | Anonymous with an unchanged swap copy | Reuse the swap copy; no new write is needed. |
+
+These are simplified cases for pages that are allowed to leave RAM. Some memory must stay resident. A private modification to a file mapping also needs separate treatment; the next lesson explains that boundary.
+
+For an anonymous page A, a simplified disk-backed round trip is:
+
+1. Choose A as an eviction candidate and prevent conflicting access while preserving it.
+2. Write A's bytes to a swap slot, a numbered location in swap. Say, slot 7.
+3. Note "A is in slot 7" in A's page-table entry, mark A as not in RAM, and release the frame for other use.
+4. A later access to A faults. The kernel, the operating system's privileged core, reads the note and finds slot 7.
+5. Copy A's bytes from slot 7 into a free frame, point A's page-table entry at that frame, and retry the access.
+
+A's virtual address and bytes survive. Its physical frame may change. The program does not perform an ordinary load directly from a disk sector.
+
+### When swapping becomes thrashing
+
+A **working set** is the collection of pages a workload actively uses over a chosen interval. It differs from all memory the program has allocated. **Locality** means reusing a small group of pages before moving elsewhere.
+
+**Thrashing** means the system spends so much time evicting and reloading pages that useful work almost stops. The three-sheet loop is a small example. With two frames and **LRU** (least recently used) replacement, which evicts the page untouched for the longest time, every access needs a page that was just evicted.
+
+Not every page fault reads swap. First use of a new page and loading a file are different cases. Likewise, a burst of swap activity is not automatically thrashing. Ask whether the workload keeps bringing back pages it just evicted. [OSTEP chapter 22](https://pages.cs.wisc.edu/~remzi/OSTEP/vm-beyondphys-policy.pdf) explains replacement policies and reducing simultaneous work when active pages do not fit.
+
+| Tempting diagnosis | Better question |
+|---|---|
+| “Swap is occupied, so the machine is thrashing.” | Are pages moving repeatedly while useful progress falls? |
+| “The program allocated more than RAM, so it must be slow.” | How much does it actively touch during this phase? |
+| “A bigger swap file makes the loop fast.” | Can we reduce active demand or provide more RAM? |
+
+Watch the two-frame loop one access at a time. Pages in the resident list run from least to most recently used, so the leftmost one is evicted next.
+
+<Stepper title="Trace ABCABC with 2 frames (LRU)">
+<Step title="1. A, then B: both miss, no eviction yet">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| A | miss | none | A |
+| B | miss | none | A B |
+
+</Step>
+<Step title="2. C misses and evicts A">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| C | miss | A | B C |
+
+</Step>
+<Step title="3. A returns and evicts B">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| A | miss (reload) | B | C A |
+
+</Step>
+<Step title="4. B returns and evicts C">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| B | miss (reload) | C | A B |
+
+</Step>
+<Step title="5. C returns and evicts A: six accesses, six misses">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| C | miss (reload) | A | B C |
+
+Every access needed the page evicted two steps earlier. No page ever got a hit.
+
+</Step>
+</Stepper>
+
+Now give the same trace one more frame.
+
+<Stepper title="Trace ABCABC with 3 frames (LRU)">
+<Step title="1. A, B, C all miss, nothing is evicted">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| A | miss | none | A |
+| B | miss | none | A B |
+| C | miss | none | A B C |
+
+</Step>
+<Step title="2. A, B, C all hit">
+
+| Access | Result | Evicted | Resident (old to new) |
+|---|---|---|---|
+| A | hit | none | B C A |
+| B | hit | none | C A B |
+| C | hit | none | A B C |
+
+All three pages fit, so the loop never touches swap again: 3 misses instead of 6.
+
+</Step>
+</Stepper>
+
+## Diagrams and flows
+
+<Figure caption="Ordinary access stays in RAM; the kernel arranges swap transfers" alt="CPU accesses resident pages in RAM. The kernel starts transfers to and from swap storage and updates the page table.">
+```mermaid alt="CPU uses RAM; faults enter the kernel, which coordinates saving to and restoring from swap and updates the page table."
+flowchart TB
+  CPU["CPU running a worker"] -->|ordinary load or store| RAM["RAM frames"]
+  CPU -->|nonresident access faults| K["Kernel"]
+  K -->|choose pages to save and restore| S[("Swap backing")]
+  RAM ==>|page bytes saved| S
+  S ==>|page bytes restored| RAM
+  K -->|update page-table entry and TLB| PT["Page table"]
+```
+<Fragment slot="guide">
+Read the ordinary-access arrow first, then the fault path: the CPU uses RAM, while the kernel starts the swap transfers and edits the page table (not the frame contents) so frames can serve different pages over time.
+</Fragment>
+</Figure>
+
+Predict which copy survives before advancing through this one-frame example. A contains the number 42. B is a new page that the program has just written 9 into, so its only copy is in RAM too.
+
+<Stepper title="A page leaves and returns">
+<Step title="1. A is resident">
+<Figure caption="Initial state: A occupies frame 0" alt="Page A maps to RAM frame 0 containing 42; swap is empty.">
+```mermaid alt="A maps to frame 0 containing 42; swap is empty."
+flowchart TB
+  A["Page A: present"] -->|maps to| R["Frame 0: A = 42"]
+  S[("Swap: empty")]
+```
+<Fragment slot="guide">
+Follow A's mapping to frame 0: its only current copy is in RAM, so reclaim must preserve 42 before reusing that frame.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Preserve A, then reuse its frame">
+<Figure caption="After eviction: A is backed by swap, B occupies RAM" alt="A is nonresident with a page-table note pointing to swap slot 7 containing 42; B maps to frame 0.">
+```mermaid alt="A is nonresident with contents 42 in slot 7; B occupies frame 0."
+flowchart TB
+  A["Page A: nonresident"] -.->|page-table note: slot| S[("Slot 7: A = 42")]
+  B["Page B: present"] -->|maps to| R["Frame 0: B = 9"]
+```
+<Fragment slot="guide">
+Read A's dashed link as the note in A's page-table entry saying "A is in slot 7", then B's normal mapping: preserving A lets the frame hold B without losing A's value.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Access A and restore it">
+<Figure caption="After recovery: A is resident again and B is preserved" alt="A maps to frame 0 containing 42; B is nonresident with a page-table note pointing to slot 8 containing 9.">
+```mermaid alt="A is restored to frame 0 with value 42; B is preserved in slot 8."
+flowchart TB
+  A["Page A: present"] -->|maps to| R["Frame 0: A = 42"]
+  B["Page B: nonresident"] -.->|page-table note: slot| S[("Slot 8: B = 9")]
+```
+<Fragment slot="guide">
+Follow the restored mapping to the same value 42: this model saved B first and released A's swap slot after loading A, showing why a return can force another eviction.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+Real kernels can retain backing copies and overlap work; the stepper shows completed states, not every intermediate lock or I/O operation. **I/O** means input/output, including transfers to and from storage.
+
+<Figure caption="The lifecycle of a preserved anonymous page" alt="A resident page is preserved and made nonresident, then a fault triggers recovery and makes it resident again.">
+```mermaid alt="Resident, preserving, nonresident, and recovering states form the page's round trip."
+stateDiagram-v2
+  Resident --> Preserving: reclaim selects page
+  Preserving --> Nonresident: backing saved and frame released
+  Nonresident --> Recovering: access faults
+  Recovering --> Resident: load and restore mapping
+```
+<Fragment slot="guide">
+Start at Resident and follow the arrows in order: the bytes must be saved before the frame is released, and the faulting access resumes only after recovery.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These independent cells were run with **CPython 3.13.1** and checked with **Pyodide's CPython 3.14.2**, producing identical outputs. They simulate decisions using small Python containers; they do not force the host machine to swap. Each cell can run on macOS, Linux, or in the browser.
+
+### 1. Minimal: preserve the bytes
+
+Here dictionaries represent RAM and swap. Their keys are page names, not actual memory addresses.
+
+```python run title="preserve_page.py"
+ram: dict[str, int] = {"A": 42}
+swap: dict[str, int] = {}
+swap["A"] = ram.pop("A")
+print("after eviction:", ram, swap)
+ram["A"] = swap.pop("A")
+print("after recovery:", ram, swap)
+```
+
+```output
+after eviction: {} {'A': 42}
+after recovery: {'A': 42} {}
+```
+
+**Execution flow.** Preserve A, then recover it. The value remains 42. Removing its swap entry on recovery is a model choice, not a requirement for real kernels.
+
+### 2. Intermediate: count repeated reloads
+
+The list below runs from least to most recently used. A first encounter counts as a fault; only a later miss counts as a reload. No miss in this simulator measures real disk activity.
+
+```python run title="working_set.py"
+def simulate(trace: str, frames: int) -> tuple[int, int]:
+    if frames < 1:
+        raise ValueError("frames must be positive")
+    resident: list[str] = []
+    seen: set[str] = set()
+    faults = reloads = 0
+    for page in trace:
+        if page in resident:
+            resident.remove(page)
+        else:
+            faults += 1
+            reloads += int(page in seen)
+            if len(resident) == frames:
+                resident.pop(0)
+        resident.append(page)
+        seen.add(page)
+    return faults, reloads
+
+for trace, frames in [("ABCABCABC", 2), ("ABCABCABC", 3), ("AAABBBCCC", 2)]:
+    faults, reloads = simulate(trace, frames)
+    print(trace, "frames:", frames, "faults:", faults, "reloads:", reloads)
+```
+
+```output
+ABCABCABC frames: 2 faults: 9 reloads: 6
+ABCABCABC frames: 3 faults: 3 reloads: 0
+AAABBBCCC frames: 2 faults: 3 reloads: 0
+```
+
+**Execution flow.** Hits refresh recency; misses may evict the oldest entry. Grouping accesses changes reloads even though all three traces touch three distinct pages. Try changing the access order before changing the frame count.
+
+**Alternative implementations.** An ordered dictionary can express LRU efficiently. This short list implementation favors visibility; real kernels approximate access history rather than running this Python loop on every memory access.
+
+**Try it: change the access order.** This cell repeats the simulator in compact form with two traces. The second one is yours to edit. Predict the reloads for `AABBCCAABBCC` with 2 frames first, then replace it with a trace that keeps its six accesses grouped, such as `AAABBBCCC`. The expected outcome is stated in the output: the first trace reloads 3 times, and `AAABBBCCC` reloads 0 times.
+
+```python run title="edit_the_trace.py"
+def reloads(trace: str, frames: int) -> int:
+    resident: list[str] = []
+    seen: set[str] = set()
+    count = 0
+    for page in trace:
+        if page in resident:
+            resident.remove(page)
+        else:
+            count += int(page in seen)
+            if len(resident) == frames:
+                resident.pop(0)
+        resident.append(page)
+        seen.add(page)
+    return count
+
+baseline = "AABBCCAABBCC"
+mine = "AAABBBCCC"  # edit me, then re-run
+print("baseline", baseline, "reloads:", reloads(baseline, 2))
+print("mine    ", mine, "reloads:", reloads(mine, 2))
+```
+
+```output
+baseline AABBCCAABBCC reloads: 3
+mine     AAABBBCCC reloads: 0
+```
+
+A trace that revisits an old page after two others (like `ABCA`) forces a reload with 2 frames. Setting `frames` to 3 removes it.
+
+### 3. Advanced: a small fault fraction can dominate
+
+Assume a 100-nanosecond resident access and an additional 5,000,000 nanoseconds per disk recovery. These are invented teaching inputs, not measurements. The model's average is resident cost plus fault fraction times added recovery cost.
+
+```python run title="fault_cost.py"
+resident_ns = 100
+recovery_ns = 5_000_000
+for fault_fraction in [0.0, 0.001]:
+    average_ns = resident_ns + fault_fraction * recovery_ns
+    print(f"fraction={fault_fraction:.3f} average={average_ns:.0f} ns slowdown={average_ns / resident_ns:.0f}x")
+```
+
+```output
+fraction=0.000 average=100 ns slowdown=1x
+fraction=0.001 average=5100 ns slowdown=51x
+```
+
+**Common mistake.** Calling a 0.1% fault fraction harmless. This arithmetic excludes overlapping work and queueing, so use it to understand sensitivity, not predict a server's response time.
+
+### 4. Real world: budget workers before starting them
+
+Assume a 4,096 MiB machine, reserve 1,024 MiB for other needs, and estimate 640 MiB of active private memory per worker. A **MiB** is 1,048,576 bytes.
+
+```python run title="worker_budget.py"
+total_mib = 4096
+reserve_mib = 1024
+per_worker_mib = 640
+workers = (total_mib - reserve_mib) // per_worker_mib
+print("worker limit:", workers)
+print("active budget used:", workers * per_worker_mib, "MiB")
+print("unassigned headroom:", total_mib - reserve_mib - workers * per_worker_mib, "MiB")
+```
+
+```output
+worker limit: 4
+active budget used: 2560 MiB
+unassigned headroom: 512 MiB
+```
+
+**Execution flow.** Subtract the reserve before dividing. This estimate needs workload measurements: shared pages, bursts, and other processes change the real budget. Process jobs in bounded batches instead of starting all ten workers.
+
+### 5. Debugging: an occupancy alert cries wolf
+
+A dashboard declares thrashing whenever swap is occupied. Reproduce its mistake with synthetic snapshots from one boot; `swapins` is a cumulative count of pages read from swap.
+
+```python run title="debug_alert.py"
+# Step 1: swap_used_mib is an amount; the swapins/swapouts values are cumulative counters.
+swap_used_mib = 800
+swapins_before, swapins_after = 500, 500
+swapouts_before, swapouts_after = 900, 900
+jobs_per_min, baseline_jobs_per_min = 60, 60
+
+print("buggy alert:", swap_used_mib > 0)
+
+# Step 2: compare counters over the same interval.
+swapins_delta = swapins_after - swapins_before
+# Step 3: check swap-outs too.
+swapouts_delta = swapouts_after - swapouts_before
+# Step 4: correlate with application progress.
+thrashing_suspect = (swapins_delta > 0 and swapouts_delta > 0) and jobs_per_min < baseline_jobs_per_min
+print("swap-ins, swap-outs in interval:", swapins_delta, swapouts_delta)
+print("fixed alert:", thrashing_suspect)
+```
+
+```output
+buggy alert: True
+swap-ins, swap-outs in interval: 0 0
+fixed alert: False
+```
+
+The comments mark the four debugging steps. Try `swapins_after = 5500`, `swapouts_after = 5900`, and `jobs_per_min = 20`: the fixed alert becomes `True`. Zero swap-ins in this sample do not rule out other memory stalls, so `thrashing_suspect` is a trigger for investigation, not a complete diagnosis.
+
+## Mental model
+
+**Swap can hold the pages you are not using; RAM must accommodate enough of the pages you keep returning to.**
+
+The desk analogy simplifies compression, shared pages, and work performed in the background. Its useful distinction is capacity for keeping data versus capacity for actively using it.
+
+## How it works underneath
+
+A page-table entry for a nonresident page cannot point to a RAM frame. The kernel instead keeps recovery information, such as where in swap the page lives. The exact format depends on the operating system and CPU. A **TLB**, the CPU's cache of address translations, must also stop advertising a frame's old mapping before that frame is reused.
+
+This is a synchronization problem as well as a storage problem. Another thread might access A while reclaim is considering it. The kernel coordinates mapping changes, page state, and completion of writes so the application cannot silently load B's bytes through A's address.
+
+Linux 6.12 documents both background reclaim by `kswapd` and **direct reclaim**, where an allocating task must wait while memory is reclaimed. Thus a slow allocation can reflect memory pressure even before that task reads an evicted page. If reclaim cannot provide sufficient memory, allocation can fail or the kernel may invoke its **out-of-memory (OOM) killer** to terminate a task. Swap does not guarantee successful allocation. [Linux memory concepts](https://docs.kernel.org/6.12/admin-guide/mm/concepts.html#reclaim)
+
+<Callout type="deeper" title="Swap backing can involve compression">
+Compression represents the same data using fewer bytes. Some systems compress cold memory in RAM; swap arrangements may also use compressed memory rather than an ordinary disk path. Therefore “nonresident,” “page fault,” and “disk read” are not interchangeable. The examples deliberately model one simple backing store.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Swap is just extra RAM">
+Swap adds backing capacity. Disk-backed pages must return to RAM before ordinary CPU access, and that recovery can be expensive.
+</Callout>
+
+<Callout type="misconception" title="Any swap usage means thrashing">
+Cold pages can remain in swap while active work runs well. Look for repeated movement and reduced progress over the same interval.
+</Callout>
+
+<Callout type="misconception" title="Every eviction writes to swap">
+A clean file-backed page can be recovered from its file. Writing a changed heap page to swap and simply dropping a file page that the file can supply again are different operations.
+</Callout>
+
+<Callout type="misconception" title="Adding workers always increases throughput">
+Throughput means completed work per unit of time. More workers can enlarge the combined working set until repeated recovery reduces throughput.
+</Callout>
+
+<Callout type="misconception" title="Turning swap off fixes excess memory demand">
+Disabling swap does not shrink the working set. It removes a possible backing store, and memory exhaustion may instead cause failures or process termination.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate counts">
+Write “where the data lives” above one column and “how often it moves” above another. A machine can have 800 MiB in swap and transfer zero pages during your observation. Another can repeatedly move the same 100 MiB. The second column, paired with useful progress, reveals the repeated work that the first column hides.
+</Callout>
+
+## In practice
+
+### Observe before tuning
+
+This read-only command ran on **macOS 26.6.2**. `awk` selects the page-size header, compression rows, and swap counters; the captured values vary by machine and time.
+
+```bash title="macOS: selected memory statistics"
+/usr/bin/vm_stat | /usr/bin/awk '/page size|compressor|Swapins|Swapouts/'
+```
+
+```text title="Observed output; values vary"
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages stored in compressor:                   475397.
+Pages occupied by compressor:                 124922.
+Swapins:                                      359807.
+Swapouts:                                    1105622.
+```
+
+The compressor rows distinguish represented pages from physical pages holding compressed data. For swap rates, take two snapshots: counter difference times reported page size divided by elapsed seconds. Never assume every machine uses 4 KiB pages, and discard intervals spanning a counter reset.
+
+This macOS command reports swap capacity and occupancy. It shows an amount, not activity.
+
+```bash title="macOS: swap occupancy"
+/usr/sbin/sysctl vm.swapusage
+```
+
+```text title="Observed output on macOS 26.6.2; values vary"
+vm.swapusage: total = 3072.00M  used = 1334.44M  free = 1737.56M  (encrypted)
+```
+
+Here 1,334 MiB sits in swap, yet the machine was not stalled. That is occupancy, not traffic.
+
+On **Linux only**, with procps-ng installed, request five reports one second apart:
+
+```bash title="Linux only: interval observations"
+vmstat 1 5
+```
+
+This lesson was written on macOS, so no Linux output is pasted here. Run the command on a Linux machine to see your own numbers. In the [procps-ng 4.0.5 manual](https://gitlab.com/procps-ng/procps/-/raw/v4.0.5/man/vmstat.8), `swpd` is occupancy, while `si` and `so` are swap-in and swap-out rates. Unlike the page counts from `vm_stat`, `si` and `so` are in memory units per second, KiB/s by default (the `-S` option changes the unit), not pages. The first report averages activity since boot; later activity reports cover the sampling interval. Compare those later rows with application progress. General storage traffic alone does not identify swap traffic.
+
+### Choose an intervention
+
+Start with smaller batches, fewer simultaneous jobs, or a bounded application cache. Measure again under representative load. Swap can help retain infrequently used state and absorb temporary demand; it is a poor performance plan for repeatedly accessed data that exceeds RAM.
+
+For security, remember that swapped application bytes may include secrets. Protect swap backing and its encryption keys according to the host's storage policy. For concurrency, budget the combined active memory of workers and other services, leaving headroom for spikes.
+
+Do not tune merely because a swap gauge is nonzero. In Linux 6.12, **swappiness** expresses the relative I/O cost of swapping versus file paging, on a 0–200 scale. It is not a RAM percentage, and zero does not prohibit all swapping. [Linux swappiness documentation](https://www.kernel.org/doc/html/v6.12/admin-guide/sysctl/vm.html#swappiness)
+
+## Design perspective
+
+Choose according to what must remain active, how long requests may wait, and what you can change.
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| More swap capacity | Keep more rarely used pages out of RAM | Does not make active data fit in RAM |
+| More RAM | Retain a larger working set | Hardware cost; finite capacity |
+| Fewer concurrent workers | Reduce simultaneous active demand | Jobs may wait before starting |
+| Smaller batches or cache bounds | Reduce each worker's active demand | More passes or recomputation may be needed |
+
+```mermaid caption="Choose a remedy from measured behavior" alt="Repeated recovery with stalled work leads to reducing active demand or adding RAM; otherwise observe without tuning."
+flowchart TB
+  Q{"Repeated recovery<br/>and stalled work?"} -->|no| O["Observe; keep the baseline"]
+  Q -->|yes| D{"Can active demand shrink?"}
+  D -->|yes| B["Bound workers, batches, or caches"]
+  D -->|no| R["Add RAM or divide the workload"]
+  B -->|measure again| V["Check progress and page traffic"]
+  R -->|measure again| V
+```
+
+Read each labeled branch as a decision based on measurements: the final check tests whether the intervention improved useful work.
+
+Architecturally, a bounded job queue lets excess work wait before allocating its working memory. **Admission control** means limiting how much work may start. Keep the queue itself bounded too; storing every pending job's full input in RAM defeats the limit.
+
+<Callout type="design" title="The review question">
+Which pages must stay active at peak concurrency, and what happens when their combined demand exceeds the memory budget?
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep separate:** a resident set is what is in RAM now; a working set is what recent work needs; swap occupancy is backing currently used; swap traffic measures transfers over time.
+
+| Notation or tool | Read it as |
+|---|---|
+| `after - before` | Events during an interval, if counters did not reset |
+| `pages * page_bytes / seconds` | Bytes transferred per second |
+| `vm_stat` on macOS | Page counts and cumulative activity; inspect its page-size header |
+| `vmstat 1 5` on Linux | Occupancy plus activity reports; distinguish the first report |
+
+**Rules:** preserve recoverable bytes before releasing a frame; compare metrics over matching intervals; budget peak active memory rather than virtual address-space size alone.
+
+**Interview checks:** Why can more swap fail to speed up a program? Its hot pages still do not fit in RAM. Why can fewer workers finish more jobs per minute? Reduced memory competition can remove repeated recovery.
+
+The connection to [page tables](/learn/3-systems/virtual-memory/pages-and-page-tables/) is the stable virtual address despite changing residency. The next lesson's file mappings supply another source from which missing bytes can be recovered.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace A through eviction and recovery, naming where its bytes and recovery information live.
+- Explain the two-frame simulation's reloads, then change the access order to eliminate repeated reloads.
+- Defend a memory intervention using interval traffic, useful progress, and an explicit worker budget.
+</Checkpoint>
+
+<MasteryChecklist />

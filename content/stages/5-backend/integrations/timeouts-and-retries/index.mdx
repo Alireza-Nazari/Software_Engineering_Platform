@@ -1,0 +1,960 @@
+---
+id: s5/integrations/timeouts-and-retries
+code: "5.20.02"
+title: "Timeouts always, and retries with backoff and jitter"
+description: "Bound third-party calls with timeouts and deadlines, then retry only safe operations with capped backoff and jitter."
+stage: 5
+module: integrations
+slug: timeouts-and-retries
+order: 2
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I057, S5-M08-I055]
+prerequisites: [s5/integrations/api-clients]
+related: [s1/http-clients/httpx, s5/rest-api-design/idempotency-keys, s1/concurrency/asyncio-fundamentals, s1/concurrency/async-context-managers-and-iterators]
+usedLater: [s5/integrations/circuit-breakers, s5/integrations/third-party-rate-limits-and-caching]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [http, integrations, timeouts, deadlines, retries, backoff, jitter]
+objectives:
+  - "Distinguish phase timeouts, attempt timeouts, and the deadline for an entire operation."
+  - "Classify a failed call by whether another attempt could help and whether repeating it is safe."
+  - "Calculate capped exponential backoff and full-jitter delays."
+  - "Implement bounded retries without renewing the caller's time budget."
+  - "Diagnose duplicate effects and excessive traffic caused by retry policies."
+mastery:
+  recognize: ["Identify missing timeouts and unconditional retries in a client review."]
+  explain: ["Explain why a timeout leaves the remote outcome uncertain."]
+  implement: ["Combine an attempt limit, an operation deadline, and capped jittered waits."]
+  debug: ["Find a deadline reset inside a retry loop and demonstrate its effect."]
+  design: ["Choose separate retry policies for quote reads and payment writes."]
+  evaluate: ["Compute the maximum downstream attempts when two layers both retry."]
+references:
+  - title: "Timeouts"
+    author: "Encode / HTTPX contributors"
+    type: docs
+    url: https://www.python-httpx.org/advanced/timeouts/
+    section: "Fine tuning the configuration"
+    version: "HTTPX 0.28.1; unversioned documentation checked 2026-11-12"
+    why: "Defines connect, read, write, and pool timeout behavior."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Transports"
+    author: "Encode / HTTPX contributors"
+    type: docs
+    url: https://www.python-httpx.org/advanced/transports/
+    section: "HTTP Transport; Mock transports"
+    version: "HTTPX 0.28.1; unversioned documentation checked 2026-11-12"
+    why: "Explains the narrow scope of built-in transport retries and how to replace the network in tests."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Coroutines and tasks"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-task.html#timeouts
+    section: "Timeouts; Task cancellation"
+    version: "Python 3.13"
+    why: "Documents timeout contexts, absolute deadlines, and cooperative cancellation."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "HTTP Semantics"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke / IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2
+    section: "9.2.2 Idempotent Methods; 10.2.3 Retry-After"
+    version: "RFC 9110, June 2022"
+    why: "Separates repeatable HTTP effects from response equality and defines server retry hints."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions, BCP 78"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Timeouts, retries, and backoff with jitter"
+    author: "Amazon Web Services"
+    type: article
+    url: https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/
+    section: "Timeouts; Retries and backoff; Jitter"
+    version: "Amazon Builders' Library article; checked 2026-11-12"
+    why: "Explains the resource and traffic consequences of waiting and repeating calls."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A checkout service asks a payment provider to charge an order. No reply comes back. If the service waits forever, it ties up memory and a worker. If it repeats the charge at once, the customer may pay twice. A reliable integration needs two things: a limit on waiting, and a rule for when trying again is safe.
+
+## Where it fits
+
+[Designing an API client](/learn/5-backend/integrations/api-clients/) puts provider calls behind one interface. This lesson gives that interface a time budget and a retry policy. It builds on [HTTPX](/learn/1-python/http-clients/httpx/) and [idempotency keys](/learn/5-backend/rest-api-design/idempotency-keys/): keys let a provider recognize repeated submissions of one operation.
+
+<Figure caption="Where the policy lives" alt="A request handler calls the API client, which calls an external provider with bounded attempts.">
+```mermaid alt="The handler delegates its remaining time budget to the API client; the client owns provider attempts."
+flowchart TB
+  H("Request handler") -->|remaining time| C("API client and retry policy")
+  C -->|bounded attempts| P["External provider"]
+  P -->|response or failure| C
+  C -->|result or bounded failure| H
+  style P stroke-dasharray: 5 5
+```
+<Fragment slot="guide">
+**Components.** The request handler, the API client with its retry policy, and the external provider (dashed: you do not control it).
+
+**How information moves.** The handler passes its remaining time down. The client makes bounded attempts and returns a result or a bounded failure.
+
+**What each step means.** "Remaining time" is a budget, not a fresh timer.
+
+**Why it is drawn this way.** One middle box owns retries. If the handler also looped, one operation could become nine provider calls.
+
+**Simplification.** Caller cancellation and the next lesson's circuit breaker are omitted.
+</Fragment>
+</Figure>
+
+[Circuit breakers](/learn/5-backend/integrations/circuit-breakers/) and [rate-limit handling](/learn/5-backend/integrations/third-party-rate-limits-and-caching/) come later. Here, focus on one operation and its attempts.
+
+## Intuitive explanation
+
+Imagine calling a bakery to reserve a cake. You give the whole errand one minute, and you decide to wait at most 20 seconds for each answer. The baker writes down the reservation, but the call disconnects before you hear confirmation. Your 20-second limit tells you when to stop listening; the one-minute limit tells you when to give up on the errand. Neither erases the reservation.
+
+Calling again is a **retry**, another attempt at the same logical operation. The reservation number, R7, plays the role of an **idempotency key**: repeating “reservation R7” points at the booking you already made, while placing a brand-new reservation without a number could book a second cake. Waiting before calling again is **backoff**.
+
+Now picture the bakery's line dropping for every customer at once: they all redial together and it drops again. If each caller waits a different random time, the redials spread out. That random difference is **jitter**, and the callers are the many clients of one provider.
+
+This small simulation makes the missing confirmation visible. The list stands for the provider's stored reservations; raising the exception stands for a lost response.
+
+```python run title="lost_confirmation.py"
+reservations: list[str] = []
+
+def reserve() -> None:
+    reservations.append("cake for order R7")
+    raise TimeoutError("confirmation missing")
+
+try:
+    reserve()
+except TimeoutError:
+    print("caller: outcome unknown")
+print("provider reservations:", len(reservations))
+```
+
+```output
+caller: outcome unknown
+provider reservations: 1
+```
+
+The operation took effect before the caller saw a failure. The retry decision must account for both sides of that uncertainty.
+
+## Core explanation
+
+### Three boundaries on waiting
+
+A **timeout** is how long you wait for one thing. A **deadline** is the clock time when the whole job must stop waiting. An **attempt** is one try of the request. One job can contain several attempts, with waits between them.
+
+| Boundary | What it limits | Example |
+|---|---|---|
+| Phase timeout | One stage of an attempt | Wait at most 0.2 seconds to connect |
+| Attempt timeout | One complete request attempt | Spend at most 0.6 seconds across its phases |
+| Operation deadline | All attempts and the waits between them | Stop the quote lookup after 2 seconds |
+
+HTTPX 0.28.1 distinguishes four phase timeouts. **Connect** bounds establishing a connection. **Read** bounds waiting for the next data chunk. **Write** bounds sending a chunk. **Pool** bounds waiting for an available connection in the client's reusable connection pool. A read timeout is therefore not a total response deadline: a slowly arriving sequence of chunks can keep satisfying it. [HTTPX timeout documentation](https://www.python-httpx.org/advanced/timeouts/).
+
+“Timeouts always” means every external wait has an intentional bound, not that every endpoint gets the same value. A quote lookup and a large export need different policies.
+
+If a handler has 3 seconds left, it might reserve 1 second for its own response and allocate 2 seconds to a provider. That allocation is shared by all attempts. If you restart the 2-second clock after each failure, three attempts can take 6 seconds while the user waits.
+
+Bounding one stage of an attempt leaves room for time to pile up in the others. Measure elapsed time with a **monotonic clock**, one that does not go backward with wall-clock adjustments, and subtract readings from the same clock: `time.monotonic()` in ordinary code, or the event loop's `time()` for `asyncio.timeout_at`. [Python time documentation](https://docs.python.org/3.13/library/time.html#time.monotonic).
+
+### Two questions before any retry
+
+A **transient failure** may disappear without changing the request. A **permanent failure**, for the unchanged request, requires correction or some external change. Retry only when another attempt could help **and** repeating the operation is safe.
+
+**Idempotent** means repeated identical requests have the same intended server effect as one request. It does not promise identical response bodies. A read can return newer data; a repeated delete can report that the resource is already gone. The provider's actual contract matters more than the HTTP method. [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2).
+
+| Observation | Could a retry help? | Required decision |
+|---|---|---|
+| Quote read loses its reply | Possibly | Retry within the allowed budget |
+| Charge request loses its reply | Possibly, but outcome is unknown | Use documented duplicate protection or check status |
+| Invalid field produces 400 | Not for the unchanged request | Correct the input |
+| Credentials are rejected with 401 | Not by repeating unchanged credentials | Surface or resolve authentication failure |
+| Provider returns 503, unavailable | Possibly | Follow that endpoint's retry contract |
+| Local connection pool is full | Repeating may add pressure | Inspect local capacity before adding retries |
+
+For a write, an **idempotency key** identifies one business operation across attempts. Reuse its key and **payload** (the request body, such as amount and order) on every attempt. A new key each time describes new operations. Keys work only if the provider enforces them.
+
+### Increasing and spreading the waits
+
+For retry number `r`, starting at one, capped exponential backoff uses `bound = min(cap, base * 2 ** (r - 1))`. With a base of 0.2 seconds and a cap of 1 second, the bounds are 0.2, 0.4, 0.8, 1, and 1. The cap prevents waits from growing indefinitely.
+
+**Full jitter** picks a random delay between zero and that bound. So one delay can be shorter than the one before it; only the upper bound grows. If many clients each pick their own delay, their retries spread out, though collisions can still happen.
+
+An attempt limit is still necessary. A cap on the delay does not cap the number of calls. Three total attempts means one initial call and at most two retries.
+
+After a failure, follow this order:
+
+1. Check that this failure is eligible and the operation is safe to repeat.
+2. Stop if the attempt limit has been reached.
+3. Choose a capped, jittered delay and compare it with the remaining time.
+4. Stop unless the delay plus a **minimum useful attempt time** (the least time in which a request could still return a useful answer, such as 0.1 seconds) still fits in the remaining time. Otherwise, wait, then recheck the deadline before starting another attempt.
+
+The `Retry-After` response header can carry a delay in seconds or an HTTP date. If the provider says `Retry-After: 5`, wait at least 5 seconds; if you do not have 5 seconds left, give up now (or defer the work) instead of retrying early. Detailed quota handling belongs to the later lesson. [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
+
+Four habits cover most of the table above: one deadline set before the loop, an explicit list of retryable failures, independent jitter per client, and one operation key and payload reused across attempts.
+
+## Diagrams and flows
+
+<Figure caption="A timeout does not undo a charge" alt="The provider records a charge, its reply is lost, and the client reaches its deadline with an unknown outcome.">
+```mermaid alt="Handler and provider exchange a charge request, but the confirmation never reaches the handler."
+sequenceDiagram
+  participant H as Handler
+  participant P as Provider
+  H->>P: Charge order R7
+  P->>P: Record charge
+  P--xH: Confirmation lost
+  Note over H: Waiting deadline expires
+  H->>H: Mark outcome unknown
+```
+<Fragment slot="guide">
+**Components.** Two participants, with time moving down each timeline.
+
+**How information moves.** The handler sends the charge, the provider records it, and the reply (the arrow ending in a cross) never arrives.
+
+**What each step means.** "Record charge" happens before the lost reply, so the money has moved. The expired deadline is a fact about the handler's patience, not about the provider.
+
+**Why it is drawn this way.** The cross sits after the provider's own step to show that a timeout cannot undo or disprove the charge.
+
+**Simplification.** Only the worst case for a write is shown.
+</Fragment>
+</Figure>
+
+<Figure caption="The retry controller has explicit stopping paths" alt="An attempt ends in success, a stopping decision, or a wait followed by a deadline check and another attempt.">
+```mermaid alt="State diagram showing attempts, eligibility checks, backoff, success, and stopping."
+stateDiagram-v2
+  [*] --> Attempt: time available
+  Attempt --> Done: success
+  Attempt --> Decide: eligible failure
+  Attempt --> Stop: permanent or unsafe
+  Decide --> Stop: limit or deadline
+  Decide --> Wait: safe and time remains
+  Wait --> Attempt: wake with time left
+  Wait --> Stop: deadline reached
+  Done --> [*]: return result
+  Stop --> [*]: report reason
+```
+<Fragment slot="guide">
+**Components.** Five states: Attempt, Decide, Wait, Done, Stop. The filled dot starts, the ringed dot ends.
+
+**How information moves.** Success goes to Done. An eligible failure goes to Decide, which either stops (limit or no time) or waits. A permanent or unsafe failure goes straight to Stop.
+
+**What each step means.** "Safe and time remains" means repeating is safe, attempts are left, and the delay plus the minimum useful attempt fits in the budget.
+
+**Why it is drawn this way.** Every path has an exit, so the controller cannot retry forever.
+
+**Simplification.** Caller cancellation and `Retry-After` handling are omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="Spending one 1,000-millisecond budget" alt="Four steps track elapsed time, remaining time, and the permitted duration of the next attempt, each with a bar of the 1,000 ms budget.">
+<Stepper title="Predict the remaining time before advancing">
+<Step title="1. Allocate the operation">
+
+```text
+|....................................................................|
+0                                                                 1000 ms
+. = remaining (1,000 ms); the right edge is the fixed deadline
+```
+
+Elapsed: **0 ms**. Remaining: **1,000 ms**. The first attempt receives at most **400 ms**. The deadline stays at 1,000 ms throughout this trace. The minimum useful attempt time is **100 ms**.
+</Step>
+<Step title="2. First attempt times out">
+
+```text
+|AAAAAAAAAAAAAAAA|....................................................|
+0               400                                                 1000 ms
+A = attempt 1 (400 ms)   . = remaining (600 ms)
+```
+
+Elapsed: **400 ms**. Remaining: **600 ms**. The read operation is safe to repeat. A sampled backoff delay of **150 ms** plus the 100 ms minimum attempt needs 250 ms, which fits in 600 ms.
+</Step>
+<Step title="3. Backoff finishes">
+
+```text
+|AAAAAAAAAAAAAAAA|wwwwww|.......................................|
+0               400    550                                      1000 ms
+A = attempt 1   w = wait (150 ms)   . = remaining (450 ms)
+```
+
+Elapsed: **550 ms**. Remaining: **450 ms**. The second attempt receives at most **400 ms**, the smaller of its configured limit and the remaining budget.
+</Step>
+<Step title="4. Second attempt times out">
+
+```text
+|AAAAAAAAAAAAAAAA|wwwwww|BBBBBBBBBBBBBBBB|..|
+0               400    550              950 1000 ms
+B = attempt 2 (400 ms)   . = remaining (50 ms), below the 100 ms minimum
+```
+
+Elapsed: **950 ms**. Remaining: **50 ms**. The next sampled delay is **100 ms**. A delay of 100 ms plus the 100 ms minimum attempt needs 200 ms, so the controller stops without sleeping or issuing a third call. Even a delay of 0 would stop here: 50 ms is below the minimum useful attempt time.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Four snapshots of the 1,000 ms budget, each with a text bar and a line of numbers.
+
+**How information moves.** Each step adds an attempt (`A`, `B`) or a wait (`w`) on the left and shrinks the dots on the right. The right edge never moves.
+
+**What each step means.** Step 3 shows that a wait spends budget although no request ran. Step 4 shows the stop rule: 50 ms is below the 100 ms minimum attempt.
+
+**Why it is drawn this way.** The shrinking bar shows that an unused third 400 ms allowance creates no extra time.
+
+**Simplification.** Real attempts often fail sooner and leave more time.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The outputs were produced on **CPython 3.13.1**. Browser cells use only the standard library and simulate time. Example 4 is a terminal program that uses **HTTPX 0.28.1** with a replacement transport.
+
+### 1. Minimal: share one budget
+
+This is the arithmetic behind the stepper, in integer milliseconds. The controller sleeps only if the delay plus a minimum useful attempt (100 ms) still fits.
+
+```python run title="budget_trace.py"
+deadline_ms = 1000
+min_attempt_ms = 100
+now_ms = 0
+attempt_limit_ms = 400
+
+for attempt, next_wait_ms in enumerate([150, 100], start=1):
+    allowed_ms = min(attempt_limit_ms, deadline_ms - now_ms)
+    now_ms += allowed_ms  # Simulate an attempt that uses its whole allowance.
+    remaining_ms = deadline_ms - now_ms
+    print(f"attempt {attempt}: used {allowed_ms}, remaining {remaining_ms}")
+    if next_wait_ms + min_attempt_ms >= remaining_ms:
+        print("stop: wait plus a minimum attempt does not fit")
+        break
+    now_ms += next_wait_ms
+    print(f"wait {next_wait_ms}: remaining {deadline_ms - now_ms}")
+```
+
+```output
+attempt 1: used 400, remaining 600
+wait 150: remaining 450
+attempt 2: used 400, remaining 50
+stop: wait plus a minimum attempt does not fit
+```
+
+**Execution flow.** Each attempt and wait advances `now_ms`. `deadline_ms` never changes. In real code, read the clock again after a wait because scheduling can make it last longer than requested.
+
+### 2. Intermediate: reproduce a jitter schedule
+
+A seed makes the demonstration repeatable. Real clients must not share one seed, or their waits line up again.
+
+```python run title="jitter_schedule.py"
+import random
+
+rng = random.Random(7)
+for retry in range(1, 6):
+    bound = min(1.0, 0.2 * 2 ** (retry - 1))
+    delay = rng.uniform(0.0, bound)
+    print(f"retry {retry}: bound={bound:.3f}s delay={delay:.3f}s")
+```
+
+```output
+retry 1: bound=0.200s delay=0.065s
+retry 2: bound=0.400s delay=0.060s
+retry 3: bound=0.800s delay=0.521s
+retry 4: bound=1.000s delay=0.072s
+retry 5: bound=1.000s delay=0.536s
+```
+
+**Common mistake.** Expecting the delays themselves to double. Compare each delay with its own bound, not with the previous sample.
+
+#### Why spread the waits at all?
+
+Jitter matters with many clients. Here, 20 clients all fail at time 0 and each picks a retry delay with a 1,000 ms bound. The histogram counts retries in 100 ms buckets.
+
+```python run title="thundering_herd.py"
+import random
+
+CLIENTS = 20
+BOUND_MS = 1000
+rng = random.Random(3)
+
+no_jitter = [BOUND_MS] * CLIENTS
+full_jitter = [int(rng.uniform(0, BOUND_MS)) for _ in range(CLIENTS)]
+
+
+def histogram(label: str, retry_times_ms: list[int]) -> None:
+    counts = [
+        sum(1 for t in retry_times_ms if start <= t < start + 100)
+        for start in range(0, BOUND_MS + 100, 100)
+    ]
+    print(label)
+    for bucket, count in enumerate(counts):
+        bar = f" {'#' * count}" if count else ""
+        print(f"  {bucket * 100:>4} ms |{bar}")
+    print(f"  most retries in one bucket: {max(counts)}")
+
+
+histogram("no jitter: every client waits 1000 ms", no_jitter)
+histogram("full jitter: each client picks 0-1000 ms", full_jitter)
+```
+
+```output
+no jitter: every client waits 1000 ms
+     0 ms |
+   100 ms |
+   200 ms |
+   300 ms |
+   400 ms |
+   500 ms |
+   600 ms |
+   700 ms |
+   800 ms |
+   900 ms |
+  1000 ms | ####################
+  most retries in one bucket: 20
+full jitter: each client picks 0-1000 ms
+     0 ms | ##
+   100 ms | #
+   200 ms | ###
+   300 ms | #
+   400 ms | ##
+   500 ms | ##
+   600 ms | ####
+   700 ms | #
+   800 ms | ###
+   900 ms | #
+  1000 ms |
+  most retries in one bucket: 4
+```
+
+Without jitter, all 20 retries land in one bucket: the provider, which was already struggling, receives 20 retries in one 100 ms window. With full jitter the busiest window holds 4, so the worst window is five times lighter. This is a **thundering herd**: many clients acting at the same instant. Jitter is the fix.
+
+<Figure caption="Synchronized retries versus spread retries" alt="Two timelines: without jitter, 20 retries at 1,000 ms; with full jitter, retries spread across ten 100 ms buckets.">
+```mermaid alt="Gantt chart: one bar of 20 retries at 1,000 ms, and ten bars of one to four retries each across 0 to 1,000 ms."
+gantt
+  dateFormat x
+  axisFormat %S.%L s
+  tickInterval 500millisecond
+  section No jitter
+  20 retries at once :crit, 1000, 1100
+  section Full jitter
+  2 retries :0, 100
+  1 retry :100, 200
+  3 retries :200, 300
+  1 retry :300, 400
+  2 retries :400, 500
+  2 retries :500, 600
+  4 retries :600, 700
+  1 retry :700, 800
+  3 retries :800, 900
+  1 retry :900, 1000
+```
+<Fragment slot="guide">
+**Components.** Two lanes on one time axis: no jitter on top, full jitter below. Each bar is a 100 ms bucket labeled with its retry count.
+
+**How information moves.** Read left to right. Without jitter, all retries land at 1,000 ms. With jitter, a few land in every bucket.
+
+**What each step means.** The label is the load the provider sees in that window: 20 against at most 4.
+
+**Why it is drawn this way.** A shared axis lets you compare the peaks directly. The counts match `thundering_herd.py`.
+
+**Simplification.** Real clients fail at slightly different moments, so the spread is wider.
+</Fragment>
+</Figure>
+
+### 3. Debugging: the budget that keeps renewing
+
+This deliberately buggy loop gives every attempt a fresh 1,000 ms deadline. A fake clock (plain integers standing in for elapsed time) plays out three 400 ms attempts with waits of 150 ms and 100 ms, once buggy and once fixed.
+
+```python run title="reset_deadline_bug.py"
+BUDGET_MS = 1000
+ATTEMPT_MS = 400
+MIN_ATTEMPT_MS = 100
+MAX_ATTEMPTS = 3
+WAITS_MS = [150, 100]  # Waits after attempt 1 and attempt 2.
+
+
+def must_stop(wait_ms: int, remaining_ms: int) -> bool:
+    return wait_ms + MIN_ATTEMPT_MS >= remaining_ms
+
+
+def run(renew_deadline: bool) -> int:
+    now_ms = 0
+    deadline_ms = BUDGET_MS
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if renew_deadline:
+            deadline_ms = now_ms + BUDGET_MS  # BUG: renews the whole budget.
+        now_ms += min(ATTEMPT_MS, deadline_ms - now_ms)
+        print(f"  attempt {attempt} ends at {now_ms} ms")
+        if attempt == MAX_ATTEMPTS:
+            break
+        wait_ms = WAITS_MS[attempt - 1]
+        if must_stop(wait_ms, deadline_ms - now_ms):
+            print(f"  stop at {now_ms} ms")
+            break
+        now_ms += wait_ms
+        print(f"  wait ends at {now_ms} ms")
+    return now_ms
+
+
+print("buggy loop:")
+print(f"  total {run(True)} ms against a {BUDGET_MS} ms budget")
+print("fixed loop:")
+print(f"  total {run(False)} ms against a {BUDGET_MS} ms budget")
+print("boundary: wait 100, remaining 200 ->", must_stop(100, 200))
+print("boundary: wait 100, remaining 201 ->", must_stop(100, 201))
+```
+
+```output
+buggy loop:
+  attempt 1 ends at 400 ms
+  wait ends at 550 ms
+  attempt 2 ends at 950 ms
+  wait ends at 1050 ms
+  attempt 3 ends at 1450 ms
+  total 1450 ms against a 1000 ms budget
+fixed loop:
+  attempt 1 ends at 400 ms
+  wait ends at 550 ms
+  attempt 2 ends at 950 ms
+  stop at 950 ms
+  total 950 ms against a 1000 ms budget
+boundary: wait 100, remaining 200 -> True
+boundary: wait 100, remaining 201 -> False
+```
+
+The buggy loop finishes at 1,450 ms against a 1,000 ms budget: the caller waited 450 ms longer than it agreed to. The fixed loop sets `deadline_ms` once, so after attempt 2 at 950 ms it stops instead of starting a third attempt. The last two lines test the equality boundary: when the wait plus the minimum attempt time exactly equals the remaining time, the controller stops.
+
+Use this procedure for an unexpectedly slow retried call:
+
+1. Log the start time, each attempt's start, and every wait. If the total exceeds the budget, the deadline is being renewed.
+2. Find every place the deadline is assigned and move that assignment before the loop.
+3. Re-run with a fake clock, including the case where a delay exactly equals the remaining time.
+
+### 4. Advanced and real world: a bounded quote client
+
+Save the complete program below as `quote_client.py`; the lesson folder includes the identical file. Its fictional provider contract permits retrying a read that fails in these ways:
+
+- `httpx.ConnectError` and `httpx.ConnectTimeout`: no connection was made, so the request was never sent. Only these two guarantee that, so they are the only HTTPX errors that are safe to retry even for a write.
+- `httpx.ReadTimeout` and `httpx.ReadError`: the reply did not arrive, which can pass for a read. On a write, either one leaves the outcome unknown, even when the connection had looked healthy (a stale pooled connection can drop after the request was written).
+- The `TimeoutError` that the per-attempt `asyncio.timeout` raises, and a 503 response without `Retry-After`.
+- Not on the list: `httpx.PoolTimeout`. A full local connection pool means this process is overloaded, so a retry would add pressure.
+
+Two terms for the test setup. A **transport** is the component that performs the request, and `MockTransport` substitutes a function for network access. A **socket** is the operating-system endpoint a program uses to send and receive data, and `MockTransport` does not simulate its timeouts. [HTTPX transports](https://www.python-httpx.org/advanced/transports/).
+
+```python title="quote_client.py — terminal, HTTPX 0.28.1"
+"""Bounded retries for a fictional, read-only quote API; no live requests in main."""
+
+import asyncio
+import random
+
+import httpx
+
+
+MIN_ATTEMPT_S = 0.1  # Less time than this cannot produce a useful answer.
+
+
+class RetryExhausted(Exception):
+    """All permitted attempts failed."""
+
+
+async def get_quote(
+    client: httpx.AsyncClient,
+    *,
+    total: float = 2.0,
+    max_attempts: int = 3,
+    rng: random.Random | None = None,
+) -> httpx.Response:
+    if total <= 0 or max_attempts < 1:
+        raise ValueError("positive total and at least one attempt required")
+    rng = random.Random() if rng is None else rng
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + total
+    last_error: Exception | None = None
+    timeout = httpx.Timeout(0.3, connect=0.2, pool=0.1)
+
+    async with asyncio.timeout_at(deadline):
+        for attempt in range(1, max_attempts + 1):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError("operation deadline reached")
+            try:
+                # This limit covers the whole attempt, including all HTTP phases.
+                async with asyncio.timeout(min(0.6, remaining)):
+                    response = await client.get(
+                        "https://quotes.example/quote", timeout=timeout
+                    )
+                response.raise_for_status()
+                return response
+            except httpx.HTTPStatusError as exc:
+                # This fictional provider permits retrying 503 without a hint.
+                if exc.response.status_code != 503 or "Retry-After" in exc.response.headers:
+                    raise
+                await exc.response.aclose()
+                last_error = exc
+            except (
+                TimeoutError,
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadTimeout,
+                httpx.ReadError,
+            ) as exc:
+                last_error = exc
+
+            if attempt == max_attempts:
+                raise RetryExhausted("attempt limit reached") from last_error
+            delay = rng.uniform(0.0, min(0.5, 0.2 * 2 ** (attempt - 1)))
+            if delay + MIN_ATTEMPT_S >= deadline - loop.time():
+                raise TimeoutError("too little time left for another attempt") from last_error
+            await asyncio.sleep(delay)
+
+    raise AssertionError("unreachable after a positive attempt limit")
+
+
+async def main() -> None:
+    calls = 0
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("scripted missing reply", request=request)
+        if calls == 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"price_cents": 1250})
+
+    transport = httpx.MockTransport(provider)
+    async with httpx.AsyncClient(transport=transport, timeout=0.3) as client:
+        response = await get_quote(client, rng=random.Random(1))
+    print("attempts:", calls)
+    print("status:", response.status_code)
+    print("price_cents:", response.json()["price_cents"])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+```output
+attempts: 3
+status: 200
+price_cents: 1250
+```
+
+**Nested contexts, line by line.** `async with asyncio.timeout_at(deadline)` is the outer timer: it covers the whole operation. Inside the loop, `async with asyncio.timeout(min(0.6, remaining))` is the inner timer: it covers one attempt and never outlasts the outer one. ([Asyncio fundamentals](/learn/1-python/concurrency/asyncio-fundamentals/) explains tasks and cancellation; [async context managers](/learn/1-python/concurrency/async-context-managers-and-iterators/) explains how `async with` runs code on entry and exit.)
+
+1. If a request hangs for 0.6 seconds, the inner timer fires first and its context raises `TimeoutError` inside the `try`. The `except` clause catches it, so the attempt counts as retryable.
+2. If the outer timer fires first, the cancellation passes through the inner context unchanged. It is a `CancelledError`, so no `except` clause matches it, the loop exits, and the outer context converts it to `TimeoutError`. This is why the inner `except` cannot swallow the operation deadline.
+3. The HTTPX errors in the list come from HTTPX itself and are caught by the same clause.
+4. `nonlocal calls` lets the nested `provider` function change `main`'s counter; without it, `calls += 1` would create a new local variable and fail.
+
+Run it from the repository root with HTTPX 0.28.1 installed:
+
+```bash title="Run the offline provider scenario"
+python3 content/stages/5-backend/integrations/timeouts-and-retries/quote_client.py
+```
+
+**Execution flow.** The first attempt raises a scripted read timeout, the second returns 503, and the third succeeds.
+
+**Alternatives.** Only this read gets these retries; pool exhaustion, invalid responses, other HTTP errors, and any response with `Retry-After` propagate to the caller. An **SDK** (a provider's own client library), HTTPX's transport `retries` setting (connection errors only), or a library such as **tenacity** can own the loop, but none of them knows whether an operation is safe to repeat or reads `Retry-After`. Keep an `asyncio.timeout` around each attempt as `quote_client.py` does. [HTTPX HTTP transport](https://www.python-httpx.org/advanced/transports/#http-transport).
+
+### 5. Real world: a write with a lost reply
+
+The quote client is a read. A charge is a write, so the retry decision hinges on the idempotency key. This stdlib simulation has a provider that deduplicates by key and loses its first reply. It runs three scenarios: the same key on both attempts, a new key per attempt, and all replies lost.
+
+```python run title="idempotent_charge.py"
+class ChargeProvider:
+    """Deduplicates by idempotency key; can lose replies on the way back."""
+
+    def __init__(self, lost_replies: int) -> None:
+        self.charge_by_key: dict[str, str] = {}
+        self.lost_replies = lost_replies
+
+    def charge(self, key: str, amount_cents: int) -> str:
+        if key not in self.charge_by_key:  # The effect happens at most once per key.
+            self.charge_by_key[key] = f"ch_{len(self.charge_by_key) + 1}"
+        if self.lost_replies > 0:
+            self.lost_replies -= 1
+            raise TimeoutError("reply lost")
+        return self.charge_by_key[key]
+
+    def status(self, key: str) -> str | None:
+        return self.charge_by_key.get(key)
+
+
+def pay(provider: ChargeProvider, keys: list[str]) -> str:
+    for key in keys:  # One entry per attempt.
+        try:
+            return f"paid {provider.charge(key, 1250)}"
+        except TimeoutError:
+            continue
+    return "pending"
+
+
+same = ChargeProvider(lost_replies=1)
+print("same key:", pay(same, ["order-R7", "order-R7"]), "| charges:", len(same.charge_by_key))
+
+new = ChargeProvider(lost_replies=1)
+print("new key each attempt:", pay(new, ["try-1", "try-2"]), "| charges:", len(new.charge_by_key))
+
+down = ChargeProvider(lost_replies=99)
+print("all replies lost:", pay(down, ["order-R7", "order-R7"]))
+print("later status lookup for order-R7:", down.status("order-R7"))
+```
+
+```output
+same key: paid ch_1 | charges: 1
+new key each attempt: paid ch_2 | charges: 2
+all replies lost: pending
+later status lookup for order-R7: ch_1
+```
+
+**Execution flow.** With the same key, the provider records `ch_1`, loses the reply, and recognizes `order-R7` on the second attempt: one charge. With a new key per attempt, the customer pays twice (`ch_1` and `ch_2`). When every reply is lost, the client returns `pending`, not "failed", and a later `status("order-R7")` finds `ch_1`.
+
+**Common mistake.** Treating `pending` as an error to show the customer as "payment failed". The charge exists; only the confirmation is missing.
+
+## Mental model
+
+**One operation gets one clock and one identity; every retry spends more of its remaining budget.**
+
+The clock stops you waiting past usefulness, the key `order-R7` makes a repeated charge mean the same charge, and jitter keeps 20 clients from retrying in the same 100 ms. A local clock cannot prove what happened remotely, and a key prevents duplicates only when the provider honors it.
+
+## How it works underneath
+
+Your program and the provider's server are separate programs. You can give up while the server keeps working, and closing the connection does not undo a change it already saved. So "outcome unknown" is a real state your application should record.
+
+You can check directly that a read timeout does not cap the total response time. The program below starts a tiny local server that streams one byte every 0.2 seconds for 2 seconds, and downloads it with a 0.3-second timeout. Then it wraps the same download in `asyncio.timeout(1.0)`. The lesson folder includes it as `slow_stream.py`.
+
+```python title="slow_stream.py — terminal, HTTPX 0.28.1"
+"""A read timeout resets with every chunk; only an outer deadline caps the total."""
+
+import asyncio
+import time
+
+import httpx
+
+
+async def slow_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    await reader.readuntil(b"\r\n\r\n")  # Ignore the request details.
+    writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for _ in range(10):  # One chunk every 0.2 s: 2 s in total.
+        writer.write(b"1\r\nx\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.2)
+    writer.write(b"0\r\n\r\n")
+    await writer.drain()
+    writer.close()
+
+
+async def download(url: str, timeout: httpx.Timeout) -> int:
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.get(url)
+        return len(response.content)
+
+
+async def main() -> None:
+    server = await asyncio.start_server(slow_server, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{port}/"
+    timeout = httpx.Timeout(0.3)  # Read limit 0.3 s per chunk wait.
+
+    start = time.monotonic()
+    size = await download(url, timeout)
+    elapsed = time.monotonic() - start
+    print(f"read timeout 0.3 s only: got {size} bytes after {'more' if elapsed > 2 else 'less'} than 2 s")
+
+    start = time.monotonic()
+    try:
+        async with asyncio.timeout(1.0):
+            await download(url, timeout)
+    except TimeoutError:
+        print(f"plus asyncio.timeout(1.0): TimeoutError after about {round(time.monotonic() - start)} s")
+    server.close()
+
+
+asyncio.run(main())
+```
+
+```output
+read timeout 0.3 s only: got 10 bytes after more than 2 s
+plus asyncio.timeout(1.0): TimeoutError after about 1 s
+```
+
+Every 0.2-second chunk arrived inside the 0.3-second read limit, so the 2-second response completed (the program prints thresholds because real timing varies by machine; the first download took 2.1 to 2.7 s on CPython 3.13.1). Only the outer `asyncio.timeout` stopped it at 1 second. The program ran on CPython 3.13.1 with HTTPX 0.28.1.
+
+In Python 3.13, `asyncio.timeout_at` requests cancellation when its deadline arrives, and the context converts its own cancellation into `TimeoutError`. This is cooperative: the **event loop**, which schedules asynchronous work, must get control to deliver it, so arbitrary code does not stop at an exact instant. [Python timeout contexts](https://docs.python.org/3.13/library/asyncio-task.html#timeouts).
+
+Blocking synchronous work inside asynchronous code delays cancellation, so use `await asyncio.sleep` for retry waits. Let the caller's cancellation propagate so no retry loop keeps running behind it.
+
+## Misconceptions
+
+<Callout type="misconception" title="A timeout means the provider did nothing">
+You did not get the result in time. A write may already have taken effect, so check its status or use the provider's duplicate protection.
+</Callout>
+
+<Callout type="misconception" title="A read timeout caps the whole download">
+In HTTPX it limits the wait for one chunk, so steady progress keeps a long response alive. Add an attempt or operation deadline for a total limit.
+</Callout>
+
+<Callout type="misconception" title="Three retries means three calls">
+Three retries allow four calls including the initial attempt. Prefer a setting named `max_attempts` when that is what the implementation counts.
+</Callout>
+
+<Callout type="misconception" title="Backoff makes any failure safe to retry">
+Waiting changes when the next attempt happens, not what it means. It cannot fix an invalid payload or prevent a duplicate charge.
+</Callout>
+
+<Callout type="misconception" title="Jitter guarantees less traffic">
+Jitter spreads attempts in time. Only attempt limits and shared traffic limits bound how many calls happen.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate records">
+Keep one record for local knowledge and one for remote state. After the lost confirmation, the local record says “no confirmation” and the remote record says “reservation exists.” Only a later status query or a documented repeat tells you the second. Never write “failed” into the remote record just because your timer expired.
+</Callout>
+
+## In practice
+
+Pick timeout values from measured provider latency and from the caller's budget. Look at the slow cases, not only the average, and test first connections too. A timeout that is too short turns normal slowness into extra attempts. One that is too long keeps resources busy after the answer stopped being useful.
+
+Log the operation name, attempt number, elapsed time, remaining budget, failure category, delay, and stopping reason. Distinguish “succeeded after retry” from “succeeded on the first attempt,” or retries can hide a degrading dependency.
+
+Concurrency multiplies the cost. 100 operations with three attempts each can make 300 provider calls, and a handler and client that each allow three attempts make nine calls per operation. A **retry budget** caps extra attempts across many operations; add one when total retry traffic threatens capacity.
+
+Amazon's engineers report that synchronized retries cause bursts, which is why backoff and jitter matter. [Amazon Builders' Library](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/).
+
+Security still applies during recovery. Keep certificate checks enabled, keep secrets and payment data out of retry logs, and never let a repeat change who owns the request.
+
+Run all three commands from the repository root. The first needs HTTPX 0.28.1, the second needs pytest, and the third is a template.
+
+```bash title="Run, test, and measure"
+# 1. Run the offline provider scenario: expects 3 attempts, status 200.
+python3 content/stages/5-backend/integrations/timeouts-and-retries/quote_client.py
+
+# 2. Run the fake-clock boundary tests saved below as test_budget.py.
+python3 -m pytest -q content/stages/5-backend/integrations/timeouts-and-retries/test_budget.py
+
+# 3. Sample a provider's latency 200 times and print the 95th and 99th percentile response
+#    times (nearest rank: the value at position ceil(NR * q) in the sorted list).
+for i in $(seq 1 200); do curl -s -o /dev/null -w '%{time_total}\n' https://provider.example/quote; done \
+  | sort -n | awk '{a[NR]=$1} END {print "p95", a[int(NR*0.95+0.999)], "p99", a[int(NR*0.99+0.999)]}'
+```
+
+```python title="test_budget.py"
+MIN_ATTEMPT_MS = 100
+
+
+def must_stop(wait_ms: int, remaining_ms: int) -> bool:
+    return wait_ms + MIN_ATTEMPT_MS >= remaining_ms
+
+
+def test_equality_boundary_stops() -> None:
+    assert must_stop(100, 200)
+
+
+def test_one_millisecond_more_retries() -> None:
+    assert not must_stop(100, 201)
+
+
+def test_no_time_even_without_wait() -> None:
+    assert must_stop(0, 100)
+```
+
+The first command proves the retry policy works offline. The second checks the boundary where a delay plus the minimum attempt exactly fills the remaining time. The third prints **p95** and **p99** response times in seconds (the values below which 95% and 99% of samples fall); choose timeouts from those, not the average. Replace the URL with an endpoint you may call. The p99 of 200 samples is decided by the slowest 2-3 requests, so treat it as a rough estimate and collect more samples before trusting it.
+
+Do not retry when the request needs correction, repeating is unsafe, the caller has cancelled, or too little time is left. A clear failure is often the correct outcome. Keep the timeout even with a single attempt.
+
+## Design perspective
+
+Recovery has four shapes. Choose by what the caller can tolerate and what the operation means.
+
+| Shape | When it fits | Load on provider | Latency for caller | What you must build |
+|---|---|---|---|---|
+| One bounded attempt | Failure is cheap to show | Smallest | Bounded by one timeout | Clear error to the caller |
+| Bounded retries with jitter | Safe, idempotent operation | Up to `max_attempts` times higher | Up to the whole deadline | Eligibility list, attempt limit, deadline |
+| Pending result | Write with unknown outcome | One request, later status checks | Fast return, answer later | Status check and a stored operation key |
+| Deferred work | Caller cannot wait | Spread over time | Immediate acknowledgement | Durable operation record (survives a restart) and a completion path |
+
+<Figure caption="Choose recovery from meaning and budget" alt="A decision flow stops unsafe or permanent failures and retries only safe eligible failures with budget remaining.">
+```mermaid alt="Decision flow checks repeat safety, transient failure, and remaining budget before a jittered retry."
+flowchart TB
+  S{"Safe to repeat?"} -->|no or unknown| U["Report or resolve outcome"]
+  S -->|yes| T{"Eligible failure?"}
+  T -->|no| F["Surface failure"]
+  T -->|yes| B{"Attempts and time left?"}
+  B -->|no| F
+  B -->|yes| R["Wait with jitter and recheck"]
+```
+<Fragment slot="guide">
+**Components.** Three diamonds (safe to repeat, eligible failure, attempts and time left) and three outcome rectangles.
+
+**How information moves.** Follow the labeled answer downward. Only "yes" at all three diamonds reaches the retry rectangle.
+
+**What each step means.** "No or unknown" at the first diamond covers writes without duplicate protection; see [idempotency keys](/learn/5-backend/rest-api-design/idempotency-keys/). A [circuit breaker](/learn/5-backend/integrations/circuit-breakers/) stops this loop across many operations.
+
+**Why it is drawn this way.** Repeat safety comes first because no amount of time makes an unsafe repeat acceptable.
+
+**Simplification.** Real policies also consult `Retry-After` and caller cancellation.
+</Fragment>
+</Figure>
+
+In a checkout design, give quote reads a small retry allowance and an overall deadline. Give a payment write a stable operation identity, provider duplicate protection, and a way to report an unresolved outcome. For example, a read timeout on a quote lookup makes up to three attempts (two retries) within 2 seconds, while a read timeout on a charge returns "pending" and checks the charge's status later.
+
+Keep these choices in the operation's API client method. A universal retry decorator cannot tell a price lookup from a money movement.
+
+<Callout type="design" title="The review question">
+“What could already have happened remotely, who owns the next attempt, and how much time and traffic can this operation still spend?” Require an answer to all three before approving a retry policy.
+</Callout>
+
+## Exercises
+
+Predict the traces before running them. Then fix the renewal bug, implement the retry decision, and design distinct policies for reads and writes.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to keep close
+
+| Expression or term | Meaning |
+|---|---|
+| `remaining = deadline - now` | Time still available on one clock |
+| `min(attempt_limit, remaining)` | Allowance for the next whole attempt |
+| `min(cap, base * 2 ** (r - 1))` | Upper delay bound for retry number `r` |
+| `rng.uniform(0.0, bound)` | Full-jitter sample |
+| `asyncio.timeout_at(deadline)` | Cancellation deadline for an asynchronous scope |
+| Outcome unknown | Local evidence cannot establish the remote result |
+
+Keep units in names (`_ms`, `_s`) and preserve the original failure when attempts run out. Test success, permanent failure, exhausted attempts, deadline expiry during a request and during a wait, and cancellation, using fake time and scripted responses.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace an operation's attempts and waits without resetting its original deadline.
+- Explain why a timed-out charge and a timed-out quote read need different retry decisions.
+- Implement and test a capped jitter schedule with an attempt limit and a stopping rule for exhausted time.
+</Checkpoint>
+
+<MasteryChecklist />

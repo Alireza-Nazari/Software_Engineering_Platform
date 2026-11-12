@@ -1,0 +1,737 @@
+---
+id: s5/webhooks-and-other-styles/outgoing-webhooks
+code: "5.09.01"
+title: "Designing outgoing webhooks: events, versioning, HMAC signatures, retries and idempotency"
+description: "Design and test an outgoing webhook contract that preserves event identity, authenticates payloads, and handles failed or duplicate deliveries."
+stage: 5
+module: webhooks-and-other-styles
+slug: outgoing-webhooks
+order: 1
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: "2026-11-12"
+syllabusItems: [S5-M06-I053, S5-M06-I053-01, S5-M06-I053-02, S5-M06-I053-03, S5-M06-I053-04, S5-M06-I053-05]
+prerequisites:
+  - s5/rest-api-design/idempotency-keys
+  - s1/standard-library/hashing-hashlib-hmac
+related: [s5/grpc/when-to-use-grpc]
+usedLater: [s5/webhooks-and-other-styles/receiving-webhooks]
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [webhooks, events, versioning, hmac, retries, idempotency]
+objectives:
+  - "Separate an event, a subscription, a delivery, and an attempt in a concrete example."
+  - "Define a versioned event envelope and keep its identity and payload stable across retries."
+  - "Generate an HMAC-SHA256 signature over a timestamp and the exact transmitted bytes."
+  - "Implement bounded retries with backoff and explain a timeout without assuming failure."
+  - "Design delivery storage and a duplicate-safe contract for independent receivers."
+mastery:
+  recognize:
+    - "Identify which fields belong to the event and which change for each attempt."
+  explain:
+    - "Trace how a receiver can commit an effect while the sender observes a timeout."
+  implement:
+    - "Produce stable JSON bytes, an attempt signature, and a bounded retry decision."
+  debug:
+    - "Find a byte mismatch or regenerated event ID that breaks signature verification or deduplication."
+  design:
+    - "Specify transaction boundaries, version migration, retry limits, and manual redelivery for one subscription."
+  evaluate:
+    - "Compare webhooks with polling and synchronous calls using latency, availability, and operating cost."
+references:
+  - title: "Receive Stripe events in your webhook endpoint"
+    author: Stripe
+    type: docs
+    url: https://docs.stripe.com/webhooks
+    section: "Event delivery behaviors; Verify webhook signatures; Preventing replay attacks"
+    version: "Living documentation, checked 2026-11-12"
+    why: "A public sender contract that documents duplicate deliveries, unordered events, versioning, and signatures."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "hmac — Keyed-Hashing for Message Authentication"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/hmac.html
+    section: "hmac.new; HMAC.hexdigest; hmac.compare_digest"
+    version: "Python 3.13; examples executed with CPython 3.13.1"
+    why: "Defines the standard-library signing and comparison functions used in the lab."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples also Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Timeouts, retries, and backoff with jitter"
+    author: Amazon Web Services
+    type: article
+    url: https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/
+    section: "Timeouts; Retries and backoff; Jitter"
+    version: "2019 article, checked 2026-11-12"
+    why: "Explains why retries need timeouts, limits, and randomized spacing."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Server-Side Request Forgery Prevention Cheat Sheet"
+    author: OWASP Foundation
+    type: docs
+    url: https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html
+    section: "Case 2: Application can send requests to ANY external IP address or domain name"
+    version: "Living documentation, checked 2026-11-12"
+    why: "Shows why customer-supplied webhook destinations require network controls as well as URL checks."
+    free: true
+    offline: true
+    license: "CC BY-SA 4.0"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control
+    section: "Transaction control; How to use the connection context manager"
+    version: "Python 3.13"
+    why: "Explains the local commit and rollback behavior used to couple a stored receipt with its effect."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples also Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+{/* Author verification: CPython and Pyodide outputs, exercise solutions and failing starters,
+    strict type checking, and MDX compilation checked. Keep draft until browser review at
+    1440 px and 390 px in light and dark; sandbox prevented Chrome from launching. */}
+
+## Why this matters
+
+Your shop marks an order shipped, but a customer's warehouse system still shows it as packed. Calling the warehouse during checkout makes your service depend on its availability; sending one notification and forgetting it loses updates during outages. Retrying helps, but a lost reply can make the warehouse receive the same notification twice and send two customer messages.
+
+## Where it fits
+
+[Idempotency keys](/learn/5-backend/rest-api-design/idempotency-keys/) taught you how repeated requests can share one logical operation. [Hashing and HMAC](/learn/1-python/standard-library/hashing-hashlib-hmac/) introduced a message authentication code: a value computed from a secret and a message to detect unauthorized changes. Here those ideas become a contract between two independently operated services.
+
+```mermaid caption="From local changes to another service" alt="An order service records an event; a delivery worker sends it to a customer's receiver; the receiver records a business effect."
+flowchart TB
+  O["Order service"] -->|record event| W["Delivery worker"]
+  W -->|signed HTTP POST| R["Customer receiver"]
+  R -->|accept once| E["Business effect"]
+```
+
+Read downward: the boxes separate responsibilities, and the arrows show how a recorded change becomes a remote effect without keeping the original order request open.
+
+The next lesson, [receiving webhooks](/learn/5-backend/webhooks-and-other-styles/receiving-webhooks/), builds the receiving endpoint: the HTTP address that accepts notifications. It covers verification, prompt acknowledgment, and replay protection, which rejects an old signed request resent by an attacker. Here we specify what the sender must provide to make those defenses possible.
+
+## Intuitive explanation
+
+Imagine a shipping desk sending numbered dispatch slips to a warehouse. Slip 42 says that order 7 shipped. The desk keeps a copy until the warehouse confirms receipt. If the confirmation never arrives, the desk sends another copy of slip 42.
+
+The slip number identifies the fact. The number of times the desk tries to deliver it is separate. Renumbering the second copy as slip 43 would hide that it repeats the first one. The warehouse needs a receipt ledger so it can recognize slip 42 when it arrives again.
+
+A **webhook** is that notification sent as an HTTP request to an address another system registered. An **outgoing** webhook leaves the service that owns the event. A **payload** is the data carried in the request body. In our shop, the payload says `order.shipped`; the warehouse responds with an HTTP status indicating whether it accepted the request.
+
+Follow one concrete failure. The warehouse stores slip 42 and creates a notification. Its reply disappears on the network. The shop sees a timeout, meaning its waiting limit expired. The shop still has its copy and tries again. The second delivery is necessary because the shop cannot tell whether the first slip or only its reply was lost.
+
+Before continuing, predict which identifier the second request should contain. It must still contain `evt_42`. Changing the signature to reflect a new attempt is useful; changing the identity of the fact is harmful.
+
+## Core explanation
+
+### Events describe facts
+
+An **event** records something that already happened, such as `order.shipped`. A command asks for something to happen, such as “ship this order.” Announce the event only when the change has committed: when the database has accepted it as a completed transaction.
+
+A **subscription** stores a customer's destination URL, selected event types, payload version, and signing secret. A **delivery** is the obligation to send one event to one subscription. An **attempt** is one HTTP request made toward that obligation. Two subscribers need separate delivery states even when they receive the same event.
+
+| Item | Example | What stays stable? |
+|---|---|---|
+| Event | `evt_42`, order 7 shipped | Identity, event time, and business fact |
+| Subscription | `sub_A`, warehouse endpoint | Identity; configuration changes explicitly |
+| Delivery | `sub_A` receiving `evt_42` | Event identity and stored payload version |
+| Attempt | Attempt 2 for that delivery | Nothing about its time or result |
+
+An **event envelope** is the metadata surrounding the event's business data. Our envelope contains `id`, `type`, `schema_version`, `occurred_at`, and `data`. Choose IDs unique within a documented producer scope. If several producers share a receiving system, include the producer identity in its duplicate key.
+
+Use `occurred_at` for when the fact happened, not when a retry ran. Give the order its own identifier inside `data`. An order can ship, be returned, and be refunded; deduplicating by order ID alone would discard different facts.
+
+Specify what each event means. Does `order.shipped` mean a label was printed, the carrier collected the parcel, or every parcel left? Choose one definition and document it. Avoid exposing internal table names or every database field as a public contract. That couples customers to changes they do not need to understand.
+
+### Payload versions preserve meaning
+
+A **schema** describes fields, types, and their meaning. `schema_version: 1` names that contract; it is independent of the event ID and signing algorithm version. Versioning gives customers a controlled migration instead of a surprise parsing failure.
+
+Suppose version 1 has one `tracking_code` string. Supporting split shipments might require a list of parcels. Replacing the string with a list breaks existing receivers. Create version 2, publish examples, let each subscription select it, and keep version 1 available for an announced migration period.
+
+Adding an optional field can be compatible if the contract tells receivers to ignore unknown fields. Renaming a field, changing its type, changing units, or changing when the event fires can be breaking changes. Compatibility concerns meaning as well as JSON shape. A field still containing a number can break accounting if dollars silently become cents.
+
+For this lesson's contract, render and store the delivery body once. A retry uses those exact bytes even if the subscription upgrades later. New events use the new subscription version. If old deliveries must be transformed, expose that as a separate migration operation with explicit duplicate semantics. Do not quietly regenerate historical payloads from today's order row.
+
+### Sign the bytes you actually send
+
+**HMAC-SHA256** combines a shared secret with message bytes using the SHA-256 hash function. A receiver with that secret can recompute the authentication code. This authenticates the bytes relative to possession of the secret; it does not encrypt them or prove authorship to a third party. Both secret holders can generate the same code.
+
+Our example contract signs the decimal attempt timestamp, a period, and the exact UTF-8 body bytes. It sends a `Webhook-Signature` header containing `t=timestamp,v1=hex_digest`. These names and this format are our explicit teaching contract, not a universal webhook standard. The timestamp counts seconds since the Unix epoch, January 1, 1970 UTC.
+
+Generate the timestamp and signature immediately before each attempt. Keep the event body unchanged. A signed timestamp lets the receiver impose a freshness window, but adding a timestamp alone does not enforce one. Use a separate random secret for each subscription, protect it like a password, and use HTTPS to protect data in transit.
+
+Serialize once, then sign and send that same byte string. Parsing and reformatting JSON can preserve its meaning while changing whitespace or key order. That changes the authentication input. Python's [`hmac` documentation](https://docs.python.org/3.13/library/hmac.html) specifies `compare_digest` for comparing authentication codes without content-based early exit.
+
+### Retry uncertainty, with a limit
+
+A **retry** repeats an attempt after an unsuccessful or uncertain result. **Backoff** increases the delay between attempts. **Jitter** varies the delay so many senders do not retry together. A timeout tells the sender what it observed, not whether the receiver committed work.
+
+We will use the following policy. It is a design choice to publish, not behavior imposed by HTTP:
+
+| Observed result | Our sender's action | Reason |
+|---|---|---|
+| Any `2xx` response | Mark delivered | Receiver accepted responsibility |
+| Timeout or temporary connection failure | Retry within budget | Result may be unknown |
+| `408`, `429`, or `5xx` | Retry within budget | May recover with time |
+| Redirect (`3xx`) | Stop and surface configuration error | Destination changes need validation |
+| Other `4xx` | Stop this delivery and surface error | Repeating unchanged data is unlikely to help |
+
+A `202 Accepted` can acknowledge durable intake before business work finishes. “Delivered” therefore means accepted according to the contract, not that every downstream effect succeeded. Certificate validation failures and malformed URLs need configuration repair; do not disable validation to make delivery succeed.
+
+For the small lab, allow four attempts total. After failed attempt number `n`, the delay ceiling is `min(8, 2 ** n)` seconds. Choose a delay between half that ceiling and the ceiling. This is one jitter strategy; production draws a fresh random value. Our fixed value makes demonstrations reproducible.
+
+Production also needs an elapsed-time limit. A four-attempt budget alone says little if each request can wait forever. Bound connection and total request time, persist the next due time, and stop when the delivery deadline expires. If supporting `Retry-After`, parse its documented date or seconds format and treat it as a minimum wait. If that exceeds your delivery deadline, fail visibly instead of retrying earlier.
+
+Amazon's [discussion of retries](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) explains how timeouts, repeated side effects, and synchronized retry traffic interact. Treat the queue scheduler as the owner of retries: hidden retries in an HTTP library can otherwise multiply the documented attempt count.
+
+### Idempotency is cooperation
+
+An operation is **idempotent** when repeating it has the same intended effect as doing it once. **Deduplication** recognizes an already accepted event. A stable event ID makes this possible, but cannot make another service's code idempotent by itself.
+
+The receiver needs to store the duplicate key and its local effect in one transaction. If it marks an event seen before saving the effect, a crash can lose work. If it saves the effect before marking the event seen, a retry can repeat work. An external effect, such as sending an email, needs its own durable handoff or idempotency mechanism because a local transaction cannot roll back another service.
+
+Promise repeatable attempts, not guaranteed exactly-once delivery. A finite retry window can end with zero accepted deliveries. During the window, duplicate delivery is possible. Publish a recovery path for expired deliveries and retain identifiers for the entire automatic and manual redelivery horizon.
+
+| Goal | Wrong way | Right way |
+|---|---|---|
+| Retry a lost reply | Create a new event ID | Reuse the stored event ID |
+| Sign a payload | Sign one encoding, send another | Sign the exact outgoing bytes |
+| Notify after a commit | Keep only an in-memory task | Save delivery intent with the change |
+| Evolve the payload | Reinterpret an existing field | Migrate a documented schema version |
+| Handle duplicates | Assume POST executes once | Document the receiver's duplicate key |
+
+## Diagrams and flows
+
+### Store the obligation before sending
+
+An **outbox** is a database record of work that must be sent later. Save it in the same local transaction as the business change. A **worker** is a process that performs this pending work outside the original request.
+
+<Figure caption="An order service and a separate delivery worker" alt="The order service writes orders and delivery records in one database. A worker reads pending deliveries, sends signed requests to an external receiver, and records results.">
+```mermaid alt="Numbered delivery flow from order service to database to worker to customer receiver."
+flowchart TB
+  A("Order service") -->|1. commit change and intent| D[("Orders and outbox")]
+  D -->|2. claim due delivery| W("Delivery worker")
+  W -.->|3. send signed event| R["Customer receiver"]
+  R -->|4. return HTTP status| W
+  W -->|5. save result or next due time| D
+  style R stroke-dasharray: 5 5
+```
+<Fragment slot="guide">
+Read the numbered arrows: the database holds both the fact and its delivery obligation, while the worker crosses the external boundary so a slow receiver cannot hold the order transaction open.
+</Fragment>
+</Figure>
+
+### A lost reply creates a legitimate duplicate
+
+<Figure caption="One event, two requests, one business effect" alt="The worker sends event 42. The receiver commits a receipt and effect, but the reply is lost. The worker retries event 42, the receiver finds the receipt, and the second acknowledgment arrives.">
+```mermaid alt="Sequence showing sender storage, worker, receiver, and receiver storage across a lost acknowledgment."
+sequenceDiagram
+  participant S as Outbox
+  participant W as Worker
+  participant R as Receiver
+  participant D as Receipt DB
+  S-->>W: Claim evt_42
+  W->>R: POST evt_42, attempt 1
+  R->>D: Commit receipt and effect
+  D-->>R: Committed
+  R--xW: 204 reply lost
+  Note over W: Timeout, then backoff
+  W->>R: POST evt_42, fresh signature
+  R->>D: Check receipt for evt_42
+  D-->>R: Already accepted
+  R-->>W: 204, no repeated effect
+  W->>S: Mark delivered
+```
+<Fragment slot="guide">
+Read top to bottom: the two databases record different facts, and the crossed reply explains why a sender can be uncertain even after the receiver has safely completed its transaction.
+</Fragment>
+</Figure>
+
+### Delivery state is separate from order state
+
+<Figure caption="The lifecycle of one delivery" alt="Pending becomes sending. A successful response becomes delivered. Temporary failure becomes waiting and later sending again. Permanent failure or exhausted budget becomes failed.">
+```mermaid alt="Delivery state transitions with success, temporary errors, limits, and manual redelivery."
+stateDiagram-v2
+  Pending --> Sending: claim due work
+  Sending --> Delivered: observe 2xx
+  Sending --> Waiting: retryable and budget remains
+  Waiting --> Sending: next due time reached
+  Sending --> Failed: permanent error or budget exhausted
+  Waiting --> Failed: delivery deadline reached
+  Sending --> Waiting: worker lease expires
+  Failed --> Pending: authorized manual redelivery
+```
+<Fragment slot="guide">
+Follow the labeled transitions: order shipment remains a completed fact while its delivery can wait, fail, or succeed; manual redelivery preserves the event identity and starts a new bounded delivery run.
+</Fragment>
+</Figure>
+
+A **lease** is a temporary claim that lets another worker recover a job if the first worker disappears. The diagram shows that recovery path; the single-worker lab below omits leases. A recovered job can also duplicate a request, so lease recovery does not replace idempotency.
+
+## Code laboratory
+
+All outputs were produced with **CPython 3.13.1** and matched in **Pyodide, CPython 3.14.2**. The cells use only the standard library and run independently. The transport is simulated: no cell opens a socket or contacts a customer endpoint. Fixed timestamps, event IDs, and jitter values are test inputs. Production generates unique IDs, uses the current clock, and chooses random jitter.
+
+### 1. Minimal: freeze one event representation
+
+The event is a fact about the order, not an instruction to ship it again. `json.dumps` creates text; UTF-8 encoding turns that text into the bytes we will store and send.
+
+```python run title="event.py"
+import json
+
+event: dict[str, object] = {
+    "id": "evt_42",
+    "type": "order.shipped",
+    "schema_version": 1,
+    "occurred_at": "2026-11-12T10:00:00Z",
+    "data": {"order_id": "ord_7", "tracking_code": "BOX123"},
+}
+body = json.dumps(event, separators=(",", ":")).encode("utf-8")
+print(body.decode("utf-8"))
+print("retry body unchanged:", body == bytes(body))
+```
+
+```output
+{"id":"evt_42","type":"order.shipped","schema_version":1,"occurred_at":"2026-11-12T10:00:00Z","data":{"order_id":"ord_7","tracking_code":"BOX123"}}
+retry body unchanged: True
+```
+
+**Execution flow.** Build the envelope, serialize once, and keep `body`. The equality check demonstrates that a retry can reuse the saved representation. It does not make an in-memory variable durable: the next steps add storage.
+
+### 2. Intermediate: prepare a signed request
+
+The `Request` object below prepares an HTTP POST without transmitting it. The demo secret is public teaching data; real subscription secrets must come from secure random generation and protected storage.
+
+```python run title="signing.py"
+import hmac
+from urllib.request import Request
+
+
+def sign(secret: bytes, timestamp: int, body: bytes) -> str:
+    message = str(timestamp).encode("ascii") + b"." + body
+    return hmac.new(secret, message, "sha256").hexdigest()
+
+
+secret = b"demo-only-secret-never-use-in-production"
+body = b'{"id":"evt_42","type":"order.shipped"}'
+timestamp = 1794477600
+signature = sign(secret, timestamp, body)
+request = Request(
+    "https://warehouse.example/hooks",
+    data=body,
+    headers={
+        "Content-Type": "application/json",
+        "Webhook-Signature": f"t={timestamp},v1={signature}",
+    },
+    method="POST",
+)
+print("method:", request.get_method())
+print("body preserved:", request.data == body)
+print("signature:", signature)
+print("valid:", hmac.compare_digest(signature, sign(secret, timestamp, body)))
+print("changed body:", hmac.compare_digest(
+    signature, sign(secret, timestamp, body.replace(b"42", b"43"))
+))
+print("new attempt signature:", sign(secret, timestamp + 60, body) != signature)
+```
+
+```output
+method: POST
+body preserved: True
+signature: c9850d1ce31ea9936d5ce901dd0ff6911c76223deb4bb3099af0d996a4eee2b9
+valid: True
+changed body: False
+new attempt signature: True
+```
+
+**Execution flow.** The timestamp and body become one signing input. The same body is attached to the request. Changing the event ID makes verification fail; moving the attempt timestamp forward produces a new signature for the same event.
+
+**Common mistake.** Passing a dictionary to a transport's JSON helper after signing a separate serialization. The helper may encode it differently. Pass the saved bytes as the body and set `Content-Type` explicitly. Verification here checks only the authentication code; a public receiver must also validate freshness and request structure.
+
+### 3. Advanced: schedule retries without sleeping
+
+Predict the number of attempts in each run before pressing Run. `None` models a temporary transport failure or timeout. The simulated clock makes a long series of retry decisions visible immediately.
+
+```python run title="retries.py"
+def classify(status: int | None) -> str:
+    if status is not None and 200 <= status < 300:
+        return "delivered"
+    if status is None or status in (408, 429) or 500 <= status < 600:
+        return "retry"
+    return "failed"
+
+
+def delay(attempt: int, jitter_unit: float) -> float:
+    if attempt < 1 or not 0 <= jitter_unit <= 1:
+        raise ValueError("invalid attempt or jitter")
+    ceiling = float(min(8, 2 ** min(attempt, 3)))
+    return ceiling * (0.5 + 0.5 * jitter_unit)
+
+
+def simulate(statuses: list[int | None]) -> None:
+    now = 0.0
+    for attempt, status in enumerate(statuses, start=1):
+        state = classify(status)
+        if state == "retry" and attempt >= 4:
+            state = "failed"
+        print(f"attempt={attempt} at={now:.1f}s status={status} state={state}")
+        if state != "retry":
+            break
+        now += delay(attempt, jitter_unit=0.5)
+
+
+simulate([None, 503, 204])
+print("permanent error:", classify(400))
+print("rate limit:", classify(429))
+simulate([503, 503, 503, 503])
+```
+
+```output
+attempt=1 at=0.0s status=None state=retry
+attempt=2 at=1.5s status=503 state=retry
+attempt=3 at=4.5s status=204 state=delivered
+permanent error: failed
+rate limit: retry
+attempt=1 at=0.0s status=503 state=retry
+attempt=2 at=1.5s status=503 state=retry
+attempt=3 at=4.5s status=503 state=retry
+attempt=4 at=10.5s status=503 state=failed
+```
+
+**Execution flow.** Classify the observed result first. Success ends the loop. A temporary failure either schedules another attempt or becomes terminal when four attempts have been used. The successful run waits 1.5 seconds and then 3 seconds; it stops immediately after `204`.
+
+**Alternative implementations.** A durable queue can schedule delayed jobs, or a worker can query database rows whose `next_attempt_at` is due. Either approach needs stored attempt counts and deadlines. Sleeping inside a worker ties up its capacity and loses the schedule if the process restarts.
+
+### 4. Real world: commit intent and survive a lost reply
+
+This small model uses two separate SQLite databases: one for the shop, one for the receiver. Each `with` block commits its own local transaction or rolls it back on an exception. The databases are in memory for a repeatable browser lab, so their contents disappear when the cell ends. Deployment requires persistent storage.
+
+The sender's delivery row also serves as its outbox. One subscription is enough to expose the failure. The fake transport commits the receiver's first effect and then hides the reply. Predict the final count in `notices`.
+
+```python run title="delivery.py"
+import hmac
+import json
+import sqlite3
+
+
+def sign(secret: bytes, timestamp: int, body: bytes) -> str:
+    message = str(timestamp).encode("ascii") + b"." + body
+    return hmac.new(secret, message, "sha256").hexdigest()
+
+
+sender = sqlite3.connect(":memory:")
+receiver = sqlite3.connect(":memory:")
+sender.executescript("""
+CREATE TABLE orders (id TEXT PRIMARY KEY, state TEXT NOT NULL);
+INSERT INTO orders VALUES ('ord_7', 'packed');
+CREATE TABLE deliveries (
+    subscription TEXT, event_id TEXT, body BLOB NOT NULL,
+    state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (subscription, event_id)
+);
+""")
+receiver.executescript("""
+CREATE TABLE receipts (
+    subscription TEXT, event_id TEXT,
+    PRIMARY KEY (subscription, event_id)
+);
+CREATE TABLE notices (order_id TEXT NOT NULL);
+""")
+secret = b"demo-only-secret-never-use-in-production"
+event: dict[str, object] = {
+    "id": "evt_42", "type": "order.shipped", "schema_version": 1,
+    "occurred_at": "2026-11-12T10:00:00Z",
+    "data": {"order_id": "ord_7", "tracking_code": "BOX123"},
+}
+body = json.dumps(event, separators=(",", ":")).encode("utf-8")
+# One local transaction saves both the business change and delivery intent.
+with sender:
+    sender.execute("UPDATE orders SET state='shipped' WHERE id='ord_7'")
+    sender.execute(
+        "INSERT INTO deliveries VALUES (?, ?, ?, 'pending', 0)",
+        ("sub_A", "evt_42", body),
+    )
+
+
+def fake_post(subscription: str, payload: bytes, timestamp: int,
+              signature: str, lose_reply: bool) -> int | None:
+    # This assertion checks the lab wiring; it is not a public HTTP verifier.
+    assert hmac.compare_digest(signature, sign(secret, timestamp, payload))
+    received = json.loads(payload)
+    with receiver:
+        cursor = receiver.execute(
+            "INSERT OR IGNORE INTO receipts VALUES (?, ?)",
+            (subscription, received["id"]),
+        )
+        if cursor.rowcount == 1:
+            receiver.execute(
+                "INSERT INTO notices VALUES (?)", (received["data"]["order_id"],)
+            )
+    return None if lose_reply else 204
+
+
+for attempt in (1, 2):
+    row = sender.execute(
+        "SELECT subscription, event_id, body FROM deliveries WHERE state='pending'"
+    ).fetchone()
+    if row is None:
+        break
+    subscription, event_id, payload = row
+    timestamp = 1794477600 + (attempt - 1) * 60
+    with sender:
+        sender.execute(
+            "UPDATE deliveries SET attempts=attempts+1 "
+            "WHERE subscription=? AND event_id=?", (subscription, event_id),
+        )
+    status = fake_post(
+        subscription, payload, timestamp, sign(secret, timestamp, payload),
+        lose_reply=attempt == 1,
+    )
+    if status == 204:
+        with sender:
+            sender.execute(
+                "UPDATE deliveries SET state='delivered' "
+                "WHERE subscription=? AND event_id=?", (subscription, event_id),
+            )
+    print(f"attempt={attempt} event={event_id} status={status}")
+
+print("delivery:", sender.execute(
+    "SELECT event_id, state, attempts FROM deliveries"
+).fetchone())
+print("business effects:", receiver.execute("SELECT COUNT(*) FROM notices").fetchone()[0])
+sender.close()
+receiver.close()
+```
+
+```output
+attempt=1 event=evt_42 status=None
+attempt=2 event=evt_42 status=204
+delivery: ('evt_42', 'delivered', 2)
+business effects: 1
+```
+
+**Execution flow.** Shipment and pending intent commit together. Attempt 1 changes the receiver's database but leaves the sender uncertain. Attempt 2 has the same ID and body. The receipt's unique key prevents another local effect, and the sender finally observes success. The `notices` table represents a local business effect, not an actual sent email.
+
+**Model limits.** This deliberately has one delivery and one worker. Production must also persist due times, enforce the retry policy, and use expiring worker claims with ownership checks. The fake receiver is a test double, meaning a controlled replacement for a real dependency. It is not a complete verification endpoint.
+
+### 5. Debugging demonstration: equal JSON, different signature
+
+Suppose every delivery starts failing verification after a transport refactor. Check the exact bytes at the signing and sending boundaries before changing secrets.
+
+```python run title="debug_bytes.py"
+import hmac
+import json
+
+secret = b"demo-only-secret"
+body = b'{"id":"evt_42","schema_version":1}'
+timestamp = b"1794477600."
+signature = hmac.new(secret, timestamp + body, "sha256").hexdigest()
+# BUG: a transport wrapper re-encodes the signed payload with new whitespace.
+sent = json.dumps(json.loads(body)).encode("utf-8")
+expected = hmac.new(secret, timestamp + sent, "sha256").hexdigest()
+print("same JSON:", json.loads(body) == json.loads(sent))
+print("same bytes:", body == sent)
+print("valid signature:", hmac.compare_digest(signature, expected))
+sent = body
+expected = hmac.new(secret, timestamp + sent, "sha256").hexdigest()
+print("fixed:", hmac.compare_digest(signature, expected))
+```
+
+```output
+same JSON: True
+same bytes: False
+valid signature: False
+fixed: True
+```
+
+Use this procedure: reproduce with a non-sensitive fixture; compare the signing input and transmitted bytes; locate the re-encoding step; then pass through the stored bytes and rerun the fixture. If bytes match, check which subscription secret and timestamp were used. Never log production secrets or full private payloads to diagnose a mismatch.
+
+## Mental model
+
+**Keep the fact stable; record each attempt separately.** The event is the numbered dispatch slip. Delivery state records whether a destination has acknowledged it. Attempt records explain what the sender observed along the way.
+
+This simplifies a real system: a receiver may accept responsibility before finishing its business work, and several subscriptions can need different versions of the same fact. Neither changes the rule that retrying a delivery must preserve its logical identity.
+
+## How it works underneath
+
+### Two databases cannot share one ordinary commit
+
+The sender can atomically save an order change and an outbox row because they live in its database. **Atomic** means the transaction commits all its changes or none. The sender cannot include a customer's HTTP server in that ordinary local transaction.
+
+Sending before committing can announce a shipment that later rolls back. Committing and then scheduling only in memory has a different gap: a crash between those steps loses the notification. A stored outbox closes that local gap. It does not close the network gap between remote acceptance and local acknowledgment.
+
+The SQLite example uses connection context managers for those local transactions, as described in [Python's transaction documentation](https://docs.python.org/3.13/library/sqlite3.html#transaction-control). Each receiver transaction couples a unique receipt with its local effect. A failure rolls back both, allowing a later retry to try again.
+
+### A lost observation is not a lost effect
+
+HTTP carries a request and response over a connection. A connection can break after request bytes arrive but before the response reaches the sender. Even a successful network write means only that bytes were handed to the network stack; it does not prove the remote application committed them.
+
+The sender should therefore store observations such as timeout, status, attempt time, and next due time. It should not record “receiver did nothing” merely because a timer expired. The receiver knows its own committed effects; the sender knows only the responses it actually observed.
+
+### Concurrency adds another duplicate path
+
+Two workers can read the same pending row. Claim work atomically, keep network calls outside long database transactions, and attach a claim token to subsequent state updates. The token identifies which worker still owns the claim. An expired worker must not overwrite the result saved by its replacement.
+
+A uniqueness constraint on `(subscription_id, event_id)` prevents creating the same delivery twice. It does not prevent two attempts after a crash or lease expiry. Likewise, a receiver's “check, then insert” sequence is unsafe if concurrent requests can both pass the check. Enforce uniqueness in the database and couple acceptance with the local effect.
+
+### Delivery order needs its own contract
+
+Event A can fail while later event B succeeds. A timestamp does not fix that: events can share timestamps, and timestamps do not force arrival order. State explicitly whether ordering is guaranteed.
+
+For this shop, promise no arrival ordering. If receivers maintain an order snapshot, include a monotonically increasing order revision: a number incremented with each committed order change. They can ignore an older snapshot or fetch current state. If each intermediate transition must trigger work, ignoring older events is insufficient; specify gap detection and recovery instead.
+
+## Misconceptions
+
+<Callout type="misconception" title="A timeout means the warehouse did nothing">
+It means the sender did not observe a response in time. The receiver may already have committed its effect. Reuse the event ID when retrying so the receiver can recognize that case.
+</Callout>
+
+<Callout type="misconception" title="Every request needs a new event ID">
+Every attempt needs its own observation record. The event ID belongs to the underlying fact and stays stable. A new ID turns a duplicate into something the receiver reasonably treats as new.
+</Callout>
+
+<Callout type="misconception" title="HMAC encrypts the payload">
+HMAC authenticates message bytes using a shared secret. Anyone who can read the body can still read the JSON. HTTPS provides transport encryption; limit which business fields you send as well.
+</Callout>
+
+<Callout type="misconception" title="A signature proves this request is new">
+An old request can still have a valid authentication code. Signed timestamps support freshness checks, and stable IDs support deduplication. These solve different problems and both require receiver behavior.
+</Callout>
+
+<Callout type="misconception" title="Retries guarantee exactly one delivery">
+Retries can produce duplicates and can eventually expire without success. A delivery contract must explain both outcomes. Exactly one local business effect requires receiver cooperation and a clearly defined transaction boundary.
+</Callout>
+
+<Callout type="still-confused" title="Keep two ledgers">
+Draw a sender column and a receiver column. After the first request, write “waiting for reply” on the sender side and “receipt plus effect committed” on the receiver side. Cross out the reply arrow without erasing either column. The sender now needs another attempt; the receiver needs to recognize it. These different local records explain the apparent contradiction without assuming that either side is broken.
+</Callout>
+
+## In practice
+
+Run the provided programs from the repository root. The first command checks the lost-reply model; the second reproduces the signature bug. Both use only Python and work on macOS with zsh as well as on Linux.
+
+```bash
+python3 content/stages/5-backend/webhooks-and-other-styles/outgoing-webhooks/delivery.py
+python3 content/stages/5-backend/webhooks-and-other-styles/outgoing-webhooks/debug_bytes.py
+```
+
+Their output is exactly the output shown in laboratory examples 4 and 5. These files contain the full corresponding cells, so you can modify the model locally without finding missing setup code.
+
+### Operate each destination independently
+
+Expose delivery history with event ID, subscription ID, attempt count, status or transport error, latency, and next due time. Monitor the age of the oldest pending delivery, not just queue length. A short queue can still contain one notification that has been stuck all day.
+
+Limit concurrent attempts per customer so one slow destination cannot occupy every worker. **Fan-out** means creating deliveries for multiple subscribers. At 100 events per second and 20 matching subscriptions per event, the initial load is 2,000 attempts per second before retries. If an average request occupies a worker slot for half a second, that load needs roughly 1,000 simultaneously occupied slots. Retries and long timeouts increase it further.
+
+Retain failed deliveries for inspection and controlled redelivery. Keep manual redelivery permissions separate from ordinary viewing. Reuse the event ID and original body, generate a fresh attempt signature, and audit who requested the resend. A customer may need a reconciliation API, meaning a way to compare its state with the producer's authoritative records, after the retention window closes.
+
+### Protect the destination boundary
+
+A customer-provided URL can target your own internal services. This is **server-side request forgery**, or SSRF: an attacker makes your server issue requests to unintended destinations. Require HTTPS, validate destinations when registered and when connecting, and disable automatic redirects. Use outbound network controls that block loopback, private, link-local, and metadata destinations for both IPv4 and IPv6. Domain resolution can change between checks and connection; address validation must govern the address actually contacted. [OWASP's guidance](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html) explains this boundary.
+
+Bound request and response sizes. Verify TLS certificates. During secret rotation, coordinate a limited overlap in which the receiver accepts old and new keys, then retire the old one. Sending fresh signatures with an active secret avoids preserving expired authentication material alongside the immutable payload.
+
+Do not build this machinery for every notification. For an internal script that checks a report once a day, polling can be easier to operate. A webhook earns its cost when customers need timely server-to-server notifications and can expose a reliable receiving endpoint.
+
+## Design perspective
+
+Choose the communication style from the business dependency. Does the current request require a remote decision, or does another system only need to learn that a fact happened?
+
+| Approach | Good fit | Cost or limitation |
+|---|---|---|
+| Synchronous API call | Current operation needs a remote answer | Remote latency and outages affect the caller |
+| Polling | Occasional updates or no inbound endpoint | Repeated reads and delayed discovery |
+| Outgoing webhook | Timely facts sent to customer servers | Retries, authentication, and duplicate handling |
+| Shared message broker | Controlled participants need durable streams | Extra infrastructure, access, and client integration |
+
+A **message broker** is a service that stores and routes messages between producers and consumers. It can offer delivery features beyond a plain HTTP endpoint, but customers must integrate with that infrastructure.
+
+```mermaid caption="Choose from the required interaction" alt="If the current operation requires a remote answer, use a synchronous call. Otherwise, occasional updates suggest polling. Timely updates to a public customer endpoint suggest webhooks; controlled participants can consider a broker."
+flowchart TB
+  A{"Need remote answer now?"} -->|yes| B["Synchronous call"]
+  A -->|no| C{"Occasional updates enough?"}
+  C -->|yes| D["Polling"]
+  C -->|no| E{"Customer HTTP endpoint?"}
+  E -->|yes| F["Webhook"]
+  E -->|no| G["Consider broker or polling"]
+```
+
+Read each question as a requirement: the leaves name workable choices, and separating immediate decisions from later notifications prevents accidentally making shipment depend on a customer's availability.
+
+### Public case study: Stripe's delivery contract
+
+Stripe documents automatic live-mode retries for up to three days, possible duplicate deliveries, and no guarantee of event arrival order. It also creates a fresh timestamp and signature on each attempt. These are published provider behaviors, checked on November 12, 2026; they are not universal webhook defaults. See [Stripe's webhook documentation](https://docs.stripe.com/webhooks).
+
+The design lesson is to publish uncertainty. Our shop can choose a different retry window and schema policy, but customers need equally explicit answers about duplicates, order, and recovery. The lab's four-attempt budget illustrates a mechanism, not an appropriate production service commitment for every product.
+
+For the shop, keep order updates independent of customer outages, store delivery intent transactionally, and give each subscription its own retry budget. The cost is delayed consistency: the customer can temporarily show older state. If that delay is unacceptable for a particular decision, expose an authoritative read API or keep that decision inside the order service.
+
+<Callout type="design" title="The design-review question">
+If the receiver commits the effect and every reply is lost, what will the next attempt contain, how will the receiver recognize it, and where will an operator find the eventual failure?
+</Callout>
+
+## Exercises
+
+Work through the recall questions before editing code. For the design exercise, draw the two local transaction boundaries and explain the failure that happens between them.
+
+<Exercises />
+
+## Quiz
+
+Answer the timeout and versioning questions without rerunning the examples. Explain the wrong alternatives before revealing the feedback.
+
+<Quiz />
+
+## Engineering notes
+
+An event records a fact; a subscription selects recipients; a delivery tracks one recipient's obligation; an attempt records one request. Keep those terms distinct in database names, logs, and support tools.
+
+| Contract field or operation | Meaning |
+|---|---|
+| `id` | Stable identity of the event |
+| `schema_version` | Shape and meaning of this payload |
+| `occurred_at` | Time of the original fact |
+| Signature `t` | Time of this attempt |
+| Signature `v1` | Signing format, independent of payload version |
+| `hmac.new(secret, message, "sha256")` | Build an authentication code over bytes |
+| `(subscription_id, event_id)` | Delivery key in this single-producer design |
+
+Rules to bring to a review: persist before sending; never regenerate event identity on retry; sign the transmitted bytes; stop retries on a documented budget; and treat failed deliveries as inspectable state. A receiver's duplicate retention must cover the entire supported redelivery horizon, not just the interval between automatic attempts.
+
+Interview prompts: Why can a timeout follow a successful commit? Why does an outbox prevent one loss window but not duplicates? Which payload changes require a version migration? Answer with the shipment example and name the database boundary in each case.
+
+The connection to API idempotency is a shared operation identity. The connection to HMAC is authenticated bytes. The next receiving-webhooks lesson turns those sender promises into verification and acceptance behavior.
+
+<KeyPoints />
+
+## Go deeper
+
+The references distinguish language behavior from provider-specific policies. Use the Python references to check the lab primitives and Stripe's contract as an example to compare against your own published contract.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a lost acknowledgment and explain why two requests should still produce one local business effect.
+- Build and test a stable versioned payload, an attempt signature, and a bounded retry schedule.
+- Review a sender design for transaction gaps, unsafe destinations, version changes, and recovery after retries expire.
+</Checkpoint>
+
+<MasteryChecklist />

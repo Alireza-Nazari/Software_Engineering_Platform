@@ -27,6 +27,7 @@ def simulate(
 
 def main() -> None:
     rows, cols, element_bytes = 4, 8, 8
+    line_bytes, sets, ways = 64, 1, 2  # try ways = 4
     row_order = [r * cols + c for r in range(rows) for c in range(cols)]
     col_order = [r * cols + c for c in range(cols) for r in range(rows)]
     tiled_order = [
@@ -37,7 +38,7 @@ def main() -> None:
         for r in range(r0, min(r0 + 2, rows))
     ]
     for label, order in [("row", row_order), ("column", col_order), ("tiled", tiled_order)]:
-        hits, misses = simulate((i * element_bytes for i in order), 64, 1, 2)
+        hits, misses = simulate((i * element_bytes for i in order), line_bytes, sets, ways)
         print(f"{label}: sum={sum(order)}, hits={hits}, misses={misses}")
 
 

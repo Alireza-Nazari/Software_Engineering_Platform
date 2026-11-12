@@ -18,6 +18,20 @@ def product_key(tenant: str, product_id: int) -> str:
     return f"shop:lab:catalog:v1:tenant:{quote(tenant, safe='')}:product:{product_id}"
 
 
+def decode_name(raw: object) -> str | None:
+    """Return the name inside a cached payload, or None if the payload is invalid."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    name = document.get("name")
+    return name if isinstance(name, str) else None
+
+
 class Catalog:
     def __init__(self, db: sqlite3.Connection, cache: Redis) -> None:
         self.db = db
@@ -28,8 +42,10 @@ class Catalog:
 
     def name(self, tenant: str, product_id: int) -> str | None:
         # The caller must already be authorized for this tenant.
+        # Step 1: build the complete key.
         key = product_key(tenant, product_id)
         cache_available = True
+        # Step 2: ask Redis with GET; an error is counted, not treated as "not found".
         try:
             raw: object = self.cache.get(key)
         except RedisError:
@@ -37,18 +53,14 @@ class Catalog:
             cache_available = False
             raw = None
 
+        # Step 3: a valid payload is a hit; an invalid one is counted and ignored.
         if raw is not None:
-            if isinstance(raw, str):
-                try:
-                    document = json.loads(raw)
-                except json.JSONDecodeError:
-                    document = None
-                if isinstance(document, dict):
-                    name: object = document.get("name")
-                    if isinstance(name, str):
-                        return name
+            cached = decode_name(raw)
+            if cached is not None:
+                return cached
             self.bad_payloads += 1
 
+        # Step 4: read the database with the same tenant scope.
         self.db_reads += 1
         row = self.db.execute(
             "SELECT name FROM products WHERE tenant = ? AND id = ?",
@@ -60,12 +72,14 @@ class Catalog:
         if not isinstance(name, str):
             raise TypeError("Database product name must be a string")
 
+        # Step 5: store the optional copy with a finite lifetime.
         payload = json.dumps({"name": name}, separators=(",", ":"))
         if cache_available:
             try:
                 self.cache.set(key, payload, ex=60)
             except RedisError:
                 self.cache_errors += 1
+        # Step 6: return the database result either way.
         return name
 
 

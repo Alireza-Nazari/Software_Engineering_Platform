@@ -1,0 +1,730 @@
+---
+id: s5/grpc/streaming-rpcs
+code: "5.08.04"
+title: "Unary vs server, client and bidirectional streaming"
+description: "Choose a gRPC call shape, implement all four shapes in Python, and diagnose streams that wait forever or buffer too much data."
+stage: 5
+module: grpc
+slug: streaming-rpcs
+order: 4
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M06-I046]
+prerequisites: [s5/grpc/services-and-codegen]
+related: [s5/grpc/protocol-buffers]
+usedLater: [s5/grpc/deadlines-status-interceptors, s5/grpc/when-to-use-grpc]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [grpc, streaming, protobuf, asyncio, backpressure]
+objectives:
+  - "Classify a method as unary, server streaming, client streaming, or bidirectional streaming from its message counts."
+  - "Implement and call all four shapes with generated Python code and grpc.aio."
+  - "Explain why half-closing requests still permits responses and why bidirectional streams need not alternate."
+  - "Diagnose premature buffering and read/write dependency cycles."
+  - "Choose a stream shape and justify its memory, completion, and recovery policy."
+mastery:
+  recognize:
+    - "Identify all four call shapes from the positions of stream in a service definition."
+  explain:
+    - "Trace request completion, remaining responses, and final RPC status on a sequence diagram."
+  implement:
+    - "Run a bidirectional client with one writer, one reader, and an explicit request half-close."
+  debug:
+    - "Find a list conversion that prevents incremental processing and repair it with a lazy iterator."
+  design:
+    - "Specify message counts, a buffer bound, and a completion signal for a telemetry service."
+  evaluate:
+    - "Compare a streaming API with unary polling using latency, resource use, and recovery requirements."
+references:
+  - title: "Core concepts, architecture and lifecycle"
+    author: gRPC Authors
+    type: docs
+    url: https://grpc.io/docs/what-is-grpc/core-concepts/
+    section: "Service definition; RPC life cycle"
+    version: "Living documentation, checked 2026-11-12"
+    why: "Defines the four method shapes, per-direction ordering, and the distinction between messages and call completion."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "gRPC AsyncIO API"
+    author: gRPC Authors
+    type: docs
+    url: https://grpc.github.io/grpc/python/grpc_asyncio.html
+    section: "StreamUnaryCall; StreamStreamCall; Server-Side Context; Blocking Code in AsyncIO"
+    version: "API documentation v1.85.0; examples use the 1.85 release series"
+    why: "Documents write, read, done_writing, EOF, and the restrictions on mixing streaming API styles."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Flow Control"
+    author: gRPC Authors
+    type: docs
+    url: https://grpc.io/docs/guides/flow-control/
+    section: "Overview; Warning"
+    version: "Living guide, last modified 2023-10-05; checked 2026-11-12"
+    why: "Explains why a completed write is not proof of application processing and why writers must allow reading to progress."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "gRPC over HTTP2"
+    author: gRPC Authors
+    type: spec
+    url: https://github.com/grpc/grpc/blob/v1.85.0/doc/PROTOCOL-HTTP2.md
+    section: "Protocol: Requests and Responses"
+    version: "gRPC v1.85.0"
+    why: "Specifies message length prefixes, HTTP/2 framing, request end-of-stream, and response trailers."
+    free: true
+    offline: true
+    license: "Apache-2.0"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A sensor uploads readings all day. A dashboard wants results now, not tonight. If you send everything as one giant request, every result waits and memory fills up. A streaming method fixes that only if your code handles messages one at a time and knows when each side is done.
+
+## Where it fits
+
+[Service definitions and code generation](/learn/5-backend/grpc/services-and-codegen/) introduced the `.proto` contract and the generated **stub**, the local client object that starts remote calls. Here the contract gains a choice: one message or a sequence in each direction.
+
+```mermaid caption="Where this lesson sits in the gRPC module" alt="Services and codegen leads to this lesson on streaming RPCs, which leads to deadlines, status and interceptors, and then to when to use gRPC."
+flowchart LR
+  A["services-and-codegen<br/>.proto and generated stub"] -->|adds stream keyword| B["streaming-rpcs<br/>this lesson"]
+  B -->|needs time limits and errors| C["deadlines-status-interceptors"]
+  C -->|then compare with alternatives| D["when-to-use-grpc"]
+```
+
+Read left to right: the previous lesson gave you the contract and stub, this lesson adds the choice of one message or many, and the next two lessons cover time limits, errors and when gRPC is the right tool. The [next lesson](/learn/5-backend/grpc/deadlines-status-interceptors/) develops **deadlines**, limits on total call duration, and **status codes**, the final success or failure result. This lesson uses those features only to make the examples finish predictably.
+
+## Intuitive explanation
+
+Imagine a lab technician calling an assistant at a measuring station. The technician can ask for one reading and hear one answer. They can ask once and hear a sequence of readings. They can dictate several readings and receive one total. Or they can dictate readings while the assistant announces running totals.
+
+The call is one conversation. Individual readings are its messages. Saying “that is my last reading” ends the technician's contribution without hanging up: the assistant can still announce the final total.
+
+In gRPC, an **RPC** is one remote procedure call. A **stream** is an ordered sequence of messages within that call. “Client streaming” describes the request direction; “server streaming” describes the response direction. Neither name says which side first opens the call: the client does that for every shape.
+
+| In the phone call | In gRPC |
+|---|---|
+| The phone call | One RPC, carried on one HTTP/2 stream |
+| Each spoken reading | One message |
+| "That is my last reading" | Half-close (`done_writing`) |
+| Hanging up mid-call | Cancellation |
+| "The call went fine" at the end | Final status, sent in the trailers |
+
+The whole contract is four lines of `.proto`. The word `stream` marks a direction that carries many messages:
+
+```protobuf
+rpc Get(Query) returns (Sample);                         // one in, one out
+rpc Watch(Query) returns (stream Sample);                // one in, many out
+rpc Upload(stream Sample) returns (Summary);             // many in, one out
+rpc RunningTotals(stream Sample) returns (stream Summary); // many in, many out
+```
+
+For readings `2`, `3`, and `5`, an upload might return one total, `10`. A live calculation might return `2`, `5`, and `10` as readings arrive, followed by a final summary. That last extra message is allowed. Streaming does not promise equal message counts.
+
+## Core explanation
+
+### Two independent choices
+
+Each direction, request and response, carries either one message or many. Two directions with two options each give four shapes. Here `many` means zero or more messages unless the application contract requires at least one.
+
+| Shape | Client sends | Server sends on successful completion | Sensor example |
+|---|---|---|---|
+| Unary | One request | One response | Read the current value |
+| Server streaming | One request | Many responses | Watch a series of readings |
+| Client streaming | Many requests | One response | Upload readings for one summary |
+| Bidirectional streaming | Many requests | Many responses | Upload while receiving running totals |
+
+**Cardinality** is the word for this count of messages per direction. A method has one cardinality for each direction.
+
+<Figure caption="The four call shapes side by side" alt="Four small sequence sketches. Unary: one arrow right, one arrow left. Server streaming: one arrow right, three arrows left. Client streaming: three arrows right, one arrow left. Bidirectional: three arrows right and four arrows left, interleaved.">
+
+```mermaid alt="Four panels, each with a client and a server. Get has one request and one response. Watch has one request and many responses. Upload has many requests and one response. RunningTotals has many requests and many responses."
+flowchart LR
+  subgraph G["rpc Get(Query) returns (Sample)"]
+    direction LR
+    c1[Client] -->|1 request| s1[Server]
+    s1 -.->|1 response| c1
+  end
+  subgraph W["rpc Watch(Query) returns (stream Sample)"]
+    direction LR
+    c2[Client] -->|1 request| s2[Server]
+    s2 -.->|many responses| c2
+  end
+  subgraph U["rpc Upload(stream Sample) returns (Summary)"]
+    direction LR
+    c3[Client] ==>|many requests| s3[Server]
+    s3 -.->|1 response| c3
+  end
+  subgraph R["rpc RunningTotals(stream Sample) returns (stream Summary)"]
+    direction LR
+    c4[Client] ==>|many requests| s4[Server]
+    s4 -.->|many responses| c4
+  end
+```
+
+<Fragment slot="guide">
+Each box is one call shape with its `rpc` line from `telemetry.proto` as the title. Solid arrows go from client to server and dotted arrows come back. A thick arrow or the words "many" mean a stream in that direction. Compare where the word `stream` sits in each title with which arrows are thick or labeled "many". Timing is omitted here; the sequence diagram further down shows order.
+</Fragment>
+</Figure>
+
+The `stream` keyword before the request type selects client streaming. Before the response type, it selects server streaming. With neither keyword the method is unary; with both it is **bidirectional**, meaning both directions carry sequences. The shape is fixed in the `.proto` file. A client cannot decide at call time to turn `Get` into a stream. See the official [method definitions](https://grpc.io/docs/what-is-grpc/core-concepts/).
+
+A unary response can contain a `repeated` protobuf field, which is a collection inside one message. That is still one response. Streaming instead lets the consumer receive separate complete messages over time. It does not make one huge protobuf message arrive as independently usable field fragments.
+
+### Completion has more than one meaning
+
+Our upload follows this sequence:
+
+1. The client starts `Upload` and sends readings in order.
+2. The server consumes each reading and updates its total.
+3. The client **half-closes**: it signals that no further request messages will arrive.
+4. The server finishes its input loop and returns a summary.
+5. The client observes the response and final RPC status.
+
+Half-closing is directional. It keeps the response side available. **Cancellation** asks to terminate the call; it is not the normal way to say “the upload is complete.” Nor does cancellation undo application work already performed.
+
+In Python's explicit asynchronous writing API, `await call.done_writing()` performs the request half-close. With the request-iterator API, exhausting the iterator does it. A server can also end a call early, for example when rejecting an input. Our successful upload deliberately waits for all readings before responding.
+
+Getting a message does not mean the call succeeded. A response stream can send three good messages and then fail. If you need the complete result, keep reading until the stream ends, and handle errors on the way.
+
+### Ordering is local to a direction
+
+Within one call, request messages retain their order, and response messages retain theirs. There is no universal alternating pattern between the directions. A bidirectional server may answer after every request, send several responses per request, or wait for the client to finish.
+
+Our running-total service chooses one intermediate summary per reading and one final summary. That pairing comes from our code. If a different service answers requests out of application order, include a request identifier in each answer rather than guessing the association from arrival position.
+
+### Streaming requires incremental application code
+
+A **buffer** holds data that is waiting to be used. **Backpressure** makes a fast sender slow down when the receiver cannot keep up. HTTP/2 flow control limits how many unread bytes can be in flight on each call and connection. Your own code can still grow a list or queue without limit, and gRPC cannot stop that.
+
+| Goal | Common wrong way | Better way |
+|---|---|---|
+| Process the first result promptly | Collect all responses before processing | Process each response inside the loop |
+| Finish an upload | Keep its request iterator open forever | Exhaust it or explicitly half-close |
+| Exchange data in both directions | Finish all writes before starting reads | Let one reader and one writer progress together |
+| Bound application memory | Queue every incoming message without a limit | Bound the queue and define what happens when full |
+
+Writing everything first might work for three tiny messages. With larger traffic, both peers can wait for buffer space while neither reads. This is a **deadlock**: each side waits for progress that depends on the other side. Concretely, picture two peers whose receive windows hold 64 KiB, each trying to write 1 MiB before it reads anything:
+
+```mermaid caption="Write-then-read deadlock with small windows" alt="Peer A and peer B each write until the other's 64 KiB window is full. Both writes block, so neither peer reaches its read, and nothing drains."
+flowchart TB
+  A["A writes 1 MiB, B writes 1 MiB<br/>neither has called read yet"] --> B["each side fills the other's 64 KiB window<br/>after 64 KiB, with 960 KiB still unsent"]
+  B --> C["both write calls block<br/>waiting for window space"]
+  C --> D["neither reaches its read call<br/>so no window space is ever freed"]
+  D --> C
+```
+
+The arrow from the last box back to the third is the cycle. Real gRPC windows are often larger (our run's trace shows 4 MiB), but a big enough upload hits the same wall. The [flow-control guide](https://grpc.io/docs/guides/flow-control/) explains that risk and why a completed write is not an application acknowledgment.
+
+## Diagrams and flows
+
+<Figure caption="Three input readings produce four output messages" alt="Client and server exchange running totals. After the third reading, the client half-closes and the server sends a final summary and status.">
+
+```mermaid alt="Time moves downward between Client and Server. Requests 2 and 3 precede totals 2 and 5. Request 5 precedes total 10. Half-close precedes the final summary and OK status."
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: Start RunningTotals
+  C->>S: Sample 2
+  C->>S: Sample 3
+  S-->>C: Total 2
+  S-->>C: Total 5
+  C->>S: Sample 5
+  S-->>C: Total 10
+  C->>S: Request half-close
+  S-->>C: Final total 10
+  S-->>C: Final status OK
+```
+
+<Fragment slot="guide">
+Read downward for one legal schedule, and follow arrowheads to distinguish requests from responses. The two participants are the application peers; the first two requests can precede the first response because the directions are independent. The final summary is application data, while OK belongs to gRPC. Transport buffers and headers are omitted to keep the lifecycle visible.
+</Fragment>
+</Figure>
+
+<Figure caption="The client's application-level view of a streaming call" alt="An active call can become request-half-closed, then finished. Active and half-closed calls can also terminate on error or cancellation.">
+
+```mermaid alt="Active transitions to RequestHalfClosed on done_writing, and to Finished on early completion. RequestHalfClosed transitions to Finished on final status. Both open states can transition to Terminated on failure or cancellation."
+stateDiagram-v2
+  state "Requests and responses open" as Active
+  state "Requests closed; still receiving" as HalfClosed
+  state "Final status observed" as Finished
+  state "Failed or canceled" as Terminated
+  Active --> HalfClosed: done_writing
+  Active --> Finished: server completes early
+  HalfClosed --> Finished: consume through final status
+  Active --> Terminated: failure or cancellation
+  HalfClosed --> Terminated: failure or cancellation
+```
+
+<Fragment slot="guide">
+Start at the upper state and follow the labeled event that actually occurred. These boxes describe application capabilities, not the complete HTTP/2 state machine. Separating half-closed from finished explains why the client must keep receiving after its last write; error paths explain why a message count alone cannot prove success.
+</Fragment>
+</Figure>
+
+Before continuing, predict the effect of removing the half-close from our upload. The server would keep waiting for another reading, so its input loop would never reach the return statement unless the call terminated another way. The Advanced section below shows what that failure looks like for real.
+
+## Code laboratory
+
+The browser cells use only Python's standard library. The network example uses native **CPython 3.13.1**, **grpcio / grpcio-tools 1.85.1**, and **protobuf 7.36.2**; it runs in a terminal because the browser runtime cannot open this native gRPC server. All outputs shown below are checked against executions, not illustrative transcripts.
+
+### Minimal: observe incremental production
+
+A generator yields one item at a time and resumes when asked for the next item. This is a local model of incremental processing, not a simulated network.
+
+```python run title="incremental.py"
+from collections.abc import Iterator
+
+def totals() -> Iterator[int]:
+    total = 0
+    for value in (2, 3, 5):
+        total += value
+        print("processed", value)
+        yield total
+
+stream = totals()
+print("first", next(stream))
+print("remaining", list(stream))
+```
+
+```output
+processed 2
+first 2
+processed 3
+processed 5
+remaining [5, 10]
+```
+
+**Execution flow.** `next` stops at the first `yield`. The later `list` drains the remainder. Actual gRPC can buffer ahead, so do not infer a one-message transport buffer from this Python generator.
+
+### Intermediate: define the four shapes together
+
+Save this complete schema as `telemetry.proto` in your working directory. `Query.count` controls the finite watch example. `Summary.final` is our application marker; it is not gRPC's final status.
+
+```protobuf title="telemetry.proto"
+syntax = "proto3";
+package lesson;
+
+message Query { int32 count = 1; }
+message Sample { int32 value = 1; }
+message Summary {
+  int32 count = 1;
+  int64 total = 2;
+  bool final = 3;
+}
+
+service Telemetry {
+  rpc Get(Query) returns (Sample);
+  rpc Watch(Query) returns (stream Sample);
+  rpc Upload(stream Sample) returns (Summary);
+  rpc RunningTotals(stream Sample) returns (stream Summary);
+}
+```
+
+Run these commands from that directory on macOS with zsh. Creating a virtual environment keeps the dependencies local. The compiler reads the schema and writes the message classes, their type declarations, and the service glue. Successful code generation prints nothing.
+
+```bash title="Install and generate"
+python3 -m venv .venv
+.venv/bin/python -m pip install grpcio==1.85.1 grpcio-tools==1.85.1 protobuf==7.36.2
+.venv/bin/python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out=. telemetry.proto
+```
+
+### Advanced: implement and call every shape
+
+Save this complete program as `demo.py` beside the generated files. It starts a real server on a dynamically selected loopback port, makes four calls, and shuts down. Loopback means this machine only; the selected port varies but is not printed.
+
+`grpc.aio` is gRPC's asynchronous Python API. A coroutine is a function execution that can pause at `await` while an operation completes. `async for` receives items from an asynchronous iterator, waiting for each next item as needed. An `asyncio.TaskGroup` runs its child coroutines concurrently and waits for them on exit. Those children share the event loop, Python's scheduler for asynchronous work.
+
+```python title="demo.py"
+import asyncio
+from collections.abc import AsyncIterator
+
+import grpc
+
+import telemetry_pb2 as pb
+import telemetry_pb2_grpc as rpc
+
+
+class Telemetry(rpc.TelemetryServicer):
+    async def Get(self, request: pb.Query, context: grpc.aio.ServicerContext) -> pb.Sample:
+        return pb.Sample(value=10)
+
+    async def Watch(
+        self, request: pb.Query, context: grpc.aio.ServicerContext
+    ) -> AsyncIterator[pb.Sample]:
+        for value in range(1, request.count + 1):
+            yield pb.Sample(value=value)
+
+    async def Upload(
+        self, requests: AsyncIterator[pb.Sample], context: grpc.aio.ServicerContext
+    ) -> pb.Summary:
+        count = total = 0
+        async for sample in requests:
+            count += 1
+            total += sample.value
+        return pb.Summary(count=count, total=total, final=True)
+
+    async def RunningTotals(
+        self, requests: AsyncIterator[pb.Sample], context: grpc.aio.ServicerContext
+    ) -> AsyncIterator[pb.Summary]:
+        count = total = 0
+        async for sample in requests:
+            count += 1
+            total += sample.value
+            yield pb.Summary(count=count, total=total)
+        # This application sends a final summary after the client half-closes.
+        yield pb.Summary(count=count, total=total, final=True)
+
+
+async def samples() -> AsyncIterator[pb.Sample]:
+    for value in (2, 3, 5):
+        yield pb.Sample(value=value)
+
+
+async def run_client(target: str) -> None:
+    async with grpc.aio.insecure_channel(target) as channel:
+        stub = rpc.TelemetryStub(channel)
+
+        reply = await stub.Get(pb.Query(), timeout=5)
+        print("unary:", reply.value)
+
+        async for sample in stub.Watch(pb.Query(count=3), timeout=5):
+            print("server:", sample.value)
+
+        summary = await stub.Upload(samples(), timeout=5)
+        print("client:", summary.count, summary.total, summary.final)
+
+        call = stub.RunningTotals(timeout=5)
+
+        async def send() -> None:
+            async for sample in samples():
+                await call.write(sample)
+            await call.done_writing()
+
+        async def receive() -> None:
+            while True:
+                reply = await call.read()
+                if reply is grpc.aio.EOF:
+                    break
+                print("bidi:", reply.count, reply.total, reply.final)
+
+        try:
+            # One writer and one reader can progress independently.
+            async with asyncio.TaskGroup() as group:
+                group.create_task(send())
+                group.create_task(receive())
+        finally:
+            if not call.done():
+                call.cancel()
+
+
+async def main() -> None:
+    server = grpc.aio.server()
+    rpc.add_TelemetryServicer_to_server(Telemetry(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    if port == 0:
+        raise RuntimeError("Could not bind a loopback port")
+    await server.start()
+    try:
+        await run_client(f"127.0.0.1:{port}")
+    finally:
+        await server.stop(grace=0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+The demo is not `mypy --strict` clean. The generated `TelemetryStub` and `add_TelemetryServicer_to_server` have no type annotations, and `grpc.aio.ServicerContext` is used without type parameters, so strict mode reports 20 errors even with `types-grpcio` installed. The lesson makes no type-checking claim about generated gRPC code.
+
+Execute the program with the environment's interpreter:
+
+```bash
+.venv/bin/python demo.py
+```
+
+```text title="demo.py output — CPython 3.13.1, grpcio 1.85.1"
+unary: 10
+server: 1
+server: 2
+server: 3
+client: 3 10 True
+bidi: 1 2 False
+bidi: 2 5 False
+bidi: 3 10 False
+bidi: 3 10 True
+```
+
+**Execution flow.** `Get` returns one object. `Watch` yields objects. `Upload` consumes the request iterator and returns one object. `RunningTotals` consumes and yields. The generated stub is the same class for synchronous and asynchronous channels; the channel supplies the asynchronous call behavior here.
+
+For the bidirectional call, one task owns writes and the other owns reads. The reader waits for `grpc.aio.EOF`, the end-of-response marker. It does not stop merely because `final=True` arrived. A failed call raises instead of reaching successful EOF. The task group cancels the other task if one fails, and the `finally` block cancels any unfinished call.
+
+`asyncio.TaskGroup` does not re-raise the child's exception directly. It wraps it in an `ExceptionGroup`, so a plain `except grpc.aio.AioRpcError` around the `async with` will not catch it. Use `except*`, which matches inside the group:
+
+```python
+        except* grpc.aio.AioRpcError as eg:
+            print("failed:", eg.exceptions[0].code())
+```
+
+Placed between the `async with` block and `finally`, this printed `failed: StatusCode.DEADLINE_EXCEEDED` in the broken run shown in the debugging section.
+
+**Common mistake.** Replacing the task group with “await the whole sender, then start receiving” works only while the messages are small enough to sit in buffers. With bigger traffic, the writer blocks and the reader never starts. Another mistake is leaving out `done_writing`: this particular handler sends its final summary only after the request iterator ends. The five-second call timeout is a bound on the entire RPC, not a fresh allowance per message.
+
+**Alternative implementations.** `Upload` demonstrates the request-iterator style, while `RunningTotals` uses explicit `write` and `read`. Choose one style consistently for a call; do not add an iterator to this explicit example. The [AsyncIO API reference](https://grpc.github.io/grpc/python/grpc_asyncio.html) documents the restrictions. The synchronous API uses ordinary iterators and blocking calls; its simpler syntax can suit short worker tasks, but the stream shapes remain identical.
+
+### Debugging: the call that waits forever
+
+The most common streaming failure is silence: no error, no output, then a timeout. Reproduce it on the real system. In `demo.py`, delete the line `await call.done_writing()` and change `stub.RunningTotals(timeout=5)` to `stub.RunningTotals(timeout=1)` so you do not wait five seconds. Run it again.
+
+```text title="demo.py without done_writing, timeout=1 — CPython 3.13.1, grpcio 1.85.1 (traceback abridged)"
+unary: 10
+server: 1
+server: 2
+server: 3
+client: 3 10 True
+bidi: 1 2 False
+bidi: 2 5 False
+bidi: 3 10 False
+  ...
+  | ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception)
+  +-+---------------- 1 ----------------
+    | Traceback (most recent call last):
+    |   File "demo.py", in receive
+    |     reply = await call.read()
+    |   ...
+    | grpc.aio._call.AioRpcError: <AioRpcError of RPC that terminated with:
+    | 	status = StatusCode.DEADLINE_EXCEEDED
+    | 	details = "Stream removed (Deadline Exceeded)"
+```
+
+Diagnose it by asking which side waits for which event:
+
+1. The three `bidi:` lines arrived, so requests flow and the server answers each one. The failure is after them.
+2. The traceback points at `receive`, inside `call.read()`. The client is waiting for the fourth message, the final summary.
+3. The server sends that summary only after its `async for` over the requests ends, and that loop ends only when the client half-closes.
+4. The client never half-closed, because the line is gone. So the client waits for the server, and the server waits for the client.
+5. Only the one-second deadline breaks the tie, with `DEADLINE_EXCEEDED`.
+
+Notice that the first three results looked healthy. Silence after partial output usually means one side is waiting for an end-of-input signal that never came.
+
+Now a second, local bug: the hidden collection.
+
+Suppose a watch endpoint produces readings immediately, but downstream processing starts only after the source ends. Reproduce the order with a finite local source before involving the network.
+
+```python run title="buffering_bug.py"
+from collections.abc import Iterator
+
+def source() -> Iterator[int]:
+    for value in (2, 3):
+        print("produce", value)
+        yield value
+
+print("buffered")
+for value in list(source()):
+    print("consume", value)
+
+print("incremental")
+for value in source():
+    print("consume", value)
+```
+
+```output
+buffered
+produce 2
+produce 3
+consume 2
+consume 3
+incremental
+produce 2
+consume 2
+produce 3
+consume 3
+```
+
+First mark the source's production point and the consumer's processing point. Then look between them for a list conversion, a sort, or a loop that fills a queue without processing. Remove that whole-stream dependency or deliberately process bounded batches. For a live stream that never ends, the first form never starts consuming at all. An asynchronous list comprehension over all responses has the same defect.
+
+### Real world: make the memory budget explicit
+
+Suppose the upload path uses one application queue with capacity 64. Each queued message has at most 4,096 payload bytes, meaning the message's data bytes. One KiB is 1,024 bytes. The queue's payload budget is calculable before any benchmark:
+
+```python run title="queue_budget.py"
+capacity = 64
+max_payload_bytes = 4096
+payload_budget = capacity * max_payload_bytes
+print("queued payload bytes:", payload_budget)
+print("queued payload KiB:", payload_budget // 1024)
+```
+
+```output
+queued payload bytes: 262144
+queued payload KiB: 256
+```
+
+This bounds queued payload, not total process memory: Python objects, in-flight messages, and transport buffers add overhead. `asyncio.Queue(maxsize=64)` makes `await queue.put(item)` wait when full. Also bound message size; 64 arbitrarily large messages are not a useful memory bound. Our tiny demo needs no extra queue because it processes each sample directly.
+
+## Mental model
+
+**One call, two ordered message lanes, one final RPC outcome. Closing your sending lane leaves the receiving lane available.**
+
+This is a simplification: either peer or the network can terminate the call early. It also says nothing about durable storage. A message reaching the other lane does not establish that it has been saved to disk.
+
+## How it works underneath
+
+With native gRPC over HTTP/2, a call occupies an HTTP/2 stream, a logical exchange identified within a connection. Several calls can share a connection. A new application message does not require a new TCP connection or a new RPC.
+
+Each gRPC message has a one-byte compression flag and a four-byte, big-endian payload length before the payload bytes. Big-endian means the most significant byte comes first. This lets the receiver recover message boundaries even when the transport divides bytes differently.
+
+An HTTP/2 DATA frame is a transport container for bytes, not a protobuf message boundary. One message can span frames, and a frame can contain bytes from several messages. The client request side signals its end separately; the server returns final gRPC status in **trailers**, metadata sent at the end of the response. These details are specified in [gRPC over HTTP2](https://github.com/grpc/grpc/blob/v1.85.0/doc/PROTOCOL-HTTP2.md).
+
+Flow control limits how many bytes can be outstanding. When capacity becomes available, sending can advance. Therefore `await call.write(sample)` may wait. Its completion means the framework accepted the operation, not that the peer committed a database transaction. An **application acknowledgment** is a message whose meaning your service defines, such as “sample 42 was stored.”
+
+That distinction changes recovery design. If the connection fails after a write, the sender may not know whether the receiver acted on the sample. Reopening a stream does not automatically resume an application sequence. A service that needs recovery must define identifiers, duplicate handling, and a resume position. Streaming supplies transport behavior; those are application decisions.
+
+## Misconceptions
+
+<Callout type="misconception" title="A list in a unary response is server streaming">
+A repeated field belongs to one protobuf message. Server streaming sends a sequence of separate response messages, so the application can process each before the whole call finishes.
+</Callout>
+
+<Callout type="misconception" title="Bidirectional means I send once, then receive once">
+That schedule is allowed but not required. Our service sends three intermediate summaries and a fourth final summary for three input readings. Define any request-response pairing in your application contract.
+</Callout>
+
+<Callout type="misconception" title="When I finish writing, I should cancel the call">
+Half-close requests and keep reading. Cancellation can discard the opportunity to receive the final summary; it does not mean normal input completion.
+</Callout>
+
+<Callout type="misconception" title="If write returned, the server saved my reading">
+Write completion is not a storage receipt. If durable processing matters, define an acknowledgment that the server sends only after that processing succeeds.
+</Callout>
+
+<Callout type="misconception" title="Streaming guarantees constant memory and faster requests">
+Lists and queues can still grow without bounds, and a stream has setup and per-message costs. Incremental processing can reduce waiting and buffering, but the implementation and workload decide the result.
+</Callout>
+
+<Callout type="still-confused" title="Keep two counters and two completion flags">
+Write down requests sent, responses received, requests closed, and call finished. After three writes, the counters can be `3` and `0`, with both flags false. After `done_writing`, only requests closed changes. After four summaries and successful termination, responses received is `4` and call finished becomes true. The counters need not match, and the completion flags need not change together.
+</Callout>
+
+## In practice
+
+Reuse a channel for related calls rather than opening one per message. Keep one owner for reading and one for writing each bidirectional call. Within each direction, serialize operations: do not launch a separate writer task for every reading. Avoid blocking work on the event-loop thread, because it can delay unrelated calls as well.
+
+For a finite export, server streaming can reduce time to the first usable row. For sensor uploads with one final report, client streaming can keep the server's aggregation state small. Bidirectional streaming is useful when progress or feedback must return while requests are still arriving.
+
+Measure time to first response, messages and bytes per call, buffer occupancy, active call count, and final outcomes. A call that lasts an hour can deliver thousands of messages; “one request per hour” hides the actual load. Slow-consumer tests should send enough data to exercise buffers, since tiny localhost exchanges often conceal write-then-read bugs.
+
+The lab uses an unencrypted loopback connection. For service traffic across machines, configure TLS, which encrypts and authenticates the connection, and enforce application authorization. Limit message sizes, upload duration, and concurrent streams. A client can consume resources while sending very little, so a byte limit alone is insufficient.
+
+Copy these when you need to look inside a call:
+
+```bash title="Tooling and server limits"
+# Print HTTP/2 and flow-control events from the gRPC core while the demo runs.
+# GRPC_VERBOSITY sets how much gRPC logs; GRPC_TRACE picks which subsystems to trace.
+GRPC_VERBOSITY=debug GRPC_TRACE=http,flowctl .venv/bin/python demo.py
+```
+
+```python title="Server options for limits"
+server = grpc.aio.server(
+    options=[
+        # Reject any single incoming message larger than 4 MiB.
+        ("grpc.max_receive_message_length", 4 * 1024 * 1024),
+        # Allow at most 100 simultaneous streams on one connection.
+        ("grpc.max_concurrent_streams", 100),
+    ]
+)
+```
+
+The trace command printed lines such as `UPDATE SETTING INITIAL_WINDOW_SIZE from 65535 to 4194304` in our run. That is the flow-control window growing from the HTTP/2 default of 65,535 bytes to 4 MiB. `grpcurl -plaintext -d @ host:port lesson.Telemetry/Upload` can send a stream of JSON messages from standard input, but it needs server reflection or `-proto telemetry.proto`. We omit it because the demo server picks a random port, exits right away, and has no reflection enabled, and we did not run grpcurl here.
+
+Do not add a stream to a small lookup just because it sounds faster. Unary methods simplify independent retries and routine request accounting. If users only need a refreshed value every minute, unary polling may be adequate. The [later gRPC comparison](/learn/5-backend/grpc/when-to-use-grpc/) considers gRPC-Web, the browser-facing adaptation, and gateways, services that translate between API styles; native Python capabilities should not be assumed for every browser client.
+
+## Design perspective
+
+Start from what the caller needs. Does it send one message or many? Does it want one answer or many? Then write down how each direction ends and what happens after a disconnect.
+
+| Choice | Main benefit | Main cost | Natural completion |
+|---|---|---|---|
+| Unary polling | Short, independent calls | Repeated calls; updates wait for the next poll | One response and status |
+| Server streaming | Results arrive incrementally | One call stays active; client must keep consuming | Server ends responses |
+| Client streaming | Input can be processed incrementally | No sequence of response feedback | Client finishes; server returns summary |
+| Bidirectional streaming | Feedback can overlap input | More lifecycle and concurrency logic | Application defines when to stop input; server finishes |
+
+```mermaid caption="Choose a shape from message needs" alt="Decide whether requests arrive incrementally. If not, one response means unary and incremental responses mean server streaming. If requests do arrive incrementally, one summary means client streaming and incremental feedback means bidirectional streaming."
+flowchart TB
+  Q{"Requests arrive incrementally?"} -->|no| R{"Incremental responses?"}
+  Q -->|yes| S{"Incremental feedback?"}
+  R -->|no| U["Unary"]
+  R -->|yes| SS["Server streaming"]
+  S -->|no| CS["Client streaming"]
+  S -->|yes| BI["Bidirectional streaming"]
+```
+
+Read each branch as an application requirement, not a performance prediction. The first choice is about incoming messages, and the second is about outgoing messages; a large data set alone does not settle either choice.
+
+Consider a device uploading a completed day's readings. If it only needs a final count, choose client streaming and calculate the count without retaining every sample. If the operator must see rejected readings while the upload continues, choose bidirectional streaming and identify those readings in the feedback.
+
+A long-lived call also affects deployment. Existing calls continue using their selected backend; adding a server does not move those active calls to it. Plan how calls finish during shutdown and how clients reconnect. If every sample matters across disconnects, retain a recoverable record outside the transport rather than treating the open call as durable storage.
+
+<Callout type="design" title="The review question">
+“What ends each direction, what is the maximum buffered data, and what can the client safely conclude after a disconnect?” A method signature answers none of those questions by itself.
+</Callout>
+
+## Exercises
+
+Start with message counts, then repair incremental processing, and finish by designing completion and recovery rules. The coding exercises use ordinary Python iterators so they run without a gRPC installation.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain.** Cardinality is a message count rule. Half-close ends one sending direction. Backpressure slows producers to match consumers. Final status reports the RPC outcome; an application acknowledgment has the meaning assigned by the service.
+
+| Python operation | Meaning in this lesson |
+|---|---|
+| `await stub.Get(request)` | Obtain the unary response |
+| `async for item in stub.Watch(request)` | Consume a response stream |
+| `await stub.Upload(iterator)` | Supply a request sequence and obtain one response |
+| `await call.write(message)` | Send one request using the explicit API |
+| `await call.done_writing()` | Half-close requests |
+| `await call.read()` | Receive a message or successful EOF; errors raise |
+
+Keep buffers bounded, handle termination, and record partial progress explicitly when recovery requires it. Never infer durable processing from a successful write alone.
+
+**Interview checks.**
+
+- **Why does a unary message with 10,000 rows remain unary?** Cardinality counts messages, not rows.
+- **Why can the final response arrive after `done_writing`?** The response direction remains open.
+- **Why might a three-message demo pass while a large upload stalls?** Small traffic can fit in buffers without exposing a dependency on reading.
+- **What does a silent bidirectional call that ends in `DEADLINE_EXCEEDED` usually mean?** One side waits for an event, often the half-close, that the other side never sends.
+
+**Connection.** A stream is like a Python iterator that lives across the network: you handle one item at a time, and the call can also stop halfway. The next lesson supplies the deadline and status policy for those partial failures.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Classify all four methods in the schema and explain why three requests can produce four responses.
+- Run the local service, identify its request half-close, and keep reading through response termination.
+- Diagnose eager buffering and choose a stream shape with explicit buffer, completion, and recovery rules.
+</Checkpoint>
+
+<MasteryChecklist />

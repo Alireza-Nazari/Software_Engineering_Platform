@@ -1,0 +1,558 @@
+---
+id: s3/virtual-memory/memory-mapped-files
+code: "3.05.05"
+title: "Memory-mapped files and mmap"
+description: "Read and update files through memory mappings, trace page faults and private writes, and choose a safe mapping strategy."
+stage: 3
+module: virtual-memory
+slug: memory-mapped-files
+order: 5
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S3-M02-I031]
+prerequisites: [s3/virtual-memory/swapping]
+related:
+  - s3/virtual-memory/pages-and-page-tables
+  - s3/virtual-memory/page-faults
+  - s3/number-representation/endianness
+usedLater:
+  - s3/ipc/shared-memory
+forwardRefs:
+  - s3/c-programming/hello-c-with-gcc
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [virtual-memory, mmap, files, page-cache, copy-on-write]
+objectives:
+  - "Trace a mapped byte from its file offset through a page fault to a physical page."
+  - "Predict whether a read-only, shared writable, or private writable mapping changes the file."
+  - "Read a bounded file window and decode a fixed-size record with Python's mmap module."
+  - "Diagnose missing updates, incorrect offsets, and unsafe changes to mapped file sizes."
+  - "Choose between mapping and ordinary file I/O using access patterns and ownership rules."
+mastery:
+  recognize:
+    - "Identify the mapping modes that reject writes, update the file, or keep private changes."
+  explain:
+    - "Draw the state before and after the first read and a private write to a mapped page."
+  implement:
+    - "Calculate an aligned mapping window and decode a record within validated bounds."
+  debug:
+    - "Find a record-offset bug and explain why flushing an ACCESS_COPY mapping cannot save its changes."
+  design:
+    - "Specify who may modify, truncate, and close a mapped file used by several readers."
+  evaluate:
+    - "Compare mapping with buffered reads for random lookups and a one-pass scan."
+references:
+  - title: "mmap — Memory-mapped file support"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/mmap.html
+    section: "mmap constructor, access modes, offset, close, and flush"
+    version: "Python 3.13"
+    why: "Check the Python API, its platform differences, and its resource-lifetime rules."
+    free: true
+    offline: true
+    license: "Python Software Foundation License Version 2; examples additionally Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "mmap(2) — Linux manual page"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/mmap.2.html
+    section: "DESCRIPTION: MAP_SHARED and MAP_PRIVATE; ERRORS; NOTES"
+    version: "Linux man-pages 6.19, 2026-03-19"
+    why: "Connect Python's mapping modes to OS mappings and understand Linux's beyond-EOF SIGBUS behavior."
+    free: true
+    offline: true
+    license: "Linux man-pages permits redistribution; preserve the individual page's copyright and license notice."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "msync(2) — Linux manual page"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/msync.2.html
+    section: "DESCRIPTION: MS_SYNC; RETURN VALUE; ERRORS"
+    version: "Linux man-pages 6.19, 2026-02-11"
+    why: "Understand writeback completion and why unmapping alone is not an explicit persistence boundary."
+    free: true
+    offline: true
+    license: "Linux man-pages permits redistribution; preserve the individual page's copyright and license notice."
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "struct — Interpret bytes as packed binary data"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/struct.html#struct.unpack_from
+    section: "unpack_from; Byte Order, Size, and Alignment; Struct objects"
+    version: "Python 3.13"
+    why: "Decode fixed-size fields directly from a mapping without first making a bytes slice."
+    free: true
+    offline: true
+    license: "Python Software Foundation License Version 2; examples additionally Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A service needs one eight-byte record from a file containing millions of records. Reading the whole file into a Python `bytes` object wastes memory, while a memory mapping lets the service locate the record by its position. The same convenient interface can lose intended updates or crash a reader if the program chooses the wrong mapping mode or another process shortens the file.
+
+{/* Section 2, objectives and prerequisites, is rendered automatically from front matter. */}
+
+## Where it fits
+
+[Swapping and thrashing](/learn/3-systems/virtual-memory/swapping/) explained what happens when active pages exceed available RAM. A file mapping gives virtual pages another source of contents: a file. We use the [page-table](/learn/3-systems/virtual-memory/pages-and-page-tables/) and [page-fault](/learn/3-systems/virtual-memory/page-faults/) mechanisms without rebuilding them here.
+
+```mermaid caption="From virtual memory to shared file data" alt="Page tables and faults lead to file mappings, which lead to shared memory between processes."
+flowchart TB
+  P["Page tables and faults"] -->|connect addresses to bytes| M["File mappings"]
+  M -->|share selected pages| S["Shared memory between processes"]
+```
+
+Read downward: address translation supplies the mechanism, mappings attach file contents, and later processes can use common pages to exchange data.
+
+The next lesson introduces [compiling a C program](/learn/3-systems/c-programming/hello-c-with-gcc/), turning source into an executable. Later, [shared memory between processes](/learn/3-systems/ipc/shared-memory/) adds coordination between programs that access the same memory.
+
+## Intuitive explanation
+
+Suppose a file contains `red\ngreen\nblue\n`. The word `green` begins five positions into a one-based count, or at **byte offset** 4 when counting from zero. A mapping lets Python request `mapped[4:9]` and receive `b"green"`.
+
+Think of a library desk with numbered slots for pages of a book. Reserving slots assigns each slot a book page; it does not bring the whole book to the desk. When you use a missing page, the librarian fetches it. The reserved slots represent virtual addresses, the desk represents RAM, and the book represents the file.
+
+This analogy explains delayed loading. It does not mean each Python read goes to storage. A page already on the desk can be reused, and the operating system can bring neighboring pages ahead of time.
+
+The first laboratory example runs this exact lookup. Before running it, predict whether retrieving five bytes requires a separate five-byte storage operation. It does not: the OS moves and manages pages, while Python asks for particular bytes.
+
+## Core explanation
+
+### What a mapping promises
+
+A **memory-mapped file** associates a range of a process's virtual addresses with a range of file bytes. The OS **kernel**, the part of the operating system that manages memory and files, records that association. The mapping's **backing file** supplies its initial contents.
+
+If a mapping begins at file offset 8192, mapping index 3 refers to file byte 8195. File offsets and mapping indexes are different coordinate systems. Their relationship is:
+
+**file offset = mapping start offset + mapping index**.
+
+Creation reserves virtual address space and records permissions. It does not require every byte to become **resident**, meaning currently present in physical RAM. Accessing an absent page can fault; the kernel makes its data available and lets the interrupted instruction continue. A successful mapping therefore does not promise that later accesses will be fast.
+
+### Choose the write policy explicitly
+
+Python exposes three useful policies. On Unix, `MAP_SHARED` and `MAP_PRIVATE` choose sharing behavior; `PROT_READ` and `PROT_WRITE` separately control permissions. The Python `access` parameter selects a convenient combination.
+
+| Python access | Intended use | Effect of a write |
+|---|---|---|
+| `ACCESS_READ` | Inspect existing data | Python rejects it with `TypeError` |
+| `ACCESS_WRITE` | Shared writable file data | Changes the file-backed contents |
+| `ACCESS_COPY` | Private working changes | Changes this mapping without updating the file |
+
+**Copy-on-write** means private pages are copied when a write needs a separate version. It avoids copying the whole file at creation. Private does not mean a stable snapshot of a concurrently changing file: Linux leaves visibility of later external file changes unspecified. Use an explicit immutability or synchronization rule. See the [Python API](https://docs.python.org/3.13/library/mmap.html) and [Linux mapping modes](https://man7.org/linux/man-pages/man2/mmap.2.html).
+
+### A safe lifecycle
+
+1. Open a regular file in binary mode. A **file descriptor** is the OS handle returned by `file.fileno()`.
+2. Establish a nonempty, stable file size. Finish and flush any buffered Python writes before creating the mapping.
+3. Map the required region with explicit access permissions.
+4. Read or write only within both the mapping and the valid file range.
+5. For intended file updates, request writeback with `mapped.flush()` and handle failures.
+6. Close views that depend on the mapping, then close the mapping and the file.
+
+In Python, a mapping length of zero means “use the file's current size,” not “follow future growth.” Handle an empty file separately. An ordinary slice assignment must replace the same number of bytes; it does not insert text or grow the file.
+
+### Check the range you actually mapped
+
+A mapping can cover just part of a file. For example, a 12-byte window may belong to a file thousands of bytes long. `len(mapped)` reports those 12 accessible bytes; the backing file's size answers a different question. A decoder must check its range against the window it receives.
+
+For a record at local index 7 with width 5, the exclusive end is 12, so it fits exactly. A width of 6 would require an end of 13 and must be rejected. Python slices can silently return fewer bytes when their end exceeds the buffer; do not treat a successful slice as proof that a complete record was available.
+
+| Goal | Common wrong way | Right way |
+|---|---|---|
+| Save an edit | Use `ACCESS_COPY` and flush | Use `ACCESS_WRITE` with a writable file |
+| Read near an arbitrary offset | Pass that offset directly to `mmap` | Align the mapping start, then index within it |
+| Avoid copying the whole file | Immediately evaluate `mapped[:]` | Read selected fields or pass the mapping to a buffer-aware parser |
+| Keep readers valid | Truncate their backing file | Keep that file stable until readers finish |
+
+## Diagrams and flows
+
+### Different virtual addresses can reach one physical page
+
+```mermaid caption="Two shared mappings of the same file region" alt="Process A and process B have separate virtual pages whose page-table entries reach one physical page, backed by the same file region."
+flowchart TB
+  subgraph V["Process address spaces"]
+    A["A: virtual page"]
+    B["B: virtual page"]
+  end
+  A -->|A page-table entry| R["RAM: one file-backed page"]
+  B -->|B page-table entry| R
+  F[("File region on storage")] -->|load when needed| R
+  R -->|write back shared changes| F
+```
+
+Read the two upper arrows as translations, not copies: separate address spaces can reach one RAM page; storage supplies its contents and receives shared writeback.
+
+The drawing shows a resident page. Before the first access, the kernel may know the association without having installed a present page-table entry. Equal physical contents do not require equal virtual addresses.
+
+### Follow one private mapping
+
+Assume one page initially contains `ABCD` followed by unused bytes. This teaching trace excludes prefetching and other writers. Each step shows the state after the operation.
+
+<Stepper title="Map, read, then write privately">
+<Step title="1. Create an ACCESS_COPY mapping">
+
+| State | Value |
+|---|---|
+| Mapping metadata | File page 0; private writes allowed |
+| Present translation | None yet in this trace |
+| File bytes | `ABCD` |
+
+No private data page has been copied. The OS has recorded where the contents will come from.
+</Step>
+<Step title="2. Read mapping index 0">
+
+| State | Value |
+|---|---|
+| Present translation | Points to a resident file-backed page |
+| Result | Integer `65`, the byte value for `A` |
+| File bytes | `ABCD` |
+
+The fault handler supplies the page and retries the read. The page can initially share its physical storage with other readers.
+</Step>
+<Step title="3. Write byte Z at mapping index 0">
+
+| State | Value |
+|---|---|
+| Present translation | Points to a private writable copy |
+| This mapping's bytes | `ZBCD` |
+| File bytes | `ABCD` |
+
+The private write separates this mapping's page from the file-backed page. Flushing cannot turn that private change into a file update.
+</Step>
+</Stepper>
+
+The tables separate translation state from file state; follow the changed translation in step 3 to explain why only this mapping sees `Z`.
+
+```mermaid caption="One possible first-read fault path" alt="A program attempts a load; the kernel handles an absent translation, obtains the file page, installs a translation, and resumes the load."
+sequenceDiagram
+  participant P as Program / CPU
+  participant K as Kernel
+  participant F as File storage
+  P->>K: Fault on absent mapped page
+  alt Page data is not cached
+    K->>F: Request file page
+    F-->>K: Supply bytes
+  else Page data is already cached
+    K->>K: Reuse resident file page
+  end
+  K->>K: Install usable translation
+  K-->>P: Resume interrupted load
+```
+
+Follow time downward: a fault enters the kernel, only the uncached branch needs file I/O, and the resumed load obtains its byte after translation becomes usable.
+
+## Code laboratory
+
+These independent programs were run with **CPython 3.13.1 on macOS 26.6.2, arm64**. They create and remove their own temporary files. Save each block under its displayed filename, or use the matching `.py` file beside this lesson. Run them in a terminal; Python's WebAssembly runtime does not provide native `mmap`.
+
+### Minimal: locate a word
+
+Map a completed file read-only. The temporary-file context closes the mapping before deleting its file.
+
+```python title="read_map.py"
+import mmap
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "colors.bin"
+    path.write_bytes(b"red\ngreen\nblue\n")
+    with path.open("rb") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            print(mapped.find(b"green"))
+            print(mapped[4:9])
+            print(mapped[4])
+```
+
+```output
+4
+b'green'
+103
+```
+
+**Execution flow.** `find` returns a mapping index, the slice produces a new `bytes` value, and indexing one byte returns an integer. The five-byte slice copies five bytes; the mapping itself did not create a full Python copy of the file.
+
+### Intermediate: update existing bytes
+
+The byte sequence `count=007\n` has three digits at offsets 6 through 8. Replace exactly those bytes.
+
+```python title="edit_map.py"
+import mmap
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "counter.bin"
+    path.write_bytes(b"count=007\n")
+    with path.open("r+b") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_WRITE) as mapped:
+            mapped[6:9] = b"008"
+            mapped.flush()
+    print(path.read_bytes())
+```
+
+```output
+b'count=008\n'
+```
+
+**Common mistake.** Opening with `wb` truncates an existing file. Use `r+b` to preserve its contents while allowing updates. This example has one writer; it does not implement a safe shared counter.
+
+### Advanced: map a window around an unaligned request
+
+**Alignment** restricts a mapping's starting file offset to multiples of the OS allocation granularity. Query `mmap.ALLOCATIONGRANULARITY`; do not assume 4096 bytes. For requested offset `start`, round down to `base`, retain `delta = start - base`, and map `delta + count` bytes.
+
+```python title="map_window.py"
+import mmap
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "window.bin"
+    granularity = mmap.ALLOCATIONGRANULARITY
+    path.write_bytes(b"." * granularity + b"prefix:VALUE:end")
+    start = granularity + 7
+    count = 5
+    base = start - start % granularity
+    delta = start - base
+    with path.open("rb") as file:
+        with mmap.mmap(
+            file.fileno(), delta + count,
+            access=mmap.ACCESS_READ, offset=base,
+        ) as mapped:
+            print(delta, len(mapped))
+            print(mapped[delta:delta + count])
+```
+
+```output
+7 12
+b'VALUE'
+```
+
+**Execution flow.** The mapping starts at the page containing the requested bytes. Seven prefix bytes belong to the mapping but not to the requested result. The output stays the same across different allocation granularities. The coding exercise adds checks for invalid requests.
+
+### Real world: retrieve a fixed-size record
+
+A **fixed-size record** occupies the same number of bytes for every entry. Our teaching format contains two unsigned four-byte little-endian integers per record: an identifier and a quantity. `Struct("<II")` defines that layout, and `unpack_from` decodes directly from the supplied buffer. [Endianness](/learn/3-systems/number-representation/endianness/) determines how each field's bytes represent its value.
+
+```python title="lookup_record.py"
+import mmap
+import struct
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+RECORD = struct.Struct("<II")
+
+def lookup(path: Path, index: int) -> tuple[int, int]:
+    with path.open("rb") as file:
+        size = file.seek(0, 2)
+        if size % RECORD.size:
+            raise ValueError("incomplete record")
+        if not 0 <= index < size // RECORD.size:
+            raise IndexError("record index out of range")
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            identifier, quantity = RECORD.unpack_from(mapped, index * RECORD.size)
+            return int(identifier), int(quantity)
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "inventory.bin"
+    path.write_bytes(b"".join(RECORD.pack(i, q) for i, q in [(10, 3), (20, 9), (30, 2)]))
+    print(lookup(path, 1))
+    try:
+        lookup(path, 3)
+    except IndexError as error:
+        print(error)
+```
+
+```output
+(20, 9)
+record index out of range
+```
+
+**Execution flow.** Validate complete records and the requested index before mapping, then multiply the index by eight. `unpack_from` avoids an intermediate byte slice, although it still creates Python result objects. The file must remain unchanged throughout; the size check cannot protect against a concurrent truncation.
+
+**Alternative implementations.** For one lookup, `seek` followed by an eight-byte `read` is simpler. For many lookups, keep one mapping open across them instead of repeatedly paying setup costs. The function deliberately bounds the resource lifetime for a small demonstration.
+
+### Debugging demonstration: an edit that disappears
+
+Run the same edit under two policies. This is an intentional wrong-mode demonstration, not a failed disk write.
+
+```python title="debug_mode.py"
+import mmap
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "mode.bin"
+    for label, mode in [("copy", mmap.ACCESS_COPY), ("shared", mmap.ACCESS_WRITE)]:
+        path.write_bytes(b"cat")
+        with path.open("r+b") as file:
+            with mmap.mmap(file.fileno(), 0, access=mode) as mapped:
+                mapped[0:1] = b"b"
+                mapped.flush()
+                print(label, "mapping:", mapped[:])
+        print(label, "file:", path.read_bytes())
+```
+
+```output
+copy mapping: b'bat'
+copy file: b'cat'
+shared mapping: b'bat'
+shared file: b'bat'
+```
+
+Debug in this order: inspect the access mode, compare mapped bytes with a fresh file read, confirm the intended byte range, then check writeback failures. Adding another `flush()` cannot correct `ACCESS_COPY`; the file was never the destination of its writes.
+
+## Mental model
+
+**A mapping is an address-based window onto file bytes, with a policy for writes.** Ask three questions: which file range, which resident pages, and whose changes?
+
+“Window” is a simplification. Private writes can separate a page from its file source, and using the window may pause the program while a fault is resolved. It is neither a promise of permanent residency nor a transaction.
+
+## How it works underneath
+
+The kernel keeps metadata describing mapped address ranges, file offsets, and permissions. Page tables supply usable translations for resident pages. These are separate jobs: knowing that an address belongs to a file does not imply the CPU can already access its bytes.
+
+For ordinary buffered file I/O on Linux, the **page cache** holds file contents in RAM. File mappings use that cache too. A buffered `read` typically copies cached bytes into the application's buffer; a mapping lets address translation expose file-backed pages directly. Python operations can still allocate copies on top of that mechanism.
+
+On a first access, a fault may only need a translation for already-cached data. If storage must supply the page, the wait is much longer. The OS may also perform **read-ahead**, fetching nearby pages in anticipation of future access. A first-touch fault therefore does not correspond neatly to one physical disk read.
+
+A shared write makes a page **dirty**: its RAM contents contain changes that need writeback. A private write instead creates a process-private version. Clean file-backed pages can be discarded and loaded again; private modified pages cannot be reconstructed from the original file and may need swap under memory pressure.
+
+Page granularity also explains memory costs. In a teaching system with 4096-byte pages, reading one byte from each of three previously absent pages can require three pages of resident data, not three bytes. The OS may fetch additional neighbors too. A workload that repeatedly uses nearby records therefore behaves differently from one that jumps across a large file, even when both return the same number of record bytes.
+
+Keep three properties separate: **visibility** means another reader can observe a change; **durability** means it survives the specified failure; **atomicity** means an update is observed as one indivisible operation. Shared mappings address visibility. Writeback addresses persistence. Neither makes a multi-field update atomic. On Linux, [`msync` with `MS_SYNC`](https://man7.org/linux/man-pages/man2/msync.2.html) waits for the requested update to complete; that is not a database commit protocol.
+
+Closing a mapping releases the virtual range. It does not require the OS to evict the corresponding cached file pages. Likewise, closing the original file descriptor and unmapping are distinct operations; nested Python contexts make both lifetimes explicit.
+
+## Misconceptions
+
+<Callout type="misconception" title="Mapping a huge file needs that much RAM immediately">
+It needs virtual address space. Resident memory depends on accessed pages, private modifications, and OS policy. A file larger than RAM may be usable, but repeatedly touching too much of it can still cause thrashing.
+</Callout>
+
+<Callout type="misconception" title="Private means I have a frozen copy of the whole file">
+Private describes where your writes go. It does not create a whole-file snapshot or isolate you from every external file change. Keep the backing file stable when you need stable reads.
+</Callout>
+
+<Callout type="misconception" title="Flush makes my shared counter safe">
+A read, increment, and write can overlap another writer's operations. Flushing does not serialize those steps or prevent lost updates. A lock or another explicit coordination protocol must protect the operation.
+</Callout>
+
+<Callout type="misconception" title="Every operation on a mapping is zero-copy">
+`mapped[:]` constructs a full `bytes` copy. Slicing a small range copies that range. A buffer-aware decoder avoids the intermediate slice, but decoding still produces result objects.
+</Callout>
+
+<Callout type="misconception" title="A successful size check makes later access safe">
+Another process can shorten the file afterward. On Linux, touching a mapped page beyond the new end can deliver `SIGBUS`, an OS signal that normally terminates the process. Prevent truncation during use; a Python bounds check alone cannot enforce that agreement.
+</Callout>
+
+<Callout type="still-confused" title="Keep three separate rows">
+Write three rows on paper: file bytes, shared RAM bytes, and private RAM bytes. Begin with `cat` in the file row. For a shared edit, change shared RAM to `bat`; writeback copies that state toward the file. For a private edit, put `bat` only in the private row. The original file remains `cat`. This explains the debugging output without needing to remember a flag name.
+</Callout>
+
+## In practice
+
+Read-only mappings fit stable binary indexes, model data, and repeated random lookups. Open them once per useful lifetime, validate the format, and document who owns the backing file. Prefer sequential buffered reads for a one-pass scan unless measurement shows a reason to map.
+
+From this lesson's directory, run the supplied programs:
+
+```bash title="Terminal: native Python verification"
+python3 read_map.py
+python3 edit_map.py
+python3 map_window.py
+python3 lookup_record.py
+python3 debug_mode.py
+```
+
+Each command reproduces its corresponding output above. These commands use neither Linux-only process inspection nor privileged operations.
+
+**Performance.** Compare the same workload with ordinary reads. Separate a **warm-cache** run, whose data is already in RAM, from a **cold-cache** run that needs storage access. Measure total request latency and resident memory, not just how quickly the mapping constructor returns. Reopening a file does not reliably make its cache cold.
+
+**Security and concurrency.** Read-only permissions prevent accidental writes through your mapping. They do not stop another process modifying the file. Validate lengths, record boundaries, and field values; use access controls and an ownership agreement to keep the backing data stable. Several processes may share physical pages, but simultaneous writers still need coordination.
+
+**Resource lifetime.** A `memoryview` is a view of a buffer without copying its bytes. Release such views before closing their mapping; CPython refuses to close a mapping with exported views. Keep values that must outlive the mapping as independent decoded objects or deliberate copies.
+
+**When not to bother.** A small configuration file, a growing text log, and a single pass over input usually work well with ordinary reads. Mapping introduces lifetime, alignment, and external-change obligations that these jobs may not need.
+
+## Design perspective
+
+| Approach | Good fit | Main cost or obligation |
+|---|---|---|
+| Buffered read loop | One sequential pass | Manage a reusable buffer; copies data into it |
+| Read entire file | Small, stable input | Allocate memory proportional to file size |
+| Read-only mapping | Repeated indexed access | Stable backing file; page-fault latency |
+| Shared writable mapping | Deliberate file-backed shared state | Writer coordination and recovery design |
+| Private writable mapping | Temporary local transformations | Modified pages consume private memory; no file updates |
+
+```mermaid caption="Choose the access method before choosing a mapping mode" alt="A single scan leads to buffered reads. Repeated indexed access to a stable file leads to read-only mapping, private mapping for disposable edits, or shared mapping for coordinated saved edits."
+flowchart TB
+  Q{"Repeated indexed access?"} -->|no| R["Start with buffered reads"]
+  Q -->|yes| S{"File stable during use?"}
+  S -->|no| O["Establish ownership first"]
+  S -->|yes| W{"Need writes?"}
+  W -->|no| RO["Read-only mapping"]
+  W -->|private disposable edits| P["Private mapping"]
+  W -->|save shared edits| C["Shared mapping plus coordination"]
+```
+
+Follow the questions from workload to ownership to writes; the final choice includes the obligations needed to keep the chosen mode correct.
+
+Consider a catalog service with many readers and occasional updates. Separate, immutable file generations let each reader finish against one stable version while new readers open a new version. This avoids truncating active mappings. The design must still define publication, validation, and when old readers release resources. Crash-safe publication requires its own filesystem-specific persistence rules.
+
+<Callout type="design" title="The review question">
+“Who can change or truncate this backing file while readers use it, and what must remain correct after a crash?” A mapping API cannot answer those ownership and recovery questions for the application.
+</Callout>
+
+## Exercises
+
+Start by classifying writes. Then calculate a safe window, repair a record reader, and design ownership for a shared catalog. The coding exercises use portable arithmetic and byte buffers so their tests run in the browser; the laboratory exercises the actual OS mappings.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** A mapping connects an address range to file offsets. Residency concerns RAM. Copy-on-write separates private changes. A dirty file page needs writeback. Visibility, durability, and atomicity answer different questions.
+
+| Python 3.13 operation | Meaning |
+|---|---|
+| `mmap.mmap(fd, 0, access=mmap.ACCESS_READ)` | Map the current nonempty file read-only |
+| `mmap.ALLOCATIONGRANULARITY` | Required unit for starting offsets |
+| `len(mapped)` | Mapping length, which may be shorter than the file |
+| `mapped.find(b"key")` | Mapping-relative match index, or `-1` |
+| `mapped.flush()` | Request writeback of file-backed changes |
+| `record.unpack_from(mapped, offset)` | Decode at a mapping-relative byte offset |
+
+**Rules.** Make permissions explicit. Validate before decoding. Keep file size stable. Release views before unmapping. Use a separate protocol for concurrent updates and recovery.
+
+**Interview check.** Why can a mapped read block without calling `read()`? Its address access can fault and require storage I/O. Why can a large mapping use little RAM? Virtual space describes possible accesses; physical pages are supplied as needed. Why does changing one byte privately cost more than one byte? Protection and copying operate at page granularity.
+
+**Connection.** The earlier swapping lesson explains the cost when the active mapped pages no longer fit in RAM. Later shared-memory work adds the coordination missing from the single-writer examples here.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a mapped read and a private write, labeling virtual addresses, resident pages, and file bytes.
+- Run the lookup and debugging programs, then repair an incorrect offset or access mode and explain the observed output.
+- Choose an access method for a workload and state its file-ownership, coordination, and persistence obligations.
+</Checkpoint>
+
+<MasteryChecklist />

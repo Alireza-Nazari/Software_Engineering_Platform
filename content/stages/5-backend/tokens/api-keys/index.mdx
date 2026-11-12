@@ -1,0 +1,635 @@
+---
+id: s5/tokens/api-keys
+code: "5.12.07"
+title: "API keys: generation, hashing at rest, scoping and rotation"
+description: "Generate API keys, verify them without storing the original secret, enforce narrow permissions, and replace keys without leaving old access open."
+stage: 5
+module: tokens
+slug: api-keys
+order: 7
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M07-I023, S5-M07-I023-01, S5-M07-I023-02, S5-M07-I023-03, S5-M07-I023-04]
+prerequisites: [s5/tokens/opaque-tokens]
+related: []
+usedLater: [s5/oauth-and-oidc/oauth-roles-scopes-consent]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [api-keys, authentication, authorization, secrets, rotation]
+objectives:
+  - "Generate a key with 32 random secret bytes and a separate public identifier."
+  - "Verify a presented key against a stored digest without recovering the original secret."
+  - "Enforce an exact scope, resource ownership, expiration, and revocation before permitting an operation."
+  - "Debug a permission check that accidentally treats scope names as substrings."
+  - "Plan routine rotation and emergency revocation with measurable completion conditions."
+mastery:
+  recognize:
+    - "Identify which key fields are public metadata and which must remain secret."
+  explain:
+    - "Explain why hashing a predictable string does not make a secure key."
+  implement:
+    - "Generate a key and reject a changed secret, missing scope, wrong owner, revoked key, and expired key."
+  debug:
+    - "Reproduce and repair a substring-based scope bypass with a regression test."
+  design:
+    - "Design a rotation procedure with a bounded overlap and a separate compromise path."
+  evaluate:
+    - "Evaluate whether caching permits revoked keys longer than a stated revocation deadline."
+references:
+  - title: "secrets — Generate secure random numbers for managing secrets"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/secrets.html#generating-tokens
+    section: "Generating tokens; How many bytes should tokens use?; Other functions"
+    version: "Python 3.13"
+    why: "Documents explicit random byte counts, URL-safe encoding, and compare_digest."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "hashlib — Secure hashes and message digests"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/hashlib.html#usage
+    section: "Usage; Hash algorithms; Key derivation"
+    version: "Python 3.13"
+    why: "Explains bytes, digests, SHA-256, and why password hashing has different requirements."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "REST Security Cheat Sheet"
+    author: OWASP Cheat Sheet Series Team
+    type: docs
+    url: https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html#api-keys
+    section: "API Keys; HTTPS; Sensitive information in HTTP requests"
+    version: "Living document, checked 2026-11-12"
+    why: "Connects key handling to transport protection, access control, and avoiding credential leakage through URLs."
+    free: true
+    offline: true
+    license: "CC BY-SA 4.0"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Secrets Management Cheat Sheet"
+    author: OWASP Cheat Sheet Series Team
+    type: docs
+    url: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html#27-secret-lifecycle
+    section: "2.7 Secret Lifecycle; 2.6 Auditing"
+    version: "Living document, checked 2026-11-12"
+    why: "Provides operational context for creating, rotating, revoking, and expiring credentials."
+    free: true
+    offline: true
+    license: "CC BY-SA 4.0"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A nightly reporting job needs to read one customer's reports without someone signing in every night. If its API key also permits deleting every customer's data, one leaked configuration file can become a service-wide incident. If replacing the key disables every running worker at once, routine maintenance becomes an outage.
+
+## Where it fits
+
+The previous lesson, [opaque tokens](/learn/5-backend/tokens/opaque-tokens/), introduced credentials whose meaning lives in a server-side record. An **API key** is a credential issued to a program or integration so an API can recognize its requests. Here we build the record and its lifecycle; we do not need to repeat token introspection.
+
+Next comes [OAuth roles, scopes, and consent](/learn/5-backend/oauth-and-oidc/oauth-roles-scopes-consent/). **OAuth** is an authorization framework for granting an application limited access, often on a person's behalf.
+
+```mermaid caption="From an opaque token to an integration credential" alt="Opaque tokens lead to API key records, which lead to delegated access with OAuth."
+flowchart TB
+  O["Opaque tokens"] -->|look up meaning| K["API key record"]
+  K -->|extend permission grants| A["OAuth and consent"]
+```
+
+Read downward: the server-side record stays central; the next lesson adds the parties and consent involved in granting access.
+
+## Intuitive explanation
+
+Imagine a building that issues copying-resistant access badges. A badge has a visible serial number and a hidden credential that its reader checks. The reception desk's record says which organization owns the badge, which doors it opens, and when access ends.
+
+Our reporting job gets the software equivalent. Its public **key identifier** selects a record. Its **secret** proves possession of the issued credential. Its **scope** names a permitted action, such as `reports:read`. Knowing the serial number alone must never open a door.
+
+Consider a read-only badge for Acme. The check below starts *after* the secret has been verified. Watch the two separate questions: may it read reports, and are these Acme's reports?
+
+```python run title="permission_questions.py"
+scopes = frozenset({"reports:read"})
+key_owner = "acme"
+print("read Acme:", "reports:read" in scopes and key_owner == "acme")
+print("write Acme:", "reports:write" in scopes and key_owner == "acme")
+print("read Other:", "reports:read" in scopes and key_owner == "other")
+```
+
+```output
+read Acme: True
+write Acme: False
+read Other: False
+```
+
+**Execution flow.** Exact set membership checks the action; equality checks ownership. A correct action alone cannot authorize another customer's data.
+
+The badge analogy has one limit: copying a software secret is easy once someone sees it. This lesson uses **bearer authentication**: whoever presents the secret can use the key. It proves possession, not the identity of the human sitting at a keyboard.
+
+## Core explanation
+
+### Generation: make guessing infeasible
+
+A **cryptographically secure random generator** produces values designed to resist prediction, even when an attacker sees other outputs. Python's `secrets` module gets randomness from the operating system. Use `secrets.token_urlsafe(32)` for a secret derived from 32 random bytes; the argument counts bytes, not displayed characters. [Python's secrets documentation](https://docs.python.org/3.13/library/secrets.html#generating-tokens) specifies this behavior.
+
+A byte has eight bits, so 32 independent random bytes provide 256 bits of **entropy**, or uncertainty. There are `2**256` possible byte sequences. Against one uniformly generated secret, one independent guess succeeds with probability `1 / 2**256`. Encoding those bytes as text changes their representation, not the number of possibilities.
+
+We choose the format `sea_test_<identifier>.<secret>`. It is our teaching format, not an API-key standard. `sea_test_` labels the environment, the identifier is 16 hexadecimal characters, and the secret is 43 URL-safe characters. The prefix and identifier contribute no security assumption: treat them as public.
+
+Do not generate secrets from timestamps, account names, counters, or Python's simulation-oriented `random` generator. Hashing a timestamp still gives an attacker only timestamps to guess. Issue independent keys for separate integrations so one can be retired without disabling the others.
+
+### Hashing at rest: store a verifier
+
+**At rest** means stored in a database, file, or backup. A **cryptographic hash** maps input bytes to a fixed-size result called a **digest**. **SHA-256** is the hash used here; it produces 32 bytes. The verifier hashes the complete presented token and compares the result with the stored digest. It never decrypts anything. [Python's hashlib documentation](https://docs.python.org/3.13/library/hashlib.html#usage) describes this digest interface.
+
+The issuing service returns the original token once through a protected channel. It then keeps only its digest and metadata. Losing the client's copy requires issuing another key. There is no “show this secret again” operation in this design.
+
+Our client must retain the original secret to make requests. Hash-only storage applies to the service *verifying its own issued keys*. A service calling someone else's API needs a protected, recoverable copy of that external credential.
+
+| Stored field | Purpose | Secret? |
+|---|---|---|
+| `key_id` | Select one record and identify it in audit events | No |
+| `digest` | Verify the complete presented token | Protect it, but never accept it as a credential |
+| `owner` | Bind the key to an account | No credential, but account data can be private |
+| `scopes` | List permitted operations | No |
+| `expires_at`, `revoked` | Bound the key's lifetime | No |
+
+For this uniformly random 256-bit secret, fast SHA-256 verification is a reasonable design: exhaustive guessing is already infeasible. This reasoning does **not** apply to human passwords, which have far fewer likely candidates. Passwords need a purpose-built, salted, expensive password hash. A **salt** is a non-secret random value combined with a password before hashing to prevent reuse of precomputed guesses across records.
+
+### Scoping: authentication is only the first check
+
+**Authentication** establishes which valid credential was presented. **Authorization** decides whether that credential may perform this operation on this resource. Apply **least privilege**: grant only the actions and resources the integration needs.
+
+For a request to read report 42:
+
+1. Parse the credential using a bounded, documented format.
+2. Load its record using the public identifier.
+3. Hash the complete credential and compare fixed-length digest bytes.
+4. Reject revoked keys and keys whose expiration time has arrived.
+5. Require the exact `reports:read` scope.
+6. Load report 42 and check its stored owner against the key's owner.
+
+The route supplies the required scope. The database supplies the resource owner. Neither value should come from a caller's claim about what it deserves. A key-creation endpoint must also authorize the person creating it; recognizing a scope name is not permission to grant that scope.
+
+**Deny by default** means that any missing requirement causes rejection. An empty scope set grants nothing. A read scope does not imply write access, and the substring `reports:read` inside `reports:read-all` is not an exact match.
+
+### Rotation: replace a credential, then close the old path
+
+**Rotation** replaces an existing secret with a newly generated one. **Revocation** deliberately stops accepting a key. **Expiration** stops accepting it at a preset time. These are different events: creating a replacement does not revoke its predecessor. [OWASP's secret lifecycle guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html#27-secret-lifecycle) treats each as a separate operation.
+
+For routine rotation, issue a new record, deploy its secret to clients, verify successful use, and revoke the old record by a stated deadline. The **overlap window** is the bounded interval in which both keys work. It allows workers to update at different times.
+
+If the old secret leaked, routine overlap may preserve an attacker's access. Revoke the compromised key promptly and deploy a replacement through a trusted channel. An availability impact can be preferable to continued unauthorized access.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Hide a key in storage | Base64-encode the original | Store a digest on the verifying service |
+| Check permission | Search a comma-separated string | Match an exact scope in a set |
+| Rotate | Overwrite the old digest immediately | Keep two distinct records for bounded overlap |
+| Recover from a leak | Delete the leaked file only | Revoke the key and investigate its use |
+
+## Diagrams and flows
+
+```mermaid caption="One authenticated request still needs authorization" alt="A client sends a key to the API, which reads a key record, verifies the secret and status, and asks a handler to check the report owner before returning a result."
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant K as Key store
+  participant H as Report handler
+  C->>A: HTTPS request with key header
+  A->>K: Look up public key ID
+  K-->>A: Digest, owner, scopes, status
+  A->>A: Check digest, expiry, revocation
+  alt Invalid credential
+    A-->>C: Authentication rejected
+  else Valid credential
+    A->>H: Verified identity and scopes
+    H->>H: Check action and stored report owner
+    H-->>A: Authorized result or denial
+    A-->>C: Response
+  end
+```
+
+Read from top to bottom: the client carries the secret, the store supplies trusted policy, and the handler checks the actual resource; separating these checks prevents a valid key from becoming universal access. The report lookup is inside the handler for brevity.
+
+```mermaid caption="The lifetime of one key record" alt="An issued key becomes active, may enter retirement during rotation, and eventually becomes revoked or expired. Terminal states do not reactivate."
+stateDiagram-v2
+  [*] --> Active: Issue key
+  Active --> Retiring: Start routine rotation
+  Retiring --> Revoked: Finish migration or deadline
+  Active --> Revoked: Leak or explicit removal
+  Active --> Expired: Reach expiration time
+  Retiring --> Expired: Reach expiration time
+  Revoked --> [*]: Reject future checks
+  Expired --> [*]: Reject future checks
+```
+
+Follow one record through time: active and retiring keys remain usable within their permissions, while revoked and expired keys fail; replacement creates a separate record rather than a path back from revocation. `Retiring` describes the operator's procedure and is not a field in our small lab.
+
+<Figure caption="Routine rotation changes two records at different times" alt="Three steps show only the old key active, both keys active, then only the new key active." download={false}>
+<Stepper title="Predict which workers can still connect">
+<Step title="Before rotation">
+
+| Old key | New key | Client configuration |
+|---|---|---|
+| Active | Not issued | All workers use old |
+
+Record which integration owns this key and choose the retirement deadline.
+</Step>
+<Step title="During bounded overlap">
+
+| Old key | New key | Client configuration |
+|---|---|---|
+| Active | Active | Workers migrate to new |
+
+Check successful requests using the new identifier. Include infrequent scheduled workers in the migration check.
+</Step>
+<Step title="After retirement">
+
+| Old key | New key | Client configuration |
+|---|---|---|
+| Revoked | Active | All expected workers use new |
+
+Verify that a request using the old key fails. Creating the replacement alone would not produce this state.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Read each row as the state after that step: the old credential remains available during migration, then an explicit revocation closes its access; the overlap deadline prevents forgotten workers from extending it forever.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These examples use the Python 3.13 standard library. Outputs were checked with **CPython 3.13.1** and **Pyodide, Python 3.14.2**. Each runnable cell is independent. Random values vary, but the examples print lengths and decisions, so their displayed output is deterministic. No example contacts a service or uses an existing API key.
+
+### Minimal: generate without printing the secret
+
+Generate an identifier separately so logs can name the record without revealing the credential.
+
+```python run title="generate_key.py"
+import secrets
+
+key_id = secrets.token_hex(8)
+secret = secrets.token_urlsafe(32)
+credential = f"sea_test_{key_id}.{secret}"
+print("identifier characters:", len(key_id))
+print("secret characters:", len(secret))
+print("credential characters:", len(credential))
+```
+
+```output
+identifier characters: 16
+secret characters: 43
+credential characters: 69
+```
+
+**Common mistake.** Asking for 32 *characters* and assuming that means 256 random bits. Our security calculation uses the 32 input bytes, regardless of text encoding.
+
+### Intermediate: compare digests, never recover the key
+
+A public teaching string makes the transformation reproducible. It is intentionally unsuitable as a real secret; issuance in the next cell uses secure randomness.
+
+```python run title="digest_verification.py"
+from hashlib import sha256
+from secrets import compare_digest
+
+def digest(value: str) -> bytes:
+    return sha256(value.encode("utf-8")).digest()
+
+example = "INERT-TEACHING-STRING"
+stored = digest(example)
+print("digest bytes:", len(stored))
+print("same credential:", compare_digest(digest(example), stored))
+print("changed credential:", compare_digest(digest(example + "x"), stored))
+print("digest used as credential:", compare_digest(digest(stored.hex()), stored))
+```
+
+```output
+digest bytes: 32
+same credential: True
+changed credential: False
+digest used as credential: False
+```
+
+**Execution flow.** Both issuance and verification apply the same byte encoding and hash. `compare_digest` reduces timing leakage from the comparison; it does not make database lookup or the whole request constant-time. The saved digest is never an alternative login value.
+
+### Advanced: enforce the whole lifecycle
+
+The following is also saved beside this lesson as `api_key_lab.py`. Times are integer seconds on a simulated clock: `100`, `200`, and `300` are test values. A deployed service would supply trusted server time and persistent storage.
+
+`issue` and `revoke` represent trusted administrative operations. They are not public endpoints. `permits` expects the handler to supply its required scope and the resource's stored owner. Read the checks in `authenticate` before looking at the demonstration.
+
+```python run title="api_key_lab.py"
+"""Offline API-key lifecycle model; no network, accounts, or paid APIs."""
+
+from dataclasses import dataclass, replace
+from hashlib import sha256
+import re
+import secrets
+
+
+@dataclass(frozen=True)
+class KeyRecord:
+    key_id: str
+    digest: bytes
+    owner: str
+    scopes: frozenset[str]
+    expires_at: int
+    revoked: bool = False
+
+
+class KeyStore:
+    def __init__(self) -> None:
+        self.records: dict[str, KeyRecord] = {}
+
+    def issue(
+        self, owner: str, scopes: frozenset[str], now: int, expires_at: int
+    ) -> tuple[str, str]:
+        # Only a trusted, authorized administrator calls this method.
+        allowed = frozenset({"reports:read", "reports:write"})
+        if not owner or not scopes or not scopes <= allowed or expires_at <= now:
+            raise ValueError("invalid issuance policy")
+        key_id = secrets.token_hex(8)
+        while key_id in self.records:
+            key_id = secrets.token_hex(8)
+        token = f"sea_test_{key_id}.{secrets.token_urlsafe(32)}"
+        self.records[key_id] = KeyRecord(
+            key_id, sha256(token.encode("ascii")).digest(),
+            owner, scopes, expires_at,
+        )
+        return key_id, token
+
+    def authenticate(self, token: str, now: int) -> KeyRecord | None:
+        # Bound work before parsing; accept exactly our issued format.
+        if len(token) != 69:
+            return None
+        match = re.fullmatch(r"sea_test_([0-9a-f]{16})\.[A-Za-z0-9_-]{43}", token)
+        if match is None:
+            return None
+        record = self.records.get(match.group(1))
+        if record is None:
+            return None
+        candidate = sha256(token.encode("ascii")).digest()
+        if not secrets.compare_digest(candidate, record.digest):
+            return None
+        if record.revoked or now >= record.expires_at:
+            return None
+        return record
+
+    def permits(
+        self, token: str, required: str, resource_owner: str, now: int
+    ) -> bool:
+        record = self.authenticate(token, now)
+        return (
+            record is not None
+            and record.owner == resource_owner
+            and required in record.scopes
+        )
+
+    def revoke(self, key_id: str) -> None:
+        self.records[key_id] = replace(self.records[key_id], revoked=True)
+
+
+def main() -> None:
+    store = KeyStore()
+    scopes = frozenset({"reports:read"})
+    old_id, old = store.issue("acme", scopes, now=100, expires_at=200)
+    print("read own:", store.permits(old, "reports:read", "acme", 110))
+    print("write own:", store.permits(old, "reports:write", "acme", 110))
+    print("read other:", store.permits(old, "reports:read", "other", 110))
+
+    changed = old[:-1] + ("A" if old[-1] != "A" else "B")
+    print("wrong secret:", store.authenticate(changed, 110) is not None)
+    print("digest as key:", store.authenticate(store.records[old_id].digest.hex(), 110) is not None)
+
+    _, new = store.issue("acme", scopes, now=120, expires_at=300)
+    print("overlap:", store.permits(old, "reports:read", "acme", 130),
+          store.permits(new, "reports:read", "acme", 130))
+    store.revoke(old_id)
+    print("after revoke:", store.permits(old, "reports:read", "acme", 140),
+          store.permits(new, "reports:read", "acme", 140))
+    print("at expiry:", store.permits(new, "reports:read", "acme", 300))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+read own: True
+write own: False
+read other: False
+wrong secret: False
+digest as key: False
+overlap: True True
+after revoke: False True
+at expiry: False
+```
+
+**Execution flow.** The identifier selects a row; the digest proves possession; status gates authentication; scope and owner gate authorization. Rotation issues a second row. Replacing the old row with a revoked version makes subsequent checks fail without changing the new row.
+
+**Model boundary.** The dictionary is process-local and loses its contents on restart. A database version needs a unique constraint on identifiers and retry on collision. Multiple workers need shared policy and coordinated revocation. Our model has no HTTP listener, issuance permissions UI, or rate limiter.
+
+### Real world: prepare a request without leaking its header
+
+An HTTP **header** is named request metadata. This builds a request for an inert example address but never sends it. In a deployed client, obtain the real credential from protected runtime configuration; do not hard-code it.
+
+```python run title="request_and_audit.py"
+from urllib.request import Request
+
+credential = "INERT-EXAMPLE-DO-NOT-USE"
+request = Request(
+    "https://api.example.invalid/reports/42",
+    headers={"Authorization": f"Bearer {credential}"},
+    method="GET",
+)
+print("method:", request.get_method())
+print("credential header present:", request.has_header("Authorization"))
+print("URL query absent:", "?" not in request.full_url)
+print("audit: action=reports:read decision=allow key_id=example-record")
+```
+
+```output
+method: GET
+credential header present: True
+URL query absent: True
+audit: action=reports:read decision=allow key_id=example-record
+```
+
+The audit line illustrates safe fields; a real server emits it only after making the decision. Send bearer credentials over HTTPS and redact credential headers from logs. URLs frequently enter access logs, so putting the secret in a query parameter creates another exposure path. [OWASP's REST security guidance](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html#sensitive-information-in-http-requests) explains that risk. Provider APIs can prescribe a different header; follow their contract.
+
+### Debugging demonstration: a scope that matches too much
+
+The key was issued `reports:read-all`, a separate permission in this fictional policy. A faulty check also grants `reports:read`. Both strings sound related, but this policy defines no implication between them.
+
+```python run title="debug_scope_match.py"
+stored_scopes = "reports:read-all,reports:export"
+required = "reports:read"
+print("buggy substring check:", required in stored_scopes)
+exact_scopes = frozenset(stored_scopes.split(","))
+print("fixed exact check:", required in exact_scopes)
+print("declared permission:", "reports:export" in exact_scopes)
+```
+
+```output
+buggy substring check: True
+fixed exact check: False
+declared permission: True
+```
+
+1. Reproduce with an action the key was never granted.
+2. Inspect the scope value's type without logging any secret.
+3. Locate the string containment check; replace it with exact set membership.
+4. Test both the forbidden near-match and a permitted action.
+
+**Alternative implementations.** Store scopes as a validated list or a related database table. Convert to a set for membership checks. If your policy supports scope inheritance, implement an explicit mapping; punctuation and shared prefixes do not define authority.
+
+## Mental model
+
+**The identifier finds the rulebook; the secret proves possession; the rulebook decides the action.** Rotation creates a new credential, and revocation closes an old one.
+
+This simplifies policy: a production decision may also depend on the current account status, resource state, and request rate. A credential that passed yesterday must pass today's checks again.
+
+## How it works underneath
+
+SHA-256 verification compares the **preimage**, the submitted input to a hash, indirectly through its digest. An attacker holding only the digest would need to find an accepted input that hashes to that value. Our random secret makes searching the input space impractical; the digest does not create that randomness.
+
+Hashing protects against someone obtaining a read-only copy of the verifier database and trying to recover its secrets. It does not stop someone with database write access from replacing a digest or widening scopes. It also cannot protect a secret already copied from the client. Describe the attack being addressed before claiming that storage is “secure.”
+
+The lookup and the comparison have different jobs. Indexing by a public identifier avoids hashing every stored key on each request. The model's dictionary lookup is average O(1); SHA-256 processes a fixed 69-byte token here. A persistent indexed lookup still has storage and network costs, so measure it rather than assuming hashing dominates.
+
+A **cache** keeps a local copy to avoid repeated reads. Caching a key record for 60 seconds can let a revoked key pass for roughly that remaining cache lifetime. Updating one database row does not erase copies in other workers. A request already authorized may finish after revocation; define whether your guarantee concerns new checks or completion of in-flight work.
+
+## Misconceptions
+
+<Callout type="misconception" title="If I hash a timestamp, the key becomes random">
+Hashing changes representation, not the attacker's candidate list. An attacker can hash nearby timestamps too. Generate the secret from secure randomness before thinking about its stored verifier.
+</Callout>
+
+<Callout type="misconception" title="The server must decrypt the saved hash">
+Verification hashes the presented credential again. There is no decryption key and no recovery operation. The client retains the usable secret; the verifying service retains its digest.
+</Callout>
+
+<Callout type="misconception" title="A valid key can call every endpoint">
+Validity proves possession of an active credential. Exact scope and resource ownership still need separate checks. A key belonging to Acme must not read another customer's reports.
+</Callout>
+
+<Callout type="misconception" title="Issuing a new key disables the old one">
+Two records mean two potentially usable credentials. Retirement requires revoking or expiring the old record and ensuring that verifiers observe the change.
+</Callout>
+
+<Callout type="misconception" title="A header makes a key invisible">
+HTTPS protects transport, but the client and receiving infrastructure still handle the plaintext credential. Debug logs, tracing tools, and error reports need redaction too.
+</Callout>
+
+<Callout type="still-confused" title="Separate three yes-or-no questions">
+Take a key with `reports:read`, owned by Acme, expiring at time 200. At time 150, its correct secret passes authentication. Reading Acme's report passes authorization. Reading another account's report fails ownership. At time 200, even reading Acme's report fails authentication because the key expired. Write these as separate columns; one “yes” cannot substitute for the others.
+</Callout>
+
+## In practice
+
+Run the standalone model from the repository root. The second command validates its annotations if mypy is installed; `--strict` enables its strict checks and `--cache-dir=/dev/null` disables its disk cache.
+
+```bash title="Offline lab checks on macOS or Linux"
+python3 -B content/stages/5-backend/tokens/api-keys/api_key_lab.py
+mypy --strict --cache-dir=/dev/null content/stages/5-backend/tokens/api-keys/api_key_lab.py
+```
+
+The first command prints the lifecycle decisions shown above. The second was checked with **mypy 2.4.1** and printed:
+
+```text title="Type-check result"
+Success: no issues found in 1 source file
+```
+
+Assign each key an owner, purpose, environment, and expiration policy. Store client secrets in a **secret manager**, a system that controls access to recoverable secrets. Track creation, successful use, and revocation by identifier. A last-used timestamp helps find abandoned integrations, but it cannot prove that a weekly worker has already migrated.
+
+Choose a rotation deadline that covers scheduled jobs, deployment delays, and rollback procedures. During a healthy overlap, an old deployment may still work. After retirement, restoring old configuration must not silently reactivate the old key. Use the new credential or issue another one.
+
+For concurrency, persist issuance and revocation atomically: each operation should become visible as one complete state change. A production rotation workflow should tolerate retries without issuing an unbounded number of replacements. Define how two administrators starting rotation simultaneously are coordinated.
+
+Apply rate limits per integration and, when appropriate, across its account. Otherwise a customer can bypass a per-key limit by creating more keys. Avoid writing `last_used_at` on every high-volume request if that creates a database bottleneck; sampled or batched updates may be sufficient for operational observation.
+
+A secret embedded in browser JavaScript or a distributed mobile application is available to the application's users. Do not use it as proof of a trusted backend. Some providers offer intentionally public identifiers with restrictions; those have a different contract from our bearer secret.
+
+## Design perspective
+
+Use this mechanism when a trusted backend needs narrow, attributable access and can protect a secret. For a public read-only endpoint with no identity requirement, adding keys may create needless credential administration. For actions delegated by individual people, consider OAuth rather than asking them to share a broad personal key.
+
+| Approach | Main benefit | Main cost or limit |
+|---|---|---|
+| One key per integration | Independent auditing and revocation | Inventory and rotation work |
+| One shared key for all workers and customers | Little initial configuration | Cannot isolate an individual customer or leak |
+| Short-lived issued credentials | Limits exposure duration | Requires reliable renewal infrastructure |
+| Public endpoint without a credential | No secret distribution | Cannot attribute requests to a credential owner |
+
+```mermaid caption="Choose access around who needs to be represented" alt="A decision flow selects public access when identity is unnecessary, OAuth for delegated human access, or backend credentials when the program can keep a secret."
+flowchart TB
+  I{"Need caller identity?"} -->|no| P["Consider public access"]
+  I -->|yes| U{"Act for a person?"}
+  U -->|yes| O["Consider OAuth"]
+  U -->|no| S{"Can client keep a secret?"}
+  S -->|yes| K["Scoped backend credential"]
+  S -->|no| R["Redesign trust boundary"]
+```
+
+Start at the identity requirement, then follow the caller's role and ability to keep a secret; each leaf names a design direction, not an automatic security guarantee.
+
+The central trade-off is policy freshness versus availability and latency. Reading current policy on every request makes revocation easier to reason about but couples requests to the policy store. Caching improves resilience to brief store failures while extending stale access. If a security requirement says “revoked keys fail new checks within five seconds,” a 60-second cache violates it even when every hash comparison is correct.
+
+<Callout type="design" title="The design-review question">
+“If this exact key leaks now, what can it access, and when will every verifier stop accepting it?” Answer with scopes, resource boundaries, and a measurable revocation delay.
+</Callout>
+
+## Exercises
+
+Work from classifying fields to testing denial cases, then design a migration for workers that do not all run at once. Use the hints after making an initial attempt.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** A key identifier locates a record; a digest verifies a candidate; a scope names an action; ownership bounds the resources; rotation replaces a secret; revocation ends acceptance. Keep these roles separate in code and in audit events.
+
+| Python expression | Meaning in this lesson |
+|---|---|
+| `secrets.token_urlsafe(32)` | Encode 32 securely generated bytes as URL-safe text |
+| `sha256(token.encode("ascii")).digest()` | Compute the stored 32-byte verifier |
+| `secrets.compare_digest(candidate, stored)` | Compare equal-length digest bytes |
+| `required in scopes` | Check an exact member of a scope set |
+| `now >= expires_at` | Reject at and after the expiration boundary |
+
+**Rules.** Never accept a digest as a substitute credential. Never trust caller-supplied scope requirements or resource ownership. Never finish routine rotation without checking rejection of the old key.
+
+**Interview checks.** Why can SHA-256 be suitable here but unsuitable for human passwords? The secret's unpredictable search space does the work here. Why can an old key still pass after revocation? A verifier may hold stale policy, or the request may already have passed its check.
+
+**Connection.** OAuth carries the scope idea into explicit grants between multiple parties. The permission lesson stays the same: credential validity alone never grants access to every resource.
+
+<KeyPoints />
+
+## Go deeper
+
+The Python references document the primitives; the OWASP references explain operational handling. The key format, examples, and exercises here are original teaching designs.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Generate and verify a key while keeping the original secret out of stored records and printed output.
+- Demonstrate rejection for the wrong scope, another owner, a revoked key, and the exact expiration boundary.
+- Describe a rotation with a deadline and explain how emergency revocation and verifier caches change the plan.
+</Checkpoint>
+
+<MasteryChecklist />

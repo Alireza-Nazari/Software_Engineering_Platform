@@ -19,6 +19,8 @@ class QuoteClient:
 
     def _send(self, destination: str) -> int:
         self.attempts += 1
+        if destination == "healthy":
+            return 1250
         if destination == "invalid":
             raise InvalidDestination("correct the destination")
         # A deterministic stand-in for an HTTP client with its own timeout.
@@ -35,5 +37,5 @@ class QuoteClient:
 
 
 client = QuoteClient()  # Reuse this client across application requests.
-for destination in ["invalid", "valid", "valid"]:
+for destination in ["healthy", "invalid", "valid", "valid"]:
     print(client.quote(destination), client.breaker.current_state, client.attempts)

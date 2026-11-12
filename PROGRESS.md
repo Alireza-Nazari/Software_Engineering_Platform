@@ -174,3 +174,12 @@ so the coverage report still counts Stage 5 as 21/300 complete (Stage 0 31/32, S
 lint 0 errors (1 metaclasses warning), build ok. verify-code: all rest-api-design blocks pass; the 31 remaining failures
 are other lessons that need django, fastapi, flask, pydantic or auth_lab installed.
 Next: review and promote the rest-api-design drafts, remaining Stage 1 lessons (57), finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 1 testing/debugging/profiling/packaging wave)
+Merged 15 Stage 1 lesson branches (testing: pytest-fundamentals, pytest-fixtures, parametrize-and-markers, mocking, coverage,
+unittest-and-doctest, hypothesis-tox-nox; debugging: pdb-and-breakpoint, vscode-debugger, print-vs-logging, introspection;
+profiling: timeit, cprofile, line-and-memory-profiling; packaging: pyproject-and-backends).
+Lessons complete: Stage 0 31/32, Stage 1 138/194, Stage 2 7/180, Stage 5 21/300.
+lint 0 errors, build ok. verify-code: all new lesson blocks pass; the 33 failures are other lessons needing django, fastapi,
+flask, pydantic installed (plus sets-and-frozensets, config-formats).
+Next: remaining Stage 1 lessons (56), promote Stage 5 rest-api-design drafts, finish Stage 0, then Stage 2 and the rest of Stage 5.

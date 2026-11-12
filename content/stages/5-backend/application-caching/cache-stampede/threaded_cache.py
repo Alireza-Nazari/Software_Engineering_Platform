@@ -2,9 +2,16 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Barrier, Lock
+from typing import Protocol
 from time import monotonic
 
 KEYS = ("catalog", "offers")
+
+
+class Cache(Protocol):
+    """Anything with a `get(key)` method: all three caches below."""
+
+    def get(self, key: str) -> str: ...
 
 
 class NoCoordinationCache:
@@ -69,9 +76,13 @@ class SingleflightCache:
         if entry is not None and monotonic() < entry[1]:
             return entry[0]
         with self.guard:                      # elect: first caller creates the Future
+            # recheck: a leader may have published while we waited for the guard
+            entry = self.entries.get(key)
+            if entry is not None and monotonic() < entry[1]:
+                return entry[0]
             future = self.inflight.get(key)
             leader = future is None
-            if leader:
+            if future is None:
                 future = self.inflight[key] = Future()
         if leader:
             try:
@@ -86,11 +97,11 @@ class SingleflightCache:
         return future.result(timeout=1.0)     # raises the leader's exception, if any
 
 
-def run_four(cache, key: str = "catalog") -> list:
+def run_four(cache: Cache, key: str = "catalog") -> list[str]:
     """Release four threads at once and collect each outcome."""
     ready = Barrier(4)
 
-    def request(number: int):
+    def request(number: int) -> str:
         ready.wait(timeout=5.0)
         try:
             return cache.get(key)
@@ -109,11 +120,12 @@ def demo() -> None:
         time.sleep(0.2)                       # the origin takes 200 ms
         return "menu-v2"
 
-    for label, make in [
+    variants: list[tuple[str, Callable[[Callable[[str], str]], Cache]]] = [
         ("without coordination", NoCoordinationCache),
         ("with per-key lock", LockedCache),
         ("with singleflight", SingleflightCache),
-    ]:
+    ]
+    for label, make in variants:
         calls.clear()
         results = run_four(make(slow_load))
         print(f"{label}: origin calls: {len(calls)}, results: {set(results)}")

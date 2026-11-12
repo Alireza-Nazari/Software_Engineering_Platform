@@ -216,3 +216,10 @@ interpreter (ModuleNotFoundError), not lesson defects. Lessons complete (coverag
 Stage 2 7/180, Stage 5 27/300, others none (205 total).
 Next: install django/fastapi/pydantic into the verify interpreter, remaining Stage 1 lessons (54), last Stage 0 lesson,
 Stage 2 and the rest of Stage 5.
+
+## Merge update (Stage 1 http-clients/internals wave)
+Merged 12 Stage 1 lesson branches (concurrent-futures, entry-points, rich-output, requests-basics, httpx,
+sessions-auth-timeouts-retries, http-error-handling, cpython-and-bytecode, reference-counting-and-gc, memory-model,
+performance, context-manager-protocol). Lint 0 errors; build ok. Lessons complete: Stage 0 29/32, Stage 1 148/194,
+Stage 2 7/180, Stage 5 27/300, Stages 3-4 and 6-9 none.
+Next: remaining Stage 1 lessons (46), finish Stage 0, then Stage 2 and the rest of Stage 5.

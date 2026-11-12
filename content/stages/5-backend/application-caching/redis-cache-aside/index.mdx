@@ -1,0 +1,700 @@
+---
+id: s5/application-caching/redis-cache-aside
+code: "5.18.03"
+title: "Redis cache-aside, cache keys and namespaces"
+description: "Build a Redis cache-aside read path, design keys that separate tenants and representations, and keep database reads working when the cache fails."
+stage: 5
+module: application-caching
+slug: redis-cache-aside
+order: 3
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I039, S5-M08-I040]
+prerequisites: [s5/application-caching/function-level-caching]
+related: [s5/application-caching/http-and-response-caching]
+usedLater:
+  - s5/application-caching/cache-invalidation
+  - s5/application-caching/cache-stampede
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [redis, caching, cache-aside, cache-keys, namespaces, backend]
+objectives:
+  - "Trace a cache hit and a cache miss through an application, Redis, and a database."
+  - "Implement a cache-aside lookup with an expiration and a database fallback."
+  - "Construct stable keys that distinguish tenants, environments, and response variants."
+  - "Diagnose key collisions and reject malformed cached values."
+  - "Evaluate whether shared caching helps a measured workload."
+mastery:
+  recognize:
+    - "Identify the application as the component that loads Redis on a miss."
+  explain:
+    - "Explain why expiration limits a cached copy's lifetime without proving that it is current."
+  implement:
+    - "Write and test a read path that caches an empty value and distinguishes it from a miss."
+  debug:
+    - "Reproduce a tenant collision and repair both the key builder and its regression test."
+  design:
+    - "Specify a namespace, key dimensions, value format, lifetime, and failure policy for a catalog."
+  evaluate:
+    - "Compare cache overhead with saved database reads and estimate database load during a cache outage."
+references:
+  - title: "Cache-Aside pattern"
+    author: Microsoft Azure Architecture Center
+    type: docs
+    url: https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside
+    section: "Solution; Problems and considerations; When to use this pattern"
+    version: "Living documentation, accessed 2026-11-12"
+    why: "Explains application-managed loading and the consistency and workload trade-offs."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "SET"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/set/
+    section: "Options: EX; behavior when overwriting an existing key"
+    version: "Redis 8.10.3; command reference accessed 2026-11-12"
+    why: "Documents setting a value and its expiration together in one command."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Keys and values"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/using-commands/keyspace/
+    section: "Content of keys; Key expiration"
+    version: "Redis 8.10.3; living documentation accessed 2026-11-12"
+    why: "Separates Redis's flat keyspace from application naming conventions and explains expiration."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Connect to the server"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/clients/redis-py/connect/
+    section: "Basic connection; Connect with a connection pool; Connect to your production Redis with TLS"
+    version: "redis-py 8.1.0; living documentation accessed 2026-11-12"
+    why: "Explains decoded responses, reusable connections, and secure connections."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Retry Helpers"
+    author: redis-py contributors
+    type: docs
+    url: https://redis.readthedocs.io/en/stable/retry.html
+    section: "redis.retry.Retry; Retry in Redis Standalone"
+    version: "redis-py 8.1.0"
+    why: "Makes the retry policy explicit so optional cache calls do not silently consume a request's time budget."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A product page reads the same name from the database thousands of times while the name changes once a week. Keeping a reusable copy can remove most of those reads. But a copy stored under the wrong key can show one store's product to another store, and a cache outage can suddenly send every request back to the database.
+
+## Where it fits
+
+[Function-level caching](/learn/5-backend/application-caching/function-level-caching/) stores results inside an application process. Here, multiple processes share copies through **Redis**, a separate server that stores values under keys, primarily in memory. We cache application data; [HTTP and response caching](/learn/5-backend/application-caching/http-and-response-caching/) addresses reuse of HTTP responses.
+
+Two later lessons build on this read path. **Invalidation** means removing a copy that should no longer be reused; [cache invalidation strategies](/learn/5-backend/application-caching/cache-invalidation/) explores writes in detail. A **cache stampede** happens when many simultaneous misses cause repeated loading of the same data; [stampede protection](/learn/5-backend/application-caching/cache-stampede/) covers coordination.
+
+## Intuitive explanation
+
+Imagine a shop assistant answering questions about a printed catalog. The official catalog sits in a filing cabinet. A small shared whiteboard holds answers people recently requested.
+
+When someone asks for product 7's name, the assistant checks the whiteboard. If the answer is there, the assistant uses it. Otherwise, the assistant opens the catalog, copies the answer onto the board, and answers the customer. The board never opens the filing cabinet itself.
+
+The application is the assistant, Redis is the shared board, and the database is the catalog. The label beside an answer is its **cache key**: the identifier used to retrieve that particular copy. A **cache hit** finds a usable copy. A **cache miss** finds no copy to reuse.
+
+Now give two stores a product numbered 7. Writing just `product:7` on their shared board loses the store's identity. A faster answer is useless if it answers the wrong question. Key design is part of correctness, not merely organization.
+
+This small offline model shows the first two requests. A dictionary stands in for Redis; it has no network, expiration, or cross-process sharing.
+
+```python run title="First miss, then hit"
+source = {7: "Ceramic mug"}
+cache: dict[int, str] = {}
+
+for product_id in [7, 7]:
+    if product_id in cache:
+        print("hit:", cache[product_id])
+    else:
+        value = source[product_id]
+        cache[product_id] = value
+        print("miss:", value)
+```
+
+```output
+miss: Ceramic mug
+hit: Ceramic mug
+```
+
+**Execution flow.** Only the first request reads `source`. Change the source after that request and the cached copy still contains the old name.
+
+## Core explanation
+
+### Who loads the copy?
+
+**Cache-aside** is a pattern in which the application checks a cache and loads missing data from its authoritative store. The **source of truth** is the store whose answer decides what the data actually is. Here that is the database. Redis holds disposable copies.
+
+The read algorithm is:
+
+1. Establish the caller's permitted scope and build the complete key.
+2. Ask Redis for the value with `GET`.
+3. If a valid value is present, decode it and return it.
+4. Otherwise, query the database using the same scope.
+5. If a row exists, encode the result and store it with a finite lifetime.
+6. Return the database result, even if storing the optional copy fails.
+
+A missing Redis key and a missing database row are different outcomes. The first means “look in the database.” The second means “this product does not exist.” Our implementation does not cache absent rows. **Negative caching**, storing an explicit “not found” result, is possible, but it needs a distinguishable value and a short lifetime so newly created products can become visible.
+
+The application owns this sequence; `GET` does not query your database automatically. That distinction separates cache-aside from **read-through caching**, where a cache abstraction owns the loading step. Microsoft's [pattern description](https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside) explains this division of responsibility.
+
+### Copies need lifetimes
+
+A **time to live**, or **TTL**, is the remaining time before a stored copy expires. Redis `SET key value EX 60` stores a value with a 60-second expiration. In redis-py, the equivalent option is `ex=60`. The value and expiration take effect in one command; see the [SET reference](https://redis.io/docs/latest/commands/set/).
+
+Expiration is not a refresh job. An expired copy becomes unavailable, and a later request loads another one. Ordinary `GET` calls do not extend the expiration. Redis can also remove a key early through **eviction**, removal to make space under a configured memory policy. Every lookup must tolerate a miss, even immediately after another request filled the cache.
+
+A TTL measures time since the cache write, not time since the database last changed. If the database changes one second after a fill, that copy can be stale for most of its remaining lifetime. A delayed reader can even insert old data after a newer database write. A 60-second TTL alone is therefore not proof that data is at most 60 seconds behind the database.
+
+### Keys describe the answer
+
+A useful rule is: **requests with the same key must be allowed to share the same representation**. A representation is the particular form of a result, such as an English product name or a price expressed in euros. If changing an input changes that result, the key normally needs that input.
+
+A **namespace** is an application-chosen prefix that groups keys by ownership or purpose. Redis has a flat collection of keys, called its **keyspace**. Colons are a naming convention, not directories or access-control boundaries; the [keyspace documentation](https://redis.io/docs/latest/develop/using-commands/keyspace/) makes this explicit.
+
+Consider `shop:lab:catalog:v1:tenant:acme:product:7`:
+
+| Part | Meaning | What omission risks |
+|---|---|---|
+| `shop` | Owning application | Another application's key collides |
+| `lab` | Environment | Test data mixes with production data |
+| `catalog` | Cached operation or resource | A product name collides with another result |
+| `v1` | Value format version | Old code reads an incompatible value |
+| `tenant:acme` | Customer organization | One customer's data reaches another |
+| `product:7` | Resource identity | Different products share an answer |
+
+A **tenant** is an organization whose data the application separates from other organizations. A tenant component helps keep cached data separate. It does not authorize a request: authenticate and authorize first, then derive the tenant from trusted request context. The database query must include that same tenant.
+
+If names depend on language, add language. If prices depend on currency and a pricing group, include both. If a result belongs to one user, use the user's authorized identity or avoid caching it. Do not add a request ID that changes every time; it prevents reuse. Do not place passwords, access tokens, or raw sensitive search text in keys, which often appear in diagnostics.
+
+Build keys in one shared function. Escape arbitrary text components so delimiters cannot become ambiguous. For query results, **canonicalization** means converting equivalent inputs to one agreed form before key construction. Sort parameter names, normalize supported values, and include effective defaults. Sort a list only if its order does not affect the query. Preserve order for an ordered ranking or sort specification.
+
+### Common mistakes and repairs
+
+| Wrong approach | Better approach | Reason |
+|---|---|---|
+| Cache a tenant result as `product:7` | Include trusted tenant and resource ID | Identity must match the database query |
+| Test `if value` for a hit | Test `value is not None` and validate it | Empty text and zero can be valid results |
+| Send `SET`, then a separate `EXPIRE` | Use `SET` with `EX` | A crash between calls must not leave an immortal copy |
+| Use Python's `hash()` in shared keys | Use canonical text or a stable digest | Built-in string hashes can differ across processes |
+| Treat every exception as “not found” | Separate cache errors from source errors | An outage must not silently become a missing product |
+
+## Diagrams and flows
+
+This is a design pattern with separate components and a request sequence. Read the structure first, then follow one miss and one hit.
+
+<Figure caption="Application-owned reads across separate processes" alt="A caller reaches a Python application. The application connects separately to Redis and the source database. Redis has no connection to the database.">
+
+```mermaid alt="Caller to Python application; Python application to Redis and source database."
+flowchart TB
+  U["Caller"] -->|request| A(["Python application"])
+  A -->|GET and SET| R[("Redis copies")]
+  A -->|SQL read or write| D[("Source database")]
+```
+
+<Fragment slot="guide">
+Read downward from the caller: the application chooses either datastore, and the missing Redis-to-database arrow shows why the application must handle a miss. Each service runs separately; several application processes can use the same Redis server.
+</Fragment>
+</Figure>
+
+<Figure caption="Numbered request flow: fill once, reuse next time" alt="The first caller request misses Redis, reads the database, and fills Redis. The second request hits Redis and does not read the database.">
+
+```mermaid alt="A caller, application, Redis, and database exchange numbered messages for a miss followed by a hit."
+sequenceDiagram
+  participant C as Caller
+  participant A as App
+  participant R as Redis
+  participant D as Database
+  C->>A: 1. Request product
+  A->>R: 2. GET key
+  R-->>A: Missing
+  A->>D: 3. Read scoped row
+  D-->>A: Product name
+  A->>R: 4. SET value EX 60
+  R-->>A: OK
+  A-->>C: 5. Return name
+  C->>A: 6. Request again
+  A->>R: 7. GET key
+  R-->>A: Cached name
+  A-->>C: 8. Return name
+```
+
+<Fragment slot="guide">
+Follow messages from top to bottom: the first database reply supplies both the cache fill and the response; the second request stops at Redis, saving a database read. Dashed arrows are replies, and this successful trace omits failures to keep the two paths visible.
+</Fragment>
+</Figure>
+
+<Stepper title="Track the two copies before moving to the next step">
+<Step title="Before the first request">
+
+| Database | Redis | Reads so far |
+|---|---|---|
+| Product 7: Ceramic mug | Key absent | 0 |
+
+Predict the next source of the answer. Redis cannot answer yet.
+</Step>
+<Step title="After the miss is filled">
+
+| Database | Redis | Reads so far |
+|---|---|---|
+| Product 7: Ceramic mug | Ceramic mug, expires in 60 seconds | 1 |
+
+The application copied the value. There are now two independent versions of the same information.
+</Step>
+<Step title="After a database edit with no invalidation">
+
+| Database | Redis | Reads so far |
+|---|---|---|
+| Product 7: Travel mug | Ceramic mug, expiration still pending | 1 |
+
+A hit can return the old name. Changing the authoritative row does not change the separate cached value.
+</Step>
+<Step title="After expiration and another read">
+
+| Database | Redis | Reads so far |
+|---|---|---|
+| Product 7: Travel mug | Travel mug, new 60-second expiration | 2 |
+
+The next miss reads the source and replaces the copy. Expiration itself did not perform this query.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+The Python outputs were checked on **CPython 3.13.1**. The browser cells use only the standard library. The terminal example uses **Redis 8.10.3** and **redis-py 8.1.0**; it needs a local server because a browser cell cannot open a normal Redis TCP connection.
+
+### Minimal: separate absence from empty text
+
+An empty description is still a description. This model uses `None` only for a missing cache entry.
+
+```python run title="An empty value is a hit"
+cache: dict[str, str] = {"description:7": ""}
+value = cache.get("description:7")
+print("truthiness says hit:", bool(value))
+print("presence says hit:", value is not None)
+print("missing:", cache.get("description:8") is None)
+```
+
+```output
+truthiness says hit: False
+presence says hit: True
+missing: True
+```
+
+**Common mistake.** Replacing a presence test with a truthiness test repeatedly reloads valid empty results. A serialized JSON `null` also requires an explicit application policy; do not let it silently mean both “missing” and “cached absence.”
+
+### Intermediate: build an unambiguous key
+
+The key builder encodes each text component independently. Percent encoding changes a colon within a tenant name to `%3A`, preserving the outer separators. It also encodes a literal percent sign, keeping the mapping unambiguous.
+
+```python run title="A namespace and escaped components"
+from urllib.parse import quote
+
+def product_key(tenant: str, product_id: int) -> str:
+    if not tenant or product_id < 1:
+        raise ValueError("Tenant and positive product ID are required")
+    return f"shop:lab:catalog:v1:tenant:{quote(tenant, safe='')}:product:{product_id}"
+
+print(product_key("acme", 7))
+print(product_key("acme:west", 7))
+print(product_key("acme", 7) == product_key("beta", 7))
+```
+
+```output
+shop:lab:catalog:v1:tenant:acme:product:7
+shop:lab:catalog:v1:tenant:acme%3Awest:product:7
+False
+```
+
+**Execution flow.** Validate identity, encode text, then combine fixed labels and values. The namespace is fixed to `lab` so these examples cannot accidentally choose a production namespace.
+
+### Advanced: canonical query keys
+
+For longer query inputs, create deterministic JSON and hash that text with SHA-256, a standard algorithm that produces a stable digest. A digest keeps keys bounded; it is not encryption and does not make sensitive inputs safe to expose.
+
+```python run title="Equivalent filters produce the same key"
+import hashlib
+import json
+
+def search_key(filters: dict[str, str]) -> str:
+    effective = {"language": "en", **filters}
+    canonical = json.dumps(effective, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return "shop:lab:search:v1:" + digest
+
+a = {"tenant": "acme", "category": "mugs"}
+b = {"category": "mugs", "language": "en", "tenant": "acme"}
+c = {"tenant": "beta", "category": "mugs"}
+print("same effective query:", search_key(a) == search_key(b))
+print("different tenant:", search_key(a) == search_key(c))
+```
+
+```output
+same effective query: True
+different tenant: False
+```
+
+**Alternative implementations.** Short identifiers are easier to inspect as escaped text. Digests suit large canonical inputs, with a negligible but nonzero collision risk. This example accepts string-valued filters only; a production endpoint must validate supported names, lengths, and types before calling it.
+
+### Debugging: reproduce a tenant collision
+
+The source query is correctly scoped, but the key throws that scope away. Run the deliberately buggy program and inspect the evidence before fixing it.
+
+```python run title="The source is right; the key is wrong"
+source = {("acme", 7): "Ceramic mug", ("beta", 7): "Steel bottle"}
+cache: dict[str, str] = {}
+
+def name(tenant: str, product_id: int) -> str:
+    key = f"product:{product_id}"  # BUG: tenant is absent.
+    if key not in cache:
+        cache[key] = source[(tenant, product_id)]
+    return cache[key]
+
+print("acme:", name("acme", 7))
+print("beta:", name("beta", 7))
+print("beta source:", source[("beta", 7)])
+print("cache keys:", sorted(cache))
+```
+
+```output
+acme: Ceramic mug
+beta: Ceramic mug
+beta source: Steel bottle
+cache keys: ['product:7']
+```
+
+The reusable debugging procedure is:
+
+1. Reproduce two requests that should produce different results.
+2. Compare the trusted scope and exact generated key for each.
+3. Read the source directly to separate source errors from reuse errors.
+4. Fix the shared key builder and add a two-tenant regression test.
+5. Stop reusing the old key format, for example by changing its version prefix.
+
+An expiration would only make this leak intermittent. It would not repair the identity mistake.
+
+### Real world: Redis with a real SQL query
+
+Start an installed Redis server in a separate terminal on macOS or Linux. Use a disposable local instance. These flags bind it to loopback, choose the lab port, and disable persistence for the disposable copies:
+
+```bash title="Terminal 1: local lab server"
+redis-server --bind 127.0.0.1 --port 6391 --save "" --appendonly no
+```
+
+The startup log contains varying timestamps and process IDs. Leave this terminal running; stop it with Ctrl-C after the lab. In the lesson directory, install the pinned client in a local virtual environment:
+
+```bash title="Terminal 2: client setup"
+python3 -m venv .venv
+.venv/bin/python -m pip install --no-cache-dir redis==8.1.0
+```
+
+Save the following complete program as `catalog_demo.py`, or use the accompanying file. **Serialization** converts application values to a transferable format; here JSON text holds a name. Validation checks that a retrieved payload has the expected shape before it can count as a hit.
+
+```python title="catalog_demo.py — run in a terminal"
+"""Run against a disposable Redis server on 127.0.0.1:6391."""
+
+import json
+import sqlite3
+from urllib.parse import quote
+
+from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
+
+
+def product_key(tenant: str, product_id: int) -> str:
+    if not tenant or product_id < 1:
+        raise ValueError("Tenant and positive product ID are required")
+    return f"shop:lab:catalog:v1:tenant:{quote(tenant, safe='')}:product:{product_id}"
+
+
+class Catalog:
+    def __init__(self, db: sqlite3.Connection, cache: Redis) -> None:
+        self.db = db
+        self.cache = cache
+        self.db_reads = 0
+        self.cache_errors = 0
+        self.bad_payloads = 0
+
+    def name(self, tenant: str, product_id: int) -> str | None:
+        # The caller must already be authorized for this tenant.
+        key = product_key(tenant, product_id)
+        cache_available = True
+        try:
+            raw: object = self.cache.get(key)
+        except RedisError:
+            self.cache_errors += 1
+            cache_available = False
+            raw = None
+
+        if raw is not None:
+            if isinstance(raw, str):
+                try:
+                    document = json.loads(raw)
+                except json.JSONDecodeError:
+                    document = None
+                if isinstance(document, dict):
+                    name: object = document.get("name")
+                    if isinstance(name, str):
+                        return name
+            self.bad_payloads += 1
+
+        self.db_reads += 1
+        row = self.db.execute(
+            "SELECT name FROM products WHERE tenant = ? AND id = ?",
+            (tenant, product_id),
+        ).fetchone()
+        if row is None:
+            return None  # Do not cache missing rows in this example.
+        name = row[0]
+        if not isinstance(name, str):
+            raise TypeError("Database product name must be a string")
+
+        payload = json.dumps({"name": name}, separators=(",", ":"))
+        if cache_available:
+            try:
+                self.cache.set(key, payload, ex=60)
+            except RedisError:
+                self.cache_errors += 1
+        return name
+
+
+def main() -> None:
+    cache = Redis(
+        host="127.0.0.1", port=6391, decode_responses=True, protocol=2,
+        socket_connect_timeout=0.1, socket_timeout=0.1,
+        retry=Retry(NoBackoff(), 0),
+    )
+    db = sqlite3.connect(":memory:")
+    keys = [product_key("acme", 7), product_key("beta", 7), product_key("acme", 99)]
+    try:
+        # This reset is for the isolated lab, never a request handler.
+        cache.delete(*keys)
+        db.execute(
+            "CREATE TABLE products (tenant TEXT, id INTEGER, name TEXT, "
+            "PRIMARY KEY (tenant, id))"
+        )
+        db.executemany("INSERT INTO products VALUES (?, ?, ?)", [
+            ("acme", 7, "Ceramic mug"), ("beta", 7, "Steel bottle"),
+        ])
+        db.commit()
+        catalog = Catalog(db, cache)
+        print("first:", catalog.name("acme", 7))
+        print("repeat:", catalog.name("acme", 7))
+        print("other tenant:", catalog.name("beta", 7))
+        cache.set(keys[0], '{"name":42}', ex=60)
+        print("repaired:", catalog.name("acme", 7))
+        print("missing:", catalog.name("acme", 99))
+        print("database reads:", catalog.db_reads)
+        print("bad payloads:", catalog.bad_payloads)
+    finally:
+        db.close()
+        try:
+            cache.delete(*keys)
+        finally:
+            cache.close()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Run it from that directory:
+
+```bash
+.venv/bin/python catalog_demo.py
+```
+
+```output
+first: Ceramic mug
+repeat: Ceramic mug
+other tenant: Steel bottle
+repaired: Ceramic mug
+missing: None
+database reads: 4
+bad payloads: 1
+```
+
+**Execution flow.** The repeat hits Redis. The other tenant uses a different key. The deliberately corrupted value has valid JSON but the wrong field type, so the application reloads it. The absent product returns `None` without storing a false product. SQLite's in-memory database keeps setup reproducible; a deployed service uses its normal durable database.
+
+**Failure behavior.** `Catalog.name` catches errors only around Redis calls. A failed read skips the cache fill and queries the source. A failed fill still returns the source result. Database failures propagate; they are not converted into “not found.” The setup and cleanup intentionally require a running disposable server; they are not part of the request path.
+
+The two timeout settings bound individual connection and socket waits; they do not establish a complete request deadline. `Retry(NoBackoff(), 0)` disables automatic retries for this optional dependency. A deployed request still needs an overall time budget and a bounded database fallback. Reuse the client and its connection pool, a set of reusable network connections, across requests.
+
+## Mental model
+
+**The database owns the answer; the cache owns a labeled, expiring copy.** Ask both “Is the label complete?” and “Am I allowed to reuse this copy?” before returning it.
+
+This is a simplification: expiration checks the copy's lifetime, not whether the source has changed. Freshness and authorization remain application responsibilities.
+
+## How it works underneath
+
+Redis runs in another process. redis-py encodes a command, sends it over a socket, and decodes the reply. By default replies can be bytes; `decode_responses=True` gives this program text. The Python dictionaries created by JSON decoding are new objects, not shared references to objects inside Redis.
+
+A hit includes a network round trip, payload transfer, and decoding work. A miss adds a database query, encoding, and a cache write. Redis being memory-based does not make these costs disappear. Large values or a distant Redis server can erase the benefit of avoiding a small database query.
+
+`SET` with an expiration is one atomic Redis command: another client cannot observe a halfway-completed version of that command. **Atomicity** means an operation takes effect as a whole. It does not make the entire `GET → SQL → SET` sequence atomic. Another application process can run between any two of those calls.
+
+Suppose readers A and B both miss before either fills Redis. Both can query the database and both can write a copy. This explains the stampede introduced earlier. It also explains why a database writer and an old reader can race: deleting a cached key after a write does not prevent an already-running reader from filling it afterward.
+
+A format version such as `v2` helps deploy a new representation without asking old code to decode it. Changing versions creates a new set of keys; it does not delete `v1`. Finite expirations let unused old keys disappear. During deployment, account for the temporary memory occupied by both versions and the database work needed to fill the new ones.
+
+## Misconceptions
+
+<Callout type="misconception" title="Redis fetches the database row when I miss">
+Redis knows the key and the stored bytes. The cache-aside application owns the source query and the fill; a missing reply is not an automatic database lookup.
+</Callout>
+
+<Callout type="misconception" title="A 60-second TTL means my data is always current">
+A copy can become stale immediately after it is stored. TTL limits that entry's lifetime. It does not observe database updates or prove a bound on source freshness.
+</Callout>
+
+<Callout type="misconception" title="Putting tenants in namespaces secures Redis">
+A prefix distinguishes keys. It does not stop a client with sufficient Redis permissions from reading another prefix. Application authorization and Redis access controls are separate requirements.
+</Callout>
+
+<Callout type="misconception" title="If Redis fails, returning no product is harmless">
+A cache error means the optimization is unavailable. It says nothing about the product's existence. Query the source within capacity limits, or return a controlled service error if that is impossible.
+</Callout>
+
+<Callout type="misconception" title="Sharing Redis makes every request see the latest write">
+Processes share one cache service, but its values are still separate copies of database data. Shared storage reduces duplicate local caches; it does not synchronize the database and cache automatically.
+</Callout>
+
+<Callout type="still-confused" title="Keep a two-column ledger">
+Draw columns labeled “database” and “Redis.” Put `Travel mug` in the first and `Ceramic mug` in the second. A hit reads only the second column. A miss copies the first column into the second before answering. Now erase the second column: the product still exists. This is why losing a disposable cache can cost performance without losing the authoritative data.
+</Callout>
+
+## In practice
+
+Start with an expensive read that repeats. Measure the **hit ratio**, hits divided by cache lookups, together with database query counts and end-to-end request duration. Count cache errors and rejected payloads separately; reporting them all as ordinary misses hides an outage or format mismatch.
+
+For a simple cost estimate, assume a cache lookup costs 1 ms, a database read costs 10 ms, and a fill costs 1 ms. At a 90% hit ratio, the estimated average is `1 + 0.10 × (10 + 1) = 2.1 ms`, ignoring other request work. At 0% hits it becomes 12 ms, worse than the 10 ms direct read. These are illustrative assumptions, not measured Redis timings.
+
+Capacity matters as much as latency. At 1,000 lookups per second and 90% hits, the source handles about 100 reads per second. During a cache outage, the same demand can become 1,000 source reads per second. Test fallback under load and limit how much work may enter the source at once. A cache error handler alone cannot create database capacity.
+
+Inspect a disposable lab key with these commands. `--raw` removes presentation formatting; `-p` chooses the lab server. `SET` writes text with a lifetime, `GET` reads it, `TTL` checks remaining seconds, and `DEL` removes only this known key:
+
+```bash title="Inspect one lab key"
+redis-cli -p 6391 --raw SET shop:lab:probe hello EX 60
+redis-cli -p 6391 --raw GET shop:lab:probe
+redis-cli -p 6391 --raw TTL shop:lab:probe
+redis-cli -p 6391 --raw DEL shop:lab:probe
+```
+
+```text title="One observed run; TTL decreases with elapsed time"
+OK
+hello
+60
+1
+```
+
+`TTL` returns `-1` for an existing key without expiration and `-2` for a missing key. Check the [TTL command reference](https://redis.io/docs/latest/commands/ttl/) when investigating unexpected values. Keep debugging targeted; clearing an entire shared database is not a reasonable way to inspect one lesson key.
+
+For production, keep Redis on a trusted network and use appropriate authentication, restricted permissions, and TLS encryption for connections. Avoid logging cached private values. Choose a memory limit and eviction policy for disposable data, and keep it separate from data whose loss would be unacceptable. A namespace alone provides neither a memory quota nor failure isolation.
+
+Do not add Redis when a query is already cheap, results rarely repeat, or strict freshness is essential and no suitable consistency design exists. First improve the query or use a small local cache when process-local reuse is enough. Each extra cache layer adds another copy to understand and invalidate.
+
+## Design perspective
+
+Choose the least complicated storage path that meets the workload's needs.
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| Direct database reads | One authoritative read path | Repeated query cost |
+| Process-local function cache | No network round trip | Each process has its own copies |
+| Redis cache-aside | Shared reusable copies; load only requested data | Network dependency, key design, stale values, fallback load |
+| Read-through abstraction | Centralizes loading behavior | Loader configuration and failure behavior still need ownership |
+
+<Figure caption="Decide whether a shared cache is justified" alt="A decision flow asks whether reads are costly and repeated, whether reuse meets freshness needs, and whether sharing across processes is needed.">
+
+```mermaid alt="Costly repeated reads lead to freshness and sharing decisions, ending in direct reads, local caching, or Redis."
+flowchart TB
+  A{"Costly, repeated reads?"} -->|No| D["Read database directly"]
+  A -->|Yes| B{"Can this copy be reused safely?"}
+  B -->|No| D
+  B -->|Yes| C{"Need shared reuse?"}
+  C -->|No| L["Consider local cache"]
+  C -->|Yes| R["Consider Redis cache-aside"]
+```
+
+<Fragment slot="guide">
+Follow each labeled answer downward: only costly, repeatable reads with acceptable reuse and a need for sharing reach Redis, because each additional component must earn its operational cost.
+</Fragment>
+</Figure>
+
+For the catalog, write a small contract before implementation: authorized tenant plus product ID identifies a name; `v1` stores JSON with a string `name`; copies expire after 60 seconds; cache failures attempt a bounded source read; missing rows are not cached. If the endpoint later returns translated names, both the source query and key contract must change together.
+
+Keep cache access behind the catalog read function so request handlers do not each invent key formats or error policies. Record which write path removes which cached representation. A basic write path commits the database change before deleting its cached key; this still needs explicit treatment of failed deletions and concurrent refills, developed in the next lesson.
+
+<Callout type="design" title="The design-review question">
+“Can any two callers with this key legitimately receive different answers, and what happens to source load if every lookup misses?” The first half tests correctness and isolation. The second tests whether the optimization has become an unplanned availability dependency.
+</Callout>
+
+## Exercises
+
+Predict the read path before coding. Then repair the key collision, implement presence-aware reuse, and evaluate a complete cache contract.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain:** cache-aside means application-owned loading; a namespace is a naming prefix; TTL is remaining copy lifetime; serialization is conversion to a transferable format; canonicalization gives equivalent inputs one stable form. None of these replaces authorization or a source-of-truth decision.
+
+| Operation | redis-py form | Meaning |
+|---|---|---|
+| Read text | `cache.get(key)` | Text with decoding enabled, or `None` for absence |
+| Fill with lifetime | `cache.set(key, payload, ex=60)` | Store value and expiration together |
+| Remove a known copy | `cache.delete(key)` | Next lookup can miss |
+| Inspect lifetime | `cache.ttl(key)` | Seconds remaining, or special negative result |
+
+Keep these review rules close: scope the source query and key identically; treat empty values as present; give every disposable entry a finite lifetime; validate cached payloads; measure failures separately from ordinary misses. Never suppress database errors as if the resource did not exist.
+
+Two interview checks: Why can a hit be wrong even when Redis works perfectly? Because its key or freshness policy is wrong. Why can adding a cache make availability worse? Because the source may no longer be provisioned to absorb all reads when the cache disappears.
+
+The connection to local function caching is input identity: equal keys claim that reuse is valid. The connection to invalidation is ownership: whoever changes the source must know which copies are affected.
+
+<KeyPoints />
+
+## Go deeper
+
+The linked references document the tools and pattern; the explanations, diagrams, and exercises here are original. External documentation is linked rather than bundled. The offline cells and exercises remain usable without Redis or network access.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a miss, a hit, and a cache failure without confusing cache absence with a missing database row.
+- Build and test keys that separate tenant identity, value format, and every result-changing input.
+- Justify a TTL and fallback policy, including the source load when the cache provides no hits.
+</Checkpoint>
+
+<MasteryChecklist />

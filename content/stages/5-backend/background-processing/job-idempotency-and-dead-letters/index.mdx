@@ -1,0 +1,602 @@
+---
+id: s5/background-processing/job-idempotency-and-dead-letters
+code: "5.16.07"
+title: "Job idempotency, deduplication and dead-letter handling"
+description: "Make repeated jobs safe, keep database effects consistent across crashes, and recover failed work through controlled dead-letter replay."
+stage: 5
+module: background-processing
+slug: job-idempotency-and-dead-letters
+order: 7
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I018, S5-M08-I019]
+prerequisites: [s5/background-processing/celery-alternatives]
+related:
+  - s5/background-processing/task-queues-and-celery
+  - s5/background-processing/celery-routing-and-retries
+  - s5/background-processing/celery-results-and-task-design
+usedLater:
+  - s5/background-processing/long-running-jobs
+  - s5/background-processing/outbox-pattern
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [background-jobs, idempotency, deduplication, transactions, dead-letter-queues, recovery]
+objectives:
+  - "Distinguish repeated delivery from repeated business effects."
+  - "Choose an operation key that survives retries and rejects conflicting payloads."
+  - "Commit a completion record and a database effect in one transaction."
+  - "Classify failures and move exhausted or invalid jobs into recoverable quarantine."
+  - "Design a replay procedure that preserves identity and checks uncertain outcomes."
+mastery:
+  recognize:
+    - "Identify the crash window between committing an effect and acknowledging delivery."
+  explain:
+    - "Explain why a queue message ID and a business operation ID serve different purposes."
+  implement:
+    - "Implement a transaction that applies a credit once for each tenant and operation key."
+  debug:
+    - "Reproduce both lost-work and duplicate-work bugs by injecting failure around a completion marker."
+  design:
+    - "Specify dead-letter metadata, ownership, retention, and a controlled replay procedure."
+  evaluate:
+    - "Assess whether a local transaction protects an external effect and justify the required recovery mechanism."
+references:
+  - title: "Tasks"
+    author: Celery Project
+    type: docs
+    url: https://docs.celeryq.dev/en/v5.7.0/userguide/tasks.html
+    section: "Introduction; Retrying; Task.acks_late; Reject"
+    version: "Celery 5.7.0"
+    why: "Explains acknowledgment timing, worker-loss exceptions, and the distinction between task retry and message rejection."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control
+    section: "Transaction control; How to use placeholders to bind values in SQL queries"
+    version: "Python 3.13; examples run with CPython 3.13.1"
+    why: "Documents explicit transaction control and parameter binding used in the runnable database example."
+    free: true
+    offline: true
+    license: "PSF License; code examples also available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Transaction"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/lang_transaction.html
+    section: "2.1 Read transactions versus write transactions; 2.2 DEFERRED, IMMEDIATE, and EXCLUSIVE transactions"
+    version: "SQLite 3; examples run with SQLite 3.45.3"
+    why: "Explains why BEGIN IMMEDIATE serializes writers and why a busy database requires a retry rather than being treated as a duplicate."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Using dead-letter queues in Amazon SQS"
+    author: Amazon Web Services
+    type: docs
+    url: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html
+    section: "Using policies for dead-letter queues; Understanding message retention periods for dead-letter queues"
+    version: "SQS service documentation, checked 2026-11-12"
+    why: "Provides a concrete broker example of receive limits, retention, and ordering consequences."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Idempotent requests"
+    author: Stripe
+    type: docs
+    url: https://docs.stripe.com/api/idempotent_requests
+    section: "API v1 response reuse, parameter checks, and key retention"
+    version: "Stripe API v1 behavior, documentation checked 2026-11-12"
+    why: "Shows how a public external service handles repeat requests and why its key-retention contract limits safe recovery."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A worker credits an account, crashes, and receives the same job again. Without protection, the customer receives two credits; acknowledging the job before saving the credit can instead lose the work. Repeatedly retrying an invalid job also wastes worker capacity unless somebody can inspect and recover it.
+
+## Where it fits
+
+[Alternatives to Celery](/learn/5-backend/background-processing/celery-alternatives/) compared task systems. The earlier [routing and retries lesson](/learn/5-backend/background-processing/celery-routing-and-retries/) covered arranging another attempt. Here the question is what another attempt is allowed to change.
+
+```mermaid caption="Safety and recovery around a background job" alt="Task delivery leads to repeat-safe effects, which lead to progress recovery and reliable publication."
+flowchart TB
+  Q["Task delivery"] -->|repeat attempts| I["Safe effects and failed-job recovery"]
+  I -->|resume work| P["Long-running jobs"]
+  I -->|publish committed work| O["Transactional outbox"]
+```
+
+Read downward: delivery creates the need for safe effects, and those guarantees support the later recovery mechanisms.
+
+The next lesson covers [long-running jobs](/learn/5-backend/background-processing/long-running-jobs/), which track progress across extended work. The [transactional outbox](/learn/5-backend/background-processing/outbox-pattern/) records outgoing messages alongside business changes so a separate sender can publish them reliably. We only mark that publication boundary here.
+
+## Intuitive explanation
+
+Imagine a service desk receiving two copies of refund slip R17. Each copy says “credit account A by 25 units.” The clerk should check the refund number, not whether the paper looks familiar. Two different refund numbers may legitimately request the same amount.
+
+The clerk needs a shared register. A private notebook fails when another clerk receives the second copy. The register and account update must also succeed together: writing “done” before adding the credit loses work after a crash; adding the credit before writing “done” allows another credit.
+
+First, see why the operation matters. This example contrasts setting a value with adding to it; setting an account balance is **not** a replacement for implementing credits correctly.
+
+```python run title="repeated_effect.py"
+balance = 0
+for _ in range(2):
+    balance = 25
+print("set twice:", balance)
+
+balance = 0
+for _ in range(2):
+    balance += 25
+print("add twice:", balance)
+```
+
+```output
+set twice: 25
+add twice: 50
+```
+
+**Execution flow.** Both loops execute twice. Only the second loop produces an additional effect on its second execution. Our job is to make “apply refund R17” safe to repeat while still allowing refund R18.
+
+## Core explanation
+
+### Identity and repeated work
+
+A **job** describes work to perform. A **delivery** is one occasion when a worker receives its message. An **attempt** is one execution of the job. An **acknowledgment**, or **ack**, tells the message broker, the service holding queued messages, that this delivery can be removed.
+
+**At-least-once delivery** allows repeated deliveries while trying to avoid losing accepted work, within the system's retention and availability limits. A broker cannot infer that a database commit happened merely because its connection to a worker disappeared.
+
+An operation is **idempotent** when repeating it has the same intended effect as performing it once. **Deduplication** detects repeats using identity and suppresses redundant processing. Deduplication can implement idempotency, but a temporary queue filter does not automatically protect a business effect forever.
+
+An **idempotency key** identifies one intended operation across all attempts. Choose it when creating the operation and persist it. An **operation scope** specifies where the key must be unique, such as the tenant and action type. A **tenant** is a customer organization whose data must remain separate.
+
+For a credit, use `(tenant, "credit", refund_id)`. Keep that identity through retries and replay. A queue message ID may change when somebody publishes a replacement message. Hashing only the amount would wrongly merge two legitimate 25-unit refunds.
+
+Store the **payload**, the input data describing the operation, alongside the key. If the key returns with a different amount or destination, reject the conflict. For large inputs, store a **fingerprint**, a digest of a normalized representation, and define exactly which fields affect the operation. Matching transport timestamps is usually unnecessary; matching the account and amount is essential.
+
+### Commit the effect and its evidence together
+
+A **transaction** groups database changes so they commit together or roll back together. A **completion record** is durable evidence that an operation's database effect committed. A unique constraint prevents two rows with the same operation identity.
+
+For an effect entirely inside one database:
+
+1. Validate the input and begin a transaction that safely coordinates competing workers.
+2. Look up the scoped key. If it exists, compare its stored payload with this input.
+3. For an unseen key, change the business data and insert the completion record in the same transaction.
+4. Commit. Only then acknowledge the delivery.
+5. On a matching duplicate, skip the effect and acknowledge after confirming the existing record.
+
+| Goal | Common wrong way | Correct boundary |
+|---|---|---|
+| Identify a retry | Generate a new operation key on each attempt | Preserve the original operation key |
+| Coordinate workers | Check a process-local set | Coordinate through shared database state |
+| Survive a crash | Commit “done” before or after a separate effect | Commit both database changes together |
+| Recover a timeout | Assume the effect failed | Check whether it committed before repeating it |
+| Reuse a key | Silently accept changed inputs | Reject a conflicting payload |
+
+The protected unit matters. A database transaction cannot roll back an email already sent or a credit applied by another service. Such effects need support at the destination or a way to investigate uncertain outcomes.
+
+### Failures that need a different path
+
+A **transient failure** may clear without changing the job, such as temporary database contention. A **permanent failure** requires changed input, code, configuration, or business conditions. “Permanent” describes the current attempt policy, not a claim that nobody can ever repair it.
+
+A **poison message** repeatedly fails under the current consumer. A **dead-letter queue (DLQ)** holds messages removed from normal processing for investigation. An application can instead maintain a durable **quarantine** table with the same purpose. An error in a task result store is not automatically a recoverable dead-letter message.
+
+Use a bounded policy: invalid input goes to quarantine immediately; known transient failures get delayed retries until their budget is exhausted. **Backoff** increases the delay between attempts. **Jitter** varies delays so many workers do not retry together. Count the initial attempt explicitly: three total attempts means at most two scheduled retries.
+
+A DLQ is a recovery workflow, not a trash can. **Replay**, also called **redrive**, sends failed work through processing again. Keep its business key, check why it failed, and fix that cause before replaying it.
+
+## Diagrams and flows
+
+This deployment view also shows the structure of the pattern: the broker owns delivery state, while the database owns proof of the business effect.
+
+```mermaid caption="Processes and storage in a recoverable job system" alt="An API process publishes to a broker. Worker processes read messages and transact with a database. An operator inspects failed work and starts controlled replay."
+flowchart TB
+  subgraph App["Application host"]
+    API(["API process"])
+  end
+  subgraph Messaging["Broker host"]
+    Q[["Ready queue"]]
+    DLQ[["Dead-letter queue"]]
+  end
+  subgraph Workers["Worker host or hosts"]
+    W(["Worker processes"])
+  end
+  subgraph Storage["Database host"]
+    DB[("Accounts and completion records")]
+  end
+  OP(["Operator console"])
+  API -.->|publish job| Q
+  Q -.->|deliver| W
+  W -->|commit effect and record| DB
+  W -->|acknowledge delivery| Q
+  Q -.->|configured dead-letter route| DLQ
+  OP -->|inspect| DLQ
+  OP -->|authorize bounded replay| Q
+```
+
+Read the labeled arrows by responsibility: workers commit business state in the database, while a separately configured broker route isolates failed deliveries. The boxes show deployment boundaries, not a requirement for one machine per box; application-managed quarantine can replace the broker DLQ.
+
+The numbered interaction below follows one accepted job. Predict the account balance before reading the second delivery.
+
+```mermaid caption="A crash after commit causes a harmless repeat" alt="The producer publishes R17, a worker commits its credit, and crashes before acknowledgment. The broker redelivers R17 and the worker skips its recorded effect before acknowledging."
+sequenceDiagram
+  participant P as Producer
+  participant Q as Broker
+  participant W as Worker
+  participant D as Database
+  P-->>Q: 1. Publish R17, amount 25
+  Q-->>W: 2. Deliver R17
+  W->>D: 3. Commit credit and R17 record together
+  D->>W: Commit succeeded
+  Note over W: 4. Crash before acknowledgment
+  Q-->>W: 5. Redeliver R17 to a replacement worker
+  W->>D: 6. Check key and payload
+  D->>W: Matching completed operation
+  W->>Q: 7. Acknowledge without another credit
+```
+
+Read downward in time: the database remembers step 3 even when the worker disappears, so steps 6–7 finish delivery without another effect. The diagram isolates the commit-to-ack gap; it does not promise a particular broker redelivery delay.
+
+```mermaid caption="Job handling states and controlled recovery" alt="Ready work runs, then completes, waits for retry, or enters quarantine. Quarantined work returns to ready only after repair and controlled replay."
+stateDiagram-v2
+  Ready --> Running: receive
+  Running --> Completed: commit or confirm duplicate, then ack
+  Running --> Waiting: transient failure, budget remains
+  Waiting --> Ready: retry delay expires
+  Running --> Quarantined: invalid or exhausted, persist failure
+  Quarantined --> Ready: repair and controlled replay
+```
+
+Follow each labeled transition as a policy decision: waiting preserves an automatic retry path, while quarantine requires investigation. These are application states, not Celery's built-in result-state names.
+
+## Code laboratory
+
+All printed outputs were checked with **CPython 3.13.1** and **SQLite 3.45.3**, and matched again with **Pyodide's CPython 3.14.2**. The examples use the standard library and run without a broker or network. Each cell is independent; the minimal example is the two loops above.
+
+### Intermediate: remember an operation, not just an amount
+
+This first guard is deliberately limited to sequential calls in one process. The key includes a tenant; the stored amount detects conflicting reuse.
+
+```python run title="scoped_keys.py"
+completed: dict[tuple[str, str], int] = {}
+balances: dict[str, int] = {}
+
+def credit(tenant: str, operation: str, amount: int) -> str:
+    if amount <= 0:
+        raise ValueError("amount must be positive")
+    key = (tenant, operation)
+    if key in completed:
+        if completed[key] != amount:
+            raise ValueError("key reused with different amount")
+        return "duplicate"
+    balances[tenant] = balances.get(tenant, 0) + amount
+    completed[key] = amount
+    return "applied"
+
+print(credit("shop-a", "R17", 25))
+print(credit("shop-a", "R17", 25))
+print(credit("shop-a", "R18", 25))
+print("balance:", balances["shop-a"])
+try:
+    credit("shop-a", "R17", 30)
+except ValueError as error:
+    print(error)
+```
+
+```output
+applied
+duplicate
+applied
+balance: 50
+key reused with different amount
+```
+
+**Common mistake.** Shipping this dictionary as a multiworker safeguard. Restarting loses it, and another process has its own dictionary. The return status differs on a duplicate, but the intended account effect stays unchanged.
+
+### Advanced: a transaction closes the local crash window
+
+The database below has one account per tenant. The table's purpose supplies the action scope, so `(tenant, operation)` uniquely identifies a credit. `BEGIN IMMEDIATE` acquires SQLite's write transaction before the lookup; the primary key also enforces uniqueness. This is a SQLite-specific coordination strategy.
+
+```python run title="durable_credit.py"
+import sqlite3
+
+def create_schema(db: sqlite3.Connection) -> None:
+    db.executescript("""
+        CREATE TABLE accounts (
+            tenant TEXT PRIMARY KEY,
+            balance INTEGER NOT NULL
+        );
+        CREATE TABLE credits (
+            tenant TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            amount INTEGER NOT NULL CHECK (amount > 0),
+            PRIMARY KEY (tenant, operation)
+        );
+    """)
+
+def credit(db: sqlite3.Connection, tenant: str, operation: str,
+           amount: int, fail_before_commit: bool = False) -> str:
+    if amount <= 0:
+        raise ValueError("amount must be positive")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        prior = db.execute(
+            "SELECT amount FROM credits WHERE tenant = ? AND operation = ?",
+            (tenant, operation),
+        ).fetchone()
+        if prior is not None:
+            if prior[0] != amount:
+                raise ValueError("key reused with different amount")
+            db.execute("COMMIT")
+            return "duplicate"
+        db.execute(
+            "INSERT INTO accounts VALUES (?, ?) "
+            "ON CONFLICT(tenant) DO UPDATE SET balance = balance + excluded.balance",
+            (tenant, amount),
+        )
+        db.execute("INSERT INTO credits VALUES (?, ?, ?)",
+                   (tenant, operation, amount))
+        if fail_before_commit:
+            raise RuntimeError("interrupted before commit")
+        db.execute("COMMIT")
+        return "applied"
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+def demo() -> None:
+    db = sqlite3.connect(":memory:", autocommit=True)
+    create_schema(db)
+    try:
+        credit(db, "shop-a", "R17", 25, fail_before_commit=True)
+    except RuntimeError:
+        print("rolled back:", db.execute("SELECT COUNT(*) FROM credits").fetchone()[0])
+    print("retry:", credit(db, "shop-a", "R17", 25))
+    # A lost acknowledgment causes the same call after a successful commit.
+    print("redelivery:", credit(db, "shop-a", "R17", 25))
+    print("balance:", db.execute("SELECT balance FROM accounts").fetchone()[0])
+    db.close()
+
+if __name__ == "__main__":
+    demo()
+```
+
+```output
+rolled back: 0
+retry: applied
+redelivery: duplicate
+balance: 25
+```
+
+**Execution flow.** The injected exception rolls back both writes. The next attempt commits both; the redelivery sees their completion record. Explicit SQL controls transactions because the connection uses `autocommit=True`; the `BaseException` handler rolls back and re-raises rather than declaring success. See [Python's transaction control](https://docs.python.org/3.13/library/sqlite3.html#transaction-control).
+
+The in-memory database makes the cell repeatable, but disappears when closed. The accompanying verification script also opens a database file again and tests two competing connections. Production requires persistent shared storage with an appropriate durability configuration. This example protects database credits only.
+
+**Debugging demonstration.** Move the completion insert into its own committed transaction before the balance update, then imagine a crash between them: the retry skips a credit that never happened. Reverse the order and a crash allows a second credit. To investigate either incident, record the operation key, inspect the account and completion row together, and locate the commit boundary. Add tests for failure before commit and redelivery after commit; checking only the successful path misses both bugs.
+
+### Real world: classify and retain failed work
+
+This executable policy simulation stores one quarantined operation. It models known timeouts, not arbitrary unknown exceptions. Delays are calculated rather than slept, so the output is deterministic. Its database is in memory for the cell; a real quarantine must persist across process restarts.
+
+```python run title="failure_policy.py"
+import sqlite3
+
+def decision(reason: str, attempt: int, limit: int) -> tuple[str, int]:
+    if attempt < 1 or limit < 1:
+        raise ValueError("counts start at one")
+    if reason == "timeout" and attempt < limit:
+        return "retry", min(60, 2 ** min(attempt, 6))
+    return "quarantine", 0
+
+db = sqlite3.connect(":memory:", autocommit=False)
+db.execute("""CREATE TABLE dead_letters (
+    operation TEXT PRIMARY KEY, amount INTEGER NOT NULL,
+    reason TEXT NOT NULL, attempts INTEGER NOT NULL, status TEXT NOT NULL
+)""")
+db.commit()
+
+operation = "shop-a:credit:R17"
+for attempt in range(1, 4):
+    action, delay = decision("timeout", attempt, 3)
+    print(f"attempt {attempt}: {action}, delay={delay}")
+    if action == "quarantine":
+        with db:
+            db.execute("INSERT INTO dead_letters VALUES (?, ?, ?, ?, ?)",
+                       (operation, 25, "timeout", attempt, "open"))
+
+print("invalid input:", decision("invalid", 1, 3)[0])
+row = db.execute("SELECT operation, amount FROM dead_letters").fetchone()
+assert row is not None
+print("replay input:", row[0], row[1])
+# Record an operator's intent; no broker publish or credit happens in this simulation.
+with db:
+    db.execute("UPDATE dead_letters SET status = ? WHERE operation = ?",
+               ("replay_requested", row[0]))
+print("retained:", db.execute("SELECT status FROM dead_letters").fetchone()[0])
+db.close()
+```
+
+```output
+attempt 1: retry, delay=2
+attempt 2: retry, delay=4
+attempt 3: quarantine, delay=0
+invalid input: quarantine
+replay input: shop-a:credit:R17 25
+retained: replay_requested
+```
+
+**Execution flow.** Attempts one and two have retry budget. Attempt three stores failure evidence. Requesting replay keeps the original key, payload, and record; it does not claim that replay succeeded. In a deployed system, publish the replay durably, handle possible duplicate publication, and mark resolution only after checking the effect.
+
+**Alternative implementations.** Use a broker-managed DLQ when its delivery and retention semantics fit the job. Use an application table when operators need richer status and audit information. In either approach, losing the failed job during transfer is unacceptable: persist the quarantine record before acknowledging the original, and make repeated transfers safe. A broker transfer's guarantees depend on its configuration.
+
+## Mental model
+
+**Remember the operation, commit its effect with its evidence, and keep failed work recoverable.**
+
+This simplifies jobs to one effect in one database. A job that updates a database and calls another service crosses two independent commit boundaries. Give each effect a recovery strategy instead of assuming one “done” flag covers both.
+
+## How it works underneath
+
+The database and broker keep independent records. The broker knows about delivery and acknowledgment. The database knows whether the credit committed. Neither learns the other's outcome automatically, so a worker crash can leave delivery unresolved while the business effect is complete.
+
+Within SQLite, `BEGIN IMMEDIATE` starts a write transaction before the check. SQLite permits only one writer at a time; another writer waits or fails with a busy error. That error is a reason to retry the whole transaction, not evidence of a completed duplicate. Other databases need their own locking or unique-insert strategy. See [SQLite's transaction rules](https://www.sqlite.org/lang_transaction.html).
+
+Compare a **race condition**, where the outcome depends on worker timing: worker A reads “absent,” worker B reads “absent,” and both act. A separate lookup does not prevent it. Our example coordinates the lookup and writes inside the same write transaction. The uniqueness constraint remains a guard against duplicate records, not permission to perform an external effect before attempting an insert.
+
+Now suppose an external service performs a credit but its response is lost. A local rollback cannot undo that service's action. Preserve the destination's idempotency key on retry, or use **reconciliation**: compare local records with the destination's authoritative records to determine the outcome. Without either capability, automatic repetition may be unsafe; quarantine the uncertainty for investigation.
+
+A lock alone is insufficient. A **lease** is a lock that expires after a deadline; expiration allows a replacement worker even if the first worker is merely slow. Completion evidence and destination-side protections must still reject repeated effects.
+
+Retention is also part of correctness. A **retention horizon** is how long identity records remain available. Deleting an operation key while an old message can still be replayed allows its effect again. Size retention for the entire allowed replay age, including time in quarantine, or enforce a business invariant that permanently disallows the repeat.
+
+## Misconceptions
+
+<Callout type="misconception" title="A task ID guarantees the task runs once">
+An identifier labels work; it does not enforce uniqueness at the effect boundary. Republishing can also produce a new message ID for the same intended operation.
+</Callout>
+
+<Callout type="misconception" title="I can write done first to prevent duplicates">
+A crash after that write can leave no effect and a record that makes retries skip it. For local database effects, commit the effect and record together.
+</Callout>
+
+<Callout type="misconception" title="A timeout means nothing happened">
+It means the caller did not receive a timely result. The destination may have committed; check its record or retry through its idempotency mechanism.
+</Callout>
+
+<Callout type="misconception" title="A dead-letter message has never changed anything">
+The job may have completed some effects before failing. Inspect partial progress and use the same operation identity during recovery.
+</Callout>
+
+<Callout type="misconception" title="Replaying everything with fresh keys fixes the queue">
+Fresh keys bypass repeat detection. Repair the cause, preserve keys for unchanged operations, and replay a small monitored batch first.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate ledgers">
+Draw two columns: “credit committed?” and “delivery acknowledged?” The state **yes/no** is normal after a crash. Its repair is to acknowledge a confirmed duplicate, not add another credit. The state **no/yes** is lost work: the queue may never offer the job again. Keeping these two questions separate explains why an acknowledgment is not a business completion record.
+</Callout>
+
+## In practice
+
+Save the advanced cell as `durable_credit.py`, or use the accompanying example file. From the repository root, this command reproduces its printed output:
+
+```bash title="Run the transaction and crash demonstration"
+python3 content/stages/5-backend/background-processing/job-idempotency-and-dead-letters/durable_credit.py
+```
+
+The accompanying `verify_lesson.py` checks the four printed examples, rollback, reopening a database file, and competing connections. It creates and removes its temporary databases inside this lesson directory:
+
+```bash title="Verify the failure boundaries"
+python3 -B content/stages/5-backend/background-processing/job-idempotency-and-dead-letters/verify_lesson.py
+```
+
+```text title="Verification output, CPython 3.13.1"
+lesson cells: 4 outputs matched
+database faults, payload conflicts, and tenant scopes: passed
+database reopen, write contention, and concurrent duplicate: passed
+```
+
+For a deployed worker, log the scoped operation key, transport message ID, attempt count, outcome, and error category. Monitor duplicate detections, oldest unresolved failure age, quarantine arrivals, and replay results. Assign a named team to investigate alerts; an unread DLQ only delays loss until retention expires.
+
+A useful failure record preserves the original payload or a protected pointer to it, schema version, first and last failure times, error category, attempt count, and replay history. A **schema version** identifies the input format expected by the consumer. Keep credentials and unnecessary personal data out of error records; restrict who can inspect and replay them. Authorize the tenant from trusted context rather than trusting a message's tenant field alone.
+
+For **Celery 5.7.0**, `acks_late` delays acknowledgment until after execution, but worker-child termination has documented exceptions. `task_reject_on_worker_lost` changes that behavior and can introduce repeated failure loops. Neither setting makes effects idempotent. Retry exhaustion also does not universally create a broker DLQ: configure and test the selected broker's failure route. See the [Celery task guide](https://docs.celeryq.dev/en/v5.7.0/userguide/tasks.html).
+
+Use this recovery procedure:
+
+1. Inspect a sample and classify the cause; pause automatic replay during investigation.
+2. Check whether effects already committed, including any external destination.
+3. Repair code or dependencies, and validate old payload versions against the new consumer.
+4. Replay a small batch with original keys and a bounded rate. Record who requested it and why.
+5. Compare intended effects with observed results before expanding or resolving the incident.
+
+If correcting the payload changes the intended operation, treat it as an explicitly authorized new operation linked to the old failure. Do not silently overwrite the payload under a completed key.
+
+**Performance.** Indexed keys add storage and a lookup; transactions also create contention. Keep transactions short and keep network calls outside database locks. Retain only the evidence needed for the documented replay horizon, without sacrificing its guarantee.
+
+**When not to add a ledger.** Recomputing and replacing a disposable cache entry with the same value may already tolerate repetition. Use the simplest operation that meets the effect contract; a harmless recomputation does not need the same recovery machinery as an account credit. Idempotency alone does not protect against a stale job overwriting a newer value.
+
+## Design perspective
+
+| Approach | Protects | Remaining cost or gap |
+|---|---|---|
+| Naturally repeat-safe operation | Reapplying the same intended state | Ordering and external side effects still need thought |
+| In-memory set | Sequential duplicates in one process | Lost on restart; not shared between workers |
+| Queue deduplication window | Some repeated enqueue requests | Limited scope and time; does not prove the effect committed |
+| Transaction plus completion record | Effects in the same database | Storage, contention, and key retention |
+| Destination idempotency key | Effects covered by that destination's contract | Parameter rules, retention, and uncertain outcomes |
+
+```mermaid caption="Choose protection at the effect boundary" alt="Repeat-safe effects need ordering checks. Other effects use a local transaction if possible, destination idempotency otherwise, or reconciliation and investigation when neither is available."
+flowchart TB
+  S{"Repeated effect already safe?"} -->|yes| A["Check ordering requirements"]
+  S -->|no| D{"Entire effect in one database?"}
+  D -->|yes| T["Transaction plus unique operation record"]
+  D -->|no| P{"Destination supports idempotency?"}
+  P -->|yes| K["Preserve its key and retention contract"]
+  P -->|no| R["Reconcile; investigate uncertain outcomes"]
+```
+
+Start at the top and follow the boundary containing the actual effect; each leaf names the guarantee you must implement rather than a particular queue brand.
+
+**Public-system case study.** Stripe's API v1 stores the first executed request's response under its idempotency key, including error responses. It checks parameter consistency and permits pruning keys after they are at least 24 hours old. Consequently, our design cannot assume a weeks-old replay remains protected at that destination. Check the authoritative operation before retrying outside its protection window. This conclusion is a design implication of the [documented API v1 contract](https://docs.stripe.com/api/idempotent_requests), not a claim about all APIs.
+
+Amazon SQS illustrates a separate concern: its DLQ policy uses `maxReceiveCount`, a receive count rather than a count of business function calls. Standard-queue expiration retains the original enqueue time; FIFO dead-letter movement resets it. Removing a message to a DLQ can also break an intended operation sequence. Choose retention and ordering policy using the [SQS DLQ documentation](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html), not a generic “three retries” assumption.
+
+<Callout type="design" title="The design-review question">
+“If this worker disappears after any individual effect, what record lets its replacement finish safely, and who owns work that cannot finish automatically?” Answer for every effect, including the transfer into quarantine.
+</Callout>
+
+## Exercises
+
+Work from classification to implementation and recovery design. The debugging exercise deliberately commits evidence too early; use its failing test to locate the broken boundary.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** Idempotency constrains effects; deduplication recognizes repeated identities. Acknowledgment releases a delivery. A completion record proves a committed effect. Quarantine preserves failed work, and reconciliation resolves uncertainty by comparing authoritative records.
+
+| Mechanism | Rule to remember |
+|---|---|
+| Scoped operation key | Same intended operation, same key across attempts |
+| Payload comparison | Same key with different effect inputs is a conflict |
+| `BEGIN IMMEDIATE` | SQLite write coordination; handle contention as a retryable failure |
+| `COMMIT` / `ROLLBACK` | Publish or discard the grouped database changes |
+| Total-attempt limit | Include the first execution in the count |
+| Replay request | Preserve evidence until the effect's outcome is confirmed |
+
+**Interview check.** Why is “check then insert” unsafe without coordination? Two workers can both observe absence. Why does “exactly once” need a named boundary? Executing a function, committing database state, and calling an external service are different events. Explain which one your design actually constrains.
+
+**Connection.** The outbox lesson extends transaction-based evidence to publishing messages. Long-running jobs apply the same reasoning to separate units of progress: restarting the whole job must not repeat completed units unsafely.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a crash before commit and a lost acknowledgment after commit, predicting the balance on retry.
+- Implement a shared operation guard that rejects conflicting inputs and survives reopening its database.
+- Write a dead-letter recovery plan that preserves keys, investigates partial effects, and verifies replay results.
+</Checkpoint>
+
+<MasteryChecklist />

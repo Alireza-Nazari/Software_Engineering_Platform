@@ -1,0 +1,923 @@
+---
+id: s5/application-caching/cache-invalidation
+code: "5.18.04"
+title: "Cache invalidation strategies"
+description: "Choose an invalidation policy, reproduce stale-cache races, and recover from missed invalidations without confusing cache lifetime with data freshness."
+stage: 5
+module: application-caching
+slug: cache-invalidation
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I041]
+prerequisites: [s5/application-caching/redis-cache-aside]
+related: [s5/application-caching/function-level-caching, s5/background-processing/outbox-pattern]
+usedLater: [s5/application-caching/cache-stampede]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [caching, invalidation, ttl, consistency, concurrency]
+objectives:
+  - "Distinguish expiration, eviction, explicit invalidation, and refresh."
+  - "Implement fixed expiry and invalidate every cached result affected by a write."
+  - "Trace how a delayed reader can restore an old value after a successful deletion."
+  - "Explain how versioned keys and retryable invalidations address different failures."
+  - "Choose a policy using the acceptable stale interval and the cost of rebuilding data."
+mastery:
+  recognize:
+    - "Classify four cache-removal scenarios by their trigger."
+  explain:
+    - "Explain why a 30-second TTL alone does not guarantee data is at most 30 seconds behind the source."
+  implement:
+    - "Implement a lookup that rejects an entry exactly at its expiry deadline."
+  debug:
+    - "Reproduce a stale refill by interleaving a reader and a writer without sleeps."
+  design:
+    - "Design invalidation for a product detail and category listing, including failed delivery."
+  evaluate:
+    - "Compare expiry, deletion, refresh, and versioned keys against a stated freshness requirement."
+references:
+  - title: "Cache-Aside pattern"
+    author: Microsoft
+    type: docs
+    url: https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside
+    section: "Solution; Problems and considerations; When to use this pattern"
+    version: "Living Azure Architecture Center documentation, accessed 2026-11-12"
+    why: "Explains the write-then-invalidate order and why cache-aside does not guarantee consistency."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "EXPIRE"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/expire/
+    section: "Command behavior; How Redis expires keys"
+    version: "Redis command reference accessed 2026-11-12; EXPIRE available since 1.0.0"
+    why: "Documents expiration, timeout replacement, and active versus passive removal."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Scaling Memcache at Facebook"
+    author: "Rajesh Nishtala et al., Facebook"
+    type: paper
+    url: https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf
+    section: "3.2.1 Leases; 4.1 Regional Invalidations (mcsqueal); 7.3 Invalidation Latency"
+    version: "NSDI 2013, pages 385–398"
+    why: "Shows a deployed defense against stale refills and why invalidation delay is measured."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Client-side caching in Redis"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/clients/client-side-caching/
+    section: "Introduction; Tracking"
+    version: "Redis documentation accessed 2026-11-12"
+    why: "Describes server-assisted invalidation messages that tell a client when a key it read has changed."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control
+    section: "Transaction control; How to use the connection context manager"
+    version: "Python 3.13"
+    why: "Explains the transaction behavior used to keep an update and its pending invalidation together."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+
+## Why this matters
+
+A shop changes a mug's price from 20 to 25. Customers still see 20, because the application saved the old price. You can delete the saved price. But a request that started earlier can put 20 back. This lesson teaches how to decide when a saved answer must stop being used, even when requests overlap or a delete fails.
+
+## Where it fits
+
+The [previous lesson](/learn/5-backend/application-caching/redis-cache-aside/) introduced **cache-aside**: check a saved result first, then load from the source and save on a miss. Here we decide when to stop using it. The next lesson covers a [**cache stampede**](/learn/5-backend/application-caching/cache-stampede/), when many requests rebuild the same missing result at once.
+
+<Figure caption="Where this lesson sits in the caching path" alt="Function-level caching leads to Redis cache-aside, then cache invalidation, then cache stampede. The outbox pattern feeds into cache invalidation.">
+
+```mermaid alt="Function-level caching leads to Redis cache-aside, then cache invalidation, then cache stampede. The outbox pattern feeds into cache invalidation."
+flowchart LR
+  F["Function-level<br/>caching"] --> R["Redis<br/>cache-aside"]
+  R --> I["Cache invalidation<br/>(this lesson)"]
+  O["Outbox pattern"] -.->|input| I
+  I --> S["Cache stampede"]
+```
+
+<Fragment slot="guide">
+**Components.** Five lessons: four on the main path, and the outbox pattern joining by a dotted arrow.
+
+**How information moves.** Read left to right: cache a function result, learn cache-aside, then this lesson, then stampede protection. Cell 5 borrows the outbox idea.
+
+**What each step means.** Cache-aside saves the mug price. This lesson says when to throw it away. The stampede lesson handles the rush that follows.
+
+**Why it is drawn this way.** A line shows what to know first; the dotted arrow marks a helper.
+
+**Simplification.** Other lessons in the module are left out.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+A cafe keeps its official prices in a notebook and copies today's mug price onto a counter card. The notebook is the database and the card is the cache. Changing the notebook does not change the card. Staff can stamp the card "replace after noon" (**expiration**), take it down (**explicit invalidation**), or write a new one (**refresh**).
+
+Now add the race. A waiter copies the old mug price, 20, onto his notepad. Before he reaches the counter, the manager changes the notebook to 25 and takes the card down. Then the waiter pins up a card made from his notepad. The counter shows 20 again.
+
+The notepad is the reader's saved result, a private copy outside the cache. Taking the card down is the delete. Pinning up the new card is the **cache fill**, which stores a result in the cache. The manager used the right order, yet the old copy got back in.
+
+<Figure caption="The four parts involved in application caching" alt="A caller sends a request to an application service. The service reads or invalidates a shared cache and reads or commits changes to the source database.">
+
+```mermaid alt="A caller sends a request to an application service. The service reads or invalidates a shared cache and reads or commits changes to the source database."
+flowchart TB
+  U["Caller"] -->|request| A("Application service")
+  subgraph Backend["Backend system"]
+    A -->|lookup or invalidate| C[("Shared cache")]
+    A -->|read or commit| D[("Source database")]
+  end
+```
+
+<Fragment slot="guide">
+**Components.** The Caller, the Application service, the Shared cache (counter card), and the Source database (notebook).
+
+**How information moves.** A request reaches the service, which reads or removes a saved result in the cache and reads or commits data in the database.
+
+**What each step means.** The database owns the price. The cache only saves work, and no arrow joins the two.
+
+**Why it is drawn this way.** Two stores, each with its own arrow, show that the service must keep them in step.
+
+**Simplification.** Network details are left out; the problem also exists inside one process.
+</Fragment>
+</Figure>
+
+Cell A is the smallest version of the problem. Prices are whole units so floating-point arithmetic does not distract from the copies.
+
+```python run title="Two independent prices"
+database: dict[str, int] = {"mug": 20}
+cache: dict[str, int] = {"mug": database["mug"]}
+database["mug"] = 25
+print("source:", database["mug"])
+print("cached:", cache["mug"])
+```
+
+```output
+source: 25
+cached: 20
+```
+
+The cache holds a valid integer, but it describes an earlier state. No exception says the price is stale; the application must supply that meaning.
+
+## Core explanation
+
+### First name the freshness promise
+
+The **source of truth** is the store whose value decides the answer, such as the database. A **commit** makes a transaction's changes take effect. A cached value is **stale** when the source has changed and the cache has not. **Invalidation** means a saved result may no longer be reused, either because you delete it or because readers stop choosing it.
+
+A **freshness budget** is how long the product permits an outdated answer. A category page might show 20 for a few seconds after the mug changes to 25; checkout may need a fresh source read. Write the promise first: "A catalog page may show an old price for up to 30 seconds." Then ask which source supplies refills and whether old requests can finish late.
+
+### Four triggers that people confuse
+
+| Mechanism | A mug event | Trigger | What happens next |
+|---|---|---|---|
+| Expiration | The 20 card says "replace at 130", and 130 arrives | A deadline | Lookup treats it as missing |
+| Eviction | The counter is full, so a rarely read card goes early | Cache needs space | Removed, maybe before its deadline |
+| Explicit invalidation | The manager changes the price and takes the card down | The app learns data changed | Affected results are unusable |
+| Refresh | Staff pin a new 25 card over the 20 | The app loads new data | The new result replaces the old |
+
+Eviction frees memory; it says nothing about whether the mug price is current. A delayed refresh can replace a newer 25 with an older 20.
+
+### Strategy 1: fixed expiration
+
+A **time to live (TTL)** is an entry's allowed lifetime. With a 30-second TTL, a value inserted at time 100 has deadline 130. Reads at 110 and 120 leave the deadline unchanged. At 130 the entry is expired, even if nobody has physically removed its bytes.
+
+**Sliding expiration** moves the deadline forward on every access, so a popular mug page would never expire. It suits idle sessions, not freshness.
+
+A TTL counts from insertion, not from the source change. A reader loads 20 and pauses, 25 commits, and ten seconds later the reader stores 20 with a 30-second TTL. That old 20 lives until 40 seconds after the commit. A fixed TTL is a recovery limit, not a hard promise.
+
+### Strategy 2: invalidate after a successful write
+
+For cache-aside, the usual sequence is: update the source in a transaction, wait for the commit, delete every affected cache entry, and let a later miss rebuild from the source.
+
+Deleting before the commit lets a reader miss, load the old 20, and refill it before the writer commits. Microsoft documents this ordering in its [pattern guidance](https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside).
+
+Deleting after the commit still leaves two problems: the delete can fail, and an older reader can store its 20 afterward. The writer's order is right, but readers already running ignore it.
+
+**Delayed double delete** deletes after the commit, waits N milliseconds, and deletes again to remove a late fill. A reader slower than N milliseconds still fills afterward, so it is a mitigation, not a guarantee.
+
+Invalidation must also follow **dependencies**, the source values a cached result uses. A new mug price affects its detail page, a category page, and a price-sorted search. A cached "product not found" (**negative caching**) must be deleted when the product is created.
+
+### Strategy 3: replace or stop selecting the old version
+
+Classic **write-through** caching puts the cache in the write path: a write goes through the cache layer, which stores it synchronously in the backing store. This lesson uses a narrower variant, sometimes called **update-on-write**: the application writes the database, then updates the cache itself instead of deleting the entry. It saves the next reader a miss, but a crash between the two updates leaves one old, and writers can finish in opposite orders. In cell B the cache ends on the older price:
+
+```python run title="Two writers, opposite cache order"
+database: dict[str, int] = {}
+cache: dict[str, int] = {}
+database["mug"] = 25   # Writer A commits 25.
+database["mug"] = 30   # Writer B commits 30, the newest price.
+cache["mug"] = 30      # Writer B updates the cache.
+cache["mug"] = 25      # Writer A updates the cache last.
+print("source:", database["mug"], "cache:", cache["mug"])
+```
+
+```output
+source: 30 cache: 25
+```
+
+Nothing ordered the two cache updates. An update-on-write design must order them, for example by refusing to store an older revision.
+
+**Versioned keys** put a revision in the key, such as `product:7:r2`. A late reader holding revision 1 writes `product:7:r1`, which a reader selecting revision 2 never asks for.
+
+The hard part moves to choosing the current revision. If it still says 1 after revision 2 commits, readers keep getting 20. Read it from the source of truth, or add its delay to the freshness promise, and load price and revision in one read so 20 is never stored under revision 2.
+
+**Atomic** means no other operation can intervene in a check-and-change step. Two adjacent lines of code are not atomic across requests. Cell 6 and the Redis section show atomic versions.
+
+## Diagrams and flows
+
+### The normal path
+
+<Figure caption="Numbered request flow: commit, invalidate, then refill" alt="The app first handles a write by committing price 25 to the source and deleting the cache key. It then handles a later read by missing, loading 25, and filling the cache.">
+
+```mermaid alt="The app first handles a write by committing price 25 to the source and deleting the cache key. It then handles a later read by missing, loading 25, and filling the cache."
+---
+config:
+  sequence:
+    width: 70
+    actorMargin: 20
+    diagramMarginX: 4
+---
+sequenceDiagram
+  participant A as App
+  participant D as Source
+  participant C as Cache
+  A->>D: 1. Update
+  D-->>A: 2. Committed
+  A->>C: 3. Delete
+  C-->>A: 4. Done
+  A->>C: 5. Read
+  C-->>A: 6. Miss
+  A->>D: 7. Load
+  D-->>A: 8. Price 25
+  A->>C: 9. Fill 25
+```
+
+<Fragment slot="guide">
+**Components.** Three lanes: App, Source, and Cache. Solid arrows are requests; dashed arrows are replies.
+
+**How information moves.** Read downward. Steps 1 and 2 commit the change, steps 3 and 4 delete the key, and steps 5 to 9 are a later read that misses, loads 25, and fills.
+
+**What each step means.** The delete comes only after the commit confirmation. The miss in step 6 sends the app to the source.
+
+**Why it is drawn this way.** One numbered timeline shows the order of events.
+
+**Simplification.** The read starts after the delete finishes; the next figure removes that assumption.
+</Fragment>
+</Figure>
+
+### A deletion can succeed and still lose the race
+
+These four event lines are the same as in cell 3, which adds setup and print lines. Before each Next, answer the prediction, then check the table.
+
+<Figure caption="State after each event in a stale refill" alt="Four steps show a reader holding price 20, a writer committing 25 and deleting, and the reader later putting 20 back into the cache.">
+<Stepper title="Predict the cache after each step">
+<Step title="1. Reader misses and loads the old value">
+
+**Predict:** which of the three places hold 20?
+
+```python {1}
+pending = database["mug"]  # Reader misses, then reads.
+database["mug"] = 25      # Writer commits.
+cache.pop("mug", None)    # Writer invalidates.
+cache["mug"] = pending    # Reader resumes.
+```
+
+| Source | Cache | Reader's saved result |
+|---|---|---|
+| 20 | absent | 20 |
+
+The reader pauses before storing its result.
+</Step>
+<Step title="2. Writer commits the new value">
+
+**Predict:** does the commit change the reader's copy?
+
+```python {2}
+pending = database["mug"]  # Reader misses, then reads.
+database["mug"] = 25      # Writer commits.
+cache.pop("mug", None)    # Writer invalidates.
+cache["mug"] = pending    # Reader resumes.
+```
+
+| Source | Cache | Reader's saved result |
+|---|---|---|
+| 25 | absent | 20 |
+
+The commit cannot rewrite a result another request already holds.
+</Step>
+<Step title="3. Writer invalidates the cache">
+
+**Predict:** what does deleting an absent key change?
+
+```python {3}
+pending = database["mug"]  # Reader misses, then reads.
+database["mug"] = 25      # Writer commits.
+cache.pop("mug", None)    # Writer invalidates.
+cache["mug"] = pending    # Reader resumes.
+```
+
+| Source | Cache | Reader's saved result |
+|---|---|---|
+| 25 | absent | 20 |
+
+Deleting an absent key is harmless, but it leaves no barrier against a later insertion.
+</Step>
+<Step title="4. Reader resumes and refills">
+
+**Predict:** what does the next reader get from the cache?
+
+```python {4}
+pending = database["mug"]  # Reader misses, then reads.
+database["mug"] = 25      # Writer commits.
+cache.pop("mug", None)    # Writer invalidates.
+cache["mug"] = pending    # Reader resumes.
+```
+
+| Source | Cache | Reader's saved result |
+|---|---|---|
+| 25 | 20 | 20 |
+
+The cache now serves 20, although the writer used the recommended order.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Three places that hold the price: the source, the cache, and the reader's saved result.
+
+**How information moves.** Each row is the state after the highlighted line. The commit changes the source, the delete changes the cache, and the last line copies the reader's result into the cache.
+
+**What each step means.** Follow the private 20. The delete in step 3 found nothing to remove, so it could not stop step 4.
+
+**Why it is drawn this way.** Lines of code make the race repeatable.
+
+**Simplification.** One reader and one writer; the pause stands in for any delay.
+</Fragment>
+</Figure>
+
+### A token lets the cache refuse the late fill
+
+<Figure caption="Numbered flow: a fill token rejects the late reader" alt="A reader misses and receives token 0, loads price 20, and pauses. A writer commits 25 and invalidates, which raises the generation to 1. The reader then fills with token 0 and the cache refuses.">
+
+```mermaid alt="A reader misses and receives token 0, loads price 20, and pauses. A writer commits 25 and invalidates, which raises the generation to 1. The reader then fills with token 0 and the cache refuses."
+---
+config:
+  sequence:
+    width: 70
+    actorMargin: 20
+    diagramMarginX: 4
+---
+sequenceDiagram
+  participant R as Reader
+  participant C as Cache
+  participant D as Source
+  participant W as Writer
+  R->>C: 1. Miss, begin fill
+  C-->>R: 2. Token 0
+  R->>D: 3. Load
+  D-->>R: 4. Price 20
+  W->>D: 5. Commit 25
+  W->>C: 6. Invalidate, generation 1
+  R->>C: 7. Fill 20 with token 0
+  C-->>R: 8. Refused
+```
+
+<Fragment slot="guide">
+**Components.** Four lanes: Reader, Cache, Source, and Writer.
+
+**How information moves.** Read downward. The reader gets token 0 before loading. The writer commits and invalidates, raising the counter to 1. The reader's fill still carries token 0.
+
+**What each step means.** Step 6 leaves a record that token 0 is dead. In step 8 the cache refuses, so it never holds 20.
+
+**Why it is drawn this way.** It repeats the failing order with one new reply, the refusal.
+
+**Simplification.** Step 8 must be one atomic cache operation; cell 6 builds it.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These independent cells use only the standard library. They are cell A ("Two independent prices"), cell B ("Two writers"), and cells 1 to 6 below. Every cell ran on CPython 3.13.1 and in Pyodide (CPython 3.14.2) with identical output, and all pass `mypy --strict`. Cell 5 uses `sqlite3.connect(..., autocommit=False)`, which needs Python 3.12 or newer. Dictionaries stand in for a cache and statement order replays the mug's events, so no cell shows real network behavior.
+
+### 1. Minimal: expire at the boundary
+
+The caller supplies the time, so the deadline can be tested without sleeping. Each entry stores a price and an expiry time.
+
+```python run title="Fixed expiry with a controllable clock"
+Entry = tuple[int, int]  # price, expiry time in seconds
+cache: dict[str, Entry] = {"mug": (20, 130)}
+
+def lookup(key: str, now: int) -> int | None:
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    value, expires_at = entry
+    if now >= expires_at:
+        cache.pop(key, None)
+        return None
+    return value
+
+print("at 129:", lookup("mug", 129))
+print("at 130:", lookup("mug", 130))
+print("stored:", "mug" in cache)
+```
+
+```output
+at 129: 20
+at 130: None
+stored: False
+```
+
+**Execution flow.** The first lookup returns the saved value and leaves its deadline alone. Equality with the deadline takes the miss branch. `None` means a miss here because prices are integers; a cache that can store `None` needs a separate marker.
+
+### 2. Intermediate: invalidate dependencies
+
+A category page stores text containing the mug's price, so updating only the product detail would leave it wrong. The database assignment stands in for a successful commit.
+
+```python run title="One edit affects two cached results"
+database: dict[int, int] = {7: 20}
+cache: dict[str, str] = {
+    "product:7": "20",
+    "category:home": "mug costs 20",
+    "category:books": "novel costs 12",
+}
+
+def change_price(product_id: int, category: str, price: int) -> None:
+    database[product_id] = price
+    affected = (f"product:{product_id}", f"category:{category}")
+    for key in affected:
+        cache.pop(key, None)
+
+change_price(7, "home", 25)
+print("source:", database[7])
+print("remaining:", sorted(cache))
+```
+
+```output
+source: 25
+remaining: ['category:books']
+```
+
+**Common mistake.** Invalidating every category is broader than needed; only `product:7` is too narrow. If the product moves categories, invalidate the old and the new one. A real dependency map also covers pagination, filters, and cached absence.
+
+### 3. Debugging: make the race deterministic
+
+Run the stepper's four events in their troublesome order. No threads are needed to show the order is possible.
+
+```python run title="A stale refill after a successful delete"
+database: dict[str, int] = {"mug": 20}
+cache: dict[str, int] = {}
+pending = database["mug"]  # Reader misses, then reads.
+database["mug"] = 25      # Writer commits.
+cache.pop("mug", None)    # Writer invalidates.
+cache["mug"] = pending    # Reader resumes.
+print("source:", database["mug"])
+print("refilled:", cache["mug"])
+```
+
+```output
+source: 25
+refilled: 20
+```
+
+**Debugging procedure.** Record the key, commit, delete, and fill times of a failing request and reconstruct their order. In a test, pause between load and fill, run the write and invalidation, resume the reader, and check the next reader's result. Tests that run whole requests one after another never hit this gap.
+
+### 4. Advanced: isolate old refills with revisions
+
+Every lookup reads only the revision, which is cheap. Only a miss renders the page, which is the expensive step, and a render reads the revision and price together so the label matches the data. A counter shows how many renders happen.
+
+```python run title="Old work cannot overwrite the selected revision"
+database: dict[str, tuple[int, int]] = {"mug": (1, 20)}  # revision, price
+cache: dict[str, str] = {}
+stats = {"renders": 0}
+
+def key_for(product: str, revision: int) -> str:
+    return f"product:{product}:r{revision}"
+
+def current_revision(product: str) -> int:
+    return database[product][0]  # Cheap: no price, no rendering.
+
+def render_page(product: str) -> tuple[int, str]:
+    stats["renders"] += 1  # Stands in for expensive work.
+    revision, price = database[product]  # One read: label and data match.
+    return revision, f"Price: {price}"
+
+def read_page(product: str) -> str:
+    key = key_for(product, current_revision(product))
+    if key not in cache:
+        revision, page = render_page(product)
+        cache[key_for(product, revision)] = page
+        return page
+    return cache[key]
+
+held_revision, held_page = render_page("mug")  # A reader loads r1, then pauses.
+database["mug"] = (2, 25)
+print("new reader:", read_page("mug"))
+cache[key_for("mug", held_revision)] = held_page  # The paused reader fills late.
+print("after late fill:", read_page("mug"))
+print("repeat:", read_page("mug"))
+print("renders:", stats["renders"])
+print("stored keys:", sorted(cache))
+```
+
+```output
+new reader: Price: 25
+after late fill: Price: 25
+repeat: Price: 25
+renders: 2
+stored keys: ['product:mug:r1', 'product:mug:r2']
+```
+
+**Execution flow.** The late fill lands under revision 1, but later lookups select revision 2. The two renders are the paused reader's r1 and the new reader's r2; the later lookups were hits. A reader already running can still return its older page; versioned keys protect later readers. Never reuse a revision for different data, and give unreachable old keys an expiry.
+
+**Alternative implementation.** Keep the key and let the cache refuse the late fill. Cell 6 builds this.
+
+### 5. Real world: keep failed invalidations retryable
+
+A **transactional outbox** is a table of pending work written in the same database transaction as the source change; a **worker**, a process that handles pending work, delivers it later. The [outbox pattern lesson](/learn/5-backend/background-processing/outbox-pattern/) covers it in full. Here the pending work is "delete `product:7`". The SQLite database is in memory, so the cell shows commit and rollback, not survival across restarts.
+
+```python run title="Retry an invalidation after a simulated cache outage"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+db.execute("CREATE TABLE product (id INTEGER PRIMARY KEY, price INTEGER)")
+db.execute("CREATE TABLE outbox (id INTEGER PRIMARY KEY, cache_key TEXT)")
+db.execute("INSERT INTO product VALUES (7, 20)")
+db.commit()
+cache: dict[str, int] = {"product:7": 20}
+
+def update_price(price: int, fail_before_commit: bool = False) -> None:
+    with db:
+        db.execute("UPDATE product SET price = ? WHERE id = 7", (price,))
+        db.execute("INSERT INTO outbox(cache_key) VALUES (?)", ("product:7",))
+        if fail_before_commit:
+            raise ValueError("cancel transaction")
+
+def deliver(cache_available: bool) -> None:
+    rows = db.execute("SELECT id, cache_key FROM outbox ORDER BY id").fetchall()
+    for event_id, key in rows:
+        if not cache_available:
+            raise ConnectionError("simulated cache outage")
+        cache.pop(str(key), None)
+        with db:
+            db.execute("DELETE FROM outbox WHERE id = ?", (event_id,))
+
+def show(label: str) -> None:
+    row = db.execute("SELECT price FROM product WHERE id = 7").fetchone()
+    count = db.execute("SELECT COUNT(*) FROM outbox").fetchone()
+    assert row is not None and count is not None
+    print(f"{label}: source={row[0]}, cached={cache.get('product:7')}, pending={count[0]}")
+
+try:
+    update_price(99, fail_before_commit=True)
+except ValueError:
+    show("rolled back")
+
+update_price(25)
+try:
+    deliver(cache_available=False)
+except ConnectionError:
+    show("delivery failed")
+
+deliver(cache_available=True)
+show("retried")
+deliver(cache_available=True)
+show("repeated")
+db.close()
+```
+
+```output
+rolled back: source=20, cached=20, pending=0
+delivery failed: source=25, cached=20, pending=1
+retried: source=25, cached=None, pending=0
+repeated: source=25, cached=None, pending=0
+```
+
+**Execution flow.** With this configuration, Python 3.13's connection context manager commits on normal exit and rolls back on an exception ([transaction documentation](https://docs.python.org/3.13/library/sqlite3.html#transaction-control)). The first update leaves neither a price change nor an event. The second commits both, and the failed delivery leaves its event pending.
+
+Deletion is **idempotent**: repeating it leaves the key absent, though a late retry can remove a fresh refill and cause extra work. The worker confirms only after deleting, here by removing the outbox row, so a crash in between causes a safe retry. This demo omits backoff and several workers, and it does not stop stale refills.
+
+### 6. Advanced: reject a late fill atomically
+
+Cell 4 changed the key. Here the key stays and the cache refuses a fill that started before an invalidation. A **fill token** is the counter value a reader receives on a miss; each invalidation increases the counter. A **lock** lets one thread at a time run a block, so the check and the store are one step.
+
+```python run title="A lock-protected fill rejects the late reader"
+from threading import Lock
+
+class GuardedCache:
+    def __init__(self) -> None:
+        self._values: dict[str, int] = {}
+        self._generation: dict[str, int] = {}
+        self._lock = Lock()
+
+    def get(self, key: str) -> int | None:
+        with self._lock:
+            return self._values.get(key)
+
+    def begin_fill(self, key: str) -> int:
+        with self._lock:
+            return self._generation.get(key, 0)
+
+    def invalidate(self, key: str) -> None:
+        with self._lock:
+            self._values.pop(key, None)
+            self._generation[key] = self._generation.get(key, 0) + 1
+
+    def fill_if_current(self, key: str, token: int, value: int) -> bool:
+        with self._lock:  # Check and store happen as one step.
+            if self._generation.get(key, 0) != token:
+                return False
+            self._values[key] = value
+            return True
+
+database = {"mug": 20}
+cache = GuardedCache()
+token = cache.begin_fill("mug")       # Reader misses and gets a token.
+old_price = database["mug"]           # Reader loads 20, then pauses.
+database["mug"] = 25                  # Writer commits.
+cache.invalidate("mug")               # Writer invalidates; the token is now old.
+print("late fill accepted:", cache.fill_if_current("mug", token, old_price))
+print("cache after late fill:", cache.get("mug"))
+new_token = cache.begin_fill("mug")   # The next reader misses.
+print("fresh fill accepted:", cache.fill_if_current("mug", new_token, database["mug"]))
+print("cache after fresh fill:", cache.get("mug"))
+```
+
+```output
+late fill accepted: False
+cache after late fill: None
+fresh fill accepted: True
+cache after fresh fill: 25
+```
+
+**Execution flow.** The invalidation raises the counter from 0 to 1, so the paused reader's token 0 no longer matches and its fill is refused. The next reader gets token 1 and succeeds. The lock keeps a real concurrent check and store from interleaving. If the cache forgets the counter, the late fill is accepted again.
+
+## Mental model
+
+**A cached value is a dated answer, and invalidation withdraws permission to reuse that answer.** Ask who can withdraw permission and who can store another answer afterward.
+
+The date says when the answer was stored, not that it matched the source then.
+
+## How it works underneath
+
+### Two stores, no shared transaction
+
+A commit and a cache delete are separate operations. A crash between them leaves 25 in the source and 20 in the cache; an after-commit callback is lost, but an outbox row (cell 5) survives.
+
+A deleted key keeps no memory, so any later insertion can recreate it. To refuse old fills the cache keeps a small record per key, such as "reject anything older than revision 2", and it must outlive every reader that could hold revision 1.
+
+### A client-side GET then SET loses to an interleaved DEL
+
+On Redis 8.10.3, session A is the reader and session B is the writer, in the order shown, on an empty throwaway server.
+
+```bash title="Interleaved sessions: the late SET wins"
+redis-cli EXISTS product:7           # A: miss, then A reads 20 from the database
+redis-cli DEL product:7              # B: after committing 25, deletes the key
+redis-cli SET product:7 20 EX 30     # A: resumes and fills
+redis-cli GET product:7              # anyone: the stale value is back
+```
+
+```text
+0
+0
+OK
+20
+```
+
+The `DEL` printed 0 because there was nothing to delete, which is the stepper's step 3. A conditional write fixes this: `WATCH` marks a key, and `EXEC` is discarded if another client changed it meanwhile. Watching the revision key `rev:7`:
+
+```bash title="Interleaved sessions: WATCH rejects the late fill"
+redis-cli SET rev:7 1                # setup
+redis-cli WATCH rev:7                # A: needs one connection for WATCH ... EXEC
+redis-cli GET rev:7                  # A: reads revision 1
+redis-cli INCR rev:7                 # B: the writer's commit bumps the revision
+redis-cli MULTI                      # A: resumes
+redis-cli SET product:7 20 EX 30     # A: queued
+redis-cli EXEC                       # A: discarded
+redis-cli EXISTS product:7           # nothing was stored
+```
+
+`WATCH ... EXEC` needs one connection, so run A's commands in one interactive `redis-cli` and B's in a second terminal. Session A printed `OK`, `1`, `OK`, `QUEUED`, an empty line for `EXEC` (`(nil)` in a terminal: discarded), and finally `0`; session B's `INCR` printed 2. The Lua script below does the same in one server step.
+
+Under **Redis Cluster**, the keys are split among servers by hash slot, and a script may touch only keys in one slot. On a three-node test cluster, `guarded_fill.lua` with `rev:7` and `product:7` failed with `CROSSSLOT Keys in request don't hash to the same slot`. Naming the keys `{product:7}:rev` and `{product:7}:data` made it work, because only the text inside the braces (a **hash tag**) picks the slot.
+
+### Expiry eligibility and memory cleanup differ
+
+Redis documents passive expiry, when a client touches an expired key, and active expiry, which periodically removes expired keys, so serving an entry and freeing its memory are separate decisions. Both come from the [Redis expiration reference](https://redis.io/docs/latest/commands/expire/) and were not measured here. The same page says an ordinary `SET` clears the timeout; "In practice" measures that.
+
+### Derived results increase the work
+
+A **namespace generation** is one version for a family of keys, such as a category's pages: advancing it makes old pages unreachable without finding each key, but unaffected pages miss too. Invalidate the pages that show this price, not the whole catalog, and remember that admin scripts and imports are write paths too.
+
+## Misconceptions
+
+<Callout type="misconception" title="A 30-second TTL means the data is never more than 30 seconds old">
+It limits one insertion. A late insertion of old data starts a new 30 seconds.
+</Callout>
+
+<Callout type="misconception" title="I deleted the key, so no one can see the old value again">
+A reader may already hold the 20 and store it after the delete. Load and fill are two events.
+</Callout>
+
+<Callout type="misconception" title="I should clear the cache before saving, to be safe">
+A reader then misses and refills the still-committed 20. Commit first, then invalidate.
+</Callout>
+
+<Callout type="misconception" title="Adding a version to the key solves everything">
+Readers still need the correct current version. If the revision lookup is stale, a reader picks the old key and correctly returns the old data.
+</Callout>
+
+<Callout type="misconception" title="The outbox makes the cache fresh immediately">
+It preserves pending work, not instant delivery. Until the delete succeeds, the old entry can still be served.
+</Callout>
+
+<Callout type="still-confused" title="Keep three columns">
+Write down **source**, **cache**, and **reader's saved result**. Start with `20`, `absent`, `20`. The commit sets the first to `25`, the delete changes the second, and a fill copies the third into the second: `25`, `20`, `20`. One old copy was still outside the cache.
+</Callout>
+
+## In practice
+
+Teams record each cached result's source, key family, freshness budget, invalidation trigger, fallback, and owner. A catalog entry might use fixed expiry plus deletion after commit, with retries. A permission check should read current state, because a stale "allowed" can outlive a revocation.
+
+Track speed and stale answers. **Hit rate** is the fraction of lookups the cache serves, and it can rise while customers still see 20. Also track invalidation failures, oldest pending event age, and sampled cache-versus-source revision mismatches.
+
+Bypassing a failed cache raises source traffic, so decide beforehand how much the database can take. Broad invalidation causes a burst of misses (the stampede lesson), so never clear a shared cache to fix one stale key.
+
+Redis is a common shared cache, so check its expiry behavior directly. These commands ran against a throwaway local **Redis 8.10.3** server; use an empty test server, not one that holds data you need.
+
+```bash title="Expiry and overwrite in Redis 8.10.3"
+redis-cli SET product:7 20 EX 30
+redis-cli TTL product:7
+redis-cli SET product:7 25
+redis-cli TTL product:7
+redis-cli SET product:7 20 EX 30
+redis-cli SET product:7 25 KEEPTTL
+redis-cli TTL product:7
+```
+
+```text
+OK
+30
+OK
+-1
+OK
+OK
+30
+```
+
+`SET key value EX 30` stores the value for 30 seconds, and `TTL` reports the seconds left (a slow run may print 29). After the plain `SET product:7 25`, `TTL` prints -1, meaning no expiry: the overwrite cleared the timeout, so the mug price would now live forever. `KEEPTTL` keeps the remaining lifetime. The output is what `redis-cli` prints outside a terminal; a terminal adds labels such as `(integer)`.
+
+A Lua script runs as one uninterrupted step on the Redis server, so the check from cell 6 cannot be split. Save this as `guarded_fill.lua`:
+
+```lua title="guarded_fill.lua"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', 30)
+  return 1
+end
+return 0
+```
+
+```bash title="Reject a late fill in Redis 8.10.3"
+redis-cli DEL product:7
+redis-cli SET rev:7 2
+redis-cli --eval guarded_fill.lua rev:7 product:7 , 1 20
+redis-cli EXISTS product:7
+redis-cli --eval guarded_fill.lua rev:7 product:7 , 2 25
+redis-cli GET product:7
+```
+
+```text
+OK
+0
+0
+1
+25
+```
+
+The first command only clears the old test key; its output is not shown. The script compares the stored revision with the one the reader claims. The late reader claims 1 but the stored revision is 2, so the script returns 0 and nothing is stored. The reader claiming 2 is accepted. In a Redis Cluster, give both keys a shared hash tag such as `{product:7}`.
+
+Deleting keys after a commit is not the only way to learn that data changed. **Change-data-capture** turns each committed change in the database's log into an invalidation, so scripts that bypass your service still trigger it; Facebook's Memcache paper describes a daemon, mcsqueal, that works this way (section 4.1). **Server-assisted client-side caching** makes Redis tell a client when a key it read has changed; it is not demonstrated in this lesson, so see the [Redis client-side caching docs](https://redis.io/docs/latest/develop/clients/client-side-caching/). Neither removes the late-fill race by itself.
+
+The accompanying `outbox_demo.py` holds cell 5. Run it from this lesson's directory, or save the cell under that name first:
+
+```bash title="Run the saved laboratory cell"
+python3 -I outbox_demo.py
+```
+
+`-I` isolates Python from user settings and site packages. It prints the four state lines shown above.
+
+Do not add caching when the original query already meets its target. Invalidation adds states, monitoring, and recovery work. Measure the uncached path first; an index may remove the need for a second copy.
+
+## Design perspective
+
+The first choice is the freshness requirement; the second is how much coordination it justifies.
+
+| Strategy | Useful when | Remaining risk |
+|---|---|---|
+| Fixed TTL | Brief staleness is acceptable | Refill age still matters |
+| Delete after commit plus retry | Writes identify affected keys | Delivery lag, late refills |
+| Update-on-write | The next read should find a value | Writer ordering, partial failure |
+| Versioned keys | Revisions exist and results are expensive | Revision lookup, old-key cleanup |
+| Bypass cache | Stale answers are unacceptable | More source work |
+
+<Figure caption="Choose from the acceptable stale interval" alt="A decision flow first checks whether the source already meets the performance target. If it does, avoid caching. Otherwise distinguish strict freshness from tolerable delay and choose coordinated versioning or expiration plus invalidation.">
+
+```mermaid alt="A decision flow first checks whether the source already meets the performance target. If it does, avoid caching. Otherwise distinguish strict freshness from tolerable delay and choose coordinated versioning or expiration plus invalidation."
+flowchart TB
+  Q{"Source fast enough?"} -->|yes| N["Read source directly"]
+  Q -->|no| F{"Stale answers allowed?"}
+  F -->|no| S["Authoritative read or<br/>proven coordination"]
+  F -->|yes| W{"Affected keys known?"}
+  W -->|yes| D["Fixed TTL plus<br/>invalidation and retry"]
+  W -->|no| V["Bounded expiry or<br/>versioned result family"]
+```
+
+<Fragment slot="guide">
+**Components.** Three yes-or-no questions (diamonds) and four designs (boxes).
+
+**How information moves.** Start at the top and follow one arrow per answer.
+
+**What each step means.** A fast source needs no cache. If stale answers are not allowed, read the source. Otherwise it depends on whether you know every affected key.
+
+**Why it is drawn this way.** Asking about performance first makes "no cache" the default.
+
+**Simplification.** The boxes are starting designs, not guarantees.
+</Fragment>
+</Figure>
+
+For the mug catalog, delete the detail and category results after commit, add fixed expiry and delivery retry, and test late refills against the budget. At checkout, read the authoritative price inside the transaction; a display cache should not decide the amount charged.
+
+**Public-system case study.** Facebook's 2013 Memcache paper describes leases: a token returned on a miss and checked when a client fills the cache. Deleting a key invalidates its outstanding token, so the server can refuse a late fill. These are features of Facebook's system, not of stock Redis or Memcached. For the mug, deleting the old card is not enough; the cache must also decide who may put a card back. See [Scaling Memcache at Facebook, sections 3.2.1 and 7.3](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf).
+
+<Callout type="design" title="The design-review question">
+After a source commit, which old answers can still reach a new reader, and what stops each path? Include delayed fills, failed notifications, a stale revision lookup, and every dependent result.
+</Callout>
+
+## Exercises
+
+Predict first, then implement the boundary check, repair the invalidation order, and build a fill that rejects late readers.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to keep handy
+
+| Term or operation | Meaning |
+|---|---|
+| TTL | Allowed lifetime of a stored entry |
+| Dependency | Source data behind a saved result |
+| Revision | Identifier for one source state |
+| `now >= expires_at` | Reject an entry at or beyond its deadline |
+| `cache.pop(key, None)` | Delete if present without failing when absent |
+| `f"product:{item}:r{revision}"` | Select a particular revision's cached result |
+
+### Rules and pitfalls
+
+Commit before invalidating. Keep expiry fixed. Test a reader paused between load and fill. Keep delivery work until the delete succeeds. Invalidate dependencies, and clean up old versions.
+
+### Interview checks and connections
+
+- **Why can deletion after commit still leave stale data?** An older reader can fill afterward.
+- **Why can the delayed double delete from Strategy 2 still fail?** A reader can be delayed longer than the wait.
+- **Why is an outbox not enough for immediate freshness?** It guarantees neither delivery time nor rejection of late fills.
+- **How does this connect to transactions and capacity?** A correct order inside one request is only part of the system's event order, and every invalidated result can cost a rebuild.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Implement fixed expiry and test the exact deadline without sleeping.
+- Draw a stale refill after successful invalidation, then explain what versioned keys prevent.
+- Choose a catalog invalidation policy that names dependencies, failure recovery, and its freshness limits.
+</Checkpoint>
+
+<MasteryChecklist />

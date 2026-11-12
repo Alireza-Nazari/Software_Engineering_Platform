@@ -17,7 +17,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self.path != "/webhooks":
             return self.reply(404, "not found")
-        length = int(self.headers.get("Content-Length", "0"))
+        header = self.headers.get("Content-Length")
+        if header is None:
+            return self.reply(411, "length required")
+        if not header.isascii() or not header.isdigit():  # rejects "-5" and "abc"
+            return self.reply(400, "bad Content-Length")
+        length = int(header)
         if length > lab.MAX_BODY:  # refuse before reading the body
             return self.reply(413, "too large")
         raw = self.rfile.read(length)  # the original bytes, before any JSON parsing

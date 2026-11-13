@@ -1,0 +1,727 @@
+---
+id: s5/sessions/session-fixation-and-stores
+code: "5.11.03"
+title: "Session fixation and storing sessions in Redis"
+description: "Prevent session fixation, trace session expiration and revocation, and choose a shared store that preserves those guarantees across workers."
+stage: 5
+module: sessions
+slug: session-fixation-and-stores
+order: 3
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-13
+syllabusItems: [S5-M07-I016, S5-M07-I017]
+prerequisites: [s5/sessions/cookie-attributes]
+related: [s5/sessions/server-side-sessions, s5/django/django-middleware-and-signals, s5/django/django-auth]
+usedLater: [s5/sessions/csrf-and-samesite]
+forwardRefs: [s5/application-caching/redis-cache-aside]
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [sessions, session-fixation, redis, expiration, authentication, concurrency]
+objectives:
+  - "Trace how an anonymous session ID can become an attacker's authenticated credential."
+  - "Replace a session ID at login and prove that the old ID no longer authorizes requests."
+  - "Apply Redis creation, lookup, expiration, and deletion operations to a session record."
+  - "Diagnose missing expiration and a stale request that recreates a revoked session."
+  - "Choose a session store and define its behavior during restarts, outages, and concurrent requests."
+mastery:
+  recognize:
+    - "Identify a login handler that attaches an account to an unchanged anonymous session ID."
+  explain:
+    - "Explain why secure cookies and unpredictable IDs do not replace rotation at login."
+  implement:
+    - "Create a session with an expiration and reject its old ID after rotation and logout."
+  debug:
+    - "Use a request timeline and Redis TTL results to distinguish lost expiry from lost session data."
+  design:
+    - "Design a shared session store for two workers, including timeout and outage behavior."
+  evaluate:
+    - "Assess whether a proposed save operation can resurrect a deleted session or extend its absolute lifetime."
+references:
+  - title: "Session Management Cheat Sheet"
+    author: OWASP Foundation
+    type: docs
+    url: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html
+    section: "Session ID Life Cycle; Renew the Session ID After Any Privilege Level Change; Session Expiration"
+    version: "Living document, checked 2026-11-12"
+    why: "Explains the security requirements behind ID rotation, strict ID acceptance, and server-enforced expiration."
+    free: true
+    offline: true
+    license: "CC BY-SA 4.0"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "SET"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/set/
+    section: "Options and return information: NX, XX, EX, KEEPTTL"
+    version: "Redis 8.10 command documentation; examples tested on 8.10.3"
+    why: "Specifies conditional creation, conditional updates, and expiration behavior in one command."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "EXPIRE"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/expire/
+    section: "Refreshing expires; How Redis expires keys; Expires and persistence"
+    version: "Redis 8.10 command documentation"
+    why: "Explains how expiration is recorded, refreshed, and enforced by Redis."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Scripting with Lua"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/programmability/eval-intro/
+    section: "Atomic execution; Getting started; Script parameterization"
+    version: "Redis 8.10 documentation; embedded Lua 5.1"
+    why: "Explains how a short server-side script makes a conditional session transition indivisible to other clients."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "How to use sessions"
+    author: Django Software Foundation
+    type: docs
+    url: https://docs.djangoproject.com/en/5.2/topics/http/sessions/
+    section: "Using cached sessions; cycle_key(); Using cookie-based sessions"
+    version: "Django 5.2"
+    why: "Shows how a real framework separates session storage from key rotation and documents the effects of cache loss."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+import redisLabSource from './redis_lab.py?raw';
+
+## Why this matters
+
+Mia signs in with her password. Minutes later, a stranger opens her account: login kept a session ID the stranger already knew. That is session fixation.
+
+A second worker introduces another problem: requests randomly log Mia out because each worker keeps a private session dictionary.
+
+## Where it fits
+
+[Server-side sessions](/learn/5-backend/sessions/server-side-sessions/) introduced ID-to-record lookup; [cookie attributes](/learn/5-backend/sessions/cookie-attributes/) covered browser storage and transport. Here we control which IDs remain valid and where records live.
+
+Next, [cross-site request forgery, or CSRF](/learn/5-backend/sessions/csrf-and-samesite/) covers unwanted authenticated browser requests. Rotation does not replace those checks.
+
+```mermaid caption="From carrying a session ID to controlling its lifetime" alt="Cookie transport leads to ID rotation, then shared storage and revocation, then CSRF request checks."
+flowchart TB
+  C["Cookie transport"] -->|carries ID| R["Rotate at login"]
+  R -->|changes valid keys| S[("Shared session store")]
+  S -->|then asks: was this request intended?| Q["CSRF request checks"]
+```
+
+Read downward: transport carries the credential; rotation, storage, and request checks control its use.
+
+## Intuitive explanation
+
+At an office, a stranger slips visitor badge A into your lanyard. You prove your identity at reception, which adds private-room access to A. The stranger knows A's number and enters too.
+
+The repair: issue B with private-room access and cancel A. The stranger's A opens nothing.
+
+- Stranger = the attacker.
+- Slipping badge A into your lanyard = planting the session ID in the victim's browser.
+- Badge number = the session ID.
+- Reception's access list = the session store.
+- Proving who you are at reception = login.
+- Cancelling badge A = deleting its record from the store.
+
+A **session ID** is the secret presented on later requests. A **session store** maps it to server-controlled data: an account and deadlines. Possession is enough to use the session without repeating the password.
+
+Here is the mistake as a complete program. `known-id` is a teaching label, never a suitable real credential.
+
+```python run title="badge_bug.py"
+sessions: dict[str, str | None] = {"known-id": None}
+victim_cookie = "known-id"
+attacker_cookie = "known-id"
+sessions[victim_cookie] = "u42"  # Credentials checked, but the ID stays the same.
+print("attacker sees:", sessions[attacker_cookie])
+```
+
+```output
+attacker sees: u42
+```
+
+Both browsers send the same key. Updating its value grants both access, regardless of transport encryption.
+
+## Core explanation
+
+### Fixation is a broken transition
+
+**Session fixation** plants an attacker-known ID in the victim's browser, then exploits login keeping that ID valid. Planting routes include:
+
+- **An ID in the URL.** The victim follows `?sessionid=A`, and the app accepts A.
+- **Cookie tossing.** An attacker-controlled sibling such as `blog.example.com` sets a parent-domain cookie for `example.com`, which the browser sends to the app. Without HSTS, a plain-HTTP network attacker can also plant cookies.
+- **XSS or an unprotected HTTP response.** An injected script or tampered response sets the cookie.
+
+The [`__Host-` prefix and HSTS](/learn/5-backend/sessions/cookie-attributes/) reduce these vectors: sibling subdomains cannot plant the application's `__Host-` cookie, and HSTS forces HTTPS. The prefix protects the application only if it reads exclusively the `__Host-` named cookie and ignores variants without the prefix; a tossed plain `sessionid` cookie is still sent. Login must still replace the ID.
+
+An attacker can obtain a legitimate anonymous ID and hand it to the victim. Randomness and rejection of unknown IDs cannot stop that handover.
+
+**Authentication** verifies identity; **authorization** decides permitted actions. Login is a **privilege change** from anonymous to authenticated access.
+
+**Rotation** replaces A with B; **revocation** makes A unusable on future checks. At login:
+
+1. Verify credentials and obtain the verified account ID.
+2. Generate a fresh, unpredictable ID on the server.
+3. Create its authenticated record and invalidate the old ID in one coordinated store transition.
+4. After success, send the new ID in the response cookie.
+5. Reject later requests carrying the old ID.
+
+Before pressing **Next**, predict which browser cookie or store entry changes. Bold marks changes; step 4 replays login from step 2 with the fix.
+
+<Stepper title="Trace login: replace the shared credential">
+<Step title="1. Attacker obtains anonymous ID A">
+
+| Browser cookies | Store keys |
+|---|---|
+| **Attacker: A; victim: none** | **A → anonymous** |
+
+The app issued A to the attacker.
+</Step>
+<Step title="2. Victim is made to use A">
+
+| Browser cookies | Store keys |
+|---|---|
+| **Attacker: A; victim: A** | A → anonymous |
+
+A link, tossed cookie, or injected script plants A.
+</Step>
+<Step title="3. Buggy login: A is kept and u42 is attached">
+
+| Browser cookies | Store keys |
+|---|---|
+| Attacker: A; victim: A | **A → u42** |
+
+```python title="Buggy transition (excerpt)"
+sessions[sid] = "u42"
+```
+
+With `sid = "A"`, both holders now reach u42.
+</Step>
+<Step title="4. Fixed login: B is created, A is deleted">
+
+| Browser cookies | Store keys |
+|---|---|
+| **Attacker: A; victim: B** | **B → u42; A absent** |
+
+```python title="Fixed transition (excerpt from rotate_model.py)"
+new_id = secrets.token_urlsafe(32)  # B; retry collisions as below
+sessions[new_id] = "u42"
+del sessions[old_id]               # A
+```
+
+Coordinate these writes in production; send B after success.
+</Step>
+<Step title="5. Attacker presents A again">
+
+| Browser cookies | Store keys |
+|---|---|
+| Attacker: A; victim: B | B → u42; A absent |
+
+Neither cell changes. Looking up A misses, so the request is rejected.
+</Step>
+</Stepper>
+
+Carry over only approved anonymous data, such as a validated display language. Never derive identity from old `user_id` or `role` fields. Replace IDs again when raising privileges, following [OWASP's lifecycle guidance](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#renew-the-session-id-after-any-privilege-level-change).
+
+### The record is the authority
+
+**Redis** stores values under keys shared across processes. Each **worker** handles requests: worker A can create `session:B` and worker B can read it. Browsers hold B and never contact Redis directly.
+
+Store an account ID, validated fields, and deadlines; never passwords. Check permissions on protected actions because saved roles can become stale.
+
+| Goal | Common wrong way | Required behavior |
+|---|---|---|
+| Authenticate | Add an account to the old ID | Replace the ID and invalidate the old one |
+| Handle an unknown ID | Create a record under the supplied value | Reject it; issue a fresh server-generated ID if needed |
+| Share sessions | Keep one dictionary per worker | Use a store all workers can reach |
+| Create an expiring record | Send `SET`, then separately send `EXPIRE` | Attach expiration to the creation command |
+| Log out | Clear only the browser cookie | Delete server state and clear the matching cookie |
+| Save after logout | Unconditionally recreate the record | Reject a save to a missing session |
+
+A store miss requires authentication. An outage leaves validity unknown: fail closed, deny the protected action with a temporary error such as HTTP 503, and alert on the store failure. Keep a potentially valid cookie during the outage. Never trust a browser-supplied account ID as a fallback.
+
+### Two deadlines, two jobs
+
+A **time to live**, or **TTL**, is how much longer a store entry may exist. An **idle timeout** ends a session after inactivity. An **absolute timeout** ends it after a fixed lifetime, even if the user remains active.
+
+With login at second 0 and limits of 30 idle seconds and 100 absolute seconds, an accepted request at second 80 has only 20 seconds left. The next deadline is `min(now + idle_limit, absolute_deadline)`.
+
+Check expiry before renewal: at the deadline the session is invalid, and cannot renew itself.
+
+Browser expiry controls sending; store expiry controls acceptance. Copied cookies can be replayed, so enforce deadlines on the server.
+
+## Diagrams and flows
+
+<Figure caption="Login replaces the credential known to the attacker" alt="A victim logs in with A; the application atomically creates B and removes A in Redis, returns B, and rejects an attacker presenting A.">
+<Mermaid code={`sequenceDiagram
+  participant V as Victim
+  participant A as App
+  participant R as Redis
+  participant X as Attacker
+  Note over V,X: Both initially know anonymous ID A
+  V->>A: 1. Login with A and credentials
+  A->>A: 2. Verify identity and generate B
+  A->>R: 3. Create B and remove A atomically
+  R-->>A: Transition succeeded
+  A-->>V: 4. Set-Cookie with B
+  X->>A: 5. Protected request with A
+  A->>R: Lookup A
+  R-->>A: Missing
+  A-->>X: Reject protected request
+`} alt="The victim gets new ID B only after the store confirms the replacement; the attacker keeps unusable ID A." />
+<Fragment slot="guide">
+**Components.** Victim and attacker are separate clients; the app verifies credentials; Redis holds session records.
+
+**How information moves.** Read downward. Requests carry IDs to the app; store replies precede cookie delivery.
+
+**What each step means.** Steps 1–2 verify identity and generate B; 3 replaces A; 4 delivers B; 5 rejects the attacker's A.
+
+**Why it is drawn this way.** Separate messages expose verification, store commitment, and cookie delivery as distinct failure points.
+</Fragment>
+</Figure>
+
+<Figure caption="The lifetime of one particular session ID" alt="An ID becomes anonymous or authenticated when issued, remains live during accepted requests, and becomes invalid through replacement, logout, or expiry; an invalid ID never becomes live again.">
+<Mermaid code={`stateDiagram-v2
+  [*] --> Anonymous: issue before login
+  [*] --> Authenticated: issue fresh ID after verification
+  Anonymous --> Invalid: login replaces this ID
+  Authenticated --> Authenticated: accepted request before deadlines
+  Authenticated --> Invalid: logout, expiry, or replacement
+  Invalid --> [*]: reject future use
+`} alt="Login ends the old anonymous ID's life and starts a separate authenticated ID; no arrow revives an invalid ID." />
+<Fragment slot="guide">
+**Components.** States describe one ID: anonymous, authenticated, or invalid. Dots mark issuance and the end of its lifetime.
+
+**How information moves.** Event-labelled arrows change validity; the loop accepts requests before deadlines.
+
+**What each step means.** Login invalidates A and issues a separate B. Logout, expiry, or replacement ends B.
+
+**Why it is drawn this way.** No anonymous-to-authenticated arrow promotes a known ID, and no arrow revives an invalid one.
+</Fragment>
+</Figure>
+
+<Figure caption="Two deployed workers consult one private store" alt="A browser sends its cookie through a request router to either worker; both application hosts read the same Redis service on a private network.">
+<Mermaid code={`flowchart TB
+  B["Browser"] -->|1. cookie| L(["Request router"])
+  subgraph H1["Application host 1"]
+    W1(["Worker A"])
+  end
+  subgraph H2["Application host 2"]
+    W2(["Worker B"])
+  end
+  subgraph P["Private store host"]
+    R[("Redis sessions")]
+  end
+  L -->|2. route request| W1
+  L -->|2. route request| W2
+  W1 -->|3. read or update| R
+  W2 -->|3. read or update| R
+`} alt="Both workers reach the same Redis store; the browser reaches only the application." />
+<Fragment slot="guide">
+**Components.** A browser, request router, two application hosts, and one private Redis host.
+
+**How information moves.** The cookie reaches either worker; both workers consult the same store.
+
+**What each step means.** Step 1 presents the credential; 2 selects a worker; 3 reads or updates session state.
+
+**Why it is drawn this way.** Host boundaries show why worker-local dictionaries cannot share records. Browsers never connect to Redis.
+
+**Simplification.** Return arrows and replicas are omitted to keep the request path visible.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were produced with **CPython 3.13.1**; the Redis lab also uses **Redis server and redis-cli 8.10.3**. Browser cells are deterministic models, not a web framework or a concurrent store. Random IDs are never printed.
+
+### 1. Minimal: repair the transition
+
+After credential verification, [`secrets.token_urlsafe(32)`](https://docs.python.org/3.13/library/secrets.html#secrets.token_urlsafe) encodes 32 random bytes for the cookie. The collision check prevents overwriting another entry in this sequential model.
+
+```python run title="rotate_model.py"
+import secrets
+
+sessions: dict[str, str | None] = {"known-id": None}
+old_id = "known-id"
+new_id = secrets.token_urlsafe(32)
+while new_id in sessions:
+    new_id = secrets.token_urlsafe(32)
+sessions[new_id] = "u42"
+del sessions[old_id]
+print("old accepted:", old_id in sessions)
+print("new user:", sessions[new_id])
+```
+
+```output
+old accepted: False
+new user: u42
+```
+
+**Execution flow.** Create the new authenticated record, then remove the old key. Production stores must coordinate these separate Python operations against concurrency. The server chooses `new_id`.
+
+### 2. Intermediate: reproduce the second-worker failure
+
+Independent dictionaries simulate worker-local memory; binding both variables to one dictionary models shared storage.
+
+```python run title="two_workers.py"
+worker_a = {"B": "u42"}
+worker_b: dict[str, str] = {}
+print("local stores:", worker_a.get("B"), worker_b.get("B"))
+
+shared = {"B": "u42"}
+worker_a_store = worker_b_store = shared  # both workers are bound to one store
+print("shared store:", worker_a_store.get("B"), worker_b_store.get("B"))
+```
+
+```output
+local stores: u42 None
+shared store: u42 u42
+```
+
+**Common mistake.** Routing users to the same worker hides missing shared state until restart. Redis shares serialized values, not Python object references.
+
+### 3. Advanced: cap renewal at the absolute deadline
+
+Use an explicit clock value to test boundaries without sleeping. The result is the next idle deadline, or `None` when the request must be rejected.
+
+```python run title="bounded_renewal.py"
+def renew(now: int, idle_deadline: int, absolute_deadline: int,
+          idle_seconds: int) -> int | None:
+    if idle_seconds <= 0:
+        raise ValueError("idle_seconds must be positive")
+    if now >= min(idle_deadline, absolute_deadline):
+        return None
+    return min(now + idle_seconds, absolute_deadline)
+
+print("early request:", renew(20, 30, 100, 30))
+print("near absolute limit:", renew(80, 90, 100, 30))
+print("at idle deadline:", renew(90, 90, 100, 30))
+print("at absolute deadline:", renew(100, 110, 100, 30))
+```
+
+```output
+early request: 50
+near absolute limit: 100
+at idle deadline: None
+at absolute deadline: None
+```
+
+**Execution flow.** Check validity before renewal, coordinating both against concurrent revocation.
+
+### 4. Real world: exercise actual Redis commands
+
+The adjacent example file `redis_lab.py` is a complete terminal program. From the repository root, run:
+
+```bash title="Run the isolated Redis lab"
+python3 -B content/stages/5-backend/sessions/session-fixation-and-stores/redis_lab.py
+```
+
+```output
+anonymous stored: True
+login: rotated
+old key missing: True
+separate client reads new record: u42
+positive TTL: True
+second rotation: missing-old
+logout deleted: 1
+late save rejected: True
+missing TTL: -2
+plain SET removed expiry: -1
+```
+
+Requires `redis-server` and `redis-cli` on macOS or Linux, without Python packages. Install with `brew install redis` or Debian/Ubuntu's `sudo apt install redis-server`. The script starts its own server with persistence disabled and a private Unix socket (a local communication endpoint). It removes its temporary directory and stops Redis afterward, without touching existing services. Source is included for offline copying.
+
+<Callout type="deeper" title="Complete Redis lab">
+<CodeBlock code={redisLabSource} lang="python" title="redis_lab.py" />
+</Callout>
+
+`SET NX` creates only absent keys; `EX 300` attaches five minutes. `GET` reads JSON session fields; `DEL` revokes the record. [`TTL`](https://redis.io/docs/latest/commands/ttl/) returns remaining seconds, `-1` without expiration, or `-2` when absent.
+
+Redis runs the **Lua** rotation script through `EVAL`, receiving declared keys in `KEYS` and values in `ARGV`. It requires the old record, creates the new one with `NX` and expiry, then deletes the old one without interleaving clients. This targets standalone Redis; Redis Cluster needs different key placement.
+
+Each command uses a fresh client. Repeated rotation fails because A was consumed. After logout, `SET ... XX KEEPTTL` cannot recreate B: `XX` requires existence, while `KEEPTTL` preserves its deadline. See the [SET reference](https://redis.io/docs/latest/commands/set/).
+
+### Debugging demonstration: lost expiry and resurrection
+
+The final `-1` exposes a deliberate bug: plain `SET` removes expiration. Ordinary updates must preserve the deadline; intentional renewal must calculate a bounded lifetime.
+
+A separate concurrency bug survives even when every write sets a TTL. Trace this request order:
+
+| Step | Request 1 | Request 2 | Store |
+|---|---|---|---|
+| 1 | Reads B's record | Waiting | B exists |
+| 2 | Paused with a local copy | Logs out and deletes B | B missing |
+| 3 | Unconditionally saves its copy | Finished | B exists again |
+
+Compare an unconditional save with a save requiring existence, like `SET ... XX`:
+
+```python run title="late_save_race.py"
+store = {"B": "u42"}                    # session B exists
+
+copy_1 = dict(user_id=store["B"])       # request 1 reads a copy and pauses
+del store["B"]                          # request 2: logout deletes B
+store["B"] = copy_1["user_id"]          # request 1: unconditional save
+print("unconditional save, B alive:", "B" in store)
+
+store = {"B": "u42"}
+copy_1 = dict(user_id=store["B"])       # same order, but the save is XX-style
+del store["B"]
+if "B" in store:                        # save only if the key is still present
+    store["B"] = copy_1["user_id"]
+print("save-only-if-present, B alive:", "B" in store)
+```
+
+```output
+unconditional save, B alive: True
+save-only-if-present, B alive: False
+```
+
+Reproduce with a disposable account, inspect existence and TTL, and trace creation and save paths. `XX` prevents resurrection, but conflicting updates to an existing record require an atomic version comparison and update.
+
+**Alternatives.** Prefer framework lifecycle APIs; database transactions can also coordinate replacement. These examples still require production request parsing, credential verification, cookies, and permission checks.
+
+Applications normally use a client library. This complete example was checked with **redis-py 8.1.0**, installed using `pip install redis` in a temporary virtual environment outside the repository, against an isolated Redis 8.10.3 socket. Replace the socket path before running locally; the browser runner cannot connect to Redis.
+
+```python title="redis_py_rotation.py"
+import json
+import secrets
+import redis
+
+# Requires a running standalone Redis server and pip install redis.
+r = redis.Redis(unix_socket_path="/path/to/redis.sock", decode_responses=True)
+ROTATE = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 'missing-old'
+end
+local created = redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2])
+if not created then
+    return 'collision'
+end
+redis.call('DEL', KEYS[1])
+return 'rotated'
+"""
+rotate = r.register_script(ROTATE)
+old = "session:" + secrets.token_urlsafe(32)
+new = "session:" + secrets.token_urlsafe(32)
+anonymous_json = json.dumps({"user_id": None})
+# Credentials have already been verified for u42.
+authenticated_json = json.dumps({"user_id": "u42"})
+updated_json = json.dumps({"user_id": "u42", "language": "en"})
+
+if not r.set(old, anonymous_json, nx=True, ex=300):
+    raise RuntimeError("anonymous ID collision; restart with fresh IDs")
+result = rotate(keys=[old, new], args=[authenticated_json, 300])
+if result != "rotated":
+    raise RuntimeError(f"rotation rejected: {result}")
+print("login:", result)
+print("old key missing:", r.get(old) is None)
+print("save accepted:", bool(r.set(new, updated_json, xx=True, keepttl=True)))
+r.delete(new)  # logout
+print("late save rejected:", r.set(new, updated_json, xx=True, keepttl=True) is None)
+```
+
+```output
+login: rotated
+old key missing: True
+save accepted: True
+late save rejected: True
+```
+
+## Mental model
+
+**Changing privileges means changing the credential; accepting a credential means consulting its current record.**
+
+The badge model simplifies reality: a request that already passed its check may continue after revocation. Deleting a record stops subsequent checks; it does not undo a completed transfer or automatically cancel work already running.
+
+## How it works underneath
+
+Redis receives commands over a connection, finds the key, and returns bytes. The application decodes those bytes into a record. Keep the record format explicit and validate it; malformed data must not become an authenticated default. The lab uses JSON and a fixed lifetime so these boundaries remain visible.
+
+Expiration is tracked separately from the value. Redis checks deadlines on access and removes expired entries in background work. Redis never returns a key whose deadline has passed, even if cleanup has not removed it yet; cleanup timing affects memory, not validity. Deadlines use absolute timestamps, so clock accuracy matters. See [Redis expiration mechanics](https://redis.io/docs/latest/commands/expire/).
+
+Captured from a temporary Redis server on a Unix socket, then stopped:
+
+```text title="redis-cli output, Redis 8.10.3"
+redis> SET session:demo '{"user_id":"u42"}' EX 300
+OK
+redis> TTL session:demo
+(integer) 300
+redis> PTTL session:demo
+(integer) 299992
+redis> EXPIRETIME session:demo
+(integer) 1794574006
+```
+
+`TTL` and `PTTL` show remaining seconds and milliseconds; `EXPIRETIME` shows an absolute Unix timestamp in seconds. Values vary per run. [EXPIRETIME](https://redis.io/docs/latest/commands/expiretime/) exists only in Redis 7.0+; older versions can only show relative TTL/PTTL.
+
+**Atomic execution** prevents interleaving, but does not guarantee delivery of the result. A connection lost after commitment leaves an **ambiguous outcome**: rotation may have happened. Without confirmation, require a fresh login flow or a designed recovery protocol before issuing a success cookie.
+
+Script errors do not trigger rollback. Validate before writing and avoid fallible work after destruction. This script checks creation success before deleting A and uses a positive constant TTL.
+
+A **replica** receives copies of changes; **failover** promotes another server after failure. Asynchronous replication can lose acknowledged writes, including logout deletions. Prefer primary authentication reads to avoid stale replicas, and define tolerable lost logouts: a promoted replica may still contain a deleted session. See [replication limits](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/).
+
+## Misconceptions
+
+<Callout type="misconception" title="My IDs are random, so fixation is impossible">
+Guessing is only one way to learn an ID. An attacker can ask the app for an anonymous session and trick the victim into using it. Rotation cuts the link between that ID and the account.
+</Callout>
+
+<Callout type="misconception" title="Secure and HttpOnly cookies fix the login transition">
+Those attributes constrain transport and script access. They do not change which account the server associates with an existing ID. Keep those protections and replace the ID at login.
+</Callout>
+
+<Callout type="misconception" title="Deleting the cookie logs out every copy">
+It removes one browser's copy. Another copy remains usable until the server revokes or expires the record. Clear the cookie with the same name, path, and domain scope as the original.
+</Callout>
+
+<Callout type="misconception" title="Redis makes all my session code atomic">
+Individual commands and server-side scripts have execution guarantees. Several commands separated by application code can interleave with other requests. Draw the interleaving before choosing a fix.
+</Callout>
+
+<Callout type="misconception" title="A TTL guarantees the session lasts that long">
+A TTL limits validity; it does not promise availability until that time. Deletion, eviction under memory pressure, or data loss can remove a session earlier.
+</Callout>
+
+<Callout type="still-confused" title="Ask three questions for each request">
+1. Which ID does it present?
+2. Does the store have that key right now?
+3. Whose account is attached?
+
+**Attacker after fixed login:** A; absent; nobody. Reject the protected request, even though the victim authenticated successfully.
+
+**Late save after logout:** B from the request's earlier copy; now absent; nobody. The cached u42 is stale. `XX` rejects the save; an unconditional write would resurrect B.
+</Callout>
+
+## In practice
+
+Checked with **Redis server/redis-cli 8.10.3** and **curl 8.7.1** (`curl --version`). The Redis commands ran against a temporary server. The curl example targets a **hypothetical local app**: `GET /` issues `sessionid`, `POST /login` accepts the demo credentials, and `GET /account` returns 200 or 401. Adapt routes, cookie name, credentials, and any CSRF token to your app. Its HTTP cookie is for this local test only.
+
+```bash title="Inspect Redis and replay a pre-login cookie"
+# Replace <id>; these read-only commands default to localhost:6379.
+# For an isolated server, add -s /path/to/redis.sock to each redis-cli command.
+redis-cli TTL 'session:<id>'
+redis-cli CONFIG GET maxmemory-policy
+redis-cli INFO keyspace
+
+# Client 1 obtains A; preserve it in client 2 before login replaces it.
+base=http://127.0.0.1:8000
+curl -sS -c jar1 "$base/" -o /dev/null
+cp jar1 jar2
+
+# Login reads jar1 and stores the replacement cookie B back into jar1.
+curl -sS -b jar1 -c jar1 --data 'username=mia&password=demo-only' \
+  "$base/login" -o /dev/null
+
+# B must succeed; client 2's unchanged A must fail (expected: 200, then 401).
+curl -sS -b jar1 -o /dev/null -w '%{http_code}\n' "$base/account"
+curl -sS -b jar2 -o /dev/null -w '%{http_code}\n' "$base/account"
+rm jar1 jar2
+```
+
+`TTL` checks one deadline (`-1`: no expiry; `-2`: absent). `CONFIG GET` reports the eviction policy; `INFO keyspace` summarizes key and expiration counts. Separate jars preserve A while login replaces the victim's cookie with B.
+
+Also replay B after logout and at expiration boundaries, and test the laboratory's late-save interleaving. Check acceptance without logging credentials. For outages, apply the fail-closed policy in **The record is the authority**.
+
+**Capacity.** Eviction frees memory, potentially logging users out. Budget session capacity separately from disposable caches. `noeviction` retains existing keys but rejects writes needing more memory; handle failed creation and renewal. It provides no durability. See [eviction policies](https://redis.io/docs/latest/develop/reference/eviction/).
+
+**Performance.** Authentication adds lookups; renewal adds writes. Reuse connections, bound waits, and measure latency and failed writes. Less frequent renewal reduces writes but changes inactivity policy; test its boundaries.
+
+**Security.** Restrict Redis to application access, use authenticated encrypted connections across hosts, and grant only necessary commands. Keep session IDs out of URLs and routine logs. Monitor counts of misses, expired sessions, failed rotations, and store errors without collecting the credentials themselves.
+
+**When not to add Redis.** If your existing database session backend meets the measured load and availability needs, keep it. A local dictionary is useful for a single-process exercise, but production sessions need an intentional restart and multi-worker story.
+
+## Design perspective
+
+Choose the required behavior before choosing the storage product.
+
+| Store | Sharing and persistence | Main cost or limitation |
+|---|---|---|
+| Local dictionary | One process; lost on restart | Simple experiments only; other workers cannot see it |
+| Database session table | Shared; database durability rules | Reads, writes, cleanup, and transaction capacity |
+| Redis-only sessions | Shared; configured persistence and failover rules | Memory, availability, and possible session loss |
+| Database plus cache | Shared; durable backing record | More components and cache consistency work |
+| Signed client-side session data | Browser stores integrity-protected data | Central revocation needs additional server state |
+
+A signed value detects modification; it does not hide its contents or automatically revoke copies. This differs from our opaque ID, whose meaning lives entirely in a store.
+
+```mermaid caption="Choose a store from the required session behavior" alt="A decision flow chooses local memory for experiments, an existing database when sufficient, or a measured Redis design when additional capacity is needed."
+flowchart TB
+  A{"Single-process exercise?"} -->|yes| M["Local model"]
+  A -->|no| B{"Existing DB backend meets needs?"}
+  B -->|yes| D[("Database sessions")]
+  B -->|no| C{"Session loss acceptable?"}
+  C -->|yes| R[("Redis with explicit failure policy")]
+  C -->|no| P["Durable design and tested recovery"]
+```
+
+Read each branch as a requirement check: simplicity wins when it meets the load, while unacceptable session loss requires a tested persistence and recovery design rather than a product name.
+
+- **Local model:** [Server-side sessions](/learn/5-backend/sessions/server-side-sessions/) builds the dictionary lookup.
+- **Database sessions:** [Django middleware and signals](/learn/5-backend/django/django-middleware-and-signals/) explains transaction commit and rollback.
+- **Redis with explicit failure policy:** [Redis cache-aside](/learn/5-backend/application-caching/redis-cache-aside/) covers cache misses and failure handling; session misses must never grant access.
+- **Durable design and tested recovery:** start with [Django authentication's database session records and logout checks](/learn/5-backend/django/django-auth/), then test your store's recovery guarantees.
+
+**Framework case study.** Django 5.2 offers database, cache-only, and cached-database sessions. Cache-only loss logs users out; cached-database sessions fall back to database reads. Login uses `cycle_key()` to replace keys while retaining data. Authentication controls lifecycle; storage determines failure behavior. See [Django sessions](https://docs.djangoproject.com/en/5.2/topics/http/sessions/).
+
+**Architectural consequence.** Moving sessions out of workers makes request routing flexible, but adds a shared dependency to authenticated traffic. Agree on outage responses and restoration behavior before the first incident. For example, a Redis backup from 09:00 restored at 10:00 brings back sessions that users logged out of at 09:30, so the restore procedure must delete or reject them.
+
+<Callout type="design" title="The review question">
+After login, logout, expiry, or failover, exactly which IDs can still authorize a new request, and can any delayed write make an invalid ID valid again?
+</Callout>
+
+## Exercises
+
+Complete the trace before running it. Then repair rotation and bounded renewal, analyze the late-save race, and choose a store for a two-worker service.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** Atomicity prevents interleaving; durability concerns surviving failures. Neither implies the other.
+
+| Redis operation | Meaning in this lesson |
+|---|---|
+| `SET key value NX EX seconds` | Create only when absent, with expiration attached |
+| `GET key` | Read the session record or receive a missing result |
+| `TTL key` | Inspect remaining seconds; `-1` means no expiry, `-2` means absent |
+| `DEL key` | Remove the record so later lookups miss |
+| `SET key value XX KEEPTTL` | Update an existing record without extending its lifetime |
+| `EVAL script key_count ...` | Execute a short server-side transition with declared keys |
+
+These are syntax patterns, not a complete login handler. The complete executable example is `redis_lab.py` beside this lesson.
+
+**Rules.** Never reuse a revoked ID. Never let missing state grant access. Never renew before checking expiration. Never treat one successful Redis write as proof of lossless failover.
+
+**Interview checks.** Why can a random ID be fixed? Because knowing an issued value requires no guessing. Why can logout appear to reverse itself? A delayed unconditional save can recreate the deleted record. Why retain an absolute limit? Activity should not extend the session forever.
+
+**Connection.** CSRF protection checks whether an authenticated browser's action is intended. Session lifecycle checks whether its credential is still valid. A protected endpoint needs both decisions.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace the old and new IDs through login, and demonstrate that the old one fails a later protected request.
+- Create, read, expire, and revoke a session, then explain `TTL` results of `-1` and `-2`.
+- Choose a shared store and explain how it handles a late save after logout and an unavailable store.
+</Checkpoint>
+
+<MasteryChecklist />

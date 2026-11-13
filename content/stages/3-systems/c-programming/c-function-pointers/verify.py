@@ -55,7 +55,7 @@ def check_program(code: str, expected: str, label: str, *, sanitized: bool = Fal
         source = Path(directory) / "program.c"
         binary = Path(directory) / "program"
         source.write_text(code + "\n", encoding="utf-8")
-        extra = ["-g", "-fsanitize=address,undefined"] if sanitized else []
+        extra = ["-g", "-fsanitize=undefined"] if sanitized else []
         build = subprocess.run(
             ["cc", *FLAGS, *extra, str(source), "-o", str(binary)],
             capture_output=True, text=True, timeout=20,

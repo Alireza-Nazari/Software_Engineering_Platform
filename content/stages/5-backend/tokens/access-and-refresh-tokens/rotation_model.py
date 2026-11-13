@@ -10,10 +10,10 @@ class Family:
     generation: int = 0
 
     def refresh(self, token: str, client_id: str, now: int) -> tuple[str, str]:
-        if client_id != self.client_id:
-            raise ValueError("wrong client")
         if token != self.current and token not in self.consumed:
             raise ValueError("unknown token")
+        if client_id != self.client_id:
+            raise ValueError("wrong client")
         if self.revoked:
             raise ValueError("family revoked")
         if now >= self.deadline:
@@ -29,6 +29,10 @@ class Family:
 family = Family(client_id="shop", deadline=1000)
 print("Renew:", family.refresh("r0", "shop", 100))
 print("Consumed:", sorted(family.consumed))
+try:
+    family.refresh("garbage", "other-shop", 110)
+except ValueError as error:
+    print("Wrong client with garbage:", error)
 for presented in ("unknown", "r0", "r1"):
     try:
         family.refresh(presented, "shop", 110)

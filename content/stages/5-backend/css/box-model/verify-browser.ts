@@ -18,7 +18,7 @@ const htmlBlocks = new Map(
   [...mdx.matchAll(/^```html title="([^"]+)"\n([\s\S]*?)^```/gm)]
     .map((match) => [match[1].replace(/\.html$/, ''), match[2]]),
 );
-const cases = ['first-box', 'compare-boxes', 'collapsed-gap', 'order-card'] as const;
+const cases = ['first-box', 'compare-boxes', 'collapsed-gap', 'order-card', 'measure-widths'] as const;
 for (const name of cases) assert.ok(htmlBlocks.has(name), `Missing HTML block: ${name}`);
 const selected = process.argv[2] ?? 'all';
 
@@ -53,9 +53,20 @@ if (selected === '--list') {
           console.log(`[${name}]\nborder width: ${width}px`);
         } else {
           const report = await page.locator('#report').innerText();
+          if (name === 'measure-widths') {
+            // Rows a and b are platform independent. Row c is classic-scrollbar output
+            // and platform dependent (overlay scrollbars take no space), so only its border box is checked.
+            const rows = report.split('\n');
+            assert.equal(rows[0], 'a: computed 200px, client 240, offset 248, rect 248');
+            assert.equal(rows[1], 'b: computed 200px, client 192, offset 200, rect 200');
+            assert.match(rows[2], /offset 248, rect 248$/);
+            console.log(`[${name}]\n${report}`);
+            continue;
+          }
           const expected: Record<string, string> = {
             'compare-boxes': 'content-box border: 248px\nborder-box border: 200px',
             'collapsed-gap': 'gap: 24px',
+            'measure-widths': '',
             'order-card': 'panel: 320px\nbuggy: 356px\nfixed: 320px\ninset: 296px',
           };
           assert.equal(report, expected[name]);

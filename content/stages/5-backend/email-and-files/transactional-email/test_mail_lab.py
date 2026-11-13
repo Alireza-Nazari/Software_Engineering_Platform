@@ -1,11 +1,13 @@
 """Contract and failure tests; no live provider requests or credentials."""
 
 import json
+import socket
+import ssl
 from http.client import RemoteDisconnected
 import unittest
 from unittest.mock import patch
 
-from mail_lab import FakeTransport, Reply, payloads, postmark_https, receipt, submit_postmark
+from mail_lab import FakeTransport, NotSent, Reply, payloads, postmark_https, receipt, submit_postmark
 
 
 class ReceiptTests(unittest.TestCase):
@@ -58,7 +60,9 @@ class SubmissionTests(unittest.TestCase):
             (Reply(401, b"{}"), "failed"),
             (Reply(422, b'{"ErrorCode":300}'), "failed"),
             (Reply(429, b"{}"), "retry"),
-            (Reply(503, b"{}"), "unknown"),
+            (Reply(503, b"{}"), "retry"),
+            (Reply(500, b"{}"), "unknown"),
+            (Reply(502, b"{}"), "unknown"),
             (Reply(200, b"not-json"), "unknown"),
             (Reply(200, b"[]"), "unknown"),
             (Reply(200, b"{}"), "unknown"),
@@ -113,6 +117,23 @@ class SubmissionTests(unittest.TestCase):
                 message = receipt("a@example.net", "Ada", 1, 0)
                 self.assertEqual(submit_postmark(message, "fake-token", postmark_https).state, "unknown")
                 connection.close.assert_called_once()
+
+    def test_connect_failures_are_known_not_sent(self) -> None:
+        cases = [
+            (ConnectionRefusedError, "retry"),
+            (socket.gaierror, "retry"),
+            (ssl.SSLCertVerificationError, "failed"),
+        ]
+        for failure, expected in cases:
+            with self.subTest(failure=failure), patch("mail_lab.HTTPSConnection") as constructor:
+                connection = constructor.return_value
+                connection.connect.side_effect = failure
+                message = receipt("a@example.net", "Ada", 1, 0)
+                with self.assertRaises(NotSent):
+                    postmark_https(b"body", {})
+                self.assertEqual(submit_postmark(message, "fake-token", postmark_https).state, expected)
+                connection.request.assert_not_called()
+                self.assertEqual(connection.close.call_count, 2)
 
 
 if __name__ == "__main__":

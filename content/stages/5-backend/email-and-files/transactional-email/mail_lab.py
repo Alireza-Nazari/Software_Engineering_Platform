@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from html import escape
 from http.client import HTTPException, HTTPSConnection
 import json
+import socket
+import ssl
+from typing import TypeAlias
 
 
 @dataclass(frozen=True)
@@ -85,13 +88,27 @@ class Submission:
     provider_id: str | None = None
 
 
-type Transport = Callable[[bytes, dict[str, str]], Reply]
+Transport: TypeAlias = Callable[[bytes, dict[str, str]], Reply]
+
+
+class NotSent(Exception):
+    """The failure happened before any request bytes left this process."""
+
+    def __init__(self, state: str) -> None:
+        super().__init__(state)
+        self.state = state
 
 
 def postmark_https(body: bytes, headers: dict[str, str]) -> Reply:
     """Production boundary: TLS validation is enabled by the standard library."""
     connection = HTTPSConnection("api.postmarkapp.com", timeout=10)
     try:
+        try:
+            connection.connect()
+        except ssl.SSLCertVerificationError as error:
+            raise NotSent("failed") from error  # bad certificate: needs a person
+        except (socket.gaierror, ConnectionRefusedError) as error:
+            raise NotSent("retry") from error  # never reached the provider
         connection.request("POST", "/email", body=body, headers=headers)
         response = connection.getresponse()
         return Reply(response.status, response.read())
@@ -99,25 +116,16 @@ def postmark_https(body: bytes, headers: dict[str, str]) -> Reply:
         connection.close()
 
 
-def submit_postmark(message: Message, token: str, transport: Transport) -> Submission:
-    body = json.dumps(payloads(message)["postmark"]).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json", "Accept": "application/json",
-        "X-Postmark-Server-Token": token,
-    }
+def classify(status: int, body: bytes) -> Submission:
+    """Turn one HTTP reply into accepted, failed, retry, or unknown."""
+    if status == 429 or status == 503:
+        return Submission("retry")  # 503: planned outage, documented as not processed
+    if 400 <= status < 500:
+        return Submission("failed")  # 401, 413, 415, 422 ...: repair, do not repeat
+    if status != 200:
+        return Submission("unknown")  # 500: "in most cases" lost, not guaranteed
     try:
-        reply = transport(body, headers)
-    except (OSError, HTTPException):
-        # We cannot prove whether the remote service accepted the request.
-        return Submission("unknown")
-    if reply.status == 429:
-        return Submission("retry")
-    if 400 <= reply.status < 500:
-        return Submission("failed")
-    if reply.status != 200:
-        return Submission("unknown")
-    try:
-        result = json.loads(reply.body)
+        result = json.loads(body)
     except (ValueError, UnicodeError):
         return Submission("unknown")
     if not isinstance(result, dict):
@@ -131,6 +139,23 @@ def submit_postmark(message: Message, token: str, transport: Transport) -> Submi
     if not isinstance(provider_id, str) or not provider_id:
         return Submission("unknown")
     return Submission("accepted", provider_id)
+
+
+def submit_postmark(message: Message, token: str, transport: Transport) -> Submission:
+    body = json.dumps(payloads(message)["postmark"]).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json", "Accept": "application/json",
+        "X-Postmark-Server-Token": token,
+    }
+    try:
+        reply = transport(body, headers)
+    except NotSent as error:
+        return Submission(error.state)
+    except (OSError, HTTPException):
+        # Deliberately conservative: a timeout or reset after the request may
+        # hide an accepted message, so every other network error is unknown.
+        return Submission("unknown")
+    return classify(reply.status, reply.body)
 
 
 class FakeTransport:

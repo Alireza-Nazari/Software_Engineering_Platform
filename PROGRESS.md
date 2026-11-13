@@ -275,3 +275,9 @@ Lint 0 errors (no warnings in these lessons); build ok (core bundle 51.3 MB, ove
 Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 18/206, Stage 5 35/300, others none.
 Next: remaining Stage 3 lessons, install pydantic/django/fastapi/httpx in the verify interpreter, remaining Stage 1 lessons (44),
 Stage 2, rest of Stage 5; trim core bundle under 50 MB.
+
+## Merge update (Stage 3: virtual-memory-swapping, c-structs)
+Merged team/l-s3-virtual-memory-swapping (final revision) and team/l-s3-c-programming-c-structs.
+Lint 0 errors; build ok (core bundle 51.6 MB, over the 50.0 MB budget warning). verify-code: no failures in these lessons.
+Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 19/206, Stage 5 35/300, others none.
+Next: remaining Stage 3 lessons, install pydantic/django/fastapi/httpx in the verify interpreter, remaining Stage 1 lessons, Stage 2, rest of Stage 5; trim core bundle under 50 MB.

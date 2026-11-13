@@ -41,6 +41,8 @@ const expectations = {
     ['#message', 'background-color', 'rgb(255, 255, 255)'],
   ],
   'warning.html': [['#bug', 'color', navy], ['#fixed', 'color', crimson]],
+  'walkthrough.html': [['#title', 'font-size', '24px']],
+  'stages.html': [['#child', 'font-size', '32px'], ['#grandchild', 'font-size', '32px']],
 };
 assert.deepEqual([...cases.keys()].sort(), Object.keys(expectations).sort());
 if (selected && !cases.has(selected)) throw new Error(`Unknown HTML example: ${selected}`);
@@ -81,7 +83,15 @@ try {
         '.message { color: crimson; }\n  .message { color: navy; font-size: 20px; }'
       ), [['#message', 'color', navy], ['#message', 'font-size', '20px']]);
     }
+    if (name === 'walkthrough.html') {
+      await check('walkthrough: drop D, C wins',
+        html.replace('    .title { font-size: 24px; }\n', ''), [['#title', 'font-size', '28px']]);
+      await check('walkthrough: no author rules, browser default',
+        html.replace(/<style>[\s\S]*<\/style>/, ''), [['#title', 'font-size', '32px']]);
+    }
     if (name === 'warning.html') {
+      await check('warning: untick badge color', html.replace('.badge { color: navy; }', ''),
+        [['#bug', 'color', crimson]]);
       await check('warning: remove parent importance',
         html.replace('crimson !important', 'crimson'), expectations[name]);
     }
@@ -93,11 +103,15 @@ try {
       'parent-priority': [['#probe', 'color', navy]],
       'per-property': [['#probe', 'color', crimson], ['#probe', 'font-size', '22px']],
       'layer-before-specificity': [['#probe', 'color', crimson]],
+      'style-attribute': [['#probe', 'color', crimson]],
+      'revert-layer-fallback': [['#probe', 'color', navy]],
     };
     const quizAnswers = {
       'parent-priority': 'Navy',
       'per-property': 'Crimson and 22px',
       'layer-before-specificity': 'Crimson',
+      'style-attribute': 'Crimson',
+      'revert-layer-fallback': 'Navy',
     };
     const outputQuestions = quiz.questions.filter(question => question.type === 'output');
     assert.deepEqual(outputQuestions.map(question => question.id).sort(), Object.keys(quizChecks).sort());

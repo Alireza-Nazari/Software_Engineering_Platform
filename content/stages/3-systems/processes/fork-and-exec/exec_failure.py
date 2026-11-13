@@ -4,7 +4,10 @@ import os
 
 def launch(fixed: bool) -> None:
     print("fixed" if fixed else "buggy", flush=True)
-    child_pid = os.fork()
+    try:
+        child_pid = os.fork()
+    except OSError as error:
+        raise SystemExit(f"fork failed: {error}") from error
     if child_pid == 0:
         try:
             # /dev/null is a device, not a directory: this path cannot be executed.

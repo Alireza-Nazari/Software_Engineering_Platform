@@ -215,8 +215,9 @@ body{margin:0;background:var(--surface);color:var(--text)} .card{background:var(
       const { context, page } = await fixture(browser, html, system);
       await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, saved);
       const expected = saved === 'system' ? system : saved;
-      assert.deepEqual(await cardValues(page), palettes[expected]);
-      console.log(`light-dark saved=${saved}, browser=${system}: ${JSON.stringify(await cardValues(page))}`);
+      const seen = await cardValues(page);
+      assert.deepEqual(seen, { ...palettes[expected], scheme: saved === 'system' ? 'light dark' : saved });
+      console.log(`light-dark saved=${saved}, browser=${system}: ${JSON.stringify(seen)}`);
       await context.close();
     }
   }

@@ -9,7 +9,7 @@ slug: opaque-tokens
 order: 6
 origin: roadmap
 awareness: false
-status: draft
+status: complete
 version: "1.0.0"
 updated: 2026-11-12
 syllabusItems: [S5-M07-I022, S5-M07-I024]
@@ -172,6 +172,41 @@ The **subject** identifies who the token represents. The **audience** identifies
 The JSON response requires a Boolean `active`. Other fields, including `sub`, `aud`, `scope`, and `exp`, are optional in the protocol. Our application contract requires them for an active access token. Unknown or inactive tokens normally receive only `active: false`. Failure to authenticate the API caller is a separate error, not a statement about the inspected token.
 
 An HTTP 200 means the introspection request succeeded; inspect `active` before using any permissions. A timeout gives no answer. Our API denies access when it cannot obtain a usable result, a policy called **fail closed**.
+
+Here is the exchange on the wire, produced by `introspection_server.py` (a stdlib `http.server` model, Python 3.13.1) and queried with curl. The API authenticates with its own service credential using HTTP Basic (`orders-api:s3cret` base64-encoded); the inspected token travels in the form body, never in the URL.
+
+```http title="Request: the API asks the issuer about one token"
+POST /introspect HTTP/1.1
+Host: 127.0.0.1:8099
+Authorization: Basic b3JkZXJzLWFwaTpzM2NyZXQ=
+Content-Type: application/x-www-form-urlencoded
+
+token=demo-token-not-for-production&token_type_hint=access_token
+```
+
+```http title="Response: active token (HTTP 200)"
+HTTP/1.0 200 OK
+Content-Type: application/json
+
+{"active": true, "sub": "user-17", "aud": "orders-api", "scope": "orders:read", "exp": 160, "token_type": "Bearer"}
+```
+
+```http title="Response: unknown, expired or revoked token (still HTTP 200)"
+HTTP/1.0 200 OK
+Content-Type: application/json
+
+{"active": false}
+```
+
+```http title="Response: the API itself failed to authenticate (HTTP 401)"
+HTTP/1.0 401 Unauthorized
+WWW-Authenticate: Basic realm="introspect"
+Content-Type: application/json
+
+{"error": "invalid_client"}
+```
+
+Notice that the last two answers mean different things. The first says "this token is not usable"; the second says "I do not know who is asking", and says nothing about the token.
 
 | Goal | Wrong approach | Correct approach |
 |---|---|---|
@@ -368,7 +403,15 @@ buggy substring: True
 exact scope: False
 ```
 
-**Debugging demonstration.** Reproduce the unexpected approval with `orders:read-all`. Inspect the required scope and the list produced by `split()`. Replace substring matching with exact membership, then test allowed, absent, and prefix-like scopes. The last two lines intentionally show the faulty check beside its correction.
+### Debugging demonstration: an unexpected approval
+
+The last two lines of the output above intentionally show the faulty check beside its correction. Use this procedure whenever a permission check approves something it should not.
+
+1. **Reproduce with the smallest input.** Set `scope` to `orders:read-all` and ask for `orders:read`. Keep the failing case as a test.
+2. **Print both sides of the comparison.** Show the required string and what the scope field becomes after `split()`: `['orders:read-all']`.
+3. **Name the operator.** `in` on a string tests substring containment; `in` on a list tests whole-element membership. The bug is the wrong container.
+4. **Fix the comparison, not the data.** Split first, then test membership, as `permits` does.
+5. **Test the neighbours.** Check an allowed scope, an absent scope, and a prefix-like scope. All three must give the expected answer.
 
 ### Real world: an approval survives revocation
 
@@ -403,21 +446,41 @@ near expiry: 160
 
 **Execution flow.** This is a timeline model of one previously approved operation. A real cache stores validated metadata, then rechecks the requested scope and object on each request. It must not reuse one operation's final `allowed` flag for another operation.
 
+**Predict before you press Next:** at each step, decide what the issuer holds, what the cache holds, and whether a new request is allowed. Then reveal the step and compare. The three digits in each title are the clock, in seconds, at which the state is shown.
+
 <Stepper title="Locate the stale approval">
 <Step title="100: approval stored">
-Issuer state: active. Cache state: active until 110. The API can reuse this metadata for ten seconds.
+Predict: is a request at second 100 allowed?
+
+| Issuer state | Cache entry | Decision |
+|---|---|---|
+| active | active until 110 | **allowed** (the cache entry was just created from this lookup) |
+
+Changed: the cache entry now exists. The API can reuse this metadata for ten seconds.
 </Step>
 <Step title="101: issuer revokes">
-Issuer state: revoked. Cache state: still active until 110. A new request can be wrongly accepted for nine more seconds in this example.
+Predict: the issuer changed. Does the decision change?
+
+| Issuer state | Cache entry | Decision |
+|---|---|---|
+| **revoked** | active until 110 | **still allowed** (stale) |
+
+Changed: only the issuer. The cache has not heard about it, so a new request can be wrongly accepted for nine more seconds in this example.
 </Step>
 <Step title="110: cache expires">
-Issuer state: revoked. Cache state: unusable. The next lookup rejects the token. Neither reading the cache nor receiving a timeout may extend its original deadline.
+Predict: what happens to the next request?
+
+| Issuer state | Cache entry | Decision |
+|---|---|---|
+| revoked | **expired** | **denied** after a fresh lookup |
+
+Changed: only the cache. The next lookup reaches the issuer and rejects the token. Neither reading the cache nor receiving a timeout may extend its original deadline.
 </Step>
 </Stepper>
 
 ## Mental model
 
-**An opaque token is a reference to permission; a cached lookup is a dated snapshot of that permission.**
+> **Rule:** An opaque token is a reference to permission; a cached lookup is a dated snapshot of that permission.
 
 This simplifies the system: validity also depends on the requesting API and application policy. The reference alone proves neither the holder's identity nor their right to every object.
 
@@ -427,7 +490,23 @@ A token made from 32 random bytes has 256 bits of uncertainty: an attacker would
 
 The digest index lets a server recognize the token without storing a directly usable bearer credential. SHA-256 is appropriate here because the input already has high entropy, meaning substantial unpredictability. It is not a password-storage recipe: people choose guessable passwords that need dedicated password hashing. Read access to the digest store is less damaging than read access to raw tokens, but write access could still alter permissions.
 
-Store the digest in an indexed, unique database column. Creating a token requires inserting its record before returning the credential. Multiple workers need a shared store and a uniqueness constraint; a check followed by insertion in a Python dictionary is only a single-process model.
+Store the digest in an indexed, unique database column. The schema below was run on SQLite 3.45.3 (Python 3.13.1); a second insert of the same digest is rejected, and the lookup uses the index instead of scanning the table.
+
+```sql title="Schema and query plan (SQLite 3.45.3)"
+CREATE TABLE tokens (
+  id INTEGER PRIMARY KEY, digest TEXT NOT NULL, sub TEXT NOT NULL,
+  aud TEXT NOT NULL, scope TEXT NOT NULL, exp INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX tokens_digest ON tokens(digest);
+
+EXPLAIN QUERY PLAN
+SELECT sub, aud, scope, exp, revoked FROM tokens WHERE digest = ?;
+-- SEARCH tokens USING INDEX tokens_digest (digest=?)
+
+-- inserting the same digest twice:
+-- IntegrityError: UNIQUE constraint failed: tokens.digest
+```
+ Creating a token requires inserting its record before returning the credential. Multiple workers need a shared store and a uniqueness constraint; a check followed by insertion in a Python dictionary is only a single-process model.
 
 Revocation becomes visible when validation reads the updated state. A read replica is a database copy that may lag behind writes. Replica delay, cache age, and already-running requests all matter when defining a revocation promise. Cache lifetime alone bounds stale acceptance only when fresh reads see authoritative state and time handling is correct.
 
@@ -463,6 +542,30 @@ python3 -I content/stages/5-backend/tokens/opaque-tokens/introspection_demo.py
 
 Its output is the five lines shown in the intermediate example. `-I` runs Python in isolated mode, ignoring user configuration that could change imports.
 
+To exercise the service boundary, start the introspection model in one terminal and call it from another:
+
+```sh
+python3 -I content/stages/5-backend/tokens/opaque-tokens/introspection_server.py
+```
+
+```sh
+# 1. Valid service credential, known token: expect HTTP 200 and "active": true.
+curl -si -X POST http://127.0.0.1:8099/introspect \
+  -H "Authorization: Basic $(printf 'orders-api:s3cret' | base64)" \
+  -d 'token=demo-token-not-for-production&token_type_hint=access_token'
+
+# 2. Valid service credential, unknown token: expect HTTP 200 and {"active": false}.
+curl -si -X POST http://127.0.0.1:8099/introspect \
+  -H "Authorization: Basic $(printf 'orders-api:s3cret' | base64)" \
+  -d 'token=not-issued'
+
+# 3. Missing service credential: expect HTTP 401 invalid_client, whatever the token is.
+curl -si -X POST http://127.0.0.1:8099/introspect \
+  -d 'token=demo-token-not-for-production'
+```
+
+Command 1 shows the full metadata. Command 2 shows that an unknown token is a successful lookup with a negative answer. Command 3 shows that a caller without credentials learns nothing about the token. Passing `-d` makes curl send `Content-Type: application/x-www-form-urlencoded` automatically. The outputs match the wire examples above.
+
 At the service boundary, validate JSON types and require the fields your policy depends on. Missing or malformed metadata must never become an approval. A known inactive access token generally produces HTTP 401; an otherwise valid token lacking a required scope generally produces 403, with the appropriate bearer challenge. An introspection outage is an operational failure: this lesson's policy returns 503 without granting access. [RFC 6750 §3.1](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1) describes bearer-token errors.
 
 Record lookup latency, failures, cache hits, and rejection categories. Use a separate request ID for correlation. Raw access tokens and service credentials must stay out of logs; [OWASP's session guidance](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) explains the disclosure risk.
@@ -492,6 +595,11 @@ flowchart TB
 Start at the cancellation requirement and follow labeled answers; each leaf names a validation path, making freshness and dependency costs explicit before choosing a wire format.
 </Fragment>
 </Figure>
+
+Where each leaf leads next:
+
+- **Authoritative lookup** and **bounded introspection cache**: continue with the lifetime and renewal design in [access and refresh tokens](/learn/5-backend/tokens/access-and-refresh-tokens/), which is what makes short-lived, frequently checked tokens practical.
+- **Local validation with explicit limits**: see [JWT trade-offs](/learn/5-backend/tokens/jwt-tradeoffs/) for what a self-contained token can and cannot promise about revocation.
 
 For an orders API that promises cancellation within ten seconds, a ten-second cache leaves no margin for delayed reads or clock error. Use a shorter deadline with measured margins, or authoritative reads without positive caching. Cache keys must include the issuer and calling-service context as well as the token digest, because different services may receive different metadata.
 

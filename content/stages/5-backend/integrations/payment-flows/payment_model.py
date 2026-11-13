@@ -19,6 +19,7 @@ def database() -> sqlite3.Connection:
         "amount INTEGER, currency TEXT, state TEXT)"
     )
     db.execute("CREATE TABLE seen (event_id TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE needs_review (event_id TEXT PRIMARY KEY, reason TEXT)")
     db.execute("CREATE TABLE outbox (order_id TEXT PRIMARY KEY, action TEXT)")
     db.execute(
         "INSERT INTO orders VALUES (?, ?, ?, ?, ?)",
@@ -44,10 +45,18 @@ def apply_success(
             (event.intent_id,),
         ).fetchone()
         if row is None:
-            raise ValueError("unknown intent")
+            db.execute(
+                "INSERT INTO needs_review VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
+                (event.event_id, "unknown intent"),
+            )
+            return "held for review"
         order_id, amount, currency, state = row
         if (event.amount_received, event.currency) != (amount, currency):
-            raise ValueError("payment mismatch")
+            db.execute(
+                "INSERT INTO needs_review VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
+                (event.event_id, "payment mismatch"),
+            )
+            return "held for review"
         if state == "paid":
             return "already paid"
         updated = db.execute(
@@ -64,6 +73,7 @@ def apply_success(
 
 def main() -> None:
     db = database()
+    print(apply_success(db, VerifiedSuccess("evt-4", "pi_demo", 1, "usd")))
     event = VerifiedSuccess("evt-1", "pi_demo", 2500, "usd")
     try:
         apply_success(db, event, crash=True)
@@ -74,6 +84,8 @@ def main() -> None:
     print(apply_success(db, event))
     print(apply_success(db, VerifiedSuccess("evt-2", "pi_demo", 2500, "usd")))
     print("fulfillments queued:", db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+    print(apply_success(db, VerifiedSuccess("evt-3", "pi_other", 2500, "usd")))
+    print("needs review:", db.execute("SELECT COUNT(*) FROM needs_review").fetchone()[0])
     db.close()
 
 

@@ -3,9 +3,12 @@
 import json
 import socket
 import ssl
+from html import escape
+from html.parser import HTMLParser
 from http.client import RemoteDisconnected
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from mail_lab import FakeTransport, NotSent, Reply, payloads, postmark_https, receipt, submit_postmark
 
@@ -18,6 +21,31 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotIn("<b>", message.html)
         self.assertIn("$19.99", message.text)
         self.assertIn('href="https://shop.example/orders/42"', message.html)
+
+    def test_links_use_trusted_origin_not_escaped_customer_url(self) -> None:
+        class Links(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.hrefs: list[str] = []
+
+            def handle_starttag(self, tag, attrs) -> None:
+                if tag == "a":
+                    self.hrefs.append(dict(attrs)["href"])
+
+        customer_url = 'javascript:alert("customer")'
+        escaped = escape(customer_url)
+        self.assertIn("&quot;", escaped)  # Syntax is escaped; the scheme survives.
+        wrong = Links()
+        wrong.feed(f'<a href="{escaped}">View order</a>')
+        self.assertEqual(wrong.hrefs, [customer_url])
+        self.assertEqual(urlsplit(wrong.hrefs[0]).scheme, "javascript")
+
+        message = receipt("ada@example.net", "Ada", 42, 1999)
+        right = Links()
+        right.feed(message.html)
+        self.assertEqual(right.hrefs, ["https://shop.example/orders/42"])
+        self.assertEqual(urlsplit(right.hrefs[0]).scheme, "https")
+        self.assertIn("View: " + right.hrefs[0], message.text)
 
     def test_zero_and_large_amounts_remain_exact(self) -> None:
         for cents, amount in [(0, "$0.00"), (1, "$0.01"), (10**18 + 1, "$10000000000000000.01")]:

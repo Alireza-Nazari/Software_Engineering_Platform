@@ -290,3 +290,5 @@ Fixed celery-alternatives pickle snippet (class pickling failed under the runner
 Stage 2 7/180, Stage 3 19/206, Stage 5 37/300. lint 0 errors, build ok (core bundle over 50 MB budget warning, non-strict).
 Remaining verify-code failures are pre-existing missing-package (pydantic, fastapi, etc.) in other lessons.
 Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.
+
+- 2026-11-13 12:04 merged 1 lesson(s): 1-python/type-hints/optional-union-any

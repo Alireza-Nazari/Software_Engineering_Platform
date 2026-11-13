@@ -99,6 +99,23 @@ A store saves order 42, then asks a background worker to create its receipt. The
 
 [Long-running jobs and progress reporting](/learn/5-backend/background-processing/long-running-jobs/) explains work that continues after a request. This lesson handles the handoff: how does that work become discoverable when the request process disappears?
 
+<Figure caption="Where the outbox sits in Stage 5 and beyond" alt="Long-running jobs and job idempotency lead into this outbox lesson, which leads to transactional email, the Stage 8 outbox and inbox lesson, and CDC as an outbox.">
+
+```mermaid alt="Long-running jobs and job idempotency lead to the outbox pattern, which leads to transactional email, Stage 8 outbox and inbox, and CDC as an outbox."
+flowchart TB
+  L["Long-running jobs"] --> O["Outbox pattern (this lesson)"]
+  I["Job idempotency and dead letters"] --> O
+  O --> E["Transactional email"]
+  O --> S8["Stage 8: outbox and inbox, CDC"]
+```
+
+<Fragment slot="guide">
+Read downward: the two earlier lessons feed this one, and it feeds email now and the Stage 8 event-driven lessons later.
+</Fragment>
+</Figure>
+
+[Job idempotency and dead letters](/learn/5-backend/background-processing/job-idempotency-and-dead-letters/) covers what a worker does when the same job arrives twice, which is the consumer half of this lesson.
+
 Next, [transactional email](/learn/5-backend/email-and-files/transactional-email/) means messages triggered by business actions, such as order confirmations. Stage 8 expands this preview into [outbox and inbox patterns](/learn/8-distributed/event-driven-patterns/transactional-outbox-and-inbox/): durable records of outgoing and already-processed incoming events.
 
 ## Intuitive explanation
@@ -115,9 +132,29 @@ For order 42, the smallest useful distinction is this: “receipt event `evt-42`
 
 ### Replace two independent writes with one local transaction
 
-A **message broker** accepts messages for later delivery to workers. A **producer** creates a message; a **consumer** handles it. Our message describes an **event**, a fact that happened: `OrderPlaced`. Its **payload** is the data accompanying that fact, here the order ID.
+You have already written a dual write in earlier Stage 5 lessons, probably without calling it that:
 
-Saving an order in a database and publishing to a separate broker is a **dual write**. Each system can succeed while the other fails.
+```python title="The dual write you already know"
+order.save()                 # write 1: the database
+send_receipt.delay(42)       # write 2: enqueue to Redis or RabbitMQ
+```
+
+The **broker** in this lesson is exactly that Redis or RabbitMQ queue, and `.delay(42)` is "publish". Saving an order in a database and publishing to a separate broker is a **dual write**. Each system can succeed while the other fails. Django's after-commit variant looks safer but leaves the same gap, because the callback can still fail after the commit:
+
+```python title="The after-commit variant"
+order.save()
+transaction.on_commit(lambda: send_receipt.delay(42))
+```
+
+Five words recur below. For order 42:
+
+| Term | Meaning for order 42 |
+|---|---|
+| Broker | The queue holding messages until a worker takes them |
+| Producer | The code that places the order and creates the message |
+| Consumer | The worker that turns the message into a receipt |
+| Event | A fact that happened: `OrderPlaced` for order 42 |
+| Payload | The data sent with the event, here the order ID `42` |
 
 | Approach | Failure between actions | Repair |
 |---|---|---|
@@ -134,13 +171,13 @@ The producer's procedure is:
 3. Commit both. If either insert fails, roll back both.
 4. Return the order result. The receipt can still be pending.
 
-Then the relay reads committed pending rows, publishes each event, waits for the broker's confirmation of acceptance, and records publication in a new transaction. **Published** means the broker accepted responsibility under its configured guarantees. It does not mean the consumer finished.
+Then the relay reads committed pending rows, publishes each event, waits for the broker's confirmation of acceptance, and records publication in a new transaction. **Published** means the broker has confirmed it received `evt-42`: `.delay(42)` returned without error. It does not mean the consumer has made the receipt yet.
 
 ### What the pattern promises
 
 If an order committed, its pending event is saved too. After a restart, the relay still finds it and can retry. Once the event is published, you may delete the outbox row later.
 
-An outbox gives **at-least-once delivery**: an event arrives one or more times, never zero (if everything keeps running). It can arrive twice. Delivery also needs a running relay and a working broker. A table cannot deliver anything during a permanent outage, and it promises no deadline.
+An outbox gives **at-least-once delivery**: the consumer receives `evt-42` once or twice, never zero times, as long as the relay and broker eventually run again. Delivery needs both of them running. A table cannot deliver anything during a permanent outage, and it promises no deadline.
 
 An **idempotent consumer** leaves the same intended effect when the same event arrives again. **Deduplication** recognizes an already-handled event by its ID. For a database effect, save that ID and the effect in the consumer's own transaction. Saving the ID first in a separate transaction risks skipping unfinished work after a crash.
 
@@ -201,7 +238,7 @@ Read top to bottom across the five participants: database commit, broker accepta
 </Fragment>
 </Figure>
 
-Predict the next state before advancing through the trace. The consumer has not run during these three steps.
+Predict the next state before advancing through the trace. The consumer is left out of these steps, so the table tracks only the database and the broker.
 
 <Stepper title="One event through a relay restart">
 <Step title="1. Producer commits">
@@ -218,7 +255,7 @@ Both database rows exist together. Stopping the request process now leaves disco
 |---|---|---|
 | 42 exists | `evt-42`, pending | 1 |
 
-The database has no record of the successful publication. Pending means “not recorded as published,” which includes uncertain outcomes.
+The database has no record that `evt-42` was published, so the outbox row still says pending. For order 42 that means the relay cannot tell “never sent” from “sent, but I crashed before writing it down,” so it treats both as unsent.
 </Step>
 <Step title="3. Relay retries and records success">
 
@@ -232,30 +269,41 @@ Delivery repeats, but the event ID stays fixed. The consumer needs one business 
 
 ## Code laboratory
 
-Outputs were produced with **CPython 3.13.1 and SQLite 3.45.3**. The three cells are independent and use only the standard library. In-memory databases demonstrate transaction behavior; they do not survive process exit. The file example afterward demonstrates persistence across connection reopening.
+Outputs were produced with **CPython 3.13.1 and SQLite 3.45.3**. The cells are independent and use only the standard library. In-memory databases demonstrate transaction behavior; they do not survive process exit. The file example afterward demonstrates persistence across connection reopening.
 
 ### 1. Minimal: reproduce the lost handoff
 
-This deliberately broken simulation treats the list append as an already-committed order. The exception represents a stop before publication.
+This deliberately broken code commits order 42 and then stops before publishing. The exception stands in for a crash. There is no outbox yet, so nothing records the pending work.
 
 ```python run title="dual_write_gap.py"
-orders: list[int] = []
-messages: list[str] = []
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+with db:
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TABLE outbox (event_id TEXT PRIMARY KEY, order_id INTEGER)")
+
+with db:
+    db.execute("INSERT INTO orders VALUES (?)", (42,))
+print("committed order 42")
+
 try:
-    orders.append(42)
     raise RuntimeError("stopped before publishing")
 except RuntimeError:
     pass
-print("orders:", orders)
-print("messages:", messages)
+
+print("orders:", db.execute("SELECT id FROM orders").fetchall())
+print("outbox:", db.execute("SELECT * FROM outbox").fetchall())
+db.close()
 ```
 
 ```output
-orders: [42]
-messages: []
+committed order 42
+orders: [(42,)]
+outbox: []
 ```
 
-**Execution flow.** The order action happens, but the message action never starts. An exception handler does not undo an earlier database commit. These lists model the gap; they are not durable storage.
+**Execution flow.** The first `with db` block commits the order. The failure comes afterward, so the commit stands and the order row survives. Nothing was published and no pending row exists, so no later process can discover that a receipt is owed. An exception handler never undoes an earlier commit. The next cell closes this gap.
 
 ### 2. Intermediate: make an insert failure undo the order
 
@@ -333,7 +381,7 @@ Do not put an email send in place of the receipt insert and assume the same guar
 
 ### 4. Real world: reopen the databases and retry the relay
 
-The accompanying `outbox_demo.py` contains the complete producer, single relay, and consumer. It creates temporary SQLite files beside itself, reopens them between attempts, and removes them afterward. Run from the repository root:
+The accompanying `outbox_demo.py` contains the complete producer, single relay, and consumer. It creates temporary SQLite files beside itself, reopens them between attempts, and removes them afterward. If you cloned the repository, run it from the repository root. If you are reading on the site, copy the code shown for `outbox_demo.py` into a file of that name, or download it from the lesson folder in the repository, and run `python3 outbox_demo.py` from the folder where you saved it.
 
 ```bash title="Run the complete local outbox example"
 python3 -I content/stages/5-backend/background-processing/outbox-pattern/outbox_demo.py
@@ -350,7 +398,7 @@ receipts: [(42,)]
 pending count: 0
 ```
 
-`-I` isolates Python from user configuration. The broker is a Python list standing in for confirmed acceptance; the two databases are separate files. Reopening verifies stored state, not power-loss resilience or a real broker's delivery guarantees.
+The `-I` flag is only a safety habit: it stops Python reading your user settings and the current directory for modules. The demo runs without it. The broker is a Python list standing in for confirmed acceptance; the two databases are separate files. Reopening verifies stored state, not power-loss resilience or a real broker's delivery guarantees.
 
 **Debugging procedure.** Find `evt-42` in the pending query, stop immediately after the broker append, and inspect both stores. One broker copy plus a pending row identifies the uncertainty window. Retry using the same ID, then inspect the receipt count. A second receipt points to the consumer boundary; an absent pending row before acceptance points to premature completion marking.
 
@@ -364,7 +412,7 @@ The simplification is that “obligation” sounds like eventual success is auto
 
 ## How it works underneath
 
-A database writes to disk in several steps, yet it never shows you half a transaction. In SQLite's rollback-journal mode, the database first copies the old page contents into a journal file. If a crash happens mid-write, recovery copies them back. Python does not "undo statements"; the database file format does the work. This holds only if the operating system and disk keep their own promises. [Atomic Commit In SQLite](https://www.sqlite.org/atomiccommit.html) describes that mechanism and its assumptions.
+A database writes to disk in several steps, yet it never shows you half a transaction. In SQLite's rollback-journal mode, the database first copies the old page contents into a journal file. If a crash happens mid-write, SQLite's recovery code finds that journal on the next open and copies the old pages back. Python does not "undo statements"; SQLite's journal and recovery logic do the work. Python's `sqlite3` uses this rollback journal by default (`PRAGMA journal_mode` reports `delete` on a file database, checked on SQLite 3.45.3). In WAL mode SQLite reaches the same all-or-nothing result differently: new pages go to a separate log, and frames from a transaction that never committed are simply ignored. Either way this holds only if the operating system and disk keep their own promises. [Atomic Commit In SQLite](https://www.sqlite.org/atomiccommit.html) describes that mechanism and its assumptions.
 
 The broker is not part of our database transaction. After the broker accepts an event, marking `published = 1` is a second, separate commit. A timeout can also hide a success: no reply does not prove nothing happened. So the relay leaves the row pending. This risks a duplicate, but it never loses work silently.
 
@@ -402,6 +450,41 @@ An event record usually includes an ID, event type, payload version, business en
 
 Monitor the pending count, oldest pending age, and repeated failures. Count shows volume; age shows whether even one event is stuck. A receipt delayed for hours can matter even when the queue contains only one row. Retain failed work for investigation rather than treating a retry limit as successful delivery.
 
+These two statements cover the monitoring and the index. The demo schema gains a `created_at` column (seconds since some start time here, for readability). Run them together:
+
+```python run title="monitor_outbox.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+with db:
+    db.execute("""CREATE TABLE outbox (
+        event_id TEXT PRIMARY KEY,
+        published INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    )""")
+    db.execute("CREATE INDEX outbox_pending ON outbox(created_at) WHERE published = 0")
+    db.executemany(
+        "INSERT INTO outbox VALUES (?, ?, ?)",
+        [("evt-40", 1, 100), ("evt-41", 0, 160), ("evt-42", 0, 220)],
+    )
+
+print(db.execute("SELECT count(*), min(created_at) FROM outbox WHERE published = 0").fetchone())
+plan = db.execute(
+    "EXPLAIN QUERY PLAN SELECT event_id FROM outbox WHERE published = 0 ORDER BY created_at LIMIT 10"
+).fetchall()
+print(plan[0][3])
+db.close()
+```
+
+```output
+(2, 160)
+SCAN outbox USING INDEX outbox_pending
+```
+
+- `SELECT count(*), min(created_at) FROM outbox WHERE published = 0;` returns how many events are pending and the creation time of the oldest. Here 2 are pending and the oldest is `evt-41`, created at 160. Alert on the age, not only the count.
+- `CREATE INDEX outbox_pending ON outbox(created_at) WHERE published = 0;` is a partial index: it holds only unpublished rows, so it stays small as published rows pile up, and the relay's oldest-first query uses it.
+- `EXPLAIN QUERY PLAN ...` asks SQLite how it would run the relay's query. `USING INDEX outbox_pending` confirms the index is used. The wording of the plan line can differ between SQLite versions (this output is from 3.45.3).
+
 Polling adds database reads and publication adds writes. Index the pending-selection query, process bounded batches, and use backoff, a growing delay between failed attempts. Set cleanup and deduplication retention together: replaying an old event after deleting its processed marker can repeat the effect.
 
 The example deliberately has one relay. Multiple relays need coordinated row claiming, often with a **lease**, an ownership claim that expires so crashed workers do not hold work forever. Claim expiry can still cause duplicates. If event order matters for one order, coordinate its writers and preserve that order through publication and consumption; sorting IDs or timestamps alone does not establish it.
@@ -416,8 +499,10 @@ Skip an outbox for disposable telemetry whose loss is explicitly acceptable. If 
 |---|---|---|
 | Direct publication after commit | Small implementation | Crash can lose the handoff |
 | After-commit callback | Avoids publishing rolled-back work | Callback can fail after the commit |
-| Database job row in the same transaction | Durable handoff to a database worker | You operate claiming, retry, and cleanup |
+| Database job row in the same transaction (a row in a jobs table that a worker polling the database claims) | Durable handoff to a database worker | You operate claiming, retry, and cleanup |
 | Outbox plus broker relay | Durable handoff to an existing messaging system | Extra storage, relay, delay, and duplicates |
+
+A **database job row** is a row in a jobs table, written in the same transaction as the business change, that a worker polling the database claims and runs. The earlier [Celery alternatives](/learn/5-backend/background-processing/celery-alternatives/) lesson covers database-backed queues like this.
 
 <Figure caption="Choose the smallest boundary that preserves required work" alt="A decision tree checks whether work fits in one database transaction, then whether losing follow-up work is acceptable, then whether a separate broker is needed.">
 

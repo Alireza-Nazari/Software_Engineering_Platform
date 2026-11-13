@@ -11,8 +11,8 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
-import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import tempfile
@@ -101,12 +101,58 @@ def check_silent_cast(code: str, body: str) -> None:
         build = compile_only(code, [], tmp)
         if build.returncode or build.stderr:
             raise AssertionError(f"cast_demo.c: expected silent compile\n{build.stderr}")
-        subprocess.run([str(tmp / "program")], capture_output=True, text=True, timeout=5)
+        run = subprocess.run([str(tmp / "program")], capture_output=True, text=True, timeout=5)
+        print(f"cast_demo.c observation (undefined behavior): stdout={run.stdout.strip()!r}, exit={run.returncode}")
         strict = compile_only(code, ["-Wcast-function-type"], tmp)
         if strict.returncode == 0 or "converts to incompatible function type" not in strict.stderr:
             raise AssertionError(f"cast_demo.c: -Wcast-function-type did not report\n{strict.stderr}")
         if "converts to incompatible function type" not in body:
             raise AssertionError("lesson lacks the quoted -Wcast-function-type diagnostic")
+
+
+def check_assembly(examples: dict[str, tuple[str, str]], body: str) -> None:
+    """Regenerate the assembly, run it, and check the excerpt on its named platform."""
+    excerpt = re.search(
+        r'^```text title="cc -std=c11 -O0 -S apply.c \(Apple Clang 16.0.0, arm64\)"\n(.*?)\n```',
+        body, re.MULTILINE | re.DOTALL,
+    )
+    if excerpt is None:
+        raise AssertionError("Missing the labeled apply.c assembly excerpt")
+    version = subprocess.run(
+        ["cc", "--version"], capture_output=True, text=True, check=True, timeout=20,
+    ).stdout
+    matches_platform = "Apple clang version 16.0.0" in version and platform.machine() == "arm64"
+    with tempfile.TemporaryDirectory(prefix=".verify-", dir=LESSON) as directory:
+        tmp = Path(directory)
+        code, expected = examples["apply.c"]
+        (tmp / "apply.c").write_text(code + "\n", encoding="utf-8")
+        subprocess.run(["cc", "-std=c11", "-O0", "-S", "apply.c"], cwd=tmp, check=True, timeout=20)
+        subprocess.run(["cc", "apply.s", "-o", "apply"], cwd=tmp, check=True, timeout=20)
+        run = subprocess.run([str(tmp / "apply")], capture_output=True, text=True, check=True, timeout=5)
+        if run.stderr or normalized(run.stdout) != normalized(expected):
+            raise AssertionError(f"apply.s: unexpected execution result\n{run.stdout}\n{run.stderr}")
+        if not matches_platform:
+            print("Assembly ran; exact excerpt check requires Apple Clang 16.0.0 on arm64")
+            return
+        assembly = (tmp / "apply.s").read_text(encoding="utf-8")
+        # Compare contiguous excerpts in order, ignoring presentation whitespace.
+        compact = lambda text: "\n".join(" ".join(line.split()) for line in text.splitlines())
+        remaining = compact(assembly)
+        for part in excerpt.group(1).split("\n…\n"):
+            needle = compact(part)
+            if needle not in remaining:
+                raise AssertionError(f"Assembly excerpt differs from real cc output:\n{part}")
+            remaining = remaining.split(needle, 1)[1]
+        if "blr x8" not in compact(assembly) or "bl _add_one" not in compact(assembly):
+            raise AssertionError("apply.c must demonstrate indirect and direct calls")
+
+        (tmp / "cast_demo.c").write_text(examples["cast_demo.c"][0] + "\n", encoding="utf-8")
+        subprocess.run(["cc", "-std=c11", "-O0", "-S", "cast_demo.c"], cwd=tmp, check=True, timeout=20)
+        cast_assembly = (tmp / "cast_demo.s").read_text(encoding="utf-8")
+        half = cast_assembly.split("_half:", 1)[1].split(".cfi_endproc", 1)[0]
+        if re.search(r"\b[wx]0\b", half) or not re.search(r"mov\s+w0, #8\b", cast_assembly):
+            raise AssertionError("cast_demo.c no longer supports the stated w0 observation")
+    print("Assembly: compiled and ran; excerpt and arm64 cast explanation checked against cc output")
 
 
 def check_overflow_report(code: str, body: str) -> None:
@@ -187,12 +233,28 @@ def main() -> None:
         return
 
     body = (LESSON / "index.mdx").read_text(encoding="utf-8")
+    # The laboratory owns the output for apply.c; Stepper copies must match it exactly.
+    examples = {}
+    for match in C_FENCE.finditer(body):
+        title = re.search(r'title="([^"]+)"', match.group(1))
+        expected = re.match(r'\s*```output\n(.*?)\n```', body[match.end():], re.DOTALL)
+        if title and expected:
+            if title.group(1) in examples:
+                raise AssertionError(f"Duplicate standalone example: {title.group(1)}")
+            examples[title.group(1)] = (match.group(2), expected.group(1))
     example_count = 0
+    step_count = 0
     for match in C_FENCE.finditer(body):
         following = body[match.end():]
         expected = re.match(r'\s*```output\n(.*?)\n```', following, re.DOTALL)
         if expected is None:
-            raise AssertionError(f"C example lacks adjacent output: {match.group(1)}")
+            if ('title="apply.c"' not in match.group(1)
+                    or not re.search(r'\{\d+\}', match.group(1))
+                    or match.group(2) != examples["apply.c"][0]):
+                raise AssertionError(f"C example lacks output or differs from apply.c: {match.group(1)}")
+            check_program(match.group(2), examples["apply.c"][1], f"Stepper {step_count + 1}")
+            step_count += 1
+            continue
         title = match.group(1)
         if 'title="nocast.c"' in title:
             check_compile_error(match.group(2), expected.group(1), title)
@@ -202,10 +264,14 @@ def main() -> None:
             check_program(match.group(2), expected.group(1), title)
         if 'title="debug_compare.c"' in title:
             check_overflow_report(match.group(2), body)
-        if 'title="context.c"' in match.group(1):
-            check_program(match.group(2), expected.group(1), "context sanitizers", sanitized=True)
+        if any(f'title="{name}"' in title for name in ("context.c", "handler.c", "optional.c", "wrapper.c")):
+            check_program(match.group(2), expected.group(1), f"{title} sanitizers", sanitized=True)
         example_count += 1
-    print(f"C examples: {example_count} passed; context also passed sanitizers")
+    if step_count != 5:
+        raise AssertionError(f"Expected five full Stepper listings, found {step_count}")
+    print(f"C examples: {example_count} passed; {step_count} Stepper listings compiled and ran")
+    print("Sanitizers: context, handler, optional callback, wrapper passed; comparator overflow detected")
+    check_assembly(examples, body)
 
     quiz_count = 0
     for question in data["quiz"]["questions"]:
@@ -232,6 +298,15 @@ def main() -> None:
                 raise AssertionError(f"{exercise['id']}: solution failed\n" + "\n".join(failures))
     print(f"Code-reading programs: {reading_count} passed")
     print(f"Exercise solutions: {len(coding)} passed")
+    driver_count = 0
+    for exercise in coding:
+        for driver in C_FENCE.finditer(exercise["prompt"]):
+            if '#include "answer.c"' not in driver.group(2):
+                raise AssertionError(f"{exercise['id']}: standalone driver lacks answer.c")
+            code = driver.group(2).replace('#include "answer.c"', source_from_wrapper(exercise["solution"]))
+            check_program(code, "PASS", f"{exercise['id']} standalone driver")
+            driver_count += 1
+    print(f"Standalone exercise drivers: {driver_count} compiled and passed")
     for exercise in coding:
         failures = check_exercise(exercise, exercise["starter"])
         if not failures:

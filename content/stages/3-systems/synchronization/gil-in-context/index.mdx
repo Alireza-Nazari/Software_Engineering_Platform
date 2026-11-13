@@ -1,0 +1,617 @@
+---
+id: s3/synchronization/gil-in-context
+code: "3.10.15"
+title: "The Python GIL through an operating-systems lens"
+description: "Explain how the GIL interacts with OS scheduling and application locks, reproduce a lost update, and choose a concurrency model for a measured workload."
+stage: 3
+module: synchronization
+slug: gil-in-context
+order: 15
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.1"
+updated: 2026-11-13
+syllabusItems: [S3-M03-I044]
+prerequisites:
+  - s3/synchronization/dining-philosophers
+  - s1/concurrency/concurrency-and-the-gil
+related:
+  - s3/synchronization/critical-sections-and-mutexes
+  - s3/synchronization/race-conditions
+usedLater:
+  - s3/async-io/io-bound-vs-cpu-bound
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [gil, cpython, threads, scheduling, synchronization, parallelism]
+objectives:
+  - "Distinguish CPU scheduling, GIL ownership, and application lock ownership in a thread trace."
+  - "Explain why releasing the GIL during a wait enables progress without protecting an application invariant."
+  - "Reproduce a lost update and protect its complete read-modify-write operation."
+  - "Compare threads, processes, and free-threaded CPython for a specific workload."
+  - "Measure equal work while separating correctness evidence from performance evidence."
+mastery:
+  recognize:
+    - "Identify whether a worker is waiting for CPU time, the GIL, an application lock, or an external result."
+  explain:
+    - "Trace two workers losing an update without simultaneous Python execution."
+  implement:
+    - "Put a shared check and its update inside one critical section using one shared lock."
+  debug:
+    - "Force a failing interleaving with synchronization instead of guessing a sleep duration."
+  design:
+    - "Choose a worker model and define who owns each mutable result."
+  evaluate:
+    - "Compare equal-result measurements and account for worker startup and result transfer."
+references:
+  - title: "Initialization, Finalization, and Threads"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/c-api/init.html#thread-state-and-the-global-interpreter-lock
+    section: "Thread State and the Global Interpreter Lock; Releasing the GIL from extension code"
+    version: "CPython 3.13"
+    why: "Connects the GIL to interpreter state, reference counts, blocking I/O, and native code."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "Python experimental support for free threading"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/howto/free-threading-python.html
+    section: "Identifying free-threaded Python; The global interpreter lock in free-threaded Python; Thread safety"
+    version: "CPython 3.13"
+    why: "Explains build capability versus runtime state and why explicit synchronization remains necessary."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "sys — System-specific parameters and functions"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sys.html#sys.setswitchinterval
+    section: "sys.setswitchinterval; sys._is_gil_enabled"
+    version: "CPython 3.13"
+    why: "Documents the switch interval as a target, not an OS scheduling guarantee."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "concurrent.futures — Launching parallel tasks"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/concurrent.futures.html#processpoolexecutor
+    section: "Executor.map; ThreadPoolExecutor; ProcessPoolExecutor"
+    version: "Python 3.13"
+    why: "Defines pool behavior and the importability and serialization requirements for process workers."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "CPython GIL implementation"
+    author: CPython contributors
+    type: repo
+    url: https://github.com/python/cpython/blob/v3.13.1/Python/ceval_gil.c
+    section: "Opening implementation notes; take_gil and drop_gil"
+    version: "CPython v3.13.1"
+    why: "Shows the internal mutex, condition variable, and handoff request behind the Python-level model."
+    free: true
+    offline: true
+    license: "PSF License Agreement"
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+## Why this matters
+
+Two Python workers finish two jobs, but their shared counter says one. Adding workers can also leave a calculation just as slow. The **Global Interpreter Lock**, or **GIL**, limits which worker can execute Python code at a time. Your program still needs its own rule for updating the counter safely.
+
+## Where it fits
+
+[Concurrency and the GIL](/learn/1-python/concurrency/concurrency-and-the-gil/) introduced the performance limit. [Dining philosophers](/learn/3-systems/synchronization/dining-philosophers/) showed how workers can get stuck waiting for each other. Here we apply those ideas to **CPython**, the Python implementation used in this laboratory. An **interpreter** is the program that executes your Python code.
+
+The next lesson studies [I/O-bound versus CPU-bound work](/learn/3-systems/async-io/io-bound-vs-cpu-bound/): whether waiting for external results or executing computations limits progress.
+
+```mermaid caption="From synchronization to workload choices" alt="Application mutexes and the earlier GIL introduction feed this lesson, which leads to classifying workloads."
+flowchart TB
+  M["Application locks"] -->|protect shared updates| G["GIL and the operating system"]
+  P["Earlier GIL introduction"] -->|execution limit| G
+  G -->|locate the bottleneck| W["I/O-bound or CPU-bound?"]
+```
+
+Read downward: earlier lessons explain locks and Python execution. This lesson connects them, then asks where your workers spend their time.
+
+## Intuitive explanation
+
+Imagine two clerks sharing one terminal. Only the clerk holding its key can type. Clerk A reads “0 completed jobs,” leaves to collect a receipt, and gives up the key. Clerk B reads the same zero. Later each clerk types “1.” The terminal survives; the count is wrong.
+
+The terminal key represents the GIL. Each clerk represents a **thread**, one path of execution inside a running program. A **process** is a running program with its own memory space; its threads share that memory. A clerk's saved number represents a local variable. Passing the key prevents simultaneous typing. It does not keep another clerk out for the whole “read, calculate, write” operation.
+
+Run this model of that order. It is **deterministic**: every run produces the same result. It uses sequential Python, executing one step after another, so you can inspect every value in the browser.
+
+```python run title="Two saved copies of one old count"
+shared = [0]
+saved_a = shared[0]
+saved_b = shared[0]
+shared[0] = saved_a + 1
+shared[0] = saved_b + 1
+print("completed:", shared[0])
+```
+
+```output
+completed: 1
+```
+
+Both workers added one correctly. The second write replaced the first with the same value. This is a **lost update**: one operation's effect disappears because another uses an old value. The steps form an **interleaving**, an order that mixes actions from different workers. No two steps in this model run at the same time. A **race condition** is a bug whose outcome depends on the order of competing actions.
+
+## Core explanation
+
+### Three different permissions
+
+Our baseline is **CPython 3.13 with the GIL enabled, using one interpreter**.
+
+Suppose A has permission to use Python, but the computer is busy running another program. A still needs processor time. The **operating system**, or **OS**, manages running programs. Its **scheduler** chooses which ready thread runs on a **CPU core**, a processor unit that executes instructions.
+
+Now suppose A gets processor time, but B is updating the job counter. A must wait for the counter's lock. A **mutex**, short for mutual-exclusion lock, admits one participating thread at a time. An application mutex protects a rule such as “each completed job adds exactly one.” That rule is an **invariant**. The GIL protects interpreter operations; it does not know your job-counting rule.
+
+| Permission | Who manages it? | What it answers |
+|---|---|---|
+| CPU time | Operating system | Can this thread execute instructions now? |
+| GIL ownership | CPython | Can this thread execute Python code in this interpreter? |
+| Application lock ownership | Your program, through `Lock` | Can this thread perform this shared operation now? |
+
+A thread can hold the GIL while the OS temporarily stops running it. Another thread may get CPU time but still need to acquire the GIL before executing Python. Check both permissions when explaining a pause.
+
+### Concurrency, parallelism, and waiting
+
+A starts a calculation, B takes a turn, then A continues. That is **concurrency**: tasks have overlapping lifetimes. If A and B calculate at the same instant on separate cores, that is **parallelism**. **Pure Python** work executes Python code rather than handing the calculation to a compiled library. Two such calculations share one GIL here, so they take turns.
+
+Reading a network reply can leave a worker waiting. **I/O** means input/output; **blocking I/O** makes the calling thread wait for an operation to finish. A **socket** is an endpoint used to send or receive network data. CPython releases the GIL while a blocking socket read waits. Another thread can then execute Python. The reader must acquire the GIL again before resuming Python code. [CPython C API](https://docs.python.org/3.13/c-api/init.html#thread-state-and-the-global-interpreter-lock)
+
+A collector that mostly waits for replies is **I/O-bound**. A calculation limited by processor work is **CPU-bound**. Threads can overlap the collector's waits. They cannot spread this interpreter's pure Python calculation across cores. A **native extension** is compiled code called from Python; some extensions release the GIL during calculations and can use several cores.
+
+### Protect the operation that matters
+
+For the counter, acquire the application lock before reading zero. Keep it until after writing one. The next worker then reads one and writes two. This protected region is a **critical section**. Every worker that accesses the counter must use the same lock.
+
+| Tempting approach | Problem | Better approach |
+|---|---|---|
+| “The GIL protects my counter.” | It does not reserve the complete update. | Lock the read and write together. |
+| Lock only the final assignment. | The saved value may already be stale. | Read after acquiring the lock. |
+| Create a new lock per call. | Different locks exclude nobody from each other. | Share one lock for the invariant. |
+| Add a short sleep to fix ordering. | Waiting a little does not force the other worker to finish. | Use a lock to protect the complete update. |
+
+An **atomic operation** appears indivisible to other participants: they cannot observe it halfway through. Our lock makes the read and write one protected operation for workers using that lock. One source line, or a thousand successful test runs, does not establish the same guarantee.
+
+## Diagrams and flows
+
+This sequence shows one possible schedule. The GIL and the application lock are different objects; releasing one does not release the other.
+
+<Figure caption="An I/O wait gives another Python thread an opportunity to run" alt="A releases the GIL before waiting for I/O. B acquires it, executes Python, and releases it. A reacquires it after I/O completes.">
+```mermaid alt="Sequence of two workers sharing a GIL and one worker waiting for I/O."
+sequenceDiagram
+  participant A as Thread A
+  participant G as GIL
+  participant B as Thread B
+  participant IO as I/O operation
+  A->>G: Acquire
+  A->>G: Release before wait
+  A->>IO: Wait for result
+  B->>G: Acquire
+  Note over B: Execute Python
+  B->>G: Release
+  IO-->>A: Result ready
+  A->>G: Reacquire
+  Note over A: Resume Python
+```
+<Fragment slot="guide">
+Read top to bottom. Each vertical line follows one participant. A releases the GIL, B uses it, and A reacquires it after the reply arrives. The picture shows one possible order; getting a reply does not itself grant A permission to execute Python.
+</Fragment>
+</Figure>
+
+Now step through the lost update. Each picture shows state **after** its action. The worker boxes group the saved variables. Arrows connect names to objects. Integers are **immutable**, meaning their values cannot change; the list slot can be replaced with a different integer.
+
+<Stepper title="A lost update without simultaneous Python execution">
+<Step title="1. A reads zero">
+<Figure caption="A has a saved value; the shared counter remains zero" alt="A's saved value is zero and the shared list contains zero.">
+<MemoryDiagram
+  alt="Shared name points to list [0]; worker A holds saved_a equal to 0."
+  frames={[{ label: 'Shared names', names: [{ name: 'shared', ref: 'C' }] }, { label: 'Worker A', names: [{ name: 'saved_a', ref: 'Z', state: 'new' }] }]}
+  objects={[{ id: 'C', type: 'list', items: ['0'] }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+Follow the arrow from `shared` to the list. A saves its current number, zero. The list still contains zero.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. B also reads zero">
+<Figure caption="Both workers have saved the same old value" alt="The shared list is still zero and both saved values are zero.">
+<MemoryDiagram
+  alt="Shared points to [0]; A and B each have a saved value of 0."
+  frames={[{ label: 'Shared names', names: [{ name: 'shared', ref: 'C' }] }, { label: 'Worker locals', names: [{ name: 'saved_a', ref: 'Z' }, { name: 'saved_b', ref: 'Z', state: 'new' }] }]}
+  objects={[{ id: 'C', type: 'list', items: ['0'] }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+Read the shared slot, then both saved values. Both workers start from zero because neither has written yet. Sharing the integer itself is harmless: nobody can change it.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. A writes one">
+<Figure caption="The first completion becomes visible" alt="The shared list changes to one; both saved values remain zero.">
+<MemoryDiagram
+  alt="Shared points to [1], highlighted as changed; saved_a and saved_b remain 0."
+  frames={[{ label: 'Shared names', names: [{ name: 'shared', ref: 'C' }] }, { label: 'Worker locals', names: [{ name: 'saved_a', ref: 'Z' }, { name: 'saved_b', ref: 'Z' }] }]}
+  objects={[{ id: 'C', type: 'list', items: ['1'], state: 'changed' }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+The list now contains one. B's saved number is still zero. Replacing the list slot did not update B's variable.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. B writes its own one">
+<Figure caption="Two completed updates leave a total of one" alt="B stores one computed from its saved zero; the shared value stays one instead of becoming two.">
+<MemoryDiagram
+  alt="After B writes, shared still points to [1]; the old saved values are both 0."
+  frames={[{ label: 'Shared names', names: [{ name: 'shared', ref: 'C' }] }, { label: 'Worker locals', names: [{ name: 'saved_a', ref: 'Z' }, { name: 'saved_b', ref: 'Z' }] }]}
+  objects={[{ id: 'C', type: 'list', note: 'B overwrote A', items: ['1'], state: 'changed' }, { id: 'Z', type: 'int', value: '0' }]}
+/>
+<Fragment slot="guide">
+B adds one to its saved zero and writes one again. Two updates have run, but the counter records only one completion.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+The visualizer runs the same sequential model. It shows values and references, not OS scheduling or actual GIL handoffs.
+
+<Figure caption="Inspect the saved values in the executable model" alt="A Python execution trace of the sequential lost-update model.">
+<PyViz title="Trace the stale saved value" code={`shared = [0]
+saved_a = shared[0]
+saved_b = shared[0]
+shared[0] = saved_a + 1
+shared[0] = saved_b + 1
+print("completed:", shared[0])
+`} />
+<Fragment slot="guide">
+Step through the two reads and the two writes. Watch the saved numbers stay zero while the list changes. The code stores these variables at module level; the drawings group them by worker to explain the interleaving.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were checked on **macOS with CPython 3.13.1, GIL enabled**, on November 13, 2026. The four scripts below are supplied beside this lesson. Run them locally: the browser's Python runtime does not supply the OS threads and processes used here. The earlier sequential model runs in the browser.
+
+### 1. Minimal: inspect the actual runtime
+
+First check what you are running. A **build** is an interpreter compiled with a particular set of options. `Py_GIL_DISABLED` tells you whether that build supports running without the GIL. `sys._is_gil_enabled()` tells you whether the GIL is enabled right now. This probe requires CPython 3.13 or later; its output varies with the interpreter.
+
+```python title="inspect_runtime.py"
+import platform
+import sys
+import sysconfig
+
+print("implementation:", platform.python_implementation())
+print("version:", platform.python_version())
+print("free-threaded build:", sysconfig.get_config_var("Py_GIL_DISABLED") == 1)
+print("GIL enabled:", sys._is_gil_enabled())
+```
+
+```text title="Observed output, CPython 3.13.1"
+implementation: CPython
+version: 3.13.1
+free-threaded build: False
+GIL enabled: True
+```
+
+**Common mistake.** Seeing “3.13” and assuming the GIL is disabled. The version number tells you neither the build options nor the current GIL setting. [Free-threading guide](https://docs.python.org/3.13/howto/free-threading-python.html#identifying-free-threaded-python)
+
+### 2. Intermediate: force the bug, then fix it
+
+A **barrier** makes a fixed number of participants wait until all arrive. Here it forces both unprotected workers to read before either writes. A **worker pool** reuses a limited number of workers to perform tasks. `ThreadPoolExecutor(max_workers=2)` gives us two threads. A **future** represents a submitted task's eventual result. Calling `result()` waits for it and raises any exception that occurred in that task.
+
+```python title="race_demo.py"
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
+
+
+def run_case(protected: bool) -> int:
+    counter = [0]
+    gate = Barrier(2)
+    lock = Lock()
+
+    def increment() -> None:
+        if protected:
+            gate.wait(timeout=5)
+            with lock:
+                saved = counter[0]
+                counter[0] = saved + 1
+        else:
+            saved = counter[0]
+            # Neither worker can write until both have read zero.
+            gate.wait(timeout=5)
+            counter[0] = saved + 1
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(increment) for _ in range(2)]
+        for future in futures:
+            future.result()
+    return counter[0]
+
+
+if __name__ == "__main__":
+    print("unprotected:", run_case(False))
+    print("protected:", run_case(True))
+```
+
+```output
+unprotected: 1
+protected: 2
+```
+
+**Execution flow.** In the failing branch, both saved numbers are zero. In the protected branch, both workers reach the barrier before competing for the lock. Each then locks before reading, so the second reader sees one. The barrier's **timeout** limits how long it waits before raising an error. Waiting for both arrivals establishes the order; the five-second value does not.
+
+**Debugging demonstration.** Start with the rule: two completions must produce two. Find the shared counter and the read used by the later write. Put a barrier between them to force the failure. Then protect the whole update with one lock and check the result.
+
+Keep the barrier outside the lock in the fixed branch. Otherwise A would wait at the barrier while holding the lock that B needs to reach it. This circular wait is a **deadlock**. Our timeout would eventually break the barrier with an error.
+
+<Callout type="deeper" title="What this race demonstrates">
+The barrier forces a switch between a separate read and write. It does not show that every short integer `+=` loop loses updates on every CPython release. Expressions can also call user code, and interpreter behavior changes between versions. Protect the complete application operation instead of relying on a particular observed switching pattern.
+</Callout>
+
+### 3. Advanced: equal results with different worker models
+
+This script compares four identical calculations run sequentially, on two threads, and on two processes. Each process starts its own interpreter with its own GIL. The process workers can therefore execute Python on separate cores.
+
+```python title="cpu_workers.py"
+import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_context
+from time import perf_counter
+
+
+def score(limit: int) -> int:
+    total = 0
+    for number in range(limit):
+        total += (number % 10) ** 2
+    return total
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--timings", action="store_true")
+    args = parser.parse_args()
+    jobs = [1_000_000] * 4
+
+    start = perf_counter()
+    serial = [score(job) for job in jobs]
+    serial_seconds = perf_counter() - start
+
+    start = perf_counter()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        threaded = list(pool.map(score, jobs))
+    thread_seconds = perf_counter() - start
+
+    start = perf_counter()
+    with ProcessPoolExecutor(
+        max_workers=2, mp_context=get_context("spawn")
+    ) as pool:
+        processed = list(pool.map(score, jobs))
+    process_seconds = perf_counter() - start
+
+    assert serial == threaded == processed
+    print("serial:", sum(serial))
+    print("threads:", sum(threaded))
+    print("processes:", sum(processed))
+    if args.timings:
+        print(f"seconds: serial={serial_seconds:.3f}, "
+              f"threads={thread_seconds:.3f}, processes={process_seconds:.3f}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+serial: 114000000
+threads: 114000000
+processes: 114000000
+```
+
+**Execution flow.** `pool.map` yields results in input order, even if tasks finish out of order. The `spawn` setting starts fresh interpreters. Each imports this saved file to find the top-level `score` function. The `if __name__ == "__main__":` guard runs `main()` only when the file is launched directly. It prevents imported workers from starting more pools. Run the saved file rather than an interactive prompt. [Process startup](https://docs.python.org/3.13/library/multiprocessing.html#contexts-and-start-methods)
+
+Arguments and results cross a process boundary. **Serialization** converts a value into a form that can be transferred. This pool specifically requires **picklable** values: values Python's `pickle` format can represent. The worker function must also be picklable; a top-level function in an importable module meets that requirement. [Pool documentation](https://docs.python.org/3.13/library/concurrent.futures.html#processpoolexecutor)
+
+The assertion compares all four results, not just their sums. Matching answers is the first check. `perf_counter()` measures elapsed seconds, including waiting. The optional timings also include starting and stopping each pool. That extra work can outweigh the savings for small calculations. [Timer documentation](https://docs.python.org/3.13/library/time.html#time.perf_counter)
+
+### 4. Real world: collect independent replies
+
+A sensor collector needs three readings before totaling them. This model uses `sleep` to simulate waiting for replies; it contacts no devices. Workers return tuples containing integers, which cannot change. Only the caller builds the result dictionary.
+
+```python title="io_results.py"
+from concurrent.futures import ThreadPoolExecutor
+from time import sleep
+
+
+def read_sensor(sensor: int) -> tuple[int, int]:
+    # This is a simulated wait, not a real network request.
+    sleep(0.01)
+    return sensor, sensor * 10
+
+
+def main() -> None:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        readings = dict(pool.map(read_sensor, [1, 2, 3]))
+    print("readings:", readings)
+    print("total:", sum(readings.values()))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+readings: {1: 10, 2: 20, 3: 30}
+total: 60
+```
+
+**Alternative implementations.** A sequential loop is simpler for three fast local calls. For slow independent requests, a small thread pool overlaps waiting. Returning values to one owner avoids a shared total that every worker changes. A real collector also needs device timeouts and a policy for failed readings.
+
+## Mental model
+
+**The OS grants CPU time. The GIL admits Python execution. Your lock protects your invariant.** Check all three when a thread stops progressing.
+
+The single-terminal analogy describes our GIL-enabled interpreter. The deeper dive below explains where that model stops applying.
+
+## How it works underneath
+
+The counter list still works after the lost update. You can read it, replace its value, and print it. Its contents are simply wrong for our job-counting rule.
+
+CPython must keep objects usable while threads share them. One piece of bookkeeping is a **reference count**, which tracks references that keep an object alive. In the conventional build, the GIL helps protect this bookkeeping. It does not check that every completed job reached your counter. [C API explanation](https://docs.python.org/3.13/c-api/init.html#thread-state-and-the-global-interpreter-lock)
+
+In CPython 3.13.1, an internal flag records whether the GIL is held. A mutex protects changes to that flag. A **condition variable** lets threads sleep while waiting and receive a notification when they should check again. A waiting thread can request that the holder release the GIL. The interpreter checks for that request as it runs. [Versioned GIL source](https://github.com/python/cpython/blob/v3.13.1/Python/ceval_gil.c)
+
+The **interpreter switch interval** is a target duration between opportunities for Python threads to take turns. A long native call that keeps the GIL can delay a handoff. The OS still decides which ready thread gets CPU time. Changing `sys.setswitchinterval()` cannot protect your counter or guarantee when a particular thread runs. [Switch-interval contract](https://docs.python.org/3.13/library/sys.html#sys.setswitchinterval)
+
+Suppose A holds the counter lock while waiting for a network reply. It releases the GIL during that wait, so B can execute unrelated Python. B still cannot enter the counter's critical section. If A waits for work that B must do under that same lock, they deadlock.
+
+<Callout type="deeper" title="Free threading changes the execution gate">
+Python the language does not require a GIL. Even with the GIL enabled, native extensions can release it around suitable work. Check the library's documentation for both GIL release and safe concurrent calls.
+
+CPython 3.13 introduced optional, experimental **free threading**: running Python threads with the GIL disabled. Threads can then execute Python on multiple cores. Built-in lists, dictionaries, and sets use internal locks, but your complete check-and-update operation still needs protection.
+
+A free-threaded build can run with its GIL enabled. Importing an extension without declared support can enable it too. Check runtime state after loading dependencies. These claims describe version 3.13; later releases have different support status. This laboratory checks a GIL-enabled build, not a free-threaded installation. [Free-threading guide](https://docs.python.org/3.13/howto/free-threading-python.html)
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="The GIL means I cannot have a race">
+The two saved zeros demonstrate a race through interleaving alone. Mutual exclusion for interpreter execution does not reserve your full read-modify-write operation.
+</Callout>
+
+<Callout type="misconception" title="Two threads are useless in Python">
+Two workers can overlap external waits. Useful work can also happen in native routines that explicitly release the GIL. Identify what the workers spend time doing before predicting performance.
+</Callout>
+
+<Callout type="misconception" title="Releasing the GIL releases all my locks">
+An application lock remains held until your code releases it, normally by leaving its `with` block. Other threads may run while still being excluded from that region.
+</Callout>
+
+<Callout type="misconception" title="A smaller switch interval fixes correctness">
+It changes opportunities for switching, not the protected operation. A rare failing schedule is still a correctness bug, and a frequent successful schedule is still not a guarantee.
+</Callout>
+
+<Callout type="misconception" title="Removing the GIL automatically makes my program faster">
+Workers may still contend for one application lock or wait for the same device. Measure the actual runtime and dependencies, and preserve synchronization for shared invariants.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate ledgers">
+Write four rows: A-read, B-read, A-write, B-write. Beside each, write the counter afterward: zero, zero, one, one. Only one worker acts in each row, yet the answer is wrong. Now group A-read and A-write under one lock. B-read must wait for that group to finish, so B reads one and writes two. B could also go first; either protected order counts both jobs.
+</Callout>
+
+## In practice
+
+Run these commands from the lesson directory in a macOS or Linux shell. `-B` suppresses Python bytecode cache files; it does not affect the concurrency model. The script outputs are shown above.
+
+```bash title="Run the supplied files locally"
+python3 -B inspect_runtime.py
+python3 -B race_demo.py
+python3 -B cpu_workers.py
+python3 -B io_results.py
+python3 -B cpu_workers.py --timings
+```
+
+The last command produced this output in one verification run. **Timings vary** with machine load and hardware; these values are observations, not promises.
+
+```text title="Observed elapsed seconds, CPython 3.13.1; varies"
+serial: 114000000
+threads: 114000000
+processes: 114000000
+seconds: serial=0.160, threads=0.161, processes=0.135
+```
+
+For a useful performance experiment, keep the inputs and result checks identical. Repeat measurements under similar load. Increase the job size to distinguish computation from startup, and separately measure a reused pool if that matches production. Never test that “two workers must be twice as fast.”
+
+**Performance and scale.** Adding workers increases scheduling and memory costs. A large critical section can serialize useful work even without a GIL. Return independent partial results and combine them when possible. A bounded worker count also prevents a burst of requests from starting an unbounded number of threads.
+
+**Security and correctness.** An in-memory “remaining allowance” check followed by a decrement can admit too many operations under a race. Protect both steps. The GIL supplies no authorization policy and does not coordinate separate service processes. A local mutex only protects participants sharing that mutex.
+
+**When not to bother.** Keep small, fast, sequential work sequential unless measurements or responsiveness requirements justify concurrency. Extra workers introduce failure handling and shutdown responsibilities even when they save no time.
+
+## Design perspective
+
+For the sensor collector, let workers return readings and let one caller build the dictionary. For the counter, use one shared lock around each update. Decide who may change each value before choosing more workers.
+
+| Choice | Good starting point | Cost or limit |
+|---|---|---|
+| Sequential execution | Small jobs, simple dependencies | No overlap between tasks |
+| Threads with GIL enabled | Independent blocking waits | Shared-state coordination; Python CPU work shares the GIL |
+| Processes | Substantial independent Python calculations | Startup, separate memory, argument and result transfer |
+| Native code that releases the GIL | Supported library operations | Verify release behavior and library thread safety |
+| Free-threaded CPython | Compatible threaded applications | Verify build, dependencies, synchronization, and measured benefit |
+
+```mermaid caption="Choose after locating the limiting work" alt="A decision flow chooses sequential work when concurrency has no measured need, threads for blocking waits, and a measured native, free-threaded, or process approach for substantial computation."
+flowchart TB
+  N{"Need concurrency?"} -->|no| S["Keep it sequential"]
+  N -->|yes| W{"Mostly external waits?"}
+  W -->|yes| T["Try bounded threads"]
+  W -->|no| C{"CPU work can run<br/>outside one GIL?"}
+  C -->|verified yes| M["Measure compatible threads"]
+  C -->|no| P["Measure process workers"]
+```
+
+Start at the top and follow the answer for your workload. Each final box proposes something to measure. Every choice still needs an owner or shared lock for data that can change.
+
+For a collector that downloads data and then runs a long Python calculation, the two phases have different limits. A bounded thread pool can gather inputs; independent process jobs can compute results. That split adds transfer costs, so establish that computation is large enough before adopting both pools. Return small summaries instead of repeatedly transferring the entire dataset.
+
+<Callout type="design" title="The review question">
+“What is each worker waiting for, and who protects every shared invariant?” A good answer names the workload, the runtime configuration, the state owner, and the measurement that justifies the worker count.
+</Callout>
+
+## Exercises
+
+Start with the scheduling questions, then fix the reservation check and implement result aggregation. The debugging tests simulate a competing reservation at lock acquisition so the failure is repeatable without starting OS threads in the browser.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** GIL ownership permits interpreter execution; CPU scheduling supplies processor time. An invariant is an application rule. A critical section protects that rule. A lost update overwrites an effect using stale input. Free threading removes the shared GIL execution restriction in a compatible runtime, not the need for synchronization.
+
+| Syntax | Purpose |
+|---|---|
+| `with lock:` | Hold the same application mutex for the complete protected operation. |
+| `gate.wait(timeout=5)` | Wait for all barrier participants, with a bounded failure wait. |
+| `future.result()` | Wait for a task and propagate its exception. |
+| `pool.map(function, inputs)` | Submit independent calls and retrieve results in input order. |
+| `sys._is_gil_enabled()` | Inspect CPython 3.13+ runtime GIL state. |
+
+**Rules.** Do not use sleeps as correctness proofs. Do not use one successful run as an atomicity contract. Keep slow unrelated work outside critical sections when the invariant allows it. Collect worker exceptions as well as successful values.
+
+**Interview practice.** Why can the GIL coexist with a lost update? Trace two reads before either write. Why might process workers lose a benchmark? Explain startup and transfer costs. Why can an application deadlock during GIL-releasing I/O? Identify the user lock still held.
+
+**Connections.** This is the same reasoning used in [critical sections and mutexes](/learn/3-systems/synchronization/critical-sections-and-mutexes/), applied to two distinct layers of locking. The upcoming workload lesson turns “waiting for what?” into a systematic performance diagnosis.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a lost update while allowing only one Python worker to execute at a time.
+- Repair a check-and-update operation by identifying its complete critical section.
+- Choose a worker model, state who owns its results, and explain what a fair measurement must include.
+</Checkpoint>
+
+<MasteryChecklist />

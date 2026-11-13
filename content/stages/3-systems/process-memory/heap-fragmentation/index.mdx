@@ -1,0 +1,747 @@
+---
+id: s3/process-memory/heap-fragmentation
+code: "3.04.05"
+title: "Heap fragmentation and how allocators fight it"
+description: "Distinguish internal and external fragmentation, trace allocator repairs, and choose a memory strategy from evidence."
+stage: 3
+module: process-memory
+slug: heap-fragmentation
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S3-M02-I016]
+prerequisites: [s3/process-memory/heap-and-malloc]
+related: [s3/process-memory/memory-segments]
+usedLater:
+  - s3/process-memory/pointers-and-addresses
+  - s3/process-memory/memory-leaks
+forwardRefs:
+  - s3/virtual-memory/pages-and-page-tables
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [heap, fragmentation, allocators, coalescing, memory]
+objectives:
+  - "Distinguish internal fragmentation, external fragmentation, and retained free memory."
+  - "Calculate total free space, the largest free block, and rounding waste in a small heap."
+  - "Implement first-fit allocation and coalescing in a bounded heap model."
+  - "Explain why ordinary malloc cannot compact live allocations transparently."
+  - "Choose between general allocation, fixed-size pools, and lifetime regions for a workload."
+mastery:
+  recognize:
+    - "Classify unused bytes as internal slack or external free space in a labeled layout."
+  explain:
+    - "Explain why 48 free bytes in separated blocks cannot satisfy a 40-byte request in the fixed model."
+  implement:
+    - "Write a first-fit function that splits a suitable free block and preserves the others."
+  debug:
+    - "Repair a coalescer that merges across a live allocation and demonstrate the failure with a test."
+  design:
+    - "Choose a memory strategy using object sizes and lifetimes, and name its cost."
+  evaluate:
+    - "Explain why high process memory alone does not prove fragmentation or a leak."
+references:
+  - title: "Operating Systems: Three Easy Pieces — Free-Space Management"
+    author: "Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau"
+    type: book
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/vm-freespace.pdf
+    section: "Chapter 17, sections 17.1–17.4"
+    version: "1.10, November 2023"
+    why: "Develops splitting, coalescing, placement policies, and their assumptions from small memory layouts."
+    free: true
+    offline: false
+    license: "Copyright the authors; the book site asks instructors to link rather than mirror chapters."
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "jemalloc manual"
+    author: "jemalloc project"
+    type: docs
+    url: https://jemalloc.net/jemalloc.3.html
+    section: "Implementation Notes; stats.allocated, stats.active, and stats.resident"
+    version: "Online manual identifies 5.4.0-0-g7a34f18502e7b222724097cdcd499b437d189acc"
+    why: "Shows how a real allocator balances size classes, arenas, thread caches, and memory accounting."
+    free: true
+    offline: true
+    license: "BSD-2-Clause (jemalloc COPYING)"
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "Python/C API Reference — Memory Management"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/c-api/memory.html#the-pymalloc-allocator
+    section: "The pymalloc allocator; The mimalloc allocator"
+    version: "CPython 3.13"
+    why: "Documents Python's small-object allocator and why build configuration matters."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-11"
+  - title: "tracemalloc — Trace memory allocations"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/tracemalloc.html
+    section: "Examples: Compute differences; get_traced_memory; start"
+    version: "Python 3.13"
+    why: "Explains allocation snapshots and the difference between current and peak traced memory."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-11"
+---
+
+## Why this matters
+
+A Python worker's resident memory climbs from 300 MB to 2 GB during a traffic burst. The burst ends, and `tracemalloc` reports that live Python data is back near 300 MB. Yet the process stays near 2 GB until the orchestrator kills it. The team's first guess is a **memory leak**, storage kept allocated beyond its useful lifetime, so they hunt for objects that are not there. The real cause is the shape of the memory: a few long-lived objects sit scattered through regions that the **allocator**, the software managing heap storage, obtained in large pieces, and a region with one survivor cannot be given back.
+
+The same shape problem is sharper on an embedded device with a fixed 64 KiB heap. It can return `NULL` for a 12 KiB request while 20 KiB are free, because the free bytes are split into gaps of at most 8 KiB. Both failures come from asking "how much is free?" when the useful question is "in what shape?".
+
+## Where it fits
+
+[The heap and malloc](/learn/3-systems/process-memory/heap-and-malloc/) introduced requesting and releasing storage. Here we ask what shape that storage has after many requests. Next, [pointers and addresses](/learn/3-systems/process-memory/pointers-and-addresses/) shows why an allocator cannot freely move live data.
+
+```mermaid caption="Allocation, layout, and stable addresses" alt="Malloc and free lead to heap layout, which leads to the need to preserve addresses of live allocations."
+flowchart TB
+  A["malloc and free"] -->|leave blocks and gaps| B["Heap fragmentation"]
+  B -->|moving data affects| C["Pointers and addresses"]
+```
+
+## Intuitive explanation
+
+Picture an 80-centimeter shelf with three 16-centimeter boxes, A, B, and C. The remaining 32 centimeters are empty. Remove B. You now have 48 empty centimeters, but C separates the 16-centimeter gap from the 32-centimeter gap. A rigid 40-centimeter box fits in neither.
+
+The shelf represents a fixed heap region, boxes represent live allocations, and empty stretches represent free blocks. **Contiguous** means occupying consecutive positions without a gap. A single allocation needs one contiguous range of addresses.
+
+```python run title="enough_total.py"
+free_sizes = [16, 32]
+request = 40
+print("total:", sum(free_sizes))
+print("one block fits:", any(size >= request for size in free_sizes))
+```
+
+```output
+total: 48
+one block fits: False
+```
+
+The model cannot grow and ignores bookkeeping and alignment. A real allocator may obtain another region instead of failing, so fragmentation often shows up first as extra memory use.
+
+## Core explanation
+
+> A request fits only if one free block, not the free total, is large enough; unused bytes inside a live block are never free.
+
+### Three kinds of unused bytes
+
+An **allocator** manages storage. For example, it finds space for a 16-byte request from `malloc`.
+
+A **block** is one address range the allocator tracks. A 16-byte block might be allocated or free.
+
+A **live allocation** has not yet been released. Those 16 bytes remain live until released, even if the application has finished using them.
+
+| Situation | Meaning | Small example |
+|---|---|---|
+| Internal fragmentation | Unused capacity inside an allocated block | A 17-byte request occupies a 32-byte slot: 15 bytes of slack |
+| External fragmentation | Free space is separated into blocks that cannot satisfy a particular larger request | Free blocks of 16 and 32 cannot hold 40 |
+| Retained free memory | The allocator keeps released storage for possible reuse | Freed blocks remain available inside the process |
+
+Retention and fragmentation can coexist, but neither means the bytes are lost. A leak keeps storage allocated beyond its useful lifetime; [memory leaks](/learn/3-systems/process-memory/memory-leaks/) covers finding its owner. An intentional cache is another cause of high memory use.
+
+To put a number on external fragmentation, compare the largest free block with the total: `1 - largest_free / total_free`. For free blocks of 16 and 32 it is `1 - 32/48`, about 0.33. One free block gives 0, and many small gaps push it toward 1. It is a teaching measure, not a universal standard.
+
+### Rounding, slots, and slack
+
+**Alignment** requires certain addresses to be multiples of a specified number. Allocators also use **size classes**, a set of supported block sizes. Rounding a positive request `n` to a multiple of `a` gives `((n + a - 1) // a) * a`. For `n = 17` and `a = 16`, the result is 32. This is a teaching policy; real allocators differ.
+
+The **payload** is the storage requested for the caller's data; a **slot** is the reserved block holding it. Keep the denominator explicit: 15 unused bytes are `15 / 32`, or about 46.9% of the allocated slot. Relative to the request, the extra capacity is `15 / 17`, about 88.2%. These answer different questions. Allocator **metadata**, its bookkeeping information, is additional overhead; our slack calculations exclude it.
+
+### Splitting and coalescing
+
+A **free list** records available blocks. A simple allocation follows these steps:
+
+1. Find a free block large enough for the request and any required overhead.
+2. **Split** it: reserve the requested part and keep the remaining part free.
+3. On release, mark the allocation free.
+4. **Coalesce** neighboring free blocks: join ranges whose end and start meet.
+
+Tiny example: with free block `(16, 32)`, a request for 8 returns offset 16 and leaves `(24, 24)`. Releasing it later gives `(16, 8)`, which ends at 24, exactly where `(24, 24)` starts, so they coalesce back into `(16, 32)`. A range ending at 40 would not merge with one starting at 48.
+
+Real allocators may delay merging to make common operations faster.
+
+### Choosing a block: first fit and best fit
+
+**First fit** chooses the first adequate block in the search order. **Best fit** chooses the smallest adequate block. Tiny example: free blocks of 30 and 20, request 15. First fit takes the 30 and leaves 15; best fit takes the 20 and leaves 5. Best fit leaves the smallest immediate remainder but can create tiny unusable gaps; neither policy always wins, as the cell below shows. [OSTEP, Chapter 17](https://pages.cs.wisc.edu/~remzi/OSTEP/vm-freespace.pdf) develops these mechanisms and policies.
+
+| Tempting wrong approach | Correct approach |
+|---|---|
+| Approve a request if total free bytes are enough | Check for one suitable block under the actual allocation rules |
+| Merge adjacent entries in a free-list container | Merge only adjacent address ranges |
+| Assume a smaller immediate remainder guarantees less future waste | Replay realistic request sizes and release order |
+
+## Diagrams and flows
+
+<Figure caption="Internal slack belongs to an allocated slot" alt="One 32-byte allocated slot contains a 17-byte payload followed by 15 bytes of unused capacity.">
+<svg viewBox="0 0 400 100" width="100%" role="img" aria-label="A 32-byte slot contains 17 requested bytes and 15 slack bytes">
+  <rect x="20" y="25" width="191.25" height="40" fill="var(--accent-soft)" stroke="var(--border)" />
+  <rect x="211.25" y="25" width="168.75" height="40" fill="var(--surface-2)" stroke="var(--border)" />
+  <g fill="var(--fg)" font-size="18" text-anchor="middle">
+    <text x="115" y="50">Payload: 17 bytes</text>
+    <text x="296" y="50">Slack: 15 bytes</text>
+    <text x="200" y="88">Entire 32-byte slot is allocated</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components.** One bar for one 32-byte slot: a 17-byte payload (shaded) and 15 bytes of slack.
+
+**What it means.** The slack is allocated, not free, so no other caller can receive it. It is 15 of 32 slot bytes, about 46.9%. Widths are proportional to byte counts.
+
+**Simplification.** No metadata; one slot in a fixed region.
+</Fragment>
+</Figure>
+
+The diagrams show addresses left to right as offsets from the heap's start; `0–16` includes offsets 0 through 15. Predict each answer before advancing.
+
+<Stepper title="An 80-byte heap: release, merge, and reuse">
+<Step title="Allocate A, B, and C: 16 bytes each">
+<Figure caption="Three live blocks and one 32-byte tail" alt="A occupies 0–16, B 16–32, C 32–48, and free space 48–80.">
+<svg viewBox="0 0 400 110" width="100%" role="img" aria-label="A 16, B 16, C 16, then free 32">
+  <g stroke="var(--border)" fill="var(--accent-soft)">
+    <rect x="20" y="30" width="72" height="40" />
+    <rect x="92" y="30" width="72" height="40" />
+    <rect x="164" y="30" width="72" height="40" />
+    <rect x="236" y="30" width="144" height="40" fill="var(--surface-2)" />
+  </g>
+  <g fill="var(--fg)" font-size="18" text-anchor="middle">
+    <text x="56" y="47">A</text><text x="56" y="65">16</text><text x="128" y="47">B</text><text x="128" y="65">16</text><text x="200" y="47">C</text><text x="200" y="65">16</text><text x="308" y="55">Free: 32</text>
+    <text x="20" y="92">0</text><text x="92" y="92">16</text><text x="164" y="92">32</text><text x="236" y="92">48</text><text x="380" y="92">80</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components.** An 80-byte strip: live blocks A, B, C of 16 bytes each, then a free 32-byte tail. Numbers below are offsets.
+
+**What it means.** Only the tail is free, so total free and largest free are both 32. A block's right edge is the next block's left edge; coalescing tests that adjacency.
+
+**Simplification.** No metadata or alignment; the region is fixed.
+</Fragment>
+</Figure>
+
+**Predict:** before the next step, if B is freed, what are the total free bytes and the largest free block?
+
+**Prediction answer:** 48 total free bytes (16 + 32), and the largest free block is 32.
+</Step>
+<Step title="Free B; a 40-byte request fails">
+<Figure caption="C separates two free ranges" alt="A occupies 0–16, free space 16–32, C 32–48, and free space 48–80; neither free block holds 40 bytes.">
+<svg viewBox="0 0 400 110" width="100%" role="img" aria-label="A 16, free 16, C 16, free 32">
+  <g stroke="var(--border)" fill="var(--surface-2)">
+    <rect x="20" y="30" width="72" height="40" fill="var(--accent-soft)" />
+    <rect x="92" y="30" width="72" height="40" />
+    <rect x="164" y="30" width="72" height="40" fill="var(--accent-soft)" />
+    <rect x="236" y="30" width="144" height="40" />
+  </g>
+  <g fill="var(--fg)" font-size="18" text-anchor="middle">
+    <text x="56" y="47">A</text><text x="56" y="65">16</text><text x="128" y="47">Free</text><text x="128" y="65">16</text><text x="200" y="47">C</text><text x="200" y="65">16</text><text x="308" y="55">Free: 32</text>
+    <text x="20" y="92">0</text><text x="92" y="92">16</text><text x="164" y="92">32</text><text x="236" y="92">48</text><text x="380" y="92">80</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components.** The strip after B is freed: A live, a free 16-byte gap, C live, the free 32-byte tail.
+
+**What it means.** Total free is 16 + 32 = 48 but the largest block is 32, so a 40-byte request fails. The measure `1 - largest / total` is 1 - 32/48, about 0.33. C is why the gaps cannot merge.
+
+**Simplification.** A real allocator might request more memory and succeed.
+</Fragment>
+</Figure>
+
+**Predict:** before the next step, if C is freed but not merged, what is the largest free block?
+
+**Prediction answer:** 32. The new 16-byte gap at 32 to 48 touches both neighbors in memory, but until the allocator merges them, the free list still holds separate blocks of 16, 16, and 32.
+</Step>
+<Step title="Free C and coalesce">
+<Figure caption="Three touching free ranges become one" alt="A remains at 0–16 and the entire range 16–80 is now one free 64-byte block.">
+<svg viewBox="0 0 400 110" width="100%" role="img" aria-label="A 16 followed by free 64">
+  <rect x="20" y="30" width="72" height="40" fill="var(--accent-soft)" stroke="var(--border)" />
+  <rect x="92" y="30" width="288" height="40" fill="var(--surface-2)" stroke="var(--border)" />
+  <g fill="var(--fg)" font-size="18" text-anchor="middle">
+    <text x="56" y="47">A</text><text x="56" y="65">16</text><text x="236" y="55">Free: 64</text>
+    <text x="20" y="92">0</text><text x="92" y="92">16</text><text x="380" y="92">80</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components.** A live at 0 to 16, then one free block from 16 to 80.
+
+**What it means.** C's release made three touching free ranges, which merged into one. Nothing moved; moving live data would be compaction. Total free and largest free are both 64, and the measure is 0.
+
+**Simplification.** The merge is immediate; real allocators may delay it.
+</Fragment>
+</Figure>
+
+**Predict:** before the next step, where does a 40-byte request start, and how many bytes remain free afterward?
+
+**Prediction answer:** it starts at offset 16, and 24 bytes remain free.
+</Step>
+<Step title="Allocate D: 40 bytes">
+<Figure caption="Split the merged block for D" alt="A occupies 0–16, D occupies 16–56, and 24 bytes remain free at 56–80.">
+<svg viewBox="0 0 400 110" width="100%" role="img" aria-label="A 16, D 40, then free 24">
+  <rect x="20" y="30" width="72" height="40" fill="var(--accent-soft)" stroke="var(--border)" />
+  <rect x="92" y="30" width="180" height="40" fill="var(--accent-soft)" stroke="var(--border)" />
+  <rect x="272" y="30" width="108" height="40" fill="var(--surface-2)" stroke="var(--border)" />
+  <g fill="var(--fg)" font-size="18" text-anchor="middle">
+    <text x="56" y="47">A</text><text x="56" y="65">16</text><text x="182" y="55">D: 40</text><text x="326" y="55">Free: 24</text>
+    <text x="20" y="92">0</text><text x="92" y="92">16</text><text x="272" y="92">56</text><text x="380" y="92">80</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components.** A live (0 to 16), D live (16 to 56), and a free remainder (56 to 80).
+
+**What it means.** The request found the 64-byte block, split it into 40 reserved plus 24 free, and returned offset 16. Total free and largest free are now both 24.
+
+**Simplification.** Only one candidate block, so first fit and best fit agree.
+</Fragment>
+</Figure>
+
+**Predict:** what is the external fragmentation measure `1 - largest / total` for the final layout, and why?
+
+**Prediction answer:** one free block of 24, so the measure is 0: `1 - 24/24 = 0`.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Outputs were produced with **CPython 3.13.1** on macOS. Runnable cells use integers as imaginary byte offsets; Python is hosting the experiment, not exposing its allocator. Each cell is independent.
+
+### Minimal: measure internal slack
+
+Round several positive requests to 16-byte slots. Predict which request wastes the most capacity.
+
+```python run title="rounding.py"
+def slot_size(request: int, quantum: int) -> int:
+    if request <= 0 or quantum <= 0:
+        raise ValueError("sizes must be positive")
+    return ((request + quantum - 1) // quantum) * quantum
+
+for request in [16, 17, 31, 32]:
+    allocated = slot_size(request, 16)
+    print(request, allocated, allocated - request)
+```
+
+```output
+16 16 0
+17 32 15
+31 32 1
+32 32 0
+```
+
+**Execution flow.** Integer division finds the rounded slot count; the third column subtracts requested bytes from allocated capacity. Free gaps are not part of it.
+
+### Intermediate: allocate from one block
+
+Represent each free block as `(start, size)`. Inputs contain positive, disjoint blocks in address order. `None` reports failure; offset zero is a valid success in this model.
+
+```python run title="first_fit.py"
+def allocate(free: list[tuple[int, int]], request: int) -> int | None:
+    if request <= 0:
+        raise ValueError("request must be positive")
+    for index, (start, size) in enumerate(free):
+        if size >= request:
+            remainder = [] if size == request else [(start + request, size - request)]
+            free[index:index + 1] = remainder
+            return start
+    return None
+
+blocks = [(16, 16), (48, 32)]
+print("request 40:", allocate(blocks, 40))
+print("unchanged:", blocks)
+print("request 24:", allocate(blocks, 24))
+print("remaining:", blocks)
+```
+
+```output
+request 40: None
+unchanged: [(16, 16), (48, 32)]
+request 24: 48
+remaining: [(16, 16), (72, 8)]
+```
+
+**Execution flow.** Search each block, replace a suitable entry with its remainder, and return its start.
+
+### Intermediate: first fit versus best fit
+
+The alternative implementation chooses the smallest adequate block instead of the first. Predict which policy serves each request sequence below, starting from free blocks `(0, 30)` and `(40, 20)`.
+
+```python run title="best_fit.py"
+def allocate(free: list[tuple[int, int]], request: int, best: bool = False) -> int | None:
+    if request <= 0:
+        raise ValueError("request must be positive")
+    fits = [i for i, (_, size) in enumerate(free) if size >= request]
+    if not fits:
+        return None
+    index = min(fits, key=lambda i: free[i][1]) if best else fits[0]
+    start, size = free[index]
+    free[index:index + 1] = [] if size == request else [(start + request, size - request)]
+    return start
+
+def replay(requests: list[int], best: bool) -> list[int | None]:
+    free = [(0, 30), (40, 20)]
+    return [allocate(free, r, best) for r in requests]
+
+for requests in ([5, 5, 25], [5, 20, 20]):
+    print(requests, "first:", replay(requests, False), "best:", replay(requests, True))
+```
+
+```output
+[5, 5, 25] first: [0, 5, None] best: [40, 45, 0]
+[5, 20, 20] first: [0, 5, 40] best: [40, 0, None]
+```
+
+**Execution flow.** `fits` lists blocks that are big enough; first fit takes the first, best fit the smallest. In the first sequence, first fit nibbles the 30-byte block, so the 25 fails; best fit keeps it whole. In the second, best fit puts the 5 into the 20-byte block, leaving 15, so the second 20 has no home. Each policy wins one workload, so only a replay of your real requests can choose.
+
+### Advanced and debugging: coalesce only touching ranges
+
+A buggy "repair" merges everything into one range by taking the smallest start and the sum of sizes. The procedure below runs it on the free ranges `(16, 16)` and `(48, 32)`, with live C at 32 to 47, and then checks the result against the set of covered addresses.
+
+```python run title="coalesce.py"
+def buggy_coalesce(blocks: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not blocks:
+        return []
+    start = min(start for start, _ in blocks)
+    return [(start, sum(size for _, size in blocks))]
+
+def covered(blocks: list[tuple[int, int]]) -> set[int]:
+    return {a for start, size in blocks for a in range(start, start + size)}
+
+def coalesce(blocks: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    # Contract: positive sizes, nonnegative starts, no overlapping ranges.
+    for start, size in sorted(blocks):
+        if merged and merged[-1][0] + merged[-1][1] == start:
+            previous_start, previous_size = merged[-1]
+            merged[-1] = (previous_start, previous_size + size)
+        else:
+            merged.append((start, size))
+    return merged
+
+free = [(16, 16), (48, 32)]
+print("buggy result:", buggy_coalesce(free))
+print("sizes agree:", sum(s for _, s in free) == sum(s for _, s in buggy_coalesce(free)))
+before, after = covered(free), covered(buggy_coalesce(free))
+claimed = sorted(after - before)
+dropped = sorted(before - after)
+print("wrongly claimed free:", claimed[0], "to", claimed[-1])
+print("dropped from free:", dropped[0], "to", dropped[-1])
+fixed = coalesce(free)
+print("fixed result:", fixed)
+print("address sets equal:", covered(fixed) == before)
+print("after C is freed:", coalesce(free + [(32, 16)]))
+```
+
+```output
+buggy result: [(16, 48)]
+sizes agree: True
+wrongly claimed free: 32 to 47
+dropped from free: 64 to 79
+fixed result: [(16, 16), (48, 32)]
+address sets equal: True
+after C is freed: [(16, 64)]
+```
+
+**Debugging procedure.** The buggy result `[(16, 48)]` looks plausible and its total of 48 matches, so a size check passes. Comparing covered addresses exposes it: the range claims offsets 32 to 47, which is live C, and drops 64 to 79, which are free. The fix sorts and merges only when one end equals the next start; the address check then passes, and freeing C yields one `(16, 64)` block.
+
+For `f` free-list entries, these teaching implementations cost:
+
+| Operation | Time | Bookkeeping space, including the free list |
+|---|---|---|
+| First-fit search and Python list edit | O(f) | O(f) |
+| Coalesce with sorting | O(f log f) | O(f) |
+| Coalesce an already sorted sequence | O(f) | O(f) |
+
+The standard library has no general heap-layout simulator. Production code normally uses its runtime allocator rather than replacing it with these functions.
+
+### Real world: a few survivors pin memory
+
+This script runs on a real allocator. pymalloc serves small objects from **arenas**, regions obtained from the operating system, each 1 MiB on typical 64-bit builds. The script creates one million small strings, keeps every 100th, releases the rest, and compares live allocation blocks (`sys.getallocatedblocks()`) with the arenas that pymalloc still holds (`sys._debugmallocstats()`). It is also provided as `pin_arenas.py`; run it in a local terminal.
+
+```python title="pin_arenas.py"
+"""Show survivors pinning pymalloc arenas on native CPython 3.13 (terminal only)."""
+
+import gc
+import os
+import re
+import sys
+import tempfile
+
+
+def arenas_in_use() -> int:
+    """Read pymalloc's 'arenas allocated current' counter (printed to stderr)."""
+    saved = os.dup(2)
+    with tempfile.TemporaryFile() as sink:
+        os.dup2(sink.fileno(), 2)
+        try:
+            sys._debugmallocstats()
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        sink.seek(0)
+        text = sink.read().decode()
+    match = re.search(r"# arenas allocated current\s*=\s*([\d,]+)", text)
+    if match is None:
+        raise RuntimeError("pymalloc statistics not available (PYTHONMALLOC=malloc or a debug hook disables it)")
+    return int(match.group(1).replace(",", ""))
+
+
+def main() -> None:
+    objects = [str(i) * 5 for i in range(1_000_000)]
+    blocks_before = sys.getallocatedblocks()
+    arenas_before = arenas_in_use()
+
+    survivors = objects[::100]   # keep every 100th object
+    del objects                  # release the other 99 percent
+    gc.collect()
+
+    blocks_after = sys.getallocatedblocks()
+    arenas_after = arenas_in_use()
+    print("live blocks fell below 5 percent:", blocks_after < blocks_before * 0.05)
+    print("arenas still above 50 percent:", arenas_after > arenas_before * 0.5)
+    print("survivors kept:", len(survivors))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash title="From the repository root, macOS or Linux"
+python3 content/stages/3-systems/process-memory/heap-fragmentation/pin_arenas.py
+```
+
+```output
+live blocks fell below 5 percent: True
+arenas still above 50 percent: True
+survivors kept: 10000
+```
+
+**Execution flow.** Build the objects, record live blocks and arenas, drop 99 percent, and measure again. Booleans are printed because exact counts vary by machine and build; on the CPython 3.13.1 macOS run used to write this lesson, the arena count stayed at about 80 both before and after, while live blocks fell from about 1.03 million to about 40 thousand. Survivors are spread through every arena, so none is empty enough to release. One live slot keeps its region, as in the slab rule below. Nothing leaked; an intentional cache would look the same.
+
+Here is the part of the real `sys._debugmallocstats()` output the script parses, taken right after the survivors are kept:
+
+```text title="sys._debugmallocstats() excerpt, CPython 3.13.1 macOS"
+class   size   num pools   blocks in use  avail blocks
+-----   ----   ---------   -------------  ------------
+    3     64          63            6199          9866
+    4     80        4873           14053        980039
+
+# arenas allocated total           =                   79
+# arenas reclaimed                 =                    0
+# arenas highwater mark            =                   79
+# arenas allocated current         =                   79
+79 arenas * 1048576 bytes/arena    =           82,837,504
+```
+
+The size-80 class owns 4,873 pools but only 14,053 blocks are in use, while 980,039 slots sit free. The `arenas allocated current` line is the counter `arenas_in_use()` reads; `arenas reclaimed = 0` shows no arena went back to the operating system.
+
+**Why it is terminal-only.** Under Pyodide, or with `PYTHONMALLOC=malloc`, `sys._debugmallocstats()` prints no pymalloc statistics and `arenas_in_use()` raises, so this needs a native pymalloc build.
+
+### Real world: current bytes versus a past peak
+
+This second script does not show fragmentation. It shows the counters to read before blaming the allocator: current traced bytes versus the historical peak. Pyodide ships `tracemalloc`. This script was checked on Pyodide (CPython 3.14.2) and gives the same output, so it runs in the browser as well as in a terminal. It is also provided as `trace_allocations.py`.
+
+```python run title="trace_allocations.py"
+import tracemalloc
+
+def main() -> None:
+    tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    buffers = [bytearray(4096) for _ in range(100)]
+    during, _ = tracemalloc.get_traced_memory()
+    del buffers
+    after, peak = tracemalloc.get_traced_memory()
+    print("current grew:", during > baseline)
+    print("current fell after release:", after < during)
+    print("peak remembers the burst:", peak >= during)
+    tracemalloc.stop()
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+current grew: True
+current fell after release: True
+peak remembers the burst: True
+```
+
+**Execution flow.** Start tracing, allocate buffers, release them, and compare current usage with the peak. This does not inspect free gaps, and native allocations outside tracing can be missed. See the [tracemalloc documentation](https://docs.python.org/3.13/library/tracemalloc.html).
+
+## Mental model
+
+**Ask both “how much?” and “in what shape?”** Picture allocations as boxes on shelves, each shelf a larger region. Read this ledger at three scales:
+
+| Ledger | Inside boxes | Between boxes | Whole regions |
+|---|---|---|---|
+| Picture | `[17 used + 15 slack]` in one 32-byte box | `[A][free 16][C][free 32]` | A shelf with 64 slots, 63 free and 1 live |
+| Account | 15 bytes of internal slack belong to the live box | 48 free bytes cannot fit one 40-byte box | Free slots can be reused while the allocator retains the region; resident pages still count toward RSS |
+
+Restating the rule: a request fits only if one free block is large enough, and unused bytes inside a live block are never free. So check inside boxes for rounding waste, between boxes for a gap that fits, and whole regions for retained capacity. **Resident set size (RSS)** counts memory currently in physical RAM, so it can still include a mostly empty region after most objects are released.
+
+This picture leaves out metadata, alignment, and delayed reuse. RSS also includes memory outside these shelves, so it is not a direct measure of fragmentation.
+
+## How it works underneath
+
+### Why compaction is not free
+
+**Compaction** moves live allocations together to create larger gaps; coalescing only joins already free neighbors. Ordinary `malloc` cannot silently compact C allocations: the application may hold copied pointers, even into the middle of a block, and moving bytes would leave them stale. A runtime that can find and update every reference may support moving collection, which is a different contract.
+
+### Regions, slabs, and arenas
+
+Picture a region with 64 slots of 32 bytes each. Free 63 slots and keep 1 live: that survivor prevents returning the whole region. A **slab** is a region divided into slots of one size class. This example reserves `64 × 32 = 2,048` bytes before bookkeeping.
+
+An **arena** is a larger allocation-management region or domain. In a toy allocator, one arena might manage 8 such slabs.
+
+A **thread cache** keeps reusable blocks for one execution thread. For example, a cache holding 8 free 32-byte blocks retains 256 bytes of capacity.
+
+Multiple arenas and thread caches reduce contention but retain additional memory. The [jemalloc manual](https://jemalloc.net/jemalloc.3.html) explains these trade-offs and distinguishes allocated, active, and resident memory.
+
+### Virtual memory and pages
+
+The contiguous range in our model is in **virtual memory**, the addresses a process uses; physical RAM beneath it need not be contiguous. **Pages** are the fixed-size units of that mapping ([pages and page tables](/learn/3-systems/virtual-memory/pages-and-page-tables/)). Paging does not combine gaps in the allocation layout.
+
+### Why RSS often does not fall after free
+
+Freed memory returns to the operating system only if the allocator hands it back, and each allocator differs.
+
+- **glibc malloc** (the default C allocator on most Linux systems; behavior described in `mallopt(3)`). A live block near the top of a heap prevents lowering its upper boundary. Automatic trimming releases free memory only at the top of a heap (the main `brk` heap or an `mmap`'d arena heap); `malloc_trim(0)` can also return whole free pages from the middle via `madvise`. This broader `malloc_trim` behavior is available in glibc 2.8 and later; see [`malloc_trim(3)`](https://man7.org/linux/man-pages/man3/malloc_trim.3.html). Requests at or above `M_MMAP_THRESHOLD` (128 KiB by default, adjusted dynamically) get their own `mmap` and are returned with `munmap`, so large buffers usually shrink RSS and small ones often do not. With [glibc 2.42 defaults](https://sourceware.org/glibc/manual/2.42/html_node/Memory-Allocation-Tunables.html), threads are spread across up to 8 × cores arenas on 64-bit systems, and multiple arenas can retain more free space.
+- **jemalloc 5.4.0** keeps freed pages as "dirty" and purges them with `madvise` after a decay delay, 10 seconds by default (`opt.dirty_decay_ms`), so RSS falls some time after a burst. **mimalloc** also purges after a configurable delay.
+- **CPython 3.13 pymalloc** frees an arena only when every pool in it is empty, which is why the `pin_arenas.py` run above holds its arenas.
+
+The common thread: memory is returned in larger units, and a live neighbor can prevent releasing a whole region, although free pages within it may still be purged.
+
+### Python allocators in 3.13
+
+CPython 3.13 builds using **pymalloc** serve requests up to 512 bytes from arenas; the free-threaded build requires **mimalloc**, which other builds can select with `PYTHONMALLOC=mimalloc`. Python objects do not all go through the system `malloc`; see the [3.13 allocator documentation](https://docs.python.org/3.13/c-api/memory.html#the-pymalloc-allocator).
+
+## Misconceptions
+
+<Callout type="misconception" title="I have enough free bytes, so the request must fit">
+Enough total capacity is necessary in the fixed model, but one suitable block is also required. The allocator may need to grow or fail if all free ranges are too small.
+</Callout>
+
+<Callout type="misconception" title="Coalescing can slide C out of the way">
+Coalescing never moves live C; its neighbors merge only after C is released. Sliding C would be compaction.
+</Callout>
+
+<Callout type="misconception" title="After free, the operating system must show less memory">
+Released storage can stay with the allocator for reuse, so the operating system may still see the same memory use.
+</Callout>
+
+<Callout type="misconception" title="Best fit eliminates fragmentation">
+Best fit minimizes the immediate leftover size. It cannot predict future request sizes or make separated free ranges adjacent.
+</Callout>
+
+## In practice
+
+Start with a repeatable workload: the same request sizes, release order, and thread count. A process that stabilizes after startup tells a different story from one that grows after every batch.
+
+Measure live requested bytes, allocator capacity, and RSS. These are different counters, and the gap between RSS and live bytes alone cannot identify fragmentation.
+
+In an application, start `tracemalloc` before the workload and compare **snapshots**, records of currently traced allocations and their origins, at equivalent points between batches. Growth in those records points to retained objects; stable traced usage with rising RSS calls for allocator and native-extension investigation, not an automatic leak diagnosis.
+
+Commands you can copy for a Python service on Linux (macOS has no `/proc`; use `ps`):
+
+```bash title="Investigation checklist"
+# Trace allocations with 25 frames of call stack, then compare snapshots in your code
+python3 -X tracemalloc=25 app.py
+
+# Print pymalloc stats for this fresh, nearly empty interpreter only
+# In an application, call sys._debugmallocstats() inside the process
+# at equivalent points between batches
+python3 -c 'import sys; sys._debugmallocstats()'
+
+# Bypass pymalloc and use the system malloc, to see whether the pattern changes
+PYTHONMALLOC=malloc python3 app.py
+
+# Read a process's resident set size in KiB (macOS or Linux)
+ps -o rss= -p <pid>
+
+# Same counter from the kernel's view (Linux only)
+grep VmRSS /proc/<pid>/status
+
+# Cap glibc to 2 arenas for the whole process, shared by its threads
+MALLOC_ARENA_MAX=2 python3 app.py
+
+# Swap in jemalloc for the whole process without rebuilding (path varies by system)
+LD_PRELOAD=/path/to/libjemalloc.so python3 app.py
+```
+
+A classic glibc case is a multithreaded service spread over many arenas. Free space in one arena is not available to an allocation served by another, so RSS can grow well past live data. Lowering `MALLOC_ARENA_MAX` trades some lock contention for less retention; measure latency afterward.
+
+**Performance and security.** A shared pool needs synchronization; per-thread pools multiply reserved capacity. Benchmark memory and latency after warmup and after a burst. Reusing a buffer does not erase its old contents, so initialize bytes before exposing them.
+
+**When not to optimize.** If representative runs fit the memory budget and latency targets, keep the default allocator; a custom pool adds ownership rules and cleanup paths to maintain.
+
+## Design perspective
+
+Object **lifetime** is the interval between allocation and release. Matching strategy to lifetime often helps more than changing the search policy.
+
+| Strategy | Useful workload | Benefit | Cost |
+|---|---|---|---|
+| General allocator | Mixed sizes and independent lifetimes | Flexible reuse | Metadata, rounding, and layout-dependent gaps |
+| Fixed-size pool | Many same-size records | Reuse uniform slots | Idle slots stay reserved; oversized records need another path |
+| Lifetime region | Temporary objects all finish together | Release a whole batch at once | One escaping object can keep the region alive |
+| Bounded reusable buffers | Repeated requests with a known maximum | Fewer allocations | Reserved capacity and careful reset rules |
+
+A **lifetime region** groups allocations that can be discarded together, such as a parser's temporary tokens. Mixing in retained results can keep a mostly empty region allocated.
+
+```mermaid caption="Choose storage from measured workload behavior" alt="Start with a measured memory or latency problem. Keep the default without one; otherwise consider a lifetime region for a shared end time, a pool for uniform sizes, or general allocation for mixed sizes."
+flowchart TB
+  Q{"Measured memory or latency problem?"} -->|no| DEFAULT["Keep default allocator"]
+  Q -->|yes| LIFE{"Can all objects finish together?"}
+  LIFE -->|yes| REGION["Consider lifetime region"]
+  LIFE -->|no| SIZE{"Mostly one record size?"}
+  SIZE -->|yes| POOL["Consider bounded pool"]
+  SIZE -->|no| GENERAL["Profile general allocation"]
+```
+
+Read from the top question to one candidate strategy; each branch uses a workload property, and every candidate still needs measurement against the default. Next steps: to find what keeps objects alive in a general-allocation workload, continue with [memory leaks](/learn/3-systems/process-memory/memory-leaks/); to revisit how requests reach the allocator at all, see [the heap and malloc](/learn/3-systems/process-memory/heap-and-malloc/). No separate pool or region lesson is planned in this module, so those two leaves are covered by the table above.
+
+<Callout type="design" title="The review question">
+Which sizes and lifetimes dominate, who releases each block, and what measurement would show that our strategy reduces memory without harming latency?
+</Callout>
+
+## Exercises
+
+Classify the waste, trace a layout, implement allocation, repair a merger, then design a strategy. Attempt each before opening its hints.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+| Check or formula | Meaning |
+|---|---|
+| `start + size` | Exclusive end of a block |
+| `left_start + left_size == right_start` | Ranges touch; merge only if both are free |
+| `((n + a - 1) // a) * a` | Round positive `n` up to a multiple of positive `a` |
+| `1 - largest_free / total_free` | External fragmentation measure: 0 for one free block, near 1 for many small gaps; undefined when nothing is free |
+
+**Rules:** preserve live addresses; preserve the set of free addresses when coalescing; replay release order as well as allocation sizes.
+
+**Connection:** the next lesson's address model explains why relocating an allocation requires cooperation from its users.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Calculate internal slack, total free space, and the largest free block without mixing the measurements.
+- Trace a failed allocation, a release, coalescing, and a successful retry while preserving every live address.
+- Choose a workload-appropriate allocation strategy and name the evidence needed to justify it.
+</Checkpoint>
+
+<MasteryChecklist />

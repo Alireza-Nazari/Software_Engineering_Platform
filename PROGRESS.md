@@ -292,3 +292,5 @@ Remaining verify-code failures are pre-existing missing-package (pydantic, fasta
 Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.
 
 - 2026-11-13 12:04 merged 1 lesson(s): 1-python/type-hints/optional-union-any
+
+- 2026-11-13 12:58 merged 11 lesson(s): 5-backend/sessions/server-side-sessions, 5-backend/password-security/peppers-and-policies, 5-backend/password-security/login-abuse, 5-backend/sessions/cookie-attributes, 5-backend/sessions/session-fixation-and-stores, 5-backend/sessions/csrf-and-samesite, 5-backend/tokens/jwt-anatomy, 5-backend/tokens/jwt-keys-and-attacks, 5-backend/email-and-files/transactional-email, 5-backend/email-and-files/email-deliverability, 5-backend/background-processing/outbox-pattern

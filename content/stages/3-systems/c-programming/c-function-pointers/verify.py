@@ -73,6 +73,54 @@ def check_program(code: str, expected: str, label: str, *, sanitized: bool = Fal
             )
 
 
+def compile_only(code: str, extra: list[str], tmp: Path) -> subprocess.CompletedProcess:
+    source = tmp / "program.c"
+    source.write_text(code + "\n", encoding="utf-8")
+    return subprocess.run(
+        ["cc", *FLAGS, *extra, str(source), "-o", str(tmp / "program")],
+        capture_output=True, text=True, timeout=20,
+    )
+
+
+def check_compile_error(code: str, expected: str, label: str) -> None:
+    """The lesson shows this program being rejected; compare the key diagnostic text."""
+    with tempfile.TemporaryDirectory(prefix=".verify-", dir=LESSON) as directory:
+        build = compile_only(code, [], Path(directory))
+    if build.returncode == 0:
+        raise AssertionError(f"{label}: expected a compile error")
+    needle = expected.split(": error: ", 1)[1]
+    if needle not in build.stderr:
+        raise AssertionError(f"{label}: diagnostic changed\n{build.stderr}")
+
+
+def check_silent_cast(code: str, body: str) -> None:
+    """The cast compiles with no diagnostic under the lesson flags, runs (UB, so the
+    printed value is not compared), and is reported by -Wcast-function-type."""
+    with tempfile.TemporaryDirectory(prefix=".verify-", dir=LESSON) as directory:
+        tmp = Path(directory)
+        build = compile_only(code, [], tmp)
+        if build.returncode or build.stderr:
+            raise AssertionError(f"cast_demo.c: expected silent compile\n{build.stderr}")
+        subprocess.run([str(tmp / "program")], capture_output=True, text=True, timeout=5)
+        strict = compile_only(code, ["-Wcast-function-type"], tmp)
+        if strict.returncode == 0 or "converts to incompatible function type" not in strict.stderr:
+            raise AssertionError(f"cast_demo.c: -Wcast-function-type did not report\n{strict.stderr}")
+        if "converts to incompatible function type" not in body:
+            raise AssertionError("lesson lacks the quoted -Wcast-function-type diagnostic")
+
+
+def check_overflow_report(code: str, body: str) -> None:
+    with tempfile.TemporaryDirectory(prefix=".verify-", dir=LESSON) as directory:
+        tmp = Path(directory)
+        build = compile_only(code, ["-g", "-fsanitize=undefined"], tmp)
+        if build.returncode:
+            raise AssertionError(f"debug_compare.c sanitized build failed\n{build.stderr}")
+        run = subprocess.run([str(tmp / "program")], capture_output=True, text=True, timeout=5)
+        expected = "debug_compare.c:13:15: runtime error: signed integer overflow: -2147483648 - 1 cannot be represented in type 'int'"
+        if expected.split(": ", 1)[1] not in run.stderr or expected not in body:
+            raise AssertionError(f"debug_compare.c: UBSan report changed\n{run.stderr}")
+
+
 def source_from_wrapper(wrapper: str) -> str:
     """Only accept a C_SOURCE string assignment, without executing answer-side Python."""
     statements = ast.parse(wrapper).body
@@ -145,7 +193,15 @@ def main() -> None:
         expected = re.match(r'\s*```output\n(.*?)\n```', following, re.DOTALL)
         if expected is None:
             raise AssertionError(f"C example lacks adjacent output: {match.group(1)}")
-        check_program(match.group(2), expected.group(1), match.group(1))
+        title = match.group(1)
+        if 'title="nocast.c"' in title:
+            check_compile_error(match.group(2), expected.group(1), title)
+        elif 'title="cast_demo.c"' in title:
+            check_silent_cast(match.group(2), body)
+        else:
+            check_program(match.group(2), expected.group(1), title)
+        if 'title="debug_compare.c"' in title:
+            check_overflow_report(match.group(2), body)
         if 'title="context.c"' in match.group(1):
             check_program(match.group(2), expected.group(1), "context sanitizers", sanitized=True)
         example_count += 1

@@ -52,11 +52,43 @@ def check(signum: signal.Signals, folder: Path) -> None:
             child.communicate(timeout=5)
 
 
+NO_HANDLER = """
+import time
+try:
+    print("READY", flush=True)
+    time.sleep(30)
+finally:
+    print("closed", flush=True)
+"""
+
+
+def check_default(signum: signal.Signals) -> None:
+    """A worker with no custom handler: observe the default disposition."""
+    with subprocess.Popen(
+        [sys.executable, "-I", "-u", "-c", NO_HANDLER],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        try:
+            wait_ready(child)
+            child.send_signal(signum)
+            output, _ = child.communicate(timeout=5)
+            closed = output == b"closed\n"
+            print(f"no handler, {signum.name}: status={child.returncode}, "
+                  f"finally ran={closed}")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=5)
+
+
 def main() -> None:
     # Keep all temporary output beside these lesson files.
     with TemporaryDirectory(dir=Path(__file__).parent) as folder:
         for signum in (signal.SIGINT, signal.SIGTERM):
             check(signum, Path(folder))
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        check_default(signum)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,590 @@
+---
+id: s3/async-io/c10k-problem
+code: "3.11.03"
+title: "The C10K problem: why one thread per connection stops scaling"
+description: "Estimate the cost of concurrent connections, explain how shared readiness waiting reduces thread overhead, and choose limits that keep a server responsive."
+stage: 3
+module: async-io
+slug: c10k-problem
+order: 3
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.1"
+updated: 2026-11-13
+syllabusItems: [S3-M03-I050]
+prerequisites: [s3/async-io/blocking-vs-non-blocking-io]
+related: [s3/async-io/io-bound-vs-cpu-bound]
+usedLater: [s3/async-io/io-multiplexing, s3/async-io/the-event-loop]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [c10k, concurrency, sockets, scalability, event-loop, backpressure]
+objectives:
+  - "Distinguish open connections from requests per second and simultaneous CPU execution."
+  - "Calculate a connection budget from explicit memory and descriptor assumptions."
+  - "Trace how one thread serves ready connections while others wait."
+  - "Diagnose a stalled event loop and unbounded output buffering."
+  - "Choose a concurrency design and overload policy for a stated workload."
+mastery:
+  recognize:
+    - "Identify C10K as a concurrent-connection challenge rather than a fixed throughput target."
+  explain:
+    - "Explain which per-thread costs shared waiting removes and which per-connection costs remain."
+  implement:
+    - "Implement an output-buffer limit that refuses an append without losing existing bytes."
+  debug:
+    - "Fix a dispatcher that lets an idle connection prevent a ready connection from progressing."
+  design:
+    - "Specify connection, queue, buffer and time limits for a service with slow clients."
+  evaluate:
+    - "Compare threads and event loops using memory, CPU demand and latency measurements."
+references:
+  - title: "The C10K problem"
+    author: Dan Kegel
+    type: article
+    url: https://www.kegel.com/c10k.html
+    section: "Introduction; I/O Strategies; Limits on open filehandles; Measuring Server Performance"
+    version: "Historical article, live revision accessed 2026-11-13"
+    why: "The original problem statement and a historical survey of approaches; its old tuning advice needs platform-specific rechecking."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "selectors — High-level I/O multiplexing"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/selectors.html
+    section: "Introduction; BaseSelector.register, select and unregister; DefaultSelector"
+    version: "Python 3.13"
+    why: "Defines the portable readiness interface used in the local socket demonstration."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "socket — Low-level networking interface"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/socket.html
+    section: "socketpair; socket.recv; socket.send; socket.setblocking"
+    version: "Python 3.13"
+    why: "Specifies connected socket pairs, nonblocking mode, partial sends and end-of-stream behavior."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "Developing with asyncio"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-dev.html
+    section: "Concurrency and Multithreading; Running Blocking Code; Debug Mode"
+    version: "Python 3.13"
+    why: "Explains why a long callback delays other work and how debug mode exposes slow callbacks."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "resource — Resource usage information"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/resource.html
+    section: "Resource Limits; getrlimit; RLIMIT_NOFILE"
+    version: "Python 3.13, Unix"
+    why: "Defines the descriptor limit inspected by the practice command without changing machine configuration."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+## Why this matters
+
+A notification server has 10,000 clients connected, but only 100 have a message ready. Each **connection** is a communication relationship that can stay open between messages. Giving each client its own **native thread**, a sequence of instructions scheduled by the operating system, reserves thread resources even while that client waits. The server can run out of memory or threads while its CPU still has spare capacity.
+
+## Where it fits
+
+[Blocking vs non-blocking I/O](/learn/3-systems/async-io/blocking-vs-non-blocking-io/) explained whether an input/output (I/O) operation makes its calling thread wait. Here we connect thousands of clients. Each uses a **socket**, an operating-system endpoint for exchanging bytes. **Readiness** signals that an I/O operation may make progress. **I/O multiplexing** means waiting for readiness across several resources together; the [next lesson](/learn/3-systems/async-io/io-multiplexing/) compares the operating-system interfaces.
+
+An **event loop** repeatedly waits for events and runs small pieces of work in response. [The event loop](/learn/3-systems/async-io/the-event-loop/) builds the machinery in detail.
+
+```mermaid caption="From one waiting operation to many connections" alt="Blocking behavior leads to connection budgeting, then readiness multiplexing and an event loop."
+flowchart TB
+  B["Blocking behavior"] -->|multiply by clients| C["C10K: resource budget"]
+  C -->|share the wait| M["I/O multiplexing"]
+  M -->|dispatch ready work| E["Event loop"]
+```
+
+Read downward: each box adds one responsibility, from understanding a wait to scheduling many connections.
+
+## Intuitive explanation
+
+Imagine a service desk where visitors fill out forms. One design assigns a clerk to every visitor. Each clerk waits beside their visitor until the form is ready. Another design gives each visitor a numbered folder and lets a few clerks serve visitors who signal that they are ready.
+
+A visitor is a connection, a folder is saved connection state, and a clerk is a thread. The signal corresponds to I/O readiness. Sharing clerks saves resources when most visitors are still writing. It does not make processing a completed form faster, and the folders still occupy space.
+
+Try the smallest version: A has no bytes available, B has one byte, and C has none. A clerk who insists on waiting for A leaves B stuck. A clerk who receives a list containing B can serve B immediately. Keep a record for each client, and share the workers who wait for them.
+
+The first laboratory cell scales that picture to 10,000 clients using arithmetic. You can estimate the resource cost without opening thousands of sockets.
+
+## Core explanation
+
+### Count the right thing
+
+Suppose 10,000 clients stay connected while the server completes 500 messages per second. The open-connection count is 10,000; the completion rate is 500. A connection can carry many messages over its lifetime.
+
+**Concurrency** means that activities have overlapping lifetimes. The **C10K problem** asks how to serve roughly ten thousand clients concurrently while keeping resource use and response times acceptable. Dan Kegel's [historical article](https://www.kegel.com/c10k.html) describes this challenge. Ten thousand is a target; threads do not fail at a universal connection count.
+
+| Quantity | Meaning | Example assumption |
+|---|---|---|
+| Concurrent connections | Connections open at the same time | 10,000 |
+| Throughput | Work completed per unit of time | 500 messages per second |
+| Latency | Time from starting a request to receiving its result | 20 milliseconds |
+| CPU parallelism | Work actually executing at the same instant | Limited by available cores |
+
+None of these values determines the others by itself. Ten thousand idle connections can require little CPU; ten thousand clients continuously sending expensive requests can saturate it. A useful capacity claim must name the traffic pattern and latency target.
+
+### What grows with each client?
+
+A native thread needs a **stack**, memory that tracks active function calls and their local data. A sleeping thread keeps its stack even while it does no CPU work. Creating and waking threads still takes work. A **context switch** saves one thread's execution state and restores another's so the CPU can run it.
+
+Each connection also needs saved application state, socket resources and **buffers**, memory holding bytes awaiting processing or transmission. On Unix, a **file descriptor** is an integer handle for an open resource, including a socket. A handle is the identifier a program uses to refer to that resource. Both threads and event loops can run out of descriptors.
+
+For a deliberately simplified memory estimate, let N be connections, S the budget per thread, C the budget per connection and W the worker threads:
+
+- One native thread per connection: **N × (S + C)**.
+- Shared workers: **W × S + N × C**.
+
+Both grow with N. Shared waiting removes the need for N thread stacks; it does not remove N connection records. The lab uses assumed budgets, not measurements of Python objects or an operating-system stack default.
+
+### Replace private waits with shared waiting
+
+With idle A and ready B, a **selector** reports B. A selector monitors registered I/O handles and reports readiness. A server using it follows this cycle:
+
+1. Accept a connection and save its state.
+2. Register interest in reading its nonblocking socket.
+3. Wait for readiness across the registered sockets.
+4. Attempt a small amount of work on each reported socket.
+5. Save unfinished work, update interests and return to waiting.
+
+Readiness is a signal to try an operation. A read can return just one byte of a longer message. If the operation would block, save unfinished work and return to the loop. A **callback** is a function invoked to handle an event. One slow callback delays other callbacks on that loop thread.
+
+| Tempting approach | Failure | Better approach |
+|---|---|---|
+| Read each client with blocking calls in order | Idle A holds up ready B | Wait for readiness across clients |
+| Repeatedly retry every nonblocking socket | Busy waiting burns CPU checking for changes | Sleep in the readiness wait when there is no work |
+| Append every outgoing message to memory | Slow readers grow buffers without bound | Limit buffers and define what happens at the limit |
+
+A buffer limit supports **backpressure**: slowing upstream production when a consumer cannot keep up. Rejecting work or disconnecting a slow client are other explicit overload policies.
+
+## Diagrams and flows
+
+The **host** is the machine running the server. Its **kernel** is the part of the operating system that manages sockets and schedules threads. The server **process** is a running program with its own memory and resources.
+
+<Figure caption="One host, with many connection records and one loop thread" alt="Clients send bytes to kernel sockets. A server process has a selector, a loop thread and connection records. Readiness wakes the loop, which updates records and requests socket reads or writes.">
+<Mermaid alt="Clients exchange bytes with kernel sockets; a selector wakes one loop thread, which updates connection records." code={`flowchart TB
+  C["Clients"] ==>|bytes| K["Kernel sockets and buffers"]
+  subgraph H["Server host"]
+    K -->|readiness| S
+    subgraph P["Server process"]
+      S["Selector"] -->|ready handles| L("Loop thread")
+      L -->|update| R["Connection records"]
+      R -->|resume state| L
+    end
+    L -->|read or write| K
+  end`} />
+<Fragment slot="guide">
+Read from clients to the loop: bytes reach kernel buffers, readiness wakes the loop through the selector, and the loop updates connection records inside the server process.
+</Fragment>
+</Figure>
+
+<Figure caption="Numbered flow: B progresses while A stays idle" alt="A waits without sending. B sends a byte. The kernel reports B ready, the loop reads B and saves its state, then waits again.">
+<Mermaid alt="B sends a byte while A stays idle; one loop wakes, reads B, saves its state and waits again." code={`sequenceDiagram
+  participant A as Client A
+  participant B as Client B
+  participant K as Kernel
+  participant L as Loop
+  Note over A: Connected, idle
+  L->>K: 1. Wait for A or B
+  B->>K: 2. Send one byte
+  K-->>L: 3. B is readable
+  L->>K: 4. Read B without blocking
+  K-->>L: 5. Return byte
+  L->>L: 6. Update B record
+  L->>K: 7. Wait again`} />
+<Fragment slot="guide">
+Follow the numbered arrows downward: B's byte wakes the shared wait, the loop updates B's record, and A keeps waiting without its own thread.
+</Fragment>
+</Figure>
+
+Predict the ready set before advancing this schematic state trace.
+
+<Stepper title="Saved state survives between turns">
+<Step title="1. All three connections are waiting">
+
+| Connection | Saved input | Ready to read? |
+|---|---|---|
+| A | empty | no |
+| B | empty | no |
+| C | empty | no |
+
+The loop sleeps in one readiness wait. No application callback is running.
+</Step>
+<Step title="2. B sends a byte">
+
+| Connection | Saved input | Ready to read? |
+|---|---|---|
+| A | empty | no |
+| B | empty | yes |
+| C | empty | no |
+
+B's byte is still in the kernel buffer. Readiness alone has not copied it into application state.
+</Step>
+<Step title="3. The loop reads B's byte">
+
+| Connection | Saved input | Ready to read? |
+|---|---|---|
+| A | empty | no |
+| B | x | no |
+| C | empty | no |
+
+Assume no further bytes or closures. B's saved state now contains `x`; the loop can wait again. Three connections still exist.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All five Python examples and both shell commands below were run on macOS with **CPython 3.13.1**. The four browser cells also produced identical output in **Pyodide, CPython 3.14.2**, the browser's Python runtime. Run the socket example in a local macOS or Linux terminal. Measuring capacity requires many clients sending realistic traffic.
+
+### 1. Minimal: connections are not runnable workers
+
+Assume exactly one percent of clients have work ready at this instant.
+
+```python run title="workload.py"
+connections = 10_000
+ready_percent = 1
+ready = connections * ready_percent // 100
+print("open:", connections)
+print("ready:", ready)
+print("waiting:", connections - ready)
+```
+
+```output
+open: 10000
+ready: 100
+waiting: 9900
+```
+
+**Execution flow.** The calculation partitions connections by current readiness. It says nothing about how many messages per second the CPU can process.
+
+### 2. Intermediate: make the memory assumptions visible
+
+Budget 1 MiB per native thread and 16 KiB per connection. A KiB is 1,024 bytes; a MiB is 1,024 KiB. These round numbers are illustrative.
+
+```python run title="budget.py"
+connections = 10_000
+workers = 4
+stack_kib = 1024
+connection_kib = 16
+threaded_mib = connections * (stack_kib + connection_kib) / 1024
+shared_mib = (workers * stack_kib + connections * connection_kib) / 1024
+print(f"private threads: {threaded_mib:.2f} MiB")
+print(f"shared workers: {shared_mib:.2f} MiB")
+print(f"connection state alone: {connections * connection_kib / 1024:.2f} MiB")
+```
+
+```output
+private threads: 10156.25 MiB
+shared workers: 160.25 MiB
+connection state alone: 156.25 MiB
+```
+
+The model budgets about 10,156 MiB for private threads and 160 MiB for four shared workers. Connection state still uses about 156 MiB in either design. The saving comes from reducing the number of thread stacks.
+
+<Callout type="deeper" title="Deeper dive: budgeted memory versus measured memory">
+A reserved stack address range is space set aside in a process's address space. It need not all occupy physical RAM. **Resident memory** is memory currently held in RAM. These calculations are planning budgets, not resident-memory measurements. Real totals also include shared runtime overhead and resources outside the assumed budgets.
+</Callout>
+
+### 3. Debugging: find the connection that prevents progress
+
+This deterministic model represents a blocking dispatcher stopping at its first idle client. It does not perform I/O.
+
+```python run title="dispatch_bug.py"
+def first_idle_stops(ready: list[bool]) -> list[int]:
+    served: list[int] = []
+    for client, has_data in enumerate(ready):
+        if not has_data:
+            break  # Models getting stuck waiting for this client.
+        served.append(client)
+    return served
+
+
+def ready_clients(ready: list[bool]) -> list[int]:
+    return [client for client, has_data in enumerate(ready) if has_data]
+
+
+snapshot = [False, True, False]
+print("stalled:", first_idle_stops(snapshot))
+print("ready dispatch:", ready_clients(snapshot))
+```
+
+```output
+stalled: []
+ready dispatch: [1]
+```
+
+**Debugging procedure.** Put an idle client before an active client and trace where dispatch stops. Check whether a read waits for that individual client. Use shared readiness waiting, then make nonblocking read attempts. Test both arrival orders and the all-idle case. This list models one instant; repeatedly scanning it would waste CPU.
+
+### 4. Advanced: observe real readiness
+
+The complete program below is also included as `readiness_demo.py` beside the lesson. A **socket pair** creates two connected local endpoints without a listening network port. Each reader has a **peer**, the endpoint at the other end of its connection. Only B's peer sends, and it sends exactly one byte. [`ExitStack`](https://docs.python.org/3.13/library/contextlib.html) closes every socket when the block ends.
+
+```python title="readiness_demo.py — local terminal only"
+from contextlib import ExitStack
+import selectors
+import socket
+
+
+def main() -> None:
+    with ExitStack() as resources:
+        selector = resources.enter_context(selectors.DefaultSelector())
+        readers: list[socket.socket] = []
+        peers: dict[str, socket.socket] = {}
+        for label in ("A", "B", "C"):
+            reader, peer = socket.socketpair()
+            resources.enter_context(reader)
+            resources.enter_context(peer)
+            reader.setblocking(False)
+            peer.settimeout(1.0)
+            readers.append(reader)
+            peers[label] = peer
+            selector.register(reader, selectors.EVENT_READ, data=label)
+
+        try:
+            peers["B"].sendall(b"x")
+            events = selector.select(timeout=1.0)
+            observed: list[tuple[str, str]] = []
+            for key, _ in events:
+                ready_socket = key.fileobj
+                assert isinstance(ready_socket, socket.socket)
+                try:
+                    data = ready_socket.recv(1)
+                except BlockingIOError:
+                    continue
+                observed.append((str(key.data), data.decode("ascii")))
+            observed.sort()
+            assert observed == [("B", "x")], observed
+            print("monitored:", len(readers))
+            print("received:", observed)
+            print("idle:", len(readers) - len(observed))
+        finally:
+            for reader in readers:
+                selector.unregister(reader)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+From the repository root, run:
+
+```bash
+python3 content/stages/3-systems/async-io/c10k-problem/readiness_demo.py
+```
+
+```text title="CPython 3.13.1 output"
+monitored: 3
+received: [('B', 'x')]
+idle: 2
+```
+
+**Execution flow.** Registration happens before B sends. One wait returns B, and a nonblocking read consumes its byte. The timeout bounds the demonstration; cleanup unregisters the readers before closing them. Python's [selectors documentation](https://docs.python.org/3.13/library/selectors.html) specifies these operations.
+
+**Alternative implementations.** An event-loop framework can manage this waiting and dispatch. For a small service, a **bounded thread pool** sets a maximum number of worker threads. A blocking client can occupy a worker until it finishes.
+
+<Callout type="deeper" title="Deeper dive: what the socket demo leaves out">
+This program creates local stream sockets; it never accepts network clients. A **stream** carries ordered bytes without application-message boundaries. A real server needs a **protocol**, rules for recognizing messages and responding to them. It also needs limits and a policy for rejecting excess work. The one-byte send here uses a timeout; the monitored readers use nonblocking mode.
+</Callout>
+
+### 5. Real world: reject output that exceeds its budget
+
+A client has stopped reading. Its buffer already holds `abc`, and a new message adds `de`. With a five-byte limit, that append fits exactly; one more byte must be refused. Return a decision so the caller can respond to the full buffer.
+
+```python run title="bounded_output.py"
+def enqueue(pending: bytes, message: bytes, limit: int) -> tuple[bytes, bool]:
+    if len(pending) + len(message) > limit:
+        return pending, False
+    return pending + message, True
+
+
+pending, accepted = enqueue(b"abc", b"de", 5)
+print(pending, accepted)
+pending, accepted = enqueue(pending, b"f", 5)
+print(pending, accepted)
+```
+
+```output
+b'abcde' True
+b'abcde' False
+```
+
+**Common mistake.** Treating `False` as success loses the refused message. The caller must pause the producer, reject the request or close the slow connection according to its protocol.
+
+<Callout type="deeper" title="Deeper dive: the buffer cap is one limit">
+Concatenating bytes copies data. A production buffer can store separate chunks and track their total length to reduce copying. This cap covers the bytes retained in one output buffer. It does not include temporary copies, other buffers or kernel memory. Set a total limit across clients too.
+</Callout>
+
+## Mental model
+
+**A waiting connection needs a bookmark; it does not always need its own worker.** Keep enough state to resume it, and spend execution time where progress is possible.
+
+The simplification: bookmarks still cost memory, and one loop thread runs one callback at a time. Shared waiting helps when clients spend much of their time waiting. It does not make their calculations faster.
+
+## How it works underneath
+
+When a thread blocks on a socket, the kernel can stop scheduling it until something changes. An event-loop thread can also sleep, but its wait covers many sockets. When readiness arrives, the thread performs useful work and eventually waits again.
+
+Suppose B has sent half a message. In a callback-based server, B's connection record holds those bytes while the loop serves C. That record preserves progress between calls. A **language task** can instead preserve suspended execution state under the control of a language runtime. It need not have its own native thread.
+
+The program still has to recognize messages in the byte stream. A read may return part of a message. On a stream socket, `recv(n)` with a positive `n` returning empty bytes means the peer has ended its sending direction. Stop watching that ended read direction to avoid repeated notifications. A send may accept only some of the requested bytes. Keep the rest and watch write readiness while output remains. See the [socket API](https://docs.python.org/3.13/library/socket.html).
+
+Suppose each message needs 2 milliseconds of CPU work. Then 500 messages need 1,000 milliseconds: one full second on a core. That leaves no time for networking or scheduling. CPU time needs a budget too. A long callback delays other work on its loop, as the [asyncio development guide](https://docs.python.org/3.13/library/asyncio-dev.html) explains.
+
+## Misconceptions
+
+<Callout type="misconception" title="C10K means 10,000 requests per second">
+It counts simultaneous clients. A capacity report must state both connection count and offered message rate.
+</Callout>
+
+<Callout type="misconception" title="Threads fail at exactly 10,000">
+There is no fixed cliff. Stack configuration, operating-system limits, traffic and runtime behavior change the result. Native threads can be a sensible choice at smaller, measured loads.
+</Callout>
+
+<Callout type="misconception" title="Sleeping threads are burning all the CPU">
+Sleeping threads mainly retain resources. CPU costs arise from runnable work, wakeups and scheduling; distinguish those from memory and thread limits.
+</Callout>
+
+<Callout type="misconception" title="Nonblocking sockets make any loop scalable">
+A loop can still spin over idle sockets or spend too long in one callback. Nonblocking operations need an appropriate waiting and scheduling policy.
+</Callout>
+
+<Callout type="misconception" title="Async connections are nearly free, so limits can go">
+Descriptors, buffers and application state remain. Removing a thread bottleneck can expose a buffer or CPU bottleneck next.
+</Callout>
+
+<Callout type="still-confused" title="Count records and workers separately">
+Draw two columns: connection records and executing workers. Put 10,000 marks in the first column and one in the second. Circle B's record when B becomes ready, let the worker update it, and erase the circle. None of the other records disappeared or executed. Concurrency describes the unfinished connections; parallelism describes workers actually executing together.
+</Callout>
+
+## In practice
+
+Start a **load test**, a controlled workload used to measure a service, by holding connections mostly idle. Then add messages at a controlled rate, slow readers and reconnects. Measure open connections, thread count, memory, queued bytes, errors and latency separately.
+
+A p99 latency of 200 milliseconds means roughly 99 out of 100 measured responses finished within 200 milliseconds. **p99 latency** is the 99th percentile of measured response times. It shows delays near the slow end that an average can hide.
+
+Check the load generator too. A client machine can reach its own descriptor or CPU limit before the server does. A successful three-socket experiment establishes mechanism, not production capacity.
+
+On macOS or Linux, this read-only command shows the Python process's descriptor limits. The **soft limit** is the currently enforced limit. The **hard limit** is the ceiling for unprivileged increases to the soft limit. See [`resource.getrlimit`](https://docs.python.org/3.13/library/resource.html).
+
+```bash
+python3 -c 'import resource; print("soft, hard:", resource.getrlimit(resource.RLIMIT_NOFILE))'
+```
+
+```text title="Observed CPython 3.13.1 output — limits vary by process and machine"
+soft, hard: (1048576, 9223372036854775807)
+```
+
+For a smaller planning example, assume a soft limit of 1,024 descriptors and reserve 24 for logs, listening sockets and other handles. With one descriptor per client, the descriptor budget allows 1,024 − 24 = **1,000 connections**. Memory or CPU may require a lower cap. Raising a descriptor limit does not increase those resources.
+
+<Callout type="deeper" title="Deeper dive: interpreting process limits">
+In the recorded run, the large hard-limit value equals `resource.RLIM_INFINITY`, the platform's marker for unlimited. It is not a promise that memory permits that many sockets. A service started by another launcher may inherit different limits. Inspect the service's actual environment before using this output as its budget.
+</Callout>
+
+Set connection caps, input-size limits, output-buffer limits and **deadlines**, times when unfinished work expires. Without a deadline, a client can retain resources indefinitely by making tiny amounts of progress.
+
+If a calculation takes two seconds, move it off the loop into a bounded worker system. Bound the **queue**, the jobs waiting for a worker, too. Four workers with a million waiting jobs still leave a million jobs consuming memory.
+
+<Callout type="deeper" title="Deeper dive: Python workers and the GIL">
+The **global interpreter lock (GIL)** allows only one thread at a time to execute Python bytecode in a GIL-enabled CPython interpreter. Use separate processes to run pure-Python calculations in parallel on that build. Some native extensions release the GIL, and optional free-threaded builds change this constraint. Shared mutable data still needs **synchronization**, coordination that prevents conflicting updates. See Python 3.13's [threading documentation](https://docs.python.org/3.13/library/threading.html).
+</Callout>
+
+For a small internal service with a few dozen clients and blocking libraries, a bounded threaded design may be simpler. Adopt shared waiting when measurements or realistic capacity estimates justify its additional state-management work.
+
+## Design perspective
+
+| Design | Advantage | Cost or limit |
+|---|---|---|
+| Native thread per connection | Straightforward sequential control flow | Thread resources grow with connections |
+| Fixed pool of blocking workers | Caps native thread count | Idle clients can occupy the entire pool |
+| Event loop | Shares waiting across many sockets | Requires short work units and saved state |
+| Event loops plus bounded workers | Separates waiting from expensive work | Adds queues, coordination and overload decisions |
+
+```mermaid caption="Choose a design from the workload" alt="A small measured load can use bounded threads. Many mostly waiting clients suggest an event loop. Substantial CPU work requires bounded compute workers as well."
+flowchart TB
+  Q{"Many mostly waiting clients?"} -->|no| T["Consider bounded threads"]
+  Q -->|yes| E["Consider event loops"]
+  T -->|check work cost| C{"Substantial CPU work?"}
+  E -->|check work cost| C
+  C -->|yes| W["Add bounded compute workers"]
+  C -->|no| L["Keep handlers short"]
+  W -->|validate| V["Measure latency and resource limits"]
+  L -->|validate| V
+```
+
+Read from the workload question to validation: thread choice and compute capacity are separate decisions, and every path ends in measurement.
+
+Kegel reports that **cdrom.com handled 10,000 simultaneous FTP clients in 1999**. FTP means File Transfer Protocol. This is a historical connection count, not a benchmark of our demo. Measure your own workload across the full path, including disk and network resources.
+
+<Callout type="design" title="The review question">
+For each accepted connection, what resources can it retain, what stops that growth, and which other clients wait if its handler stalls?
+</Callout>
+
+## Exercises
+
+Start with counts, then repair scheduling, implement a limit and defend a design. Explain each decision before revealing the solution.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** Keep three counts separate: live connections, work ready to run and workers executing. Backpressure slows production. **Admission control** decides whether to accept new work at all.
+
+| Operation | Meaning in the local example |
+|---|---|
+| `setblocking(False)` | Do not wait for socket progress in that operation |
+| `register(sock, EVENT_READ)` | Ask to monitor read readiness |
+| `select(timeout=1.0)` | Wait for readiness with a bounded timeout |
+| `unregister(sock)` | Remove interest before closing the socket |
+
+**Rules.** Bound both per-client and aggregate memory. Clean up on errors and disconnects. Measure resource use after clients leave to detect leaks.
+
+**Interview check.** Why can a server have low CPU and refuse new connections? It may have exhausted descriptors, thread resources or memory. Why does replacing threads with an event loop sometimes fail to improve throughput? CPU work or a downstream resource may already be the limiting factor.
+
+**Connection forward.** [I/O multiplexing](/learn/3-systems/async-io/io-multiplexing/) explains how the kernel reports readiness without requiring application code to retry every idle client.
+
+<KeyPoints />
+
+## Go deeper
+
+Use Kegel for the historical question and the Python 3.13 references for the demonstrated APIs. Historical configuration values are not current operating-system defaults.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Calculate a resource budget for 10,000 connections and state every assumption.
+- Trace why ready B progresses while A waits, and fix code that breaks that property.
+- Choose a concurrency design with explicit queue, buffer and connection limits.
+
+</Checkpoint>
+
+<MasteryChecklist />

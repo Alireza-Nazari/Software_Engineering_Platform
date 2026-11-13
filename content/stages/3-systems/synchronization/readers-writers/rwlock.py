@@ -33,11 +33,13 @@ class RWLock:
             try:
                 while self._writer or self._readers > 0:
                     self._condition.wait()
-                self._writer = True
-            finally:
-                self._waiting_writers -= 1
+            except BaseException:
                 # An interrupted wait may reopen admission for readers.
+                self._waiting_writers -= 1
                 self._condition.notify_all()
+                raise
+            self._waiting_writers -= 1
+            self._writer = True
         try:
             yield
         finally:

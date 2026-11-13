@@ -1,13 +1,12 @@
 import socket
+import time
 
 
-def receive_reply(reader: socket.socket, limit: int) -> bytes:
+def receive_reply(reader: socket.socket, limit: int, timeout_s: float = 2.0) -> bytes:
     """Read a small EOF-terminated reply within an overall deadline."""
-    import time
-
     if limit < 0:
         raise ValueError("Size limit must be nonnegative")
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + timeout_s
     result = bytearray()
     while True:
         remaining = deadline - time.monotonic()

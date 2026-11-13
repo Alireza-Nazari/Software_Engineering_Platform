@@ -105,15 +105,21 @@ references:
 
 ## Why this matters
 
-A dashboard reads a sensor connection before repainting its screen. Its **thread**, a sequence of executing instructions, waits inside a blocking read while the sensor stays silent. A non-blocking read can report “nothing yet” and let the dashboard continue. The dashboard must then decide when to retry and where to keep unfinished data.
+A dashboard reads a sensor connection before repainting its screen. Its **thread**, a sequence of executing instructions, waits inside a blocking read while the sensor stays silent. The window freezes. A non-blocking read can report "nothing yet" and let the dashboard continue. The dashboard must then decide when to retry and where to keep unfinished data.
+
+Getting this wrong has concrete costs:
+
+- **A frozen user interface**, because the only thread that repaints is stuck waiting for a silent peer.
+- **Idle connections dropped as if they had closed**, because a handler reads "nothing yet" as end of stream.
+- **An idle program pinned at 100% CPU**, because it retries a would-block read in a tight loop.
+
+This lesson teaches how to tell these outcomes apart and where a program should wait.
 
 ## Where it fits
 
-[I/O-bound vs CPU-bound work](/learn/3-systems/async-io/io-bound-vs-cpu-bound/) distinguishes waiting for input/output (**I/O**) from doing computation. Here the question becomes narrower: **what happens to the caller when an I/O operation cannot make progress?**
+[I/O-bound vs CPU-bound work](/learn/3-systems/async-io/io-bound-vs-cpu-bound/) separates waiting for input/output (**I/O**) from doing computation. This lesson asks a narrower question: **what happens to the caller when an I/O operation cannot make progress?**
 
-The next lesson introduces the [C10K problem](/learn/3-systems/async-io/c10k-problem/): serving thousands of simultaneous connections with limited resources. Later, [I/O multiplexing](/learn/3-systems/async-io/io-multiplexing/) waits for **readiness**: a sign that an I/O attempt can return without waiting for more data or space.
-
-A **scheduler** decides which work runs next. An [event loop](/learn/3-systems/async-io/the-event-loop/) is a scheduler that runs work in response to events, such as a socket becoming readable. Those later lessons explain how to arrange retries.
+The next lesson introduces the [C10K problem](/learn/3-systems/async-io/c10k-problem/): serving thousands of simultaneous connections with limited resources. Later, [I/O multiplexing](/learn/3-systems/async-io/io-multiplexing/) and the [event loop](/learn/3-systems/async-io/the-event-loop/) explain how to arrange the retries that this lesson leaves to the caller.
 
 <Figure caption="From waiting work to a waiting strategy" alt="A vertical chain connects I/O-bound work to blocking behavior, connection scale, and readiness scheduling.">
 ```mermaid alt="I/O-bound work leads to call behavior, connection scale, and readiness scheduling."
@@ -123,7 +129,15 @@ flowchart TB
   C -->|coordinate the waits| D["Multiplexing and event loops"]
 ```
 <Fragment slot="guide">
-Read downward: each box adds a question, and each labeled arrow explains why the next lesson needs the current one.
+**Components.** Four boxes: I/O-bound work, a blocking or non-blocking call, the C10K problem, and multiplexing with event loops.
+
+**How information moves.** Read downward. Each arrow carries the question that the next box answers.
+
+**What each step means.** Waiting work raises the question "who waits?" (this lesson). Many waiting connections turn that into a scale problem (C10K). Coordinating many waits needs a shared retry mechanism (multiplexing and event loops).
+
+**Why it is drawn this way.** A vertical chain shows that each lesson depends on the one above it. You cannot choose a scheduler sensibly before you know what a single call does when it cannot progress.
+
+**Simplification.** The chain omits other routes, such as threads or processes per connection, which later lessons compare.
 </Fragment>
 </Figure>
 
@@ -238,44 +252,170 @@ sequenceDiagram
   end
 ```
 <Fragment slot="guide">
-Read each branch downward: the thread calls the kernel, the peer supplies bytes, and the return arrow marks when control reaches the caller again.
+**Components.** Three participants: the calling thread (T), the kernel (K), which holds the socket buffer, and the peer (P), the other end of the connection.
+
+**How information moves.** Time runs downward. Solid arrows are requests or data entering the kernel. Dashed arrows are returns to the caller. The `alt` box shows two alternative runs of the same call.
+
+**What each step means.** In the blocking branch, `recv` does not return until bytes arrive, so the thread waits inside the call. In the non-blocking branch, `recv` returns "would block" at once, the thread does other work, and a later retry collects the bytes.
+
+**Why it is drawn this way.** Placing both branches side by side makes the one difference visible: where the waiting happens. The return arrow marks the moment control reaches the caller again.
+
+**Simplification.** The diagram omits the scheduler and the readiness mechanism. In the lower branch, something must arrange the "Retry recv later" step. A **readiness** mechanism, a sign that an I/O attempt can return without waiting, can do that, and a **scheduler** decides which work runs next. Later lessons cover both. A **handler** is the function that reacts to an event, such as a readable socket. The non-blocking flag alone cannot arrange that call.
 </Fragment>
 </Figure>
 
-The lower branch leaves scheduling out. A readiness mechanism can arrange the retry. A **handler** is the function that reacts to an event, such as a readable socket. Its next invocation makes the next attempt. The non-blocking flag alone cannot arrange that call.
-
-Before each step below, predict whether the next positive-size read produces bytes, temporary unavailability, or EOF. Each table records the state after that step.
+This is `trace_pong.py`, a program you can run. Each step highlights the line that runs, and each table records the state after it. The program prints `WAIT`, `DATA b'PO'`, `DATA b'NG'`, and `EOF`. The saved-bytes column is what an application would keep, which the program does not store.
 
 <Stepper title="One incoming stream, four states to explain">
 <Step title="Attempt a read before anything arrives">
 
+```python {19}
+import socket
+
+
+def show_read(reader: socket.socket) -> None:
+    try:
+        data = reader.recv(4096)
+    except BlockingIOError:
+        print("WAIT")
+        return
+    if data == b"":
+        print("EOF")
+    else:
+        print("DATA", data)
+
+
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.setblocking(False)
+    show_read(reader)
+    writer.sendall(b"PO")
+    show_read(reader)
+    writer.sendall(b"NG")
+    writer.shutdown(socket.SHUT_WR)
+    show_read(reader)
+    show_read(reader)
+```
+
+**Predict before pressing Next:** will the first read produce bytes, would-block, or EOF?
+
 | Kernel buffer | Peer sending side | Result | Saved application bytes |
 |---|---|---|---|
-| Empty | Open | `BlockingIOError` | Empty |
+| Empty | Open | `BlockingIOError` (prints `WAIT`) | Empty |
 
 The socket remains usable. Returning from the handler lets other work run.
 </Step>
 <Step title="Peer sends PO; read consumes it">
 
+```python {20-21}
+import socket
+
+
+def show_read(reader: socket.socket) -> None:
+    try:
+        data = reader.recv(4096)
+    except BlockingIOError:
+        print("WAIT")
+        return
+    if data == b"":
+        print("EOF")
+    else:
+        print("DATA", data)
+
+
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.setblocking(False)
+    show_read(reader)
+    writer.sendall(b"PO")
+    show_read(reader)
+    writer.sendall(b"NG")
+    writer.shutdown(socket.SHUT_WR)
+    show_read(reader)
+    show_read(reader)
+```
+
+**Predict before pressing Next:** after this read, can you tell whether `PONG` is complete?
+
 | Kernel buffer | Peer sending side | Result | Saved application bytes |
 |---|---|---|---|
-| Empty after read | Open | `b"PO"` | `b"PO"` |
+| Empty after read | Open | `b"PO"` (prints `DATA b'PO'`) | `b"PO"` |
 
 The four-byte reply is unfinished. Keep these two bytes across the next wait.
 </Step>
 <Step title="Peer sends NG and ends its sending direction">
 
+```python {22-24}
+import socket
+
+
+def show_read(reader: socket.socket) -> None:
+    try:
+        data = reader.recv(4096)
+    except BlockingIOError:
+        print("WAIT")
+        return
+    if data == b"":
+        print("EOF")
+    else:
+        print("DATA", data)
+
+
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.setblocking(False)
+    show_read(reader)
+    writer.sendall(b"PO")
+    show_read(reader)
+    writer.sendall(b"NG")
+    writer.shutdown(socket.SHUT_WR)
+    show_read(reader)
+    show_read(reader)
+```
+
+**Predict before pressing Next:** the sender has ended its stream. Does the read return the buffered `NG` or EOF?
+
 | Kernel buffer | Peer sending side | Result of reading remaining bytes | Saved application bytes |
 |---|---|---|---|
-| Empty after read | Ended | `b"NG"` | `b"PONG"` |
+| Empty after read | Ended | `b"NG"` (prints `DATA b'NG'`) | `b"PONG"` |
 
 Buffered data is delivered before EOF. Ending the stream does not discard unread bytes.
 </Step>
 <Step title="Read again after consuming all buffered bytes">
 
+```python {25}
+import socket
+
+
+def show_read(reader: socket.socket) -> None:
+    try:
+        data = reader.recv(4096)
+    except BlockingIOError:
+        print("WAIT")
+        return
+    if data == b"":
+        print("EOF")
+    else:
+        print("DATA", data)
+
+
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.setblocking(False)
+    show_read(reader)
+    writer.sendall(b"PO")
+    show_read(reader)
+    writer.sendall(b"NG")
+    writer.shutdown(socket.SHUT_WR)
+    show_read(reader)
+    show_read(reader)
+```
+
+**Predict before pressing Next:** the buffer is empty and the sender has ended. Is the result WAIT or EOF?
+
 | Kernel buffer | Peer sending side | Result | Saved application bytes |
 |---|---|---|---|
-| Empty | Ended | `b""` | `b"PONG"` |
+| Empty | Ended | `b""` (prints `EOF`) | `b"PONG"` |
 
 This connection has no more incoming bytes. Repeated reads cannot turn EOF into a new reply.
 </Step>
@@ -435,19 +575,18 @@ pending: b''
 
 ### 4. Real world: a small response with two bounds
 
-A command-line health check can wait for one small reply. Its **protocol**, the agreed rules for the exchange, ends the reply with EOF. We allow at most 16 bytes and set a two-second deadline. **Monotonic time** measures elapsed time without jumping when the wall clock is corrected; Python provides [`time.monotonic()`](https://docs.python.org/3.13/library/time.html#time.monotonic).
+A command-line health check can wait for one small reply. Its **protocol**, the agreed rules for the exchange, ends the reply with EOF. We allow at most 16 bytes and, by default, a two-second deadline. The deadline is a parameter (`timeout_s`) because it is a policy the caller chooses. **Monotonic time** measures elapsed time without jumping when the wall clock is corrected; Python provides [`time.monotonic()`](https://docs.python.org/3.13/library/time.html#time.monotonic).
 
 ```python title="bounded_reply.py — local terminal"
 import socket
+import time
 
 
-def receive_reply(reader: socket.socket, limit: int) -> bytes:
+def receive_reply(reader: socket.socket, limit: int, timeout_s: float = 2.0) -> bytes:
     """Read a small EOF-terminated reply within an overall deadline."""
-    import time
-
     if limit < 0:
         raise ValueError("Size limit must be nonnegative")
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + timeout_s
     result = bytearray()
     while True:
         remaining = deadline - time.monotonic()
@@ -479,6 +618,8 @@ if __name__ == "__main__":
 ```text title="Output"
 reply: b'OK\n'
 ```
+
+**What goes wrong without the bounds.** An unbounded version loops on `recv` with no deadline and no size limit. A peer that trickles one byte every few seconds, a **Slowloris-style** attack, then pins a connection and a growing buffer indefinitely. Enough such peers exhaust connections and memory, even though each one looks like a healthy, slow client. The overall deadline and the size limit stop that: a trickling peer is cut off after `timeout_s` seconds and can never make the buffer exceed `limit` bytes.
 
 **Execution flow.** The receiver saves bytes until EOF. At the 16-byte limit, it requests one more byte: EOF completes the reply, but another byte makes it too large. Each read gets only the remaining time. A check after the read rejects a result observed after the deadline, including EOF.
 
@@ -538,7 +679,35 @@ The debugging exercise adds automatic tests for all four outcomes.
 
 ## Mental model
 
-**Blocking says “wait here if needed.” Non-blocking says “tell me what can happen now.” Your program still owns what happens next.**
+> A read has four outcomes: DATA, WAIT, EOF, ERROR. Only DATA changes your bytes, and someone other than the socket must arrange the retry after a WAIT.
+
+Back to the clerk: DATA is a parcel handed over, WAIT is "not here yet," EOF is "the sender has closed the account; nothing more will ever come," and ERROR is "the counter is on fire." Blocking says "wait here if needed." Non-blocking says "tell me what can happen now." Your program still owns what happens next.
+
+The same rule as a picture, for one connection reading a stream:
+
+<Figure caption="One connection's life as a state machine" alt="State diagram: a connection starts open, moves between reading and waiting, and ends in EOF or error.">
+```mermaid alt="Reading goes to waiting on would-block and back on data; reading ends in EOF or error."
+stateDiagram-v2
+  [*] --> Reading: connection open
+  Reading --> Reading: DATA, append bytes
+  Reading --> Waiting: WAIT, would block
+  Waiting --> Reading: retry arranged by caller
+  Reading --> Closed: EOF
+  Reading --> Closed: ERROR
+  Closed --> [*]
+```
+<Fragment slot="guide">
+**Components.** Three states, Reading, Waiting and Closed, plus the start and end markers.
+
+**How information moves.** Each arrow is labeled with the read result that causes it. Only the arrow from Waiting back to Reading comes from outside the socket: the caller must retry.
+
+**What each step means.** DATA keeps you in Reading and grows your bytes. WAIT parks the connection without changing any bytes. EOF and ERROR both end the connection, but ERROR follows your failure policy while EOF is a normal end.
+
+**Why it is drawn this way.** It makes visible that WAIT is not a terminal state, and that nothing in the diagram moves a connection out of Waiting by itself.
+
+**Simplification.** It covers stream sockets read with a positive size. It leaves out datagram sockets (an empty datagram is a valid message), `recv(0)`, stale readiness (a readiness report can be wrong by the time you read), the write side, and disk I/O, where `O_NONBLOCK` does not apply as it does for sockets.
+</Fragment>
+</Figure>
 
 <Callout type="deeper" title="Non-blocking does not mean zero time">
 Both calls execute instructions, copy data, and can be delayed by thread scheduling. Non-blocking mode does not make a slow peer faster or make CPU computation run in parallel.
@@ -559,6 +728,28 @@ For an empty blocking stream read, the important sequence is:
 The distinction between “runnable” and “running” comes from [process states](/learn/3-systems/processes/process-states/). A wakeup permits progress; it does not reserve the CPU immediately.
 
 For a non-blocking socket, the kernel reports would-block instead of waiting for incoming data. At the Unix API boundary, a failed receive returns `-1` and sets an error indicator named `errno`; `EAGAIN` or `EWOULDBLOCK` indicates temporary unavailability. Python turns these into `BlockingIOError`. Portable code should not hard-code an error number.
+
+The next program shows that boundary from Python, and the commands after it show how a system-call tracer reveals it. `errno_demo.py` is the `try_now.py` read plus the error number:
+
+```text title="errno_demo.py output, CPython 3.13.1, macOS 26.6.2 (Darwin 25.6.0); errno values vary by OS"
+errno: 35 EAGAIN
+message: Resource temporarily unavailable
+timeout mode: gettimeout = 0.02 getblocking = True
+platform: darwin
+```
+
+`EAGAIN` is 35 on macOS and 11 on Linux, which is why portable code catches `BlockingIOError` and never compares numbers. The last two lines show that a positive timeout is reported as "blocking" at the API: `getblocking()` is `True` even though the timeout is set.
+
+To watch the system calls themselves, trace the same programs with a tracer. On Linux, `strace` (any recent version; the output below the command is what to look for, not captured here) prints each call and its result:
+
+```bash title="Linux only; strace and kernel versions vary"
+strace -e trace=recvfrom,poll,ppoll python3 try_now.py
+strace -e trace=recvfrom,poll,ppoll python3 timeout_read.py
+```
+
+<!-- RUN-OUTSIDE: strace -e trace=recvfrom,poll,ppoll python3 try_now.py ; strace -e trace=recvfrom,poll,ppoll python3 timeout_read.py (Linux; record strace and kernel versions) -->
+
+Expect `try_now.py` to show a `recvfrom(...)` call returning `-1 EAGAIN (Resource temporarily unavailable)`. Expect `timeout_read.py` to show a `poll` or `ppoll` call with a short timeout that expires, then `recvfrom` returning `-1 EAGAIN`, which Python reports as `TimeoutError`. That pair is the evidence for the claim below that timeout mode uses non-blocking operations internally. On macOS, `strace` does not exist. The equivalent is `sudo dtruss -t recvfrom python3 try_now.py`, which typically prints a similar line with `Err#35`, but System Integrity Protection often blocks it for system Python builds, so a Linux machine or container is the easier place to look.
 
 If the buffer contains `PO`, a readable notification lets you try a read. It cannot tell you that the whole `PONG` message has arrived. Readiness can also mean that a read can report EOF or an error.
 
@@ -629,6 +820,29 @@ read timed out without data
 caller continues
 ```
 
+**Diagnose a stuck or slow program.** Python 3.13 and these tools are the reference. `py-spy` (a third-party sampler, install with `pip install py-spy`) and `strace` and `ss` (Linux) are not in the standard library, and `PYTHONASYNCIODEBUG` is.
+
+```bash title="Diagnostic commands; Linux for strace and ss, py-spy also on macOS"
+# 1. Which thread is stuck in recv? Prints every thread's Python stack.
+py-spy dump --pid <pid>
+
+# 2. Run an asyncio program in debug mode; slow callbacks are logged.
+PYTHONASYNCIODEBUG=1 python3 -X dev your_app.py
+
+# 3. Which system call is the process blocked in, and on which descriptor?
+sudo strace -p <pid>
+
+# 4. Which sockets exist, and how many bytes are queued (Recv-Q, Send-Q)?
+ss -tnp
+
+# 5. Run this lesson's regression tests (from the lesson folder).
+python3 -m unittest test_bounded_reply
+```
+
+In `py-spy dump`, a thread whose top frame is `recv` is waiting on a socket. In `strace -p`, a process sitting in `recvfrom` or `poll` is waiting in the kernel. In `ss`, a large `Recv-Q` means bytes arrived that your program has not read, and a growing `Send-Q` means the peer is not draining what you sent. Inside asyncio, `PYTHONASYNCIODEBUG=1` (or `loop.set_debug(True)`) logs any callback that runs longer than `loop.slow_callback_duration` (0.1 seconds by default), which is how a blocking call on the event-loop thread shows up. Lower that attribute while hunting.
+
+**The security failure.** A **slow-trickle (Slowloris-style) peer** opens connections and sends a byte every few seconds, forever. Without an overall deadline and a size limit, each connection holds a thread or buffer indefinitely. The real-world example's two bounds defend against exactly this attack.
+
 **When not to bother.** Keep a sequential job sequential when its waiting behavior is acceptable. Non-blocking mode introduces explicit retry and buffer state; it is useful when that control solves a real responsiveness or concurrency problem.
 
 ## Design perspective
@@ -650,11 +864,27 @@ flowchart TB
   C -->|no| E["Bounded workers for blocking calls"]
 ```
 <Fragment slot="guide">
-Start at the caller's responsiveness requirement, then follow the labeled branches to a strategy whose waiting location meets that requirement.
+**Components.** Two decisions (diamonds) and three strategies (boxes): blocking I/O with deadlines, an asynchronous client, and bounded workers.
+
+**How information moves.** Start at the top and answer each question with the labeled arrow. Each path ends at one strategy.
+
+**What each step means.** If the caller may wait, plain blocking calls with deadlines are enough. If it may not wait and a compatible asynchronous client exists, use that client's scheduling API. If the only available library blocks, run its calls on a bounded set of worker threads.
+
+**Why it is drawn this way.** The first question is about the caller's responsiveness need, not about socket flags. The mode follows from who may wait.
+
+**Simplification.** Real systems mix strategies, for example async handlers plus a worker pool for one blocking dependency. The tree also leaves out processes and CPU-bound work.
 </Fragment>
 </Figure>
 
 **Trade-off.** Each waiting worker uses a thread and its memory. Readiness scheduling lets many connections share a thread, but someone must manage retries and saved bytes. In either design, limit how many requests and queued bytes you accept.
+
+Where each leaf leads next:
+
+- **Blocking I/O with deadlines:** the bounded reader in the real-world example, and [process states](/learn/3-systems/processes/process-states/) for what the kernel does with the waiting thread.
+- **Use its scheduling API:** [the event loop](/learn/3-systems/async-io/the-event-loop/) in this module, and [asyncio fundamentals](/learn/1-python/concurrency/asyncio-fundamentals/) for the Python API.
+- **Bounded workers:** the [C10K problem](/learn/3-systems/async-io/c10k-problem/) shows what unbounded thread-per-connection costs, and [asyncio's blocking-code guidance](https://docs.python.org/3.13/library/asyncio-dev.html#running-blocking-code) shows how to hand a blocking call to a worker thread.
+
+**Architectural impact.** Choosing non-blocking pushes per-connection state machines and buffers into your design: every connection needs a place for partial reads, unsent bytes and a deadline. Choosing blocking workers pushes capacity planning into thread limits instead: the worker count and queue length become the main knobs for memory and for how many slow peers you can absorb.
 
 <Callout type="design" title="The design-review question">
 “When this call cannot progress, who waits, who retries, and who owns the unfinished bytes?” Follow with: “What bounds the wait and the retained memory?” A mode flag alone answers only the first part.

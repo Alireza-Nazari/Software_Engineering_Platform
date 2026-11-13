@@ -11,6 +11,14 @@ import json
 import sqlite3
 
 
+class WebhookError(ValueError):
+    """A request this endpoint must refuse. `status` is the HTTP reply."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def connect() -> sqlite3.Connection:
     db = sqlite3.connect(":memory:")
     db.executescript("""
@@ -28,6 +36,10 @@ def connect() -> sqlite3.Connection:
         );
         CREATE TABLE suppressed (
             recipient TEXT PRIMARY KEY
+        );
+        CREATE TABLE quarantine (
+            event_id TEXT PRIMARY KEY,
+            payload BLOB NOT NULL
         );
         INSERT INTO sent VALUES ('m-7', 'ada@example.test');
     """)
@@ -48,12 +60,12 @@ def receive(
     now: int,
 ) -> str:
     if len(raw) > 4096:
-        raise ValueError("body too large")
+        raise WebhookError("body too large", 413)
     expected = signature(raw, timestamp, secret)
     if not hmac.compare_digest(expected, supplied_signature):
-        raise ValueError("bad signature")
+        raise WebhookError("bad signature", 401)
     if abs(now - timestamp) > 300:
-        raise ValueError("stale request")
+        raise WebhookError("stale request", 401)
 
     data = json.loads(raw)
     fields = ("event_id", "message", "recipient", "kind")
@@ -61,7 +73,7 @@ def receive(
         not isinstance(data.get(name), str) or not 1 <= len(data[name]) <= 320
         for name in fields
     ):
-        raise ValueError("invalid event")
+        raise WebhookError("invalid event", 422)
     event_id, message, recipient, kind = (data[name] for name in fields)
 
     # One commit covers both the deduplication record and its policy effect.
@@ -70,13 +82,21 @@ def receive(
             "SELECT 1 FROM sent WHERE message = ? AND recipient = ?",
             (message, recipient),
         ).fetchone() is None:
-            raise ValueError("unknown message or recipient")
+            # Permanent and not our caller's fault: keep the payload for
+            # review and acknowledge, so the provider does not retry forever.
+            db.execute(
+                "INSERT INTO quarantine VALUES (?, ?) ON CONFLICT DO NOTHING",
+                (event_id, raw),
+            )
+            return "quarantined"
         prior = db.execute(
             "SELECT payload FROM events WHERE event_id = ?", (event_id,)
         ).fetchone()
         if prior is not None:
+            # Lesson-only rule: compare raw bytes. A real adapter compares the
+            # provider's semantic fields, because retries may be re-enveloped.
             if prior[0] != raw:
-                raise ValueError("event ID reused with different payload")
+                raise WebhookError("event ID reused with different payload", 409)
             return "duplicate"
         db.execute(
             "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
@@ -88,6 +108,24 @@ def receive(
                 (recipient,),
             )
     return "recorded"
+
+
+def handle(
+    db: sqlite3.Connection,
+    raw: bytes,
+    timestamp: int,
+    supplied_signature: str,
+    secret: bytes,
+    now: int,
+) -> int:
+    """Map every outcome to the HTTP status the provider should see."""
+    try:
+        receive(db, raw, timestamp, supplied_signature, secret, now)
+    except WebhookError as error:
+        return error.status  # 4xx: retrying the same request cannot help
+    except sqlite3.Error:
+        return 500  # our storage failed: ask the provider to retry
+    return 200  # recorded, duplicate, or quarantined
 
 
 def may_send(db: sqlite3.Connection, recipient: str) -> bool:

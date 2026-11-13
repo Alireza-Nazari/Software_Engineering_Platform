@@ -4,7 +4,7 @@ import json
 import sqlite3
 import unittest
 
-from webhook_lab import connect, fixture, may_send, receive, signature
+from webhook_lab import connect, fixture, handle, may_send, receive, signature
 
 
 class BoundaryTests(unittest.TestCase):
@@ -54,10 +54,11 @@ class BoundaryTests(unittest.TestCase):
         event = json.loads(fixture("e1", "complaint"))
         event["recipient"] = "other@example.test"
         raw = json.dumps(event).encode()
-        with self.assertRaisesRegex(ValueError, "unknown message or recipient"):
-            receive(self.db, raw, self.now, signature(raw, self.now, self.secret),
-                    self.secret, self.now)
+        result = receive(self.db, raw, self.now,
+                         signature(raw, self.now, self.secret), self.secret, self.now)
+        self.assertEqual(result, "quarantined")
         self.assertEqual(self.count(), 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0], 1)
         self.assertTrue(may_send(self.db, "other@example.test"))
 
     def test_transaction_rolls_back_event_when_effect_fails(self) -> None:
@@ -91,6 +92,29 @@ class BoundaryTests(unittest.TestCase):
                 receive(self.db, raw, self.now, signature(raw, self.now, self.secret),
                         self.secret, self.now)
         self.assertEqual(self.count(), 0)
+
+    def test_status_mapping(self) -> None:
+        def status(raw: bytes, ts: int | None = None, sig: str | None = None) -> int:
+            ts = self.now if ts is None else ts
+            sig = signature(raw, ts, self.secret) if sig is None else sig
+            return handle(self.db, raw, ts, sig, self.secret, self.now)
+
+        good = fixture("e1", "delivered")
+        self.assertEqual(status(good), 200)
+        self.assertEqual(status(good), 200)  # duplicate is acknowledged
+        self.assertEqual(status(good, sig="0" * 64), 401)
+        self.assertEqual(status(good, ts=self.now - 301), 401)
+        self.assertEqual(status(b"[]"), 422)
+        self.assertEqual(status(b"x" * 4097), 413)
+        self.assertEqual(status(fixture("e1", "complaint")), 409)
+        stranger = json.loads(good)
+        stranger.update(event_id="e9", recipient="other@example.test")
+        self.assertEqual(status(json.dumps(stranger).encode()), 200)
+        self.db.execute("""
+            CREATE TRIGGER fail_events BEFORE INSERT ON events
+            BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;
+        """)
+        self.assertEqual(status(fixture("e5", "delivered")), 500)
 
 
 if __name__ == "__main__":

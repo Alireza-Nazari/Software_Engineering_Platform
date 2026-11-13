@@ -108,6 +108,9 @@ async function verifyFallbacks(browser: Browser) {
   assert.equal(missing, 'rgb(0, 0, 128)');
   assert.equal(invalid, 'rgb(18, 52, 86)');
   console.log(`fallbacks missing: ${missing}; invalid: ${invalid}`);
+  const unregisteredToken = await page.locator('#invalid').evaluate((e) => getComputedStyle(e).getPropertyValue('--ink'));
+  assert.equal(unregisteredToken, '12px');
+  console.log(`fallbacks unregistered getPropertyValue('--ink') on #invalid: "${unregisteredToken}"`);
   await page.locator('#invalid').evaluate((element: HTMLElement) => {
     element.style.setProperty('--ink', '#006644');
   });
@@ -178,7 +181,13 @@ async function verifyRegistered(browser: Browser) {
   const plain = await color(page, '#plain');
   assert.equal(bad, 'rgb(0, 0, 128)');
   assert.equal(plain, 'rgb(0, 0, 128)');
-  console.log(`registered bad (--ink: 12px dropped at parse time): ${bad}; plain: ${plain}`);
+  console.log(`registered bad (--ink: 12px invalid at computed-value time, so --ink is unset): ${bad}; plain: ${plain}`);
+  const registeredToken = await page.locator('#bad').evaluate((e) => getComputedStyle(e).getPropertyValue('--ink'));
+  assert.equal(registeredToken, 'rgb(0, 0, 128)');
+  console.log(`registered getPropertyValue('--ink') on #bad: "${registeredToken}"`);
+  const again = await color(page, '#again');
+  assert.equal(again, 'rgb(0, 128, 0)');
+  console.log(`registered earlier --ink: red is not revived; #again: ${again}`);
   const scope = await page.evaluate(() => {
     const outer = document.querySelector('#outer')!;
     const inner = document.querySelector('#inner')!;

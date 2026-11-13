@@ -1,0 +1,888 @@
+---
+id: s5/integrations/payment-flows
+code: "5.20.06"
+title: "Payment flows Stripe-style: idempotency keys and webhooks for state"
+description: "Build a payment flow that survives lost responses, repeated notifications, and crashes without paying or fulfilling twice."
+stage: 5
+module: integrations
+slug: payment-flows
+order: 6
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-13
+syllabusItems: [S5-M08-I048, S5-M08-I049, S5-M08-I050]
+prerequisites:
+  - s5/integrations/mocking-external-apis
+  - s5/webhooks-and-other-styles/receiving-webhooks
+related: [s5/integrations/timeouts-and-retries]
+usedLater: [s5/integrations/card-data-pci-reconciliation]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [payments, idempotency, webhooks, stripe, transactions]
+objectives:
+  - "Trace a payment from order creation through customer confirmation to fulfillment."
+  - "Choose a stable idempotency key and explain what to do after an ambiguous timeout."
+  - "Separate request deduplication, event deduplication, and order-level fulfillment protection."
+  - "Implement and test an atomic payment-state update with queued fulfillment."
+  - "Diagnose duplicate and out-of-order notifications without trusting browser redirects."
+mastery:
+  recognize:
+    - "Identify order IDs, provider object IDs, request keys, and event IDs in a payment trace."
+  explain:
+    - "Explain why a timeout leaves the outcome unknown and why a redirect cannot prove payment."
+  implement:
+    - "Commit event processing, the paid transition, and a fulfillment task in one transaction."
+  debug:
+    - "Reproduce a duplicate fulfillment and a crash between writes, then verify the fixes."
+  design:
+    - "Place durable records and uniqueness constraints at the request and fulfillment boundaries."
+  evaluate:
+    - "Reject a design that uses a fresh retry key, arrival order, or event IDs alone for correctness."
+references:
+  - title: "The Payment Intents API"
+    author: Stripe
+    type: docs
+    url: https://docs.stripe.com/payments/payment-intents
+    section: "Creating a PaymentIntent; Best practices; Passing the client secret to the client side"
+    version: "Stripe API v1 concepts; rolling documentation checked 2026-11-12"
+    why: "Explains the provider object that connects attempts for a purchase and the browser/server boundary."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Idempotent requests"
+    author: Stripe
+    type: docs
+    url: https://docs.stripe.com/api/idempotent_requests
+    section: "API v1 response reuse, parameter comparison, retention, and execution boundaries"
+    version: "Stripe API v1 semantics; rolling documentation checked 2026-11-12"
+    why: "Defines the limits of request retries, including cached errors and expired keys."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Receive Stripe events in your webhook endpoint"
+    author: Stripe
+    type: docs
+    url: https://docs.stripe.com/webhooks
+    section: "Event ordering; Handle duplicate events (two separate Event objects for one change); Handle events asynchronously; Verify webhook signatures"
+    version: "API v1 snapshot-event behavior; rolling documentation checked 2026-11-12"
+    why: "Documents duplicate and unordered delivery and the authentication boundary before processing."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "How Payment Intents and Setup Intents work"
+    author: Stripe
+    type: docs
+    url: https://docs.stripe.com/payments/paymentintents/lifecycle
+    section: "Lifecycle: requires action, processing, succeeded, and canceled"
+    version: "PaymentIntent lifecycle; rolling documentation checked 2026-11-12"
+    why: "Distinguishes a payment still needing action from one that permits fulfillment."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Implementing Stripe-like Idempotency Keys in Postgres"
+    author: Brandur Leach
+    type: article
+    url: https://brandur.org/idempotency-keys
+    section: "Whole article: atomic phases, recovery points, and the idempotency key table"
+    version: "Published 2017; checked 2026-11-13"
+    why: "A second engineer's design for the same problem, showing a stored key row, transaction boundaries and a recovery process outside Stripe's own docs."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+## Why this matters
+
+A customer buys a $25 book, the payment provider accepts the payment, and your server loses the response. Retrying as a new purchase can charge twice; refusing every retry can leave the order stuck. Later, two notifications about the same payment can ship two books unless your application protects fulfillment separately.
+
+## Where it fits
+
+[Mocking external APIs](/learn/5-backend/integrations/mocking-external-apis/) supplies failure simulations; [receiving webhooks](/learn/5-backend/webhooks-and-other-styles/receiving-webhooks/) supplies verification and acknowledgment. Here they protect one rule: one paid order causes one **fulfillment**, such as shipping a book.
+
+Next, [card-data boundaries and reconciliation](/learn/5-backend/integrations/card-data-pci-reconciliation/) covers protecting payment details and comparing local records with provider records to repair gaps.
+
+<Figure caption="From reliable messages to reliable orders" alt="API testing and webhook verification both lead to payment-state handling, which leads to reconciliation.">
+```mermaid alt="API testing and webhook verification feed payment-state handling, followed by reconciliation."
+flowchart TB
+  T["API testing"] -->|simulate failures| P["Payment-state handling"]
+  W["Webhook verification"] -->|trust incoming events| P
+  P -->|compare stored results| R["Reconciliation"]
+```
+<Fragment slot="guide">
+**Components.** The boxes represent API testing, webhook verification, payment-state handling, and reconciliation.
+
+**How information moves.** Testing and verification feed payment-state handling; its records support reconciliation.
+
+**What each step means.** Rehearse failures, authenticate notifications, protect orders, then compare records with the provider.
+
+**Why it is drawn this way.** Two incoming arrows show this lesson's prerequisites; this is a learning map, not runtime architecture.
+
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a restaurant with four numbers:
+
+- **Order slip 42** identifies your purchase: the *order ID*.
+- **Request stub A-7** identifies the payment operation across attempts: the *idempotency key*.
+- **Register entry 9001** locates the payment: the *provider object ID*.
+- **Kitchen call 118** identifies a payment announcement: the *event ID*.
+
+If you cannot hear the cashier's answer, present A-7 again: “already rung up, entry 9001.” Presenting a new stub B-9 could ring up a second meal.
+
+The kitchen hears call 118 twice, then another call, 119, about the same slip. Remembering calls prevents repeated announcements from causing work. Remembering completed slips prevents different announcements from producing two meals for one purchase.
+
+Your server sends requests like the customer at the register and receives notifications like the kitchen. The **payment provider** is the cashier; a **webhook** is its HTTP notification to your server.
+
+This tiny model protects the kitchen side. Predict the final number before running it.
+
+```python run title="One order, two notifications"
+fulfilled: set[str] = set()
+for order_id in ["order-42", "order-42"]:
+    if order_id not in fulfilled:
+        fulfilled.add(order_id)
+print(len(fulfilled))
+```
+
+```output
+1
+```
+
+This set forgets everything when the process stops and does not coordinate multiple servers. It illustrates the identity rule; the database example adds the missing persistence and atomic writes.
+
+## Core explanation
+
+### Follow one purchase
+
+A **PaymentIntent** is Stripe's record of payment attempts for a purchase. Example: save `pi_demo` for the $25 book so an interrupted checkout can resume it. Creating this record does not establish payment.
+
+**Confirmation** asks the provider to attempt payment with the selected method. Example: confirming `pi_demo` may open a bank authentication prompt.
+
+A **client secret** gives the intended customer's browser limited access to that payment. Example: the browser uses `pi_demo`'s secret to finish checkout. Keep it out of logs and URLs; it is not your server API credential.
+
+**Metadata** attaches your labels to the provider object: set `metadata[order_id]=order-42` when creating it. **Search** locates objects by a query, for example `metadata['order_id']:'order-42'`. After a lost response, recover the ID through a webhook or [PaymentIntent search](https://docs.stripe.com/api/payment_intents/search); search can lag behind writes. Verify account, amount, and currency before saving a recovered mapping. The lab assumes that mapping already exists.
+
+For our $25 order:
+
+1. Authenticate the customer; calculate and store `2500` and `usd` on the server. For USD, the units are cents.
+2. Save a stable request key for this order's creation operation before contacting the provider.
+3. Create or retrieve the payment object and save its ID; browser refreshes resume it.
+4. Let provider checkout collect payment details and authentication. The browser displays progress but cannot mark orders paid.
+5. Verify the success notification and match account, object, amount, and currency to the order.
+6. **Atomically** record payment and schedule fulfillment: all local changes commit together or none do.
+
+Stripe recommends Checkout Sessions for most integrations. This lesson uses lower-level PaymentIntents to expose reliability mechanisms that also apply to Checkout. [Payment Intents guide](https://docs.stripe.com/payments/payment-intents).
+
+> **Out of scope:** refunds, disputes, and separate authorization/capture need additional records and rules. Here we model one complete payment per order.
+
+### Keep four identities separate
+
+| Identity | Example in this lesson | What repetition it controls |
+|---|---|---|
+| Order ID | `order-42` | Repeated fulfillment of one purchase |
+| Request idempotency key | `order-42:create:v1` (teaching value) | Retries of one provider operation |
+| Provider object ID | `pi_demo` | Locating the same payment over time |
+| Event ID | `evt-1` | Redelivery of one notification |
+
+These are teaching values. Generate a random V4 UUID once and store it before sending. Keys must be unique across the Stripe account, no longer than 255 characters, and contain no personal data. Deterministic order-based keys can collide after ID resets or across applications sharing an account, replaying another operation or causing a parameter error.
+
+```python run title="Store the key on the operation row"
+import uuid
+
+operation = {"order_id": "order-42", "kind": "create", "idempotency_key": str(uuid.uuid4())}
+print(sorted(operation), len(operation["idempotency_key"]))
+```
+
+```output
+['idempotency_key', 'kind', 'order_id'] 36
+```
+
+The cell prints the stored columns and key length because the UUID varies. Different operations, such as creation and confirmation, need different keys; retries read the original key instead of generating another.
+
+**Idempotent** means repeating an operation has the same intended effect as doing it once. **Deduplication** recognizes repeated identities. Stripe API v1 saves a key's response once execution begins, including `500` responses; changing parameters causes an error. Validation failures and concurrent execution conflicts do not save results. Keys may be pruned after at least 24 hours. These [API v1 rules](https://docs.stripe.com/api/idempotent_requests) are not permanent purchase history.
+
+A timeout leaves an **unknown outcome**. Retry with the saved key and unchanged parameters, or retrieve the known object. After key expiry, investigate before creating another operation. Resolve the old outcome before changing the amount and key.
+
+### Separate payment state from delivery state
+
+Our order's payment state is `pending` or `paid`; fulfillment has a separate task. The provider has more states: `requires_payment_method` needs details, `requires_action` needs customer authentication, `processing` awaits a result, and `succeeded` completes payment. Most integrations skip `requires_confirmation` by submitting a method at confirmation. [PaymentIntent lifecycle](https://docs.stripe.com/payments/paymentintents/lifecycle).
+
+Events are evidence, not unconditional overwrite instructions. An old `processing` event must not demote a paid order. Refunds and disputes need separate transitions beyond this model.
+
+| Situation | Wrong approach | Reliable approach |
+|---|---|---|
+| Lost create response | Retry with a new key | Resume the stored operation |
+| Success page loads | Trust `paid=true` in the URL | Read server-side order status |
+| Repeated notification | Send another shipment | Check event and business identities |
+| Old pending notification | Replace the latest local state | Apply allowed transitions |
+| Crash during processing | Save “processed” separately | Commit related writes together |
+
+## Diagrams and flows
+
+<Figure caption="A payment can finish after the browser disappears" alt="The browser requests checkout, the app stores an operation and contacts the provider, then the provider completes payment with the customer and sends a webhook to the app. The app stores the event before acknowledging it and later commits payment and fulfillment work.">
+```mermaid alt="Browser, app, database, and provider exchange checkout requests, confirmation, and a success webhook; durable writes allow fulfillment after the browser leaves."
+sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant D as Database
+  participant P as Provider
+  B->>A: 1. Checkout order
+  A->>D: 2. Save order and request key
+  A->>P: 3. Create payment with key
+  P-->>A: Payment object ID
+  A->>D: Save object ID
+  A-->>B: 4. Open provider checkout
+  B->>P: Confirm and authenticate
+  P-->>A: 5. Signed success webhook
+  A->>D: Store verified event durably
+  A-->>P: Acknowledge receipt
+  A->>D: 6. Commit paid state and fulfillment task
+```
+<Fragment slot="guide">
+**Components.** Browser, app, database, and provider participate; the app includes a **background worker** that processes saved work after the request ends.
+
+**How information moves.** The app saves a key before requesting payment, then stores verified webhooks before acknowledging them. A worker later commits payment and fulfillment work.
+
+**What each step means.** Stored identities recover lost responses; an early webhook with no local mapping is retained for investigation without fulfillment. The lab records that hold in `needs_review`.
+
+**Why it is drawn this way.** The provider supplies payment evidence independently of whether the browser remains connected.
+
+**Simplification.** Inbox polling, outbox dispatch, and bank interactions are omitted.
+
+</Fragment>
+</Figure>
+
+<Figure caption="Selected provider states: the common path skips confirmation as a separate state" alt="A payment starts needing a payment method. Confirming with a method leads to customer action, processing, or success. Failures return to needing a method, and the confirmation state is often skipped. Cancellation is allowed from requires_payment_method, requires_confirmation, requires_action, requires_capture, and rarely processing; this subset omits requires_capture and processing cancellation.">
+```mermaid alt="Confirmation leads to action, processing, or success; failures return to needing a method. Cancellation is allowed from requires_payment_method, requires_confirmation, requires_action, requires_capture, and rarely processing; this subset omits requires_capture and processing cancellation."
+stateDiagram-v2
+  [*] --> requires_payment_method: create
+  requires_payment_method --> requires_action: confirm with method; action needed
+  requires_payment_method --> processing: confirm with method; delayed result
+  requires_payment_method --> succeeded: confirm with method; immediate result
+  requires_action --> processing: action completed; delayed result
+  requires_action --> succeeded: action completed; immediate result
+  requires_action --> requires_payment_method: authentication fails
+  processing --> succeeded: payment succeeds
+  processing --> requires_payment_method: attempt fails
+  requires_payment_method --> requires_confirmation: attach method only; often skipped
+  requires_confirmation --> requires_action: confirm; action needed
+  requires_confirmation --> processing: confirm; delayed result
+  requires_confirmation --> succeeded: confirm; immediate result
+  requires_confirmation --> requires_payment_method: decline
+  requires_payment_method --> canceled: cancel before payment
+  requires_action --> canceled: cancel
+  requires_confirmation --> canceled: cancel before payment
+```
+<Fragment slot="guide">
+**Components.** Boxes are PaymentIntent states; cancellation is allowed from `requires_payment_method`, `requires_confirmation`, `requires_action`, `requires_capture`, and in rare cases `processing`. This subset omits `requires_capture` and cancellation from `processing`.
+
+**How information moves.** Confirmation leads to action, processing, or success; failure returns to needing a method. The drawn cancellation arrows end at `canceled`.
+
+**What each step means.** Only `succeeded` permits our paid transition; action and processing still await completion.
+
+**Why it is drawn this way.** Direct edges show the common path; `requires_confirmation` is a detour for separately attaching a method.
+
+**Simplification.** This is a selected-path diagram, not the complete transition graph.
+
+</Fragment>
+</Figure>
+
+See the [cancellation reference](https://docs.stripe.com/api/payment_intents/cancel) for the omitted cancellation cases.
+
+<Stepper title="Follow one lost response, one duplicate event, and one crash">
+<Step title="1. Provider accepts; response disappears">
+
+| Record | State after this step |
+|---|---|
+| Local operation | Saved key; result unknown |
+| Provider | One payment object exists |
+| Order | Pending |
+
+The network failure changes what the app knows, not necessarily what the provider did.
+</Step>
+<Step title="2. App retries the saved operation">
+
+| Record | State after this step |
+|---|---|
+| Local operation | Same key; provider ID now recorded |
+| Provider | Same payment object |
+| Order | Pending until payment is established |
+
+The retry recovers an identity; it does not itself establish successful payment.
+</Step>
+<Step title="3. Success arrives twice">
+
+| Record | State after processing |
+|---|---|
+| Event record | One processed event ID |
+| Order | Paid |
+| Fulfillment task | One task for this order |
+
+Predict these rows before advancing: the first delivery changes state; the second finds the saved result. These tables are snapshots of the local bookkeeping, not additional provider states.
+</Step>
+<Step title="4. Worker crashes after the paid UPDATE">
+
+| Record | State after the rollback |
+|---|---|
+| Event record | Marker rolled back; event not seen |
+| Order | Still pending |
+| Fulfillment task | None |
+
+The paid `UPDATE` ran, but the crash happened before the commit, so the event marker, the order and the outbox all roll back together. Nothing is half done.
+</Step>
+<Step title="5. The retry completes all three">
+
+| Record | State after the retry |
+|---|---|
+| Event record | One processed event ID |
+| Order | Paid |
+| Fulfillment task | One task for this order |
+
+The retry sees an event it has never recorded, so it repeats all three writes in one commit.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All 9 runnable cells in this lesson were run on **CPython 3.13.1** with **SQLite 3.45.3**; the cells and exercise solutions pass **mypy 2.4.1** with strict checking. They use the standard library, run offline, and never move money. The models are original teaching code, not a Stripe SDK or a complete HTTP integration. Provider descriptions use the API v1 contracts checked on November 12, 2026; production integrations must pin their SDK and event/API versions.
+
+### Minimal: give every retry the same identity
+
+The key identifies the operation. `setdefault` stores a value only when a key is absent.
+
+```python run title="Retry the same operation"
+operations: dict[str, str] = {}
+
+def create(key: str) -> str:
+    return operations.setdefault(key, f"pi_{len(operations) + 1}")
+
+print(create("order-42:create:v1"))
+print(create("order-42:create:v1"))
+print("objects:", len(operations))
+```
+
+```output
+pi_1
+pi_1
+objects: 1
+```
+
+**Execution flow:** the first call stores an object ID; the second returns it. A new key would create another object. This single-process model has no expiry or concurrent calls.
+
+### Intermediate 1: lose the response after committing
+
+Store the parameters alongside the result so a reused key cannot silently change the purchase. The deliberate timeout occurs after the fake provider saves its result.
+
+```python run title="An ambiguous timeout"
+class Provider:
+    def __init__(self) -> None:
+        self.saved: dict[str, tuple[int, str, str]] = {}
+
+    def create(self, key: str, amount: int, currency: str, *, lose: bool = False) -> str:
+        if key in self.saved:
+            old_amount, old_currency, intent = self.saved[key]
+            if (amount, currency) != (old_amount, old_currency):
+                raise ValueError("key reused with different parameters")
+            return intent
+        intent = f"pi_{len(self.saved) + 1}"
+        self.saved[key] = (amount, currency, intent)
+        if lose:
+            raise TimeoutError("response lost")
+        return intent
+
+provider = Provider()
+key = "order-42:create:v1"
+try:
+    provider.create(key, 2500, "usd", lose=True)
+except TimeoutError:
+    print("outcome unknown")
+print("retry:", provider.create(key, 2500, "usd"))
+try:
+    provider.create(key, 3000, "usd")
+except ValueError as error:
+    print(error)
+print("objects:", len(provider.saved))
+```
+
+```output
+outcome unknown
+retry: pi_1
+key reused with different parameters
+objects: 1
+```
+
+**Common mistake:** generating a new key in the exception handler. That would bypass the saved result. The fake omits cached HTTP errors and retention; use it to test your application's identity handling, not to certify provider compatibility.
+
+### Intermediate 2: two more rows of the table
+
+The “Old pending notification” row needs an allowed transition: ignore `processing`, and change only a pending order to paid on verified success. Inputs here have already passed the account, object, amount, and currency checks.
+
+```python run title="Old pending notification"
+import sqlite3
+
+def apply_notification(db: sqlite3.Connection, order_id: str, status: str) -> int:
+    if status != "succeeded":
+        return 0
+    with db:
+        return db.execute(
+            "UPDATE orders SET state = 'paid' WHERE id = ? AND state = 'pending'",
+            (order_id,),
+        ).rowcount
+
+db = sqlite3.connect(":memory:", autocommit=False)
+db.execute("CREATE TABLE orders (id TEXT PRIMARY KEY, state TEXT)")
+db.executemany(
+    "INSERT INTO orders VALUES (?, ?)",
+    [("order-42", "paid"), ("order-43", "pending")],
+)
+db.commit()
+for label, order_id, status in [
+    ("late processing", "order-42", "processing"),
+    ("pending success", "order-43", "succeeded"),
+    ("repeated success", "order-43", "succeeded"),
+]:
+    rowcount = apply_notification(db, order_id, status)
+    row = db.execute("SELECT state FROM orders WHERE id = ?", (order_id,)).fetchone()
+    assert row is not None
+    print(f"{label}:", rowcount, row[0])
+db.close()
+```
+
+```output
+late processing: 0 paid
+pending success: 1 paid
+repeated success: 0 paid
+```
+
+**Execution flow:** the late processing event changes zero rows, success moves a pending order to paid, and the SQL guard blocks a repeated paid transition.
+
+The “Success page loads” row uses the order state read by your server after checking ownership; the query string supplies no payment evidence.
+
+```python run title="Success page loads"
+def success_page(order_state: dict[str, str], query: dict[str, str]) -> str:
+    # Query parameters are untrusted and do not determine payment state.
+    if order_state["state"] == "paid":
+        return "thanks, order paid"
+    return "waiting for payment confirmation"
+
+print(success_page({"state": "pending"}, {"paid": "true"}))
+print(success_page({"state": "paid"}, {}))
+```
+
+```output
+waiting for payment confirmation
+thanks, order paid
+```
+
+**Execution flow:** a pending order with `?paid=true` still waits for confirmation, while the server's paid record produces the thank-you message.
+
+### Debugging: event identity is not order identity
+
+Two different notifications can concern the same purchase. This deliberately buggy handler deduplicates event IDs but queues fulfillment again for a new event ID.
+
+```python run title="Reproduce and fix duplicate fulfillment"
+events = [("evt-1", "order-42"), ("evt-1", "order-42"), ("evt-2", "order-42")]
+seen: set[str] = set()
+buggy_jobs: list[str] = []
+for event_id, order_id in events:
+    if event_id not in seen:
+        seen.add(event_id)
+        buggy_jobs.append(order_id)
+print("buggy:", buggy_jobs)
+
+paid: set[str] = set()
+fixed_jobs: list[str] = []
+for event_id, order_id in events:
+    if order_id not in paid:
+        paid.add(order_id)
+        fixed_jobs.append(order_id)
+print("fixed:", fixed_jobs)
+```
+
+```output
+buggy: ['order-42', 'order-42']
+fixed: ['order-42']
+```
+
+To diagnose duplicate shipments:
+
+1. **Group jobs by order.** `order-42` has two in the buggy run.
+2. **Compare event IDs.** Distinct `evt-1` and `evt-2` both pass event deduplication.
+3. **Find the missing guard.** Nothing checks whether the order was fulfilled.
+4. **Enforce the business identity.** Make the outbox's order ID unique across workers.
+5. **Test both repetitions.** Replay one event twice, then two distinct events for one order.
+
+### Advanced: let a constraint pick the winner
+
+Two workers can both read “no fulfillment exists.” A primary key still permits only one insertion. These SQLite connections share a temporary file; each statement commits independently, releasing its locks.
+
+```python run title="Two workers, one winner"
+import sqlite3
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / "shop.db"
+    setup = sqlite3.connect(path)
+    setup.execute("CREATE TABLE outbox (order_id TEXT PRIMARY KEY, worker TEXT)")
+    setup.commit()
+    setup.close()
+
+    # isolation_level=None: each statement commits on its own, so no read lock is held.
+    a = sqlite3.connect(path, isolation_level=None)
+    b = sqlite3.connect(path, isolation_level=None)
+
+    def has_task(db: sqlite3.Connection) -> bool:
+        row = db.execute("SELECT 1 FROM outbox WHERE order_id = 'order-42'").fetchone()
+        return row is not None
+
+    print("A sees a task:", has_task(a))
+    print("B sees a task:", has_task(b))
+    for name, db in (("A", a), ("B", b)):
+        try:
+            db.execute("INSERT INTO outbox VALUES ('order-42', ?)", (name,))
+            print(name, "inserted")
+        except sqlite3.IntegrityError as error:
+            print(name, "rejected:", error)
+    count, winner = a.execute("SELECT COUNT(*), MIN(worker) FROM outbox").fetchone()
+    print("tasks:", count, "winner:", winner)
+    a.close()
+    b.close()
+```
+
+```output
+A sees a task: False
+B sees a task: False
+A inserted
+B rejected: UNIQUE constraint failed: outbox.order_id
+tasks: 1 winner: A
+```
+
+**Execution flow:** both workers decide to insert, but the database rejects the second with `sqlite3.IntegrityError`. The loser recognizes an existing task. Real scheduling can pick either winner; this loop makes A win for stable output.
+
+### Real world: commit the local consequences together
+
+An **outbox** stores work for later delivery, using the unique order key demonstrated above. A **transaction** commits the event marker, paid transition, and task together: the [transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html).
+
+`VerifiedSuccess` represents input after signature, event-type, account, and test-mode checks; the class does not perform them. The worker matches intent, amount, and currency. Unknown or mismatched payments commit a `needs_review` record and event marker without fulfillment. This model assumes one account and one complete payment per order.
+
+```python run title="payment_model.py"
+"""Offline payment-state model; no network, credentials, or real money."""
+
+import sqlite3
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class VerifiedSuccess:
+    event_id: str
+    intent_id: str
+    amount_received: int
+    currency: str
+
+
+def database() -> sqlite3.Connection:
+    db = sqlite3.connect(":memory:", autocommit=False)
+    db.execute(
+        "CREATE TABLE orders (id TEXT PRIMARY KEY, intent_id TEXT UNIQUE, "
+        "amount INTEGER, currency TEXT, state TEXT)"
+    )
+    db.execute("CREATE TABLE seen (event_id TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE needs_review (event_id TEXT PRIMARY KEY, reason TEXT)")
+    db.execute("CREATE TABLE outbox (order_id TEXT PRIMARY KEY, action TEXT)")
+    db.execute(
+        "INSERT INTO orders VALUES (?, ?, ?, ?, ?)",
+        ("order-42", "pi_demo", 2500, "usd", "pending"),
+    )
+    db.commit()
+    return db
+
+
+def apply_success(
+    db: sqlite3.Connection, event: VerifiedSuccess, *, crash: bool = False
+) -> str:
+    # Input comes from a verified success event for our one test account.
+    with db:
+        inserted = db.execute(
+            "INSERT INTO seen VALUES (?) ON CONFLICT(event_id) DO NOTHING",
+            (event.event_id,),
+        )
+        if inserted.rowcount == 0:
+            return "duplicate event"
+        row = db.execute(
+            "SELECT id, amount, currency, state FROM orders WHERE intent_id = ?",
+            (event.intent_id,),
+        ).fetchone()
+        if row is None:
+            db.execute(
+                "INSERT INTO needs_review VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
+                (event.event_id, "unknown intent"),
+            )
+            return "held for review"
+        order_id, amount, currency, state = row
+        if (event.amount_received, event.currency) != (amount, currency):
+            db.execute(
+                "INSERT INTO needs_review VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
+                (event.event_id, "payment mismatch"),
+            )
+            return "held for review"
+        if state == "paid":
+            return "already paid"
+        updated = db.execute(
+            "UPDATE orders SET state = 'paid' WHERE id = ? AND state = 'pending'",
+            (order_id,),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("unexpected order state")
+        if crash:
+            raise RuntimeError("simulated interruption")
+        db.execute("INSERT INTO outbox VALUES (?, ?)", (order_id, "fulfill"))
+        return "paid and queued"
+
+
+def main() -> None:
+    db = database()
+    print(apply_success(db, VerifiedSuccess("evt-4", "pi_demo", 1, "usd")))
+    event = VerifiedSuccess("evt-1", "pi_demo", 2500, "usd")
+    try:
+        apply_success(db, event, crash=True)
+    except RuntimeError:
+        print("interrupted: rolled back")
+    print("after crash:", db.execute("SELECT state FROM orders").fetchone()[0])
+    print(apply_success(db, event))
+    print(apply_success(db, event))
+    print(apply_success(db, VerifiedSuccess("evt-2", "pi_demo", 2500, "usd")))
+    print("fulfillments queued:", db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+    print(apply_success(db, VerifiedSuccess("evt-3", "pi_other", 2500, "usd")))
+    print("needs review:", db.execute("SELECT COUNT(*) FROM needs_review").fetchone()[0])
+    db.close()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```output
+held for review
+interrupted: rolled back
+after crash: pending
+paid and queued
+duplicate event
+already paid
+fulfillments queued: 1
+held for review
+needs review: 2
+```
+
+**Execution flow:** the mismatch is held while the order is still pending. The crash then rolls back the valid event's marker and paid update; retry commits all three effects. Duplicate events and new events for a paid order create no task. The unknown intent is held too: two review records, one fulfillment. With `autocommit=False`, `with db:` commits normal returns and rolls back exceptions. [Python transaction documentation](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager).
+
+Redelivery of a held event returns `duplicate event`. Review therefore needs an explicit resolution path after correcting a mapping; blindly replaying the event cannot resolve it. A deployed version retains payloads in a durable **inbox**, incoming work storage; this in-memory model keeps only review IDs and reasons.
+
+The local commit cannot include a warehouse call. An outbox dispatcher may crash after sending but before recording delivery, so the warehouse needs a stable fulfillment key or delivery lookup. Low-volume systems can keep inbox and outbox tables in their existing database.
+
+## Mental model
+
+> Store the key before you send; store the event before you acknowledge; commit the event marker and its effects together.
+
+For outgoing requests, remember which operation you asked for. For incoming events, remember both the notification and the business action it caused. This is a simplification in two places. A remote side effect, such as a warehouse call, cannot join your local commit, so it needs its own key or lookup. And the provider's key memory expires, so your own operation row must outlive it.
+
+## How it works underneath
+
+The provider's operation and your database update commit independently. Local rollback cannot undo remote payment; a lost response hides the result without reversing it.
+
+Within your database, unique constraints arbitrate competing inserts, as the two-worker cell demonstrated. A failed transaction needs retry or investigation; it is not successfully processed.
+
+Verify signatures over the untouched body using the provider library and timestamp checks. Stripe allows duplicates and unordered delivery, including separate Event objects for one change; it recommends object ID plus event type to recognize those duplicates. Event timestamps are not safe sequence numbers. [Webhook reference](https://docs.stripe.com/webhooks).
+
+This hand-trimmed API v1 snapshot is illustrative, not captured output. Pin the API/event version and inspect each event's `api_version` (omitted here). [Event reference](https://docs.stripe.com/api/events/object).
+
+
+```json
+{
+  "id": "evt-1",
+  "type": "payment_intent.succeeded",
+  "data": {
+    "object": {
+      "id": "pi_demo",
+      "amount_received": 2500,
+      "currency": "usd",
+      "metadata": {"order_id": "order-42"}
+    }
+  }
+}
+```
+
+Store accepted work durably before acknowledging. Workers then own recovery: pre-commit crashes leave retryable inbox work; committed processing leaves a marker and either a task or review record. If storage fails, do not acknowledge. Reject invalid signatures; irrelevant valid types need no business work.
+
+An event **snapshot** describes state at creation. If a 10:00:01 `processing` event arrives after a 10:00:03 success, applying arrival order would erase payment. Our **monotonic** transition moves only from pending to paid. More complex lifecycles may require current provider state and **serialization**: conflicting workers take turns updating one object. A remote read alone cannot coordinate those local writes.
+
+## Misconceptions
+
+<Callout type="misconception" title="The timeout proves the charge failed">
+It proves only that this caller did not obtain a response in time. Recover the existing operation before attempting another purchase.
+</Callout>
+
+<Callout type="misconception" title="A fresh retry key is safer because it is unique">
+Uniqueness separates different operations. Stability connects attempts at the same operation. You need both properties at different moments.
+</Callout>
+
+<Callout type="misconception" title="The success page means I can ship">
+A browser can disappear before a redirect or request a URL without paying. Use server-side payment evidence. Stripe's Checkout guide requires webhooks alongside any redirect-triggered fulfillment. [Fulfill orders](https://docs.stripe.com/checkout/fulfillment).
+</Callout>
+
+<Callout type="misconception" title="A signed event must contain the newest state">
+A signature establishes authenticity, not freshness relative to other events. Keep allowed transition rules even for authentic messages.
+</Callout>
+
+<Callout type="misconception" title="Saving event IDs guarantees one shipment">
+Two event IDs can refer to the same order, and two workers can race. Protect the business action with its own durable identity and atomic write.
+</Callout>
+
+<Callout type="still-confused" title="Ask three different questions">
+Draw three columns: “What did I request?”, “What notification did I receive?”, and “What did I deliver?” Put the request key, event ID, and order ID in those columns. A repeated key answers the first question; a repeated event answers the second. Only the order's fulfillment record answers the third. Checking one column cannot replace checking another.
+
+Work through a lost create response, the same notification twice, and a different notification for the same order:
+
+| Request | Notification | Delivery |
+|---|---|---|
+| Send `A-7`; create response is lost | None yet | No task for `order-42` |
+| Send `A-7` again; recover the same payment object | None yet | Still no task |
+| No new request | First `evt-1` is recorded | Queue one task for `order-42` |
+| No new request | Repeated `evt-1` is caught | Keep the existing task |
+| No new request | New `evt-2` passes the event-ID check | `order-42` already has a task; queue nothing |
+
+The request column catches the repeated `A-7`, the notification column catches the repeated `evt-1`, and only the delivery column catches `evt-2` because `order-42` already has a task.
+</Callout>
+
+## In practice
+
+Run the companion model from the repository root on macOS or Linux:
+
+```bash
+python3 content/stages/5-backend/integrations/payment-flows/payment_model.py
+```
+
+It prints the nine lines shown above, including two holds and the review count; no account or credentials are needed.
+
+Use the [Stripe CLI](https://docs.stripe.com/stripe-cli) with a test-mode account to check your endpoint. It is not installed here, so these commands were not run; check `stripe --version` locally.
+
+```bash
+# 1. Forward test-mode events to your local endpoint (prints a signing secret)
+stripe listen --forward-to localhost:8000/webhooks
+
+# 2. In a second terminal, run a fixture that creates test-mode objects and emits several events, including payment_intent.succeeded
+stripe trigger payment_intent.succeeded
+
+# 3. Replay an event you already received, to test duplicate handling
+stripe events resend evt_REPLACE_WITH_REAL_ID
+```
+
+`listen` forwards events. `trigger` creates fixture objects and multiple events whose delivery order is not guaranteed. These objects do not match your orders: retain them for review without fulfillment. `resend` repeats an event ID from `listen`. [CLI trigger reference](https://docs.stripe.com/cli/trigger).
+
+- **Testing:** cover lost responses, duplicates, reversed delivery, mismatches, unknown objects, crashes, and competing workers.
+- **Logging:** correlate order, operation, object, and event IDs without secrets; monitor aging orders, inbox items, and tasks.
+- **Server checks:** verify ownership, price, account/mode, object, amount, and currency. Hold mismatches for review without fulfilling; test events cannot change live orders.
+- **Performance:** acknowledge durable acceptance, process in workers, index identities, and keep network calls outside locks.
+
+A small store can fulfill manually from verified provider records. Automated fulfillment still needs durable recovery, even at low traffic; a broker is optional.
+
+## Design perspective
+
+| Approach | Useful when | Cost or limit |
+|---|---|---|
+| Hosted checkout, manual fulfillment | Low volume and human delivery | Manual delay and record checking |
+| Hosted checkout, webhook worker | Standard checkout and automatic delivery | Durable event and task handling |
+| Custom payment UI, webhook worker | Product needs unsupported checkout behavior | More client and state integration work |
+| Provider lookup during recovery | Response or notification is missing | API calls, rate limits, and ambiguous cases |
+
+<Figure caption="Choose the smallest complete fulfillment workflow" alt="Choose manual handling if fulfillment is not automated. Otherwise choose hosted checkout when it fits, or a custom interface when required; both automatic paths need a durable webhook worker.">
+```mermaid alt="Manual fulfillment uses provider records; automated fulfillment chooses a hosted or custom interface and requires a durable webhook worker in both cases."
+flowchart TB
+  A{"Automatic fulfillment?"} -->|no| M["Hosted checkout and manual checks"]
+  A -->|yes| H{"Hosted interface fits?"}
+  H -->|yes| C["Hosted checkout"]
+  H -->|no| U["Custom payment interface"]
+  C -->|verified payment events| W["Durable worker and unique tasks"]
+  U -->|verified payment events| W
+```
+<Fragment slot="guide">
+**Components.** Two decisions choose manual checks, hosted checkout, or a custom interface; automatic paths share a worker.
+
+**How information moves.** Decide whether fulfillment is automatic, then whether hosted checkout fits.
+
+**What each step means.** A person checks records on the manual branch; a worker processes verified events on either automatic branch.
+
+**Why it is drawn this way.** Both interfaces need the same fulfillment protections.
+
+**Simplification.** Pricing, payment methods, and compliance are outside this decision.
+</Fragment>
+
+</Figure>
+
+**Where to go next from each leaf:**
+
+- Manual checks → [card-data boundaries and reconciliation](/learn/5-backend/integrations/card-data-pci-reconciliation/).
+- Hosted checkout / durable worker → [timeouts and retries](/learn/5-backend/integrations/timeouts-and-retries/) and [receiving webhooks](/learn/5-backend/webhooks-and-other-styles/receiving-webhooks/).
+- Custom payment interface → [card-data boundaries and reconciliation](/learn/5-backend/integrations/card-data-pci-reconciliation/).
+
+Stripe's [Checkout fulfillment guide](https://docs.stripe.com/checkout/fulfillment) shares one protected server function between webhooks and landing-page visits. Delayed methods may finish checkout before payment succeeds, so every trigger must check payment status and tolerate repetition.
+
+For independently delivered items, use a fulfillment identity such as order plus delivery unit. Define that rule in the schema and tests.
+
+<Callout type="design" title="The review question">
+“If this request or notification runs twice, or the process dies after any write, which durable record prevents a second charge or delivery, and which record lets unfinished work resume?”
+</Callout>
+
+## Exercises
+
+Start with the identity questions, then run the debugging and coding tests. Analyze the crash windows and evaluate retry-key schemes before designing the complete recovery flow.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology:** idempotency concerns repeated effects; deduplication recognizes repeated identities. A PaymentIntent records provider-side progress. An inbox stores incoming work, while an outbox stores outgoing work. A transaction protects related local changes; it does not include an unrelated remote service.
+
+| Field or operation | Remember |
+|---|---|
+| `Idempotency-Key` | Request header identifying one provider operation |
+| `payment_intent.succeeded` | Event type about successful payment, not an order ID |
+| `event.id` and provider object ID | Notification identity versus payment identity |
+| `with db:` with `autocommit=False` | Commit or roll back a group of SQLite writes |
+| `PRIMARY KEY` | Enforce unique identity in the database |
+| `UPDATE ... WHERE state = 'pending'` | Make the permitted transition explicit |
+
+Keep amount and currency together. Reuse an operation identity across retries. Test crashes between writes, not just HTTP errors. Preserve separate payment and fulfillment records so support can distinguish “paid but not delivered” from “not paid.”
+
+For an interview, explain why a timeout cannot authorize a new charge, why an event ID cannot alone prevent a second shipment, and why a local transaction cannot guarantee exactly one remote delivery. Each answer should identify the boundary where information or coordination is missing. These questions connect this lesson to retries, database constraints, and the next lesson's reconciliation work.
+
+<KeyPoints />
+
+## Go deeper
+
+Read the idempotency and lifecycle references together: a request result and a payment state answer different questions. The webhook and lifecycle references connect notifications to payment progress; the inline [Checkout fulfillment guide](https://docs.stripe.com/checkout/fulfillment) and [outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html) connect those facts to business actions.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a lost payment response and recover the original operation using its saved identity.
+- Process repeated or delayed notifications without duplicate fulfillment or a paid-state regression.
+- Demonstrate rollback after an interrupted update and explain how remaining work resumes.
+</Checkpoint>
+
+<MasteryChecklist />

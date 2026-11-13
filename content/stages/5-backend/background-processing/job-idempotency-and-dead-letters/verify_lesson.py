@@ -27,7 +27,7 @@ def verify_cells() -> None:
         text,
         re.S,
     )
-    assert len(cells) == 4
+    assert len(cells) == 5
     for title, source, expected in cells:
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", source],

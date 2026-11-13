@@ -109,8 +109,8 @@ def main() -> None:
         try:
             subject = verify(token, keys)
             print(f"{label}: accept {subject}")
-        except jwt.InvalidTokenError:
-            print(f"{label}: reject")
+        except jwt.InvalidTokenError as error:
+            print(f"{label}: reject ({error})")
 
 
 if __name__ == "__main__":

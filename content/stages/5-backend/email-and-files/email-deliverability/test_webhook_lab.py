@@ -93,6 +93,26 @@ class BoundaryTests(unittest.TestCase):
                         self.secret, self.now)
         self.assertEqual(self.count(), 0)
 
+    def test_invalid_json_has_no_effect(self) -> None:
+        for raw in (b"not json", b"\xff"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    handle(self.db, raw, self.now,
+                           signature(raw, self.now, self.secret), self.secret, self.now),
+                    422,
+                )
+                self.assertEqual(self.count(), 0)
+                self.assertEqual(
+                    self.db.execute("SELECT COUNT(*) FROM suppressed").fetchone()[0], 0,
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0], 0,
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT * FROM sent").fetchall(),
+                    [("m-7", "ada@example.test")],
+                )
+
     def test_status_mapping(self) -> None:
         def status(raw: bytes, ts: int | None = None, sig: str | None = None) -> int:
             ts = self.now if ts is None else ts

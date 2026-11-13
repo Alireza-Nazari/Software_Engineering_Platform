@@ -67,7 +67,10 @@ def receive(
     if abs(now - timestamp) > 300:
         raise WebhookError("stale request", 401)
 
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise WebhookError("invalid event", 422) from error
     fields = ("event_id", "message", "recipient", "kind")
     if not isinstance(data, dict) or any(
         not isinstance(data.get(name), str) or not 1 <= len(data[name]) <= 320

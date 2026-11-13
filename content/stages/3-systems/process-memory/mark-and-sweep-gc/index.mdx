@@ -1,0 +1,551 @@
+---
+id: s3/process-memory/mark-and-sweep-gc
+code: "3.04.11"
+title: "Tracing garbage collection: mark-and-sweep"
+description: "Trace references from roots, implement a small mark-and-sweep collector, and explain which memory it can reclaim and what collection costs."
+stage: 3
+module: process-memory
+slug: mark-and-sweep-gc
+order: 11
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-13
+syllabusItems: [S3-M02-I025-02]
+prerequisites: [s3/process-memory/reference-counting-gc]
+related: [s3/process-memory/memory-leaks, s3/process-memory/heap-fragmentation]
+usedLater: [s3/process-memory/generational-gc]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [memory, garbage-collection, reachability, mark-and-sweep, roots, cycles]
+objectives:
+  - "Identify roots and trace every reachable object in a small heap."
+  - "Explain why an unreachable cycle can be reclaimed even when its objects reference each other."
+  - "Implement marking with a worklist and sweep only after marking finishes."
+  - "Diagnose incomplete marking and unwanted retention through a cache."
+  - "Compare collection pauses, memory overhead, and fragmentation when choosing a memory strategy."
+mastery:
+  recognize:
+    - "Separate application roots, heap references, and collector bookkeeping in a diagram."
+  explain:
+    - "Trace a reachable chain and an unreachable cycle, explaining the fate of every object."
+  implement:
+    - "Write a collector model that handles shared children, cycles, and an empty root set."
+  debug:
+    - "Find a reachable descendant missed by a marker that scans only direct roots."
+  design:
+    - "Specify a cache eviction rule and explain how removing its references enables collection."
+  evaluate:
+    - "Estimate marking and sweeping work separately and explain why reclaimed space may remain inside the process."
+references:
+  - title: "Crafting Interpreters: Garbage Collection"
+    author: Robert Nystrom
+    type: book
+    url: https://craftinginterpreters.com/garbage-collection.html
+    section: "26.1 Reachability; 26.2 Marking the Roots; 26.3 Tracing Object References; 26.4 Sweeping Unused Objects"
+    version: "2021 book; online chapter checked 2026-11-13"
+    why: "Shows how a language implementation connects roots, object traversal, and sweeping."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "Conservative GC Algorithmic Overview"
+    author: Hans-J. Boehm
+    type: article
+    url: https://www.hboehm.info/gc/gcdescr.html
+    section: "Introduction; Mark phase; Sweep phase"
+    version: "Unversioned implementation overview; checked 2026-11-13"
+    why: "Connects the basic algorithm to real root scanning, mark bits, and free lists."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "gc — Garbage Collector interface"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/gc.html
+    section: "Module introduction; gc.collect; gc.isenabled; gc.get_referrers; gc.DEBUG_SAVEALL"
+    version: "Python 3.13; examples executed on CPython 3.13.1"
+    why: "Documents the Python interface and explains that cyclic collection supplements reference counting."
+    free: true
+    offline: true
+    license: "PSF License Version 2; documentation code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+## Why this matters
+
+An editor closes a document, but its objects still point to each other and occupy memory. Counting incoming references alone cannot show that the whole group is abandoned. Mark-and-sweep finds the objects the program can still reach, so an abandoned group can be reclaimed together. Understanding that rule also explains why a cache can keep unwanted objects alive through every collection.
+
+## Where it fits
+
+The previous lesson, [reference counting](/learn/3-systems/process-memory/reference-counting-gc/), tracks how many references point to an object. This lesson changes the question to whether a path from the running program reaches it. The next lesson introduces [generational collection](/learn/3-systems/process-memory/generational-gc/): organizing collection around object ages to avoid examining the entire heap every time.
+
+```mermaid caption="From reference counts to tracing, then collection by age" alt="Reference counting leads to mark-and-sweep through the problem of abandoned cycles; mark-and-sweep leads to generational collection through the cost of scanning memory."
+flowchart TB
+  RC["Reference counting"] -->|abandoned cycles| MS["Mark-and-sweep"]
+  MS -->|reduce repeated scanning| GEN["Generational collection"]
+```
+
+Read downward: each box is a collection strategy, and each labeled arrow names the problem that motivates the next lesson.
+
+## Intuitive explanation
+
+Imagine a filing cabinet. Your desk has a list of folders you still use. Each folder may contain slips naming other folders it needs. To clean the cabinet, put a sticker on every folder listed on the desk. Open those folders, follow their slips, and keep sticking and opening newly found folders. When there are no new folders to open, remove every folder without a sticker.
+
+Two forgotten folders may name each other. That does not save them: neither folder is reachable from the desk list. The slips inside an abandoned group do not create a new starting point.
+
+Now replace folders with objects in the **heap**, the region used for dynamically allocated objects. Slips become references. The desk list becomes the collector's starting references, called **roots**. Stickers become marks recording that an object was reached during this collection.
+
+Use four objects throughout the lesson. A root points to A; A points to B. Separately, C points to D and D points to C. Starting at the root reaches A and B. Nothing leads from that starting point to C or D. The collector keeps A and B and reclaims C and D, even though each abandoned object has an incoming reference.
+
+## Core explanation
+
+### Reachability is a path, not a count
+
+An **object graph** is a drawing of objects as nodes and references as directed edges. A **reachable** object has a path from a root, following references in their direction. A root's immediate target is reachable too. **Garbage** means objects outside that reachable set, within the heap being collected.
+
+A **strong reference** keeps its target alive when the reference is part of a reachable path. All edges in our model are strong. A **cycle** is a path that returns to an earlier object. A cycle can be reachable or unreachable; its shape alone does not decide its fate.
+
+Roots can come from active execution state, globals, and runtime handles that keep objects accessible. A local variable is one possible root slot, not the definition of a root. The exact set depends on the language implementation.
+
+**Tracing** means following references from roots to discover the reachable graph. **Mark-and-sweep** divides collection into discovery and reclamation. **Reclaiming** makes an object's storage available for reuse; it does not necessarily return that storage to the operating system.
+
+### One collection, in order
+
+For the basic algorithm, pause the application while collecting. This is a **stop-the-world** collection: application threads cannot change roots or heap references during the operation.
+
+1. Start with fresh, empty marks. Prepare a **worklist**, a collection of objects discovered but not yet scanned.
+2. Mark each root target and add it to the worklist once.
+3. Remove an object from the worklist. Inspect its outgoing references. Mark and enqueue each target that has not already been marked.
+4. Repeat step 3 until the worklist is empty. Only now is discovery complete.
+5. **Sweep** the allocated-object inventory. Retain marked objects and reclaim unmarked objects. Prepare fresh marks for the next collection, then resume the application.
+
+The inventory is collector bookkeeping: it lets sweeping find objects that tracing never visits. Treating the inventory itself as an application root would keep every object forever.
+
+Why does marking finish on a cycle? Each object enters the worklist only once. Encountering a previously marked target does no further work. Why is sweeping safe? Every path starts at a root, and scanning each reached object discovers the next step on every such path. With no pending work left, there is no reachable object still waiting to be discovered.
+
+These arguments assume complete roots, accurate reference information, and an unchanged graph. The model excludes weak references and finalizers; their extra rules appear underneath.
+
+| Task | Wrong approach | Correct approach |
+|---|---|---|
+| Find survivors | Keep only direct root targets | Follow references until the worklist is empty |
+| Handle a cycle | Follow its edges forever | Mark before enqueueing; skip marked targets |
+| Decide when to free | Free an object because it is unmarked halfway through tracing | Finish tracing before sweeping |
+| Run a second collection | Reuse the previous survivor marks | Begin a fresh marking pass |
+
+## Diagrams and flows
+
+Follow the application root in each drawing. The heap inventory includes all four objects even when no root path reaches them. Reference slots are labeled `next`; the frame holds the application root `current`. Marks are stated in the notes, so color is never the only clue.
+
+<Stepper title="One collection on a chain and an abandoned cycle">
+<Step title="1. Pause: nothing has been marked">
+<Figure caption="Before collection: four allocated objects" alt="Root current points to A, which points to B. C and D point to each other. All objects are unmarked.">
+<MemoryDiagram
+  alt="Root current refers to A; A.next refers to B; C.next refers to D; D.next refers to C. No marks yet."
+  frames={[{ label: 'Application roots', names: [{ name: 'current', ref: 'A' }] }]}
+  objects={[
+    { id: 'A', type: 'A', note: 'unmarked', items: [{ ref: 'B', label: 'next' }] },
+    { id: 'B', type: 'B', note: 'unmarked', items: [] },
+    { id: 'C', type: 'C', note: 'unmarked', items: [{ ref: 'D', label: 'next' }] },
+    { id: 'D', type: 'D', note: 'unmarked', items: [{ ref: 'C', label: 'next' }] },
+  ]}
+/>
+<Fragment slot="guide">Read from `current` along arrows: A and B have a root path, while the separate C–D cycle has none; splitting the two groups makes that difference visible.</Fragment>
+</Figure>
+Marks: empty. Worklist: empty. No object can be freed merely because it is unmarked at this point.
+</Step>
+<Step title="2. Seed: mark the root target A">
+<Figure caption="A is marked and waiting to be scanned" alt="A is marked; B, C, and D remain unmarked. The references have not changed.">
+<MemoryDiagram
+  alt="Root current still points to A. A is marked and points to unmarked B. The C–D cycle remains unmarked."
+  frames={[{ label: 'Application roots', names: [{ name: 'current', ref: 'A' }] }]}
+  objects={[
+    { id: 'A', type: 'A', note: 'marked; pending', state: 'changed', items: [{ ref: 'B', label: 'next' }] },
+    { id: 'B', type: 'B', note: 'unmarked', items: [] },
+    { id: 'C', type: 'C', note: 'unmarked', items: [{ ref: 'D', label: 'next' }] },
+    { id: 'D', type: 'D', note: 'unmarked', items: [{ ref: 'C', label: 'next' }] },
+  ]}
+/>
+<Fragment slot="guide">Follow the root arrow to A: its new mark records discovery, but the pending note means its outgoing reference still needs examination.</Fragment>
+</Figure>
+Marks: A. Worklist: A. Predict which object scanning A will discover.
+</Step>
+<Step title="3. Scan A: discover B">
+<Figure caption="Scanning A adds B to the worklist" alt="A has been scanned; B is marked and pending; C and D remain unmarked.">
+<MemoryDiagram
+  alt="A is marked and scanned. Its next reference reaches B, now marked and pending. C and D are still unmarked."
+  frames={[{ label: 'Application roots', names: [{ name: 'current', ref: 'A' }] }]}
+  objects={[
+    { id: 'A', type: 'A', note: 'marked; scanned', items: [{ ref: 'B', label: 'next' }] },
+    { id: 'B', type: 'B', note: 'marked; pending', state: 'changed', items: [] },
+    { id: 'C', type: 'C', note: 'unmarked', items: [{ ref: 'D', label: 'next' }] },
+    { id: 'D', type: 'D', note: 'unmarked', items: [{ ref: 'C', label: 'next' }] },
+  ]}
+/>
+<Fragment slot="guide">Move along A's `next` arrow to B: the graph stays fixed while the collector changes the mark and worklist state.</Fragment>
+</Figure>
+Marks: A, B. Worklist: B. B is safe even though no root points directly to it.
+</Step>
+<Step title="4. Scan B: finish marking">
+<Figure caption="An empty worklist completes discovery" alt="A and B are marked and scanned. C and D are unmarked garbage candidates; the worklist is empty.">
+<MemoryDiagram
+  alt="A and B are marked and scanned. B has no outgoing references. C and D remain unmarked."
+  frames={[{ label: 'Application roots', names: [{ name: 'current', ref: 'A' }] }]}
+  objects={[
+    { id: 'A', type: 'A', note: 'marked; scanned', items: [{ ref: 'B', label: 'next' }] },
+    { id: 'B', type: 'B', note: 'marked; scanned', items: [] },
+    { id: 'C', type: 'C', note: 'unreachable', state: 'garbage', items: [{ ref: 'D', label: 'next' }] },
+    { id: 'D', type: 'D', note: 'unreachable', state: 'garbage', items: [{ ref: 'C', label: 'next' }] },
+  ]}
+/>
+<Fragment slot="guide">Look at B's empty reference list: scanning it adds no work, so the remaining unmarked cycle can now be classified as unreachable.</Fragment>
+</Figure>
+Marks: A, B. Worklist: empty. C and D do not become roots just because they reference each other.
+</Step>
+<Step title="5. Sweep: reclaim C and D">
+<Figure caption="The surviving graph after sweeping" alt="Only A and B remain allocated, with the original root and reference intact.">
+<MemoryDiagram
+  alt="Root current refers to A, and A.next refers to B. C and D have been reclaimed."
+  frames={[{ label: 'Application roots', names: [{ name: 'current', ref: 'A' }] }]}
+  objects={[
+    { id: 'A', type: 'A', note: 'survivor', items: [{ ref: 'B', label: 'next' }] },
+    { id: 'B', type: 'B', note: 'survivor', items: [] },
+  ]}
+/>
+<Fragment slot="guide">Compare the surviving boxes with step 1: sweeping removed only unreachable objects and preserved both the root path and survivor locations.</Fragment>
+</Figure>
+Sweeping visits all four inventory entries. It reclaims C and D; the next collection will use fresh marks. The picture omits the allocator's record of the newly free storage.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+The outputs below were produced with **CPython 3.13.1** and checked on the browser runtime, **Pyodide with Python 3.14.2**, with identical results. Each cell is independent. The dictionary examples simulate a heap: keys name objects and lists name outgoing references. Deleting an entry models reclamation; it does not implement Python's actual memory manager.
+
+### Minimal: sweep a known marked set
+
+Use the marks already established by the stepper. This cell isolates sweeping so you can see that it examines every allocated object.
+
+```python run title="sweep_known_marks.py"
+heap: dict[str, list[str]] = {
+    "A": ["B"], "B": [], "C": ["D"], "D": ["C"]
+}
+marked = {"A", "B"}
+survivors = [name for name in heap if name in marked]
+reclaimed = [name for name in heap if name not in marked]
+print("keep:", survivors)
+print("reclaim:", reclaimed)
+```
+
+```output
+keep: ['A', 'B']
+reclaim: ['C', 'D']
+```
+
+**Execution flow.** Every key receives one of two classifications. The lists inside C and D do not override the completed reachability decision.
+
+### Intermediate: implement both phases
+
+All root names and reference targets must exist in `heap`. The caller must keep the graph unchanged during collection. The function returns a new inventory and a list of reclaimed names; it does not mutate its input. Each retained reference list is shared with the input model.
+
+```python run title="collector_model.py"
+type Heap = dict[str, list[str]]
+
+def collect(heap: Heap, roots: list[str]) -> tuple[Heap, list[str]]:
+    marked: set[str] = set()
+    pending: list[str] = []
+    for root in roots:
+        if root not in marked:
+            marked.add(root)
+            pending.append(root)
+
+    while pending:
+        current = pending.pop()
+        for child in heap[current]:
+            if child not in marked:
+                marked.add(child)  # Mark before enqueueing: cycles terminate.
+                pending.append(child)
+
+    kept = {name: refs for name, refs in heap.items() if name in marked}
+    freed = [name for name in heap if name not in marked]
+    return kept, freed
+
+heap: Heap = {"A": ["B"], "B": [], "C": ["D"], "D": ["C"]}
+heap, freed = collect(heap, ["A"])
+print("first:", sorted(heap), freed)
+heap, freed = collect(heap, [])
+print("second:", sorted(heap), freed)
+```
+
+```output
+first: ['A', 'B'] ['C', 'D']
+second: [] ['A', 'B']
+```
+
+**Execution flow.** The first call follows A to B, then sweeps C and D. Removing the last root before the second call makes A and B unreachable too. Fresh local sets prevent yesterday's marks from keeping today's garbage alive.
+
+**Alternative implementations.** A queue that removes the oldest pending object produces the same survivor set. Recursive traversal also works on shallow graphs, but a long chain can exhaust the call stack. An explicit worklist avoids that recursion limit, though the worklist itself still needs memory. Python's standard library exposes `gc.collect()` for Python objects; it has no function that sweeps this invented dictionary heap.
+
+### Advanced: retain a reachable cycle
+
+Change the starting point to C. The small marker below shows why repeated edges do not cause repeated scanning. It is a complete program with its own heap and roots.
+
+```python run title="reachable_cycle.py"
+heap: dict[str, list[str]] = {
+    "A": ["B"], "B": [], "C": ["D"], "D": ["C"]
+}
+marked = {"C"}
+pending = ["C"]
+scanned: list[str] = []
+while pending:
+    current = pending.pop()
+    scanned.append(current)
+    for child in heap[current]:
+        if child not in marked:
+            marked.add(child)
+            pending.append(child)
+print("scanned:", scanned)
+print("keep:", sorted(marked))
+print("reclaim:", sorted(set(heap) - marked))
+```
+
+```output
+scanned: ['C', 'D']
+keep: ['C', 'D']
+reclaim: ['A', 'B']
+```
+
+**Common mistake.** Adding C again when D points back to it. C already has a mark, so that edge adds nothing. Cycles are collected only when their root paths disappear.
+
+### Debugging: find an incomplete mark pass
+
+A faulty marker keeps direct root targets but loses their children. The failing assertion below is deliberately caught so the program can print the evidence and the corrected result.
+
+```python run title="debug_missing_child.py"
+heap: dict[str, list[str]] = {"A": ["B"], "B": ["C"], "C": []}
+roots = ["A"]
+wrong = set(roots)  # BUG: never scans outgoing references.
+try:
+    assert "C" in wrong
+except AssertionError:
+    print("missing reachable object: C")
+
+marked = set(roots)
+pending = list(roots)
+while pending:
+    for child in heap[pending.pop()]:
+        if child not in marked:
+            marked.add(child)
+            pending.append(child)
+print("correct marks:", sorted(marked))
+```
+
+```output
+missing reachable object: C
+correct marks: ['A', 'B', 'C']
+```
+
+**Debugging procedure.** Write the root path to the missing object: A, then B, then C. Check whether each predecessor was scanned. Here A was discovered but never scanned. Repair the worklist traversal, then test a deeper chain, a cycle, and an empty root set. Adding only the root's immediate children would still miss C.
+
+### Real world: a cache keeps an unwanted cycle alive
+
+A **weak reference** lets this test observe an object without keeping it alive. `probe()` returns the object while it exists and `None` after it is reclaimed. The ordinary dictionary reference from `cache` is strong.
+
+```python run title="cache_retention.py"
+import gc
+import weakref
+
+class Document:
+    def __init__(self) -> None:
+        self.peer: Document | None = self
+
+document = Document()
+probe = weakref.ref(document)
+cache = {"closed-tab": document}
+del document
+gc.collect()
+print("cached object survives:", probe() is not None)
+cache.clear()
+gc.collect()
+print("after eviction:", probe() is None)
+```
+
+```output
+cached object survives: True
+after eviction: True
+```
+
+**Execution flow.** The cache preserves a strong path even after `del document`. Eviction removes that path, and the next collection reclaims the self-cycle. The numeric return from `gc.collect()` can include unrelated objects, so the example checks this specific object instead. CPython supplements reference counting with cyclic collection; this demonstrates reachability, not an assertion that CPython uses our exact algorithm. See the [Python 3.13 `gc` documentation](https://docs.python.org/3.13/library/gc.html).
+
+## Mental model
+
+**Keep every box reachable from a starting arrow; recycle the rest after the search finishes.**
+
+This simplifies real collectors by treating every edge as strong and every pointer as recognizable. It also assumes nothing changes during tracing. The important question is whether a root path exists, not whether an object has neighbors or seems useful to a person.
+
+## How it works underneath
+
+### Marks, layouts, and allocator state
+
+A real collector needs more than the diagram: it must find allocated objects, recognize reference fields, and record marks. A **mark bit** is a Boolean record of discovery for one collection. It may live in an object header or a separate bitmap, an array of bits. Our Python set plays that role without modeling its physical layout.
+
+An **allocator** manages storage for new objects. Sweeping can place reclaimed blocks on a **free list**, an inventory of reusable blocks. Basic mark-and-sweep leaves survivors in place. It therefore permits **fragmentation**: free space split among separated regions. **Compaction**, moving survivors to consolidate free space and updating references, is an additional mechanism. These terms build on [heap fragmentation](/learn/3-systems/process-memory/heap-fragmentation/).
+
+**Precise tracing** knows which locations contain references. **Conservative tracing** treats values that might be pointers as references too. A false match can retain an object unnecessarily. Boehm's [implementation overview](https://www.hboehm.info/gc/gcdescr.html) describes conservative scanning of stacks, registers, and static storage, plus sweeping into free lists. Its demand-driven sweeping also shows that real phase scheduling can differ from our single pause.
+
+### Count the work
+
+Let R be root slots examined, N all allocated objects in the inventory, L reachable objects, and E_L references stored in reachable objects. Assume dictionary and set operations take expected constant time, and inspecting one reference has constant cost.
+
+| Operation | Work | Why |
+|---|---|---|
+| Seed roots | O(R) | Examine each root slot, including duplicates |
+| Trace reachable objects | O(L + E_L) | Scan each reached object and its outgoing references once |
+| Sweep inventory | O(N) | Classify every allocated object, including abandoned ones |
+| Entire collection | O(R + L + E_L + N) | Add the work of the phases |
+| Marker storage | O(L) | Marks and pending entries grow with discovered objects |
+
+Our model also allocates O(N) output storage for the survivor dictionary and reclaimed-name list. Sorting printed names adds display work; it is not part of collection. A real collector that sweeps in place has different storage constants.
+
+For our first collection, R = 1, N = 4, L = 2, and E_L = 1. The marker inspects one root and A's one edge; sweeping still checks four objects. Doubling objects and references roughly doubles this modeled work. Doubling only unreachable objects mainly increases sweep work.
+
+<Explorer id="big-o" curves={['n', 'n2']} maxN={64} scale="linear" caption="Linear versus quadratic growth: compare operation counts, not pause times" />
+
+Read the horizontal axis as input size and the vertical axis as abstract operations: double the slider value to compare linear and quadratic growth; the linear curve models collection only when roots and references grow proportionally with object count.
+
+With all objects reachable and a reference from each object to every other object, reference count grows quadratically with N. Tracing must inspect those references too. Saying only “GC is linear in the number of objects” hides that cost. The chart is a growth illustration, not a measured runtime benchmark.
+
+### What the pause buys
+
+Suppose A has already been scanned, B is still unmarked, and application code now writes a reference from A to B. A collector that never revisits A could miss B. Pausing prevents that change during tracing.
+
+<Callout type="deeper" title="Collecting while the program changes">
+A **write barrier** is runtime bookkeeping attached to reference writes so the collector can account for relevant changes. Incremental collectors divide work into smaller intervals; concurrent collectors perform some work while the application runs. They need coordination beyond this basic algorithm. Neither label means collection has zero cost or guarantees zero pauses.
+
+A **finalizer** is cleanup code run around an object's reclamation. It may make an object reachable again, which is called resurrection. Weak references and finalizers require additional processing; they are deliberately absent from the dictionary model. Close external resources explicitly rather than relying on collection timing.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="If two objects reference each other, neither can be freed">
+An isolated cycle has no root path. Tracing never marks it, so sweeping can reclaim the whole cycle. A reachable cycle survives.
+</Callout>
+
+<Callout type="misconception" title="Only objects directly named by variables survive">
+A root can keep an entire chain alive. B survives through A even without its own root slot. References in reachable containers matter too.
+</Callout>
+
+<Callout type="misconception" title="Unmarked means safe to free immediately">
+An object may be unmarked because the search has not reached it yet. The basic collector waits for an empty worklist before sweeping.
+</Callout>
+
+<Callout type="misconception" title="Running collection fixes every memory leak">
+The collector cannot infer that your cache entry is obsolete. A reachable object stays alive even when the application no longer needs it. Repair the retention path.
+</Callout>
+
+<Callout type="misconception" title="Sweeping packs memory together and lowers process memory immediately">
+Basic sweeping does not move survivors. Reclaimed blocks may remain in the allocator for reuse, so process memory need not fall immediately. Compaction is a separate operation.
+</Callout>
+
+<Callout type="still-confused" title="Use a checklist instead of a picture">
+Write all allocated names in one column and leave checkboxes beside them. Check root targets. Repeatedly read the reference lists of checked names, checking any new targets, until a full pass adds no checks. Only then cross out unchecked names. With root A, A pointing to B, and an isolated C–D cycle, only A and B receive checks. C and D cannot check each other because neither ever enters the checked group.
+</Callout>
+
+## In practice
+
+When a service keeps growing, separate two measurements: allocated data that remains reachable after collection and storage the allocator still reserves. A large process footprint alone does not prove the collector failed. Reproduce growth with a fixed workload and check whether retained objects keep accumulating after requests finish.
+
+For a first CPython check, this command reports whether automatic cyclic collection is enabled in a fresh interpreter:
+
+```bash title="macOS or Linux terminal"
+python3 -c 'import gc; print(gc.isenabled())'
+```
+
+```output
+True
+```
+
+In a controlled diagnostic, `gc.get_referrers(obj)` helps inspect direct retaining containers. It does not enumerate every possible runtime reference. Keep its use local: diagnostic variables can themselves retain data. Also, `gc.DEBUG_SAVEALL` deliberately saves unreachable objects for inspection, changing reclamation behavior. Both caveats are documented in the [Python 3.13 collector interface](https://docs.python.org/3.13/library/gc.html).
+
+**Performance and scale.** Measure collection frequency, pause duration, allocation rate, and survivors under representative load. More heap space can reduce collection frequency, but costs memory and may increase individual scan work. Removing unnecessary cache entries reduces the retained graph; calling collection repeatedly does not.
+
+**Concurrency and security.** Application threads must cooperate with the runtime's collection protocol. A missing real root can cause live storage to be reclaimed, creating a use-after-free error. Correct reclamation also does not promise to erase sensitive bytes. Memory management and secure data erasure are different responsibilities.
+
+**When not to intervene.** Use the runtime's normal collector unless measurements identify a problem. Do not add forced collection after every request as a first fix. Use explicit cleanup for files and other scarce resources; their availability should not depend on a future memory collection.
+
+## Design perspective
+
+Consider an editor with documents that reference parent and child nodes. Tracing permits those cycles without making every caller manually coordinate destruction. Closing a tab must still remove the document from session registries and bounded caches. That lifetime boundary belongs in the application design.
+
+| Strategy | Main benefit | Cost or limitation |
+|---|---|---|
+| Plain reference counting | Reclaims when the last counted reference disappears | Updates counts on reference changes; isolated cycles need extra handling |
+| Basic mark-and-sweep | Reclaims unreachable groups, including cycles | Root discovery, tracing work, pauses, and fragmentation |
+| Moving tracing collector | Can consolidate live objects and free space | Moves objects and must update or otherwise manage references |
+| Explicit ownership or scoped cleanup | Makes lifetime boundaries visible | Requires a sound ownership contract; arbitrary shared graphs are harder |
+
+These mechanisms can be combined. Choose runtime policies using measured behavior, and choose application lifetimes using ownership requirements.
+
+```mermaid caption="Choose the next memory investigation" alt="If memory grows, first ask whether unwanted objects are still reachable. If yes, repair retention. If no, check whether collection occurred, then inspect allocator reuse and fragmentation."
+flowchart TB
+  Q{"Unwanted objects<br/>still reachable?"} -->|yes| RET["Remove obsolete references"]
+  Q -->|no| COL{"Collection occurred?"}
+  COL -->|no| SCHED["Inspect collection scheduling"]
+  COL -->|yes| ALLOC["Inspect allocator reuse<br/>and fragmentation"]
+```
+
+Read each diamond as an evidence question and follow its labeled answer: the leaves identify different layers to inspect, preventing a retention bug from turning into random collector tuning.
+
+<Callout type="design" title="The review question">
+“Which root path keeps this data alive, and what event removes that path?” Then ask whether the measured collection pause fits the application's response-time requirement.
+</Callout>
+
+## Exercises
+
+Trace by hand before running code. The exercises progress from identifying roots to repairing a marker, implementing collection, and choosing an eviction policy.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and operations to keep straight
+
+Roots start discovery. The object graph supplies the paths. Marks record discovery for one collection. The worklist records unfinished scans. The inventory lets sweeping visit even unreachable objects. A free list records reusable storage after reclamation.
+
+| Model operation | Meaning |
+|---|---|
+| `marked.add(name)` | Record discovery before enqueueing |
+| `pending.append(name)` | Schedule this object's references for scanning |
+| `pending.pop()` | Take the next pending scan |
+| `name not in marked` after tracing | Identify an inventory entry eligible for reclamation |
+| Fresh `set()` for each call | Prevent stale marks from retaining garbage |
+
+**Rules for review.** Confirm complete roots, complete reference traversal, and fresh marks. Keep heap mutation out of the basic collection interval. Test a shared child, a long chain, both reachable and unreachable cycles, and no roots. Distinguish allocator reuse from returning memory to the operating system.
+
+**Interview checks.** Why does an isolated cycle disappear? No root path marks it. Why scan the inventory after tracing? Unreachable objects were never visited. Why can pauses grow when little garbage exists? A large reachable graph still needs tracing.
+
+**Connection.** [Generational collection](/learn/3-systems/process-memory/generational-gc/) uses object age to choose which regions to examine. The same reachability obligation remains, including references into a region from outside it.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a heap with a root chain, a shared child, and an isolated cycle, classifying every object.
+- Implement marking and sweeping, then pass the tests for cycles, descendants, and a second collection with no roots.
+- Explain whether growing memory comes from retained paths, pending collection, or allocator behavior, and choose the next measurement.
+</Checkpoint>
+
+<MasteryChecklist />

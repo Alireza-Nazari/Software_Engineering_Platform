@@ -1,0 +1,759 @@
+---
+id: s3/processes/signal-handlers
+code: "3.08.07"
+title: "Signal handlers and graceful shutdown in Python"
+description: "Build and test a Python worker that turns SIGINT and SIGTERM into an orderly shutdown."
+stage: 3
+module: processes
+slug: signal-handlers
+order: 7
+origin: roadmap
+awareness: false
+status: draft
+version: "0.2.0"
+updated: 2026-11-13
+syllabusItems: [S3-M03-I012-05]
+prerequisites: [s3/processes/signals]
+related: [s1/standard-library/subprocess-signal-atexit]
+usedLater: [s3/processes/daemons, s3/ipc/signals-as-ipc]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [signals, handlers, graceful-shutdown, python, processes]
+objectives:
+  - "Install a Python handler for SIGINT and SIGTERM that records a stop request."
+  - "Trace delivery from the operating system through CPython to a work loop."
+  - "Implement cleanup outside the handler and test it in a separate process."
+  - "Diagnose a lost stop request or a loop that cannot observe its stop flag."
+  - "Choose a shutdown policy with an explicit work boundary and time budget."
+mastery:
+  recognize:
+    - "Identify registration, notification, draining, and cleanup in a worker."
+  explain:
+    - "Explain why receiving SIGTERM does not prove that cleanup has finished."
+  implement:
+    - "Handle both SIGINT and SIGTERM and verify normal exit plus a closed journal."
+  debug:
+    - "Fix a handler that changes the wrong variable or clears an existing stop request."
+  design:
+    - "Specify when a worker stops accepting work and how unfinished work can be recovered."
+  evaluate:
+    - "Assess whether the longest operation and cleanup fit within a shutdown budget."
+references:
+  - title: "signal — Set handlers for asynchronous events"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/signal.html#execution-of-python-signal-handlers
+    section: "Execution of Python signal handlers; Signals and threads; signal.signal; Note on Signal Handlers and Exceptions"
+    version: "Python 3.13"
+    why: "Defines where handlers run, their arguments, and the constraints on registration."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "CPython signal module implementation"
+    author: CPython contributors
+    type: repo
+    url: https://raw.githubusercontent.com/python/cpython/v3.13.1/Modules/signalmodule.c
+    section: "trip_signal, signal_handler, and _PyErr_CheckSignalsTstate"
+    version: "CPython v3.13.1"
+    why: "Shows the pending flags and the later dispatch to the Python callable."
+    free: true
+    offline: true
+    license: "PSF License Version 2"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "time — Time access and conversions"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/time.html#time.sleep
+    section: "time.sleep and time.monotonic"
+    version: "Python 3.13"
+    why: "Explains restarted sleeps and why elapsed-time budgets use a monotonic clock."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "atexit — Exit handlers"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/atexit.html
+    section: "Module introduction and termination exclusions"
+    version: "Python 3.13"
+    why: "Documents why exit callbacks cannot guarantee recovery from forced termination."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "signal-safety(7) — async-signal-safe functions"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man7/signal-safety.7.html
+    section: "DESCRIPTION: reentrancy and buffered I/O"
+    version: "Online Linux manual, retrieved 2026-11-13"
+    why: "Explains the native-handler restrictions that CPython's deferred dispatch helps avoid."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+## Why this matters
+
+A worker, a program that processes jobs, is halfway through writing a report when an operator asks it to stop. Ending immediately can leave an incomplete report. Ignoring the request can delay the next software update. A **signal** is an operating-system notification; a **signal handler** is the function our program selects to respond to it.
+
+## Where it fits
+
+The [previous lesson](/learn/3-systems/processes/signals/) introduced the signal names and their default actions. Here the new skill is writing the receiving program: deciding what happens after a notification arrives. The earlier [standard-library overview](/learn/1-python/standard-library/subprocess-signal-atexit/) introduced the APIs; this lesson develops work boundaries and tests.
+
+```mermaid caption="From notification to a managed process" alt="Signal meanings lead to handler policy, which leads to daemons and signals as interprocess communication."
+flowchart TB
+  S["Signal meanings"] -->|choose a response| H["Handler and work loop"]
+  H -->|run continuously| D["Daemon"]
+  H -->|notify another process| I["Signals as IPC"]
+```
+
+Read downward: the boxes are curriculum topics, and the arrows show how a signal's meaning becomes application behavior. A [daemon](/learn/3-systems/processes/daemons/) is a long-running background process. [Interprocess communication](/learn/3-systems/ipc/signals-as-ipc/), or IPC, means exchanging information between processes; signals provide a small notification mechanism.
+
+## Intuitive explanation
+
+Imagine a print shop with one printer. When the shop closes, the manager puts up a “stop after this order” sign. The printer finishes its current order, refuses another, and then switches off. Putting up the sign and switching off are separate actions.
+
+Our worker uses the same division. Its handler sets a **stop flag**, a value ordinary code checks to decide whether to stop. The loop finishes the current report before checking the flag again. The handler requests shutdown; the loop carries it out.
+
+Try this small model in the browser. The call is ordinary Python, standing in for a notification; it does not send an operating-system signal.
+
+```python run title="The request is not the cleanup"
+stopping = False
+
+def request_stop() -> None:
+    global stopping
+    stopping = True
+
+print("start report")
+request_stop()
+print("finish report")
+if stopping:
+    print("close printer")
+```
+
+```output
+start report
+finish report
+close printer
+```
+
+The flag changes during the report, yet `finish report` still prints. Setting a variable does not jump out of the function. Ordinary code reaches the flag check and decides what to do next.
+
+## Core explanation
+
+### Registration chooses a response
+
+For example, `signal.signal(signal.SIGTERM, request_stop)` tells Python to call `request_stop` when SIGTERM arrives. SIGTERM asks a process to terminate. SIGINT is the interrupt signal normally sent by Ctrl-C in a terminal.
+
+**Registration** means choosing the function that will receive a notification. Python 3.13's `signal.signal` installs that function and returns the previous handler.
+
+A **callback** is a function passed to another part of a program to call later. In `signal.signal(signal.SIGTERM, request_stop)`, `request_stop` is the callback: we never call it ourselves.
+
+Python passes the callback two arguments. The first, `signum`, is the signal number; `print(signum)` inside the callback shows `15` for SIGTERM on Linux and macOS. The second is a **frame**, the execution record for the interrupted Python code. Handlers like ours usually ignore it, and it may be `None`.
+
+The **main thread** is the program's initial path of execution. Call `signal.signal` there, because it raises `ValueError` in any other thread. Python also runs the callback in the main thread. See the [signal API](https://docs.python.org/3.13/library/signal.html#signal.signal).
+
+The **signal disposition** is the process's configured response: a default action, ignoring the signal, or running a handler. Installing our function replaces the existing response. It does not append a second cleanup step.
+
+| Response | Meaning for our program |
+|---|---|
+| No custom SIGTERM handler | CPython dies at once: `finally`, `with` exits and `atexit` callbacks do not run; status is `-15` |
+| No custom SIGINT handler | Python raises `KeyboardInterrupt`, so `finally` and `with` do run |
+| Custom SIGINT handler | Our policy replaces Python's usual `KeyboardInterrupt` response |
+| Custom SIGTERM handler | Our loop must now arrange termination |
+| `SIG_IGN` | Ignore a catchable signal; this does not drain work |
+| `SIG_DFL` | Restore the operating system's default action |
+
+Without a handler, SIGTERM and SIGINT behave differently. SIGTERM terminates CPython immediately, so cleanup code never runs. SIGINT raises `KeyboardInterrupt`, so `finally` does run. This is the main reason to install a SIGTERM handler: it is the only way a worker gets to clean up when a supervisor asks it to stop. `check_shutdown.py` demonstrates both defaults in the Code laboratory.
+
+The demonstrations save the old handler and restore it afterward. The worker keeps its handlers until it exits. Put registration where the application starts so its shutdown policy is easy to find.
+
+<Callout type="deeper" title="Deeper dive: restoring a handler">
+`SIG_DFL` selects the operating system's default action. It does not necessarily restore Python's previous callback. For example, Python normally installs a SIGINT callback that raises `KeyboardInterrupt`. Save the actual previous handler before replacing it. Registration and callback execution belong to the main thread of the main interpreter; this matters when a host application embeds several interpreters.
+</Callout>
+
+### Give the loop a stopping contract
+
+Suppose the worker has started report `alpha` and report `beta` is waiting. On a stop request, it finishes `alpha`, skips `beta`, closes the file, and exits. This is **graceful shutdown**: stopping in a sequence the application defines to protect its work.
+
+**Draining** means finishing accepted work while refusing more work. An **admission boundary** is the point where the loop accepts another job. Here, passing the flag check admits one report.
+
+For a worker processing one report at a time:
+
+1. Install handlers before announcing readiness.
+2. Let the handler record a stop request and return.
+3. At each admission boundary, check the flag before taking another report.
+4. Finish the report already admitted, or save enough information to retry it.
+5. Release owned resources through `finally` or a `with` block, then return.
+
+If the check sees `False`, the worker accepts that report. A request arriving just afterward does not undo the check. The worker finishes the accepted report and refuses the next one when it sees `True`.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Request shutdown | Toggle the flag on every notification | Set it to `True` every time |
+| Release a resource | Close it inside the handler | Close it when its normal scope ends |
+| Report shutdown | Log from the handler | Log after the loop observes the request |
+| Respond promptly | Wait indefinitely between checks | Bound operations and idle waits |
+
+Set `stopping = True` twice and it stays true. This is **idempotent**: repeating an action has the same effect as doing it once. Toggling the flag lets a second request restart work. The exercises catch that mistake by calling the handler twice.
+
+## Diagrams and flows
+
+**CPython** is the Python implementation used here. The **kernel** is the operating-system core that delivers signals. A controller is a separate program that sends the stop request and checks whether the worker exits.
+
+<Figure caption="Who runs where, and how a stop request travels" alt="A controller and worker run on one host. The kernel routes SIGTERM to CPython in the worker; Python dispatches a handler that changes a flag read by the main loop.">
+
+```mermaid alt="Topology and notification pipeline on one host: controller to kernel to worker interpreter to handler to stop flag to loop."
+flowchart TB
+  subgraph HOST["One macOS or Linux host"]
+    C["Controller process"] -.->|send SIGTERM| K["OS kernel"]
+    K -.->|deliver| P
+    subgraph WORKER["Worker process"]
+      P["CPython pending state"] -->|later dispatch| H["Python handler"]
+      H -->|set True| F["Stop flag"]
+      F -->|read at boundary| L["Main loop"]
+      L -->|leave owned scope| X["Cleanup"]
+    end
+  end
+```
+
+<Fragment slot="guide">
+**Components.** The controller sends the request. The kernel delivers it. Inside the worker process, CPython holds pending state, the Python handler sets the stop flag, and the main loop reads it and leads to cleanup.
+
+**How information moves.** Dashed arrows show a signal travelling from controller to kernel to CPython. Solid arrows show the worker's internal steps, from pending state to handler, flag, loop, and cleanup.
+
+**What each step means.** "Later dispatch" is CPython calling the handler at a safe point instead of inside the native handler. "Set True" is the only work the handler does. "Read at boundary" is the loop's flag check before admitting another job.
+
+**Why it is drawn this way.** Nested boxes show which program owns which part, so the handler, flag and loop are visibly in one process. The flag sits between handler and loop because it is the only link between them.
+
+**Simplification.** One signal, one worker and one thread; real hosts may run many processes.
+</Fragment>
+</Figure>
+
+<Figure caption="One stop request during an admitted report" alt="A controller signals the runtime, which later invokes the handler; the handler returns, the main loop finishes the report, observes the flag, cleans up, and exits.">
+
+```mermaid alt="Sequence separating signal delivery, handler execution, and work-loop cleanup."
+sequenceDiagram
+  participant C as Controller
+  participant R as OS / CPython
+  participant H as Handler
+  participant L as Main loop
+  C-->>R: Request SIGTERM
+  R-->>H: Dispatch later in main thread
+  H->>H: stopping = True
+  H-->>L: Return to ordinary execution
+  L->>L: Finish admitted report
+  L->>L: Observe flag before next report
+  L->>L: Clean up and exit
+```
+
+<Fragment slot="guide">
+**Components.** Four participants: the controller (sender), OS/CPython (delivery machinery), the handler (callback) and the main loop (ordinary code).
+
+**How information moves.** Read downward for time. Dashed arrows are the asynchronous request and dispatch; solid arrows are ordinary calls and returns on the worker's thread.
+
+**What each step means.** The handler runs `stopping = True` and returns. The loop then finishes the admitted report, observes the flag before the next report, and cleans up.
+
+**Why it is drawn this way.** Handler and loop get separate columns even though they share one Python thread, because they have separate jobs: the handler records the request, the loop decides when to stop.
+
+**Simplification.** The diagram omits the pending flag that sits between delivery and dispatch.
+</Fragment>
+</Figure>
+
+**SIGKILL** forces termination without running a handler. The next diagram includes this path alongside the worker's planned shutdown.
+
+<Figure caption="Shutdown moves forward through application states" alt="Running becomes draining when the handler records a stop request, then closing and exited; repeated requests leave draining unchanged, and forced termination can bypass cleanup.">
+
+```mermaid alt="Lifecycle states with cooperative and forced paths."
+stateDiagram-v2
+  Running --> Draining: handler records stop
+  Draining --> Draining: another stop request
+  Draining --> Closing: finish work; observe flag
+  Closing --> Exited: resources released
+  Running --> Forced: SIGKILL delivered
+  Draining --> Forced: SIGKILL delivered
+  Closing --> Forced: SIGKILL delivered
+```
+
+<Fragment slot="guide">
+**Components.** States are Running, Draining, Closing, Exited and Forced.
+
+**How information moves.** Labeled arrows are events. Time moves from Running toward Exited; the Forced state is reachable from every live state.
+
+**What each step means.** In Draining the stop flag is true while the current job finishes. The loop arrow on Draining shows that a repeated request changes nothing. Closing means resources are being released.
+
+**Why it is drawn this way.** SIGKILL arrows from three states show that forced termination can interrupt the plan at any point, which is why restarting must be safe even when cleanup never runs.
+
+**Simplification.** The diagram uses application states, not the operating system's process states.
+</Fragment>
+</Figure>
+
+Before advancing each step below, predict whether the worker may accept `beta`.
+
+<Stepper title="State after each shutdown step">
+<Step title="1. Accept alpha">
+
+```python {2-4}
+for job in ("alpha", "beta"):
+    if stopping:                 # admission boundary
+        break
+    print("start:", job)
+    signal.raise_signal(signal.SIGINT)  # handler sets stopping = True
+    print("finish:", job)
+cleanup()                        # the finally block in drain.py
+```
+
+| Stop flag | Admitted work | Cleanup |
+|---|---|---|
+| `False` | `alpha` | Not started |
+
+The loop passed its check at line 2 and line 4 starts `alpha`, so it owns `alpha`. It has not yet accepted `beta`.
+</Step>
+<Step title="2. Handler records intent">
+
+```python {5}
+for job in ("alpha", "beta"):
+    if stopping:                 # admission boundary
+        break
+    print("start:", job)
+    signal.raise_signal(signal.SIGINT)  # handler sets stopping = True
+    print("finish:", job)
+cleanup()                        # the finally block in drain.py
+```
+
+| Stop flag | Admitted work | Cleanup |
+|---|---|---|
+| `True` | `alpha` | Not started |
+
+Line 5 delivers SIGINT; only the flag changes. Closing the report here could break the code about to finish it.
+</Step>
+<Step title="3. Finish alpha and check again">
+
+```python {2-3,6}
+for job in ("alpha", "beta"):
+    if stopping:                 # admission boundary
+        break
+    print("start:", job)
+    signal.raise_signal(signal.SIGINT)  # handler sets stopping = True
+    print("finish:", job)
+cleanup()                        # the finally block in drain.py
+```
+
+| Stop flag | Admitted work | Cleanup |
+|---|---|---|
+| `True` | None | Next action |
+
+After line 6 prints `finish: alpha`, the loop returns to line 2, sees `True`, and line 3 refuses `beta`. This is the boundary where the request changes control flow.
+</Step>
+<Step title="4. Leave the resource scope">
+
+```python {7}
+for job in ("alpha", "beta"):
+    if stopping:                 # admission boundary
+        break
+    print("start:", job)
+    signal.raise_signal(signal.SIGINT)  # handler sets stopping = True
+    print("finish:", job)
+cleanup()                        # the finally block in drain.py
+```
+
+| Stop flag | Admitted work | Cleanup |
+|---|---|---|
+| `True` | None | Finished |
+
+The cleanup after the loop (the `finally` block in `drain.py`) closes resources once. A completed cleanup, unlike a stop request, is evidence of progress toward exit.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Terminal outputs were checked with **CPython 3.13.1 on macOS 26.6.2**. Run the signal programs in fresh terminal processes. They use APIs available on macOS and Linux; Linux was not run during this verification. Only the marked models use the browser runner. They call functions directly and need no operating-system signals. Both models and both exercise test suites were also checked in Pyodide's **CPython 3.14.2** runtime.
+
+Start at the repository root:
+
+```bash title="Enter the lesson directory"
+cd content/stages/3-systems/processes/signal-handlers
+```
+
+The directory change produces no output. The example files are included beside this lesson.
+
+### 1. Minimal: receiving is not exiting
+
+`notice.py` sends SIGTERM to itself with `raise_signal`, so there is no process ID to copy. `FrameType | None` documents the second callback argument. `global` makes assignment change the module variable.
+
+```python title="notice.py"
+import signal
+from types import FrameType
+
+requested: int | None = None
+
+def remember_signal(signum: int, frame: FrameType | None) -> None:
+    global requested
+    requested = signum
+
+previous = signal.getsignal(signal.SIGTERM)
+assert previous is not None
+signal.signal(signal.SIGTERM, remember_signal)
+try:
+    signal.raise_signal(signal.SIGTERM)
+    assert requested is not None
+    print("request:", signal.Signals(requested).name)
+    print("ordinary code still runs")
+finally:
+    signal.signal(signal.SIGTERM, previous)
+```
+
+```bash
+python3 notice.py
+```
+
+```output
+request: SIGTERM
+ordinary code still runs
+```
+
+**Execution flow.** The handler stores the signal number and returns. Ordinary code prints the recorded request and keeps running. `Signals(number).name` converts the number to a readable name.
+
+<Callout type="deeper" title="Deeper dive: an unknown previous handler">
+`getsignal` can return `None` when the current handler was installed outside Python. Python cannot reinstall that unknown handler through `signal.signal`. The assertion stops this demonstration before it changes such a handler. A fresh Python interpreter normally has the default SIGTERM response.
+</Callout>
+
+### 2. Intermediate: finish an admitted item
+
+`drain.py` injects SIGINT at a known point in the first job. It tests the boundary without timing guesses.
+
+```python title="drain.py"
+import signal
+from types import FrameType
+
+stopping = False
+
+def request_stop(signum: int, frame: FrameType | None) -> None:
+    global stopping
+    stopping = True
+
+previous = signal.getsignal(signal.SIGINT)
+assert previous is not None
+signal.signal(signal.SIGINT, request_stop)
+try:
+    for job in ("alpha", "beta"):
+        if stopping:
+            break
+        print("start:", job)
+        signal.raise_signal(signal.SIGINT)  # Arrival during admitted work.
+        print("finish:", job)
+finally:
+    print("cleanup")
+    signal.signal(signal.SIGINT, previous)
+print("stopped")
+```
+
+```bash
+python3 drain.py
+```
+
+```output
+start: alpha
+finish: alpha
+cleanup
+stopped
+```
+
+**Common mistake.** Assuming SIGINT still raises `KeyboardInterrupt` after replacing its handler. Here it records intent, returns, and lets `alpha` finish. `finally` runs because control leaves the protected block; it is not a signal callback.
+
+### 3. Advanced debugging: the request disappears
+
+This browser model deliberately toggles the flag. Call the function twice and watch the second call erase the first request.
+
+```python run title="A repeatable shutdown bug"
+stopping = False
+
+def request_stop() -> None:
+    global stopping
+    stopping = not stopping  # BUG: a second request cancels the first.
+
+request_stop()
+print("after first:", stopping)
+request_stop()
+print("after second:", stopping)
+```
+
+```output
+after first: True
+after second: False
+```
+
+Debug it by separating delivery from policy:
+
+1. Call the policy function directly and inspect the flag after each call.
+2. Check that the first request becomes visible to the loop. If it does not, inspect variable scope: a missing `global` can create a different local variable.
+3. Check that later calls cannot clear the request. Replace toggling with assignment to `True`.
+4. Test the corrected policy, then test actual signal delivery in a child process.
+
+The exercise tests the corrected behavior. **Alternative implementation:** store the flag on an object and assign `self.stopping = True`. Each object then owns its own request state. The first coding exercise uses this approach.
+
+### 4. Real world: stop a journal writer
+
+In production this bug looks quiet. A deploy sends SIGTERM to a worker with no handler; the process dies mid-write and leaves a truncated journal, or a half-finished job that the next worker runs again and duplicates. Nothing is logged, because no cleanup ran.
+
+`worker.py` writes sample records to a **journal**, a file that records events in order. Its handler uses `nonlocal` to change `stopping` in the enclosing `main` function.
+
+The worker prints `READY` after installing its handlers and opening the file. This is a **readiness handshake**: a message confirming that startup reached an agreed point. The controller waits for it before sending a signal.
+
+```python title="worker.py"
+import signal
+import sys
+import time
+from pathlib import Path
+from types import FrameType
+
+def main(path: Path) -> None:
+    stopping = False
+
+    def request_stop(signum: int, frame: FrameType | None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    with path.open("x", encoding="utf-8") as journal:
+        try:
+            print("READY", flush=True)
+            while not stopping:
+                journal.write("sample\n")
+                time.sleep(0.05)
+        finally:
+            journal.write("closed\n")
+    print("STOPPED", flush=True)
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: python3 worker.py NEW_JOURNAL_PATH")
+    main(Path(sys.argv[1]))
+```
+
+The `"x"` mode creates a new file and refuses to overwrite an existing one. `with` closes it after the final record. An **output buffer** is memory holding text waiting to be sent. `flush=True` makes the readiness message available to the controller without leaving it in Python's buffer.
+
+Run the included controller, which launches a fresh worker for each signal:
+
+```bash
+python3 check_shutdown.py
+```
+
+```output
+SIGINT: status=0, journal closed once
+SIGTERM: status=0, journal closed once
+no handler, SIGINT: status=-2, finally ran=True
+no handler, SIGTERM: status=-15, finally ran=False
+```
+
+The last two lines launch a child with no handler. Python's `subprocess` reports death by signal as a negative number. SIGINT became `KeyboardInterrupt`, so `finally` ran. SIGTERM ended the process immediately, so `finally` never ran.
+
+**Execution flow.** `check_shutdown.py` allows five seconds for the entire `READY` line. It sends a signal, then allows five seconds for exit. It checks status zero, `STOPPED`, and exactly one final `closed` record. On failure, it kills any remaining child and waits for its exit. It removes its temporary journals afterward.
+
+The controller uses a **pipe**, an operating-system channel carrying the child's output. A **selector** waits until a byte can be read. The test reads the readiness message one byte at a time under one deadline. A plain `readline()` could hang forever if a broken worker printed `READY` without a newline.
+
+Sample counts vary because the operating system decides when each process runs. The test accepts any number of samples, including zero. It checks that cleanup runs and the worker exits normally.
+
+<Callout type="deeper" title="Deeper dive: what the journal proves">
+A successful run exercises the file's normal close path. It does not prove that data survives power loss. Closing a file and making its contents durable on storage are separate concerns. The `closed` marker also does not prove a real report succeeded; define success and exit status for the application you build.
+</Callout>
+
+## Mental model
+
+> The handler posts the request; the loop chooses the boundary; the resource owner cleans up.
+
+**Simplification.** This is **cooperative shutdown**: ordinary code participates in stopping. The model assumes the loop returns to its check in bounded time. A flag cannot rescue a stuck operation, and SIGKILL can end the process before cleanup.
+
+## How it works underneath
+
+In `notice.py`, SIGTERM first reaches CPython's native handler, a function written in C. That function records a pending notification. Later, CPython calls `remember_signal`, which sets our variable. **Dispatch** means making that later call to the Python handler.
+
+There are two separate pieces of state. CPython remembers that it owes Python a callback. Our application remembers that shutdown was requested. Returning from the callback clears neither the need for cleanup nor the loop's responsibility to stop.
+
+Consider code holding a **lock**, a mechanism that controls access to shared state. A handler interrupts it and waits for the same lock. The interrupted code cannot resume to release it until the handler returns. Both are stuck. This is a **deadlock**: progress depends on an event that cannot occur. Keep locking, logging, and file operations in ordinary control flow.
+
+Now consider a worker in `time.sleep(60)`. Its Python handler sets the flag and returns. Sleep resumes for the remaining duration, so the next loop check still has to wait. Use short idle waits and put timeouts on operations that can block. A timeout is a limit on how long an operation may wait.
+
+The controller measures its deadline with `time.monotonic()`. A **monotonic clock** cannot move backward and is unaffected by changes to the system's clock setting. Subtract two readings to measure elapsed time. See [sleep and clock behavior](https://docs.python.org/3.13/library/time.html#time.sleep).
+
+<Callout type="deeper" title="Deeper dive: delivery and native handlers">
+CPython 3.13.1's `trip_signal` records a pending flag for each signal. `_PyErr_CheckSignalsTstate` later calls the Python handler. Repeated arrivals can share one pending flag. Do not use the number of callbacks to count jobs or messages. See the [versioned source](https://raw.githubusercontent.com/python/cpython/v3.13.1/Modules/signalmodule.c).
+
+A long calculation in C can delay Python's handler. A short polling interval therefore does not guarantee an exact shutdown time. The [Python execution rules](https://docs.python.org/3.13/library/signal.html#execution-of-python-signal-handlers) explain this delay.
+
+**Reentrancy** means entering a function again before its earlier call finishes. Native C handlers need **async-signal-safety**: operations must be safe when a signal interrupts other work. Python defers its callbacks, but the interrupted application may still hold a lock or have a partially updated object. The [signal-safety manual](https://man7.org/linux/man-pages/man7/signal-safety.7.html) explains the native rules through buffered file operations.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="If my handler returned, the worker stopped">
+The first laboratory program prints after handling SIGTERM. Returning from the handler resumes ordinary execution. Trace the flag all the way to a loop exit and resource cleanup.
+</Callout>
+
+<Callout type="misconception" title="A second stop request should flip the flag again">
+Shutdown intent should persist. Repeating `True` preserves the request; toggling loses it. Test repeated calls directly, then test the operating-system connection separately.
+</Callout>
+
+<Callout type="misconception" title="A signal will break my long sleep">
+A returning handler lets Python's sleep continue. A flag alone cannot wake the loop for another check. Shorten the wait, or replace it with a wait that can be woken: `threading.Event().wait(timeout)` with the handler calling `set()`, or `signal.set_wakeup_fd` to make a signal write a byte that a selector sees. Programs built on `asyncio` should use `loop.add_signal_handler`.
+</Callout>
+
+<Callout type="misconception" title="Finally will save everything, even after SIGKILL">
+SIGKILL cannot be handled. It ends execution without running Python cleanup. `atexit` registers functions to run when the interpreter exits normally; it does not run them after SIGKILL. The [atexit documentation](https://docs.python.org/3.13/library/atexit.html) lists its exclusions. Save essential progress during normal work.
+</Callout>
+
+<Callout type="still-confused" title="Keep three separate checkboxes">
+Draw boxes labeled “request recorded,” “loop exited,” and “cleanup ran.” In `drain.py`, the handler checks only the first. The next loop check reaches the second. The `finally` block prints `cleanup`, checking the third. This example has no file to close. In `worker.py`, the `with` block closes a real file, and the controller checks the journal as well as process exit.
+</Callout>
+
+## In practice
+
+Run `python3 check_shutdown.py` after changing the worker. It tests real signals while avoiding a common startup race: sending SIGTERM before the handler exists. For a direct terminal demonstration, start the worker with an unused journal path:
+
+```bash
+python3 worker.py demo-journal.txt
+```
+
+After `READY`, press Ctrl-C once. The observed terminal session prints:
+
+```text title="Worker output; terminal key echo omitted"
+READY
+STOPPED
+```
+
+The file remains for inspection; choose another new filename for another run. The number of sample lines varies. The test controller is preferable for repeatable verification because it owns the child and checks cleanup automatically.
+
+**Time budget.** Suppose the worker needs 0.2 seconds to respond, then 2 seconds to finish its current report, then 0.3 seconds to close resources. These stages total 2.5 seconds. Allow extra time for scheduling delays.
+
+A **supervisor** starts, monitors, and stops a worker. Its **grace period** is the time it allows for cooperative shutdown before forcing termination. All shutdown stages must fit within that period. Checking a timer at the top of the loop cannot interrupt a function that never returns.
+
+**Performance.** Checking the flag repeatedly is called **polling**. Shorter waits between checks reduce idle waiting during shutdown but wake the process more often. The example sleeps for 50 milliseconds between records. Choose a wait that fits your worker's budget.
+
+**Exit status.** A supervisor such as systemd or Kubernetes reads how the worker ended. A worker that drains after SIGTERM and returns normally exits with status 0, which says the requested stop succeeded. A worker that wants to report death by signal can restore `SIG_DFL` and re-raise the signal after cleanup; the status is then `128 + 15 = 143` in a shell (`-15` in Python's `subprocess`). An unhandled `KeyboardInterrupt` ends with status 130 (`128 + 2`) since Python 3.8, because the interpreter re-raises SIGINT with the default action. Pick one convention and document it.
+
+**Second-signal policy.** Our worker keeps its handler during cleanup, so repeated requests are harmless but cannot force an exit if cleanup hangs. Many tools instead let the first request set the flag and restore the default action, so a second Ctrl-C ends the process. `force_exit.py` shows it:
+
+```python title="force_exit.py"
+import signal
+from types import FrameType
+
+stopping = False
+
+def request_stop(signum: int, frame: FrameType | None) -> None:
+    global stopping
+    stopping = True
+    signal.signal(signum, signal.SIG_DFL)  # A second signal now ends the process.
+
+signal.signal(signal.SIGINT, request_stop)
+signal.raise_signal(signal.SIGINT)
+print("first request recorded:", stopping)
+signal.raise_signal(signal.SIGINT)
+print("never printed")
+```
+
+```bash
+python3 force_exit.py; echo "status=$?"
+```
+
+```output
+first request recorded: True
+status=130
+```
+
+The trade-off is explicit. Keeping the handler gives every request the same graceful meaning and is easiest to test, but a stuck cleanup needs an external SIGKILL. Restoring the default gives an operator an immediate escape, but a second signal can interrupt cleanup halfway. Choose deliberately.
+
+**Recovery.** Save progress during normal processing so a restart can find unfinished work. For example, record which reports finished and retry the incomplete ones. A final `closed` marker cannot help if the process dies before writing it.
+
+**When not to add a handler.** A short interactive script may need only `KeyboardInterrupt` and a `with` block that closes its files. A library should let its caller request a stop. If a framework already manages the server, use its shutdown hook, a callback it provides for cleanup.
+
+<Callout type="deeper" title="Deeper dive: threads and controllers">
+An **event loop** dispatches work when events are ready. For `asyncio` programs, register with `loop.add_signal_handler(signal.SIGTERM, callback)`: the callback runs inside the loop, so it may safely call loop APIs such as `Event.set()`. For an idle wait in plain code, `threading.Event().wait(timeout)` returns early once `set()` is called, and `signal.set_wakeup_fd(fd)` writes a byte to a file descriptor each time a signal arrives, which a selector can watch.
+
+`signal.signal` raises `ValueError` outside the main thread, so worker threads cannot install handlers. With several threads, let the main thread observe the flag and then notify the others, for example with a shared `threading.Event`. Keep coordination operations out of the signal handler.
+
+The test controller keeps the child-process object returned when it starts the worker. This avoids copying a process ID by hand. Installing a handler does not change the operating system's permissions for sending signals.
+</Callout>
+
+## Design perspective
+
+A tiny journal record can finish quickly. An hour-long export cannot fit into a five-second grace period. Split long jobs into pieces that can finish and save progress within the available time. Choose this work boundary before choosing the signal API.
+
+| Approach | Suitable case | Cost or limitation |
+|---|---|---|
+| Default interactive interrupt | Short command-line task | May interrupt work between application steps |
+| Handler plus stop flag | Small loop with bounded operations | Must check the flag and own cleanup |
+| Framework shutdown hook | Existing server or event loop | Must follow that framework's lifecycle |
+| Forced termination | Worker exceeded its external deadline | Skips application cleanup; requires recovery |
+
+```mermaid caption="Choose the shutdown owner" alt="A decision flow chooses framework lifecycle support, simple scoped cleanup, or a flag-based worker; cooperative designs also require bounded work and recovery."
+flowchart TB
+  A{"Framework owns process?"} -->|yes| F["Use lifecycle hook"]
+  A -->|no| B{"Needs orderly stop between jobs?"}
+  B -->|no| S["Use scoped cleanup"]
+  B -->|yes| H["Install flag-setting handlers"]
+  H -->|define limit| T["Bound work and cleanup"]
+  F -->|define limit| T
+  T -->|forced exit remains possible| R["Plan restart recovery"]
+```
+
+Read each question as an ownership decision: the leaves identify who initiates shutdown, while the final arrows require a time budget and a recovery path. This keeps process policy out of individual work functions.
+
+**Architectural consequence.** Give each resource one cleanup owner. The code that opens the file should also close it. Keep the stop function small enough to call directly in tests. Then add a separate process test to check signal delivery.
+
+<Callout type="design" title="The design-review question">
+“After we observe a stop request, which work may still run, how long can it take, what should a second request do, and what recovers it if the process is killed?” A design is incomplete if it answers only how to install the handler.
+</Callout>
+
+## Exercises
+
+Start with the policy tests, then use the process controller to verify actual delivery. The coding exercises use ordinary function calls so they also work in the browser.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** A handler responds to a notification. A disposition selects the response. Draining finishes admitted work. A grace period limits the cooperative attempt. Idempotent requests preserve the same stopping state when repeated.
+
+| Syntax | Purpose |
+|---|---|
+| `signal.signal(signum, callback)` | Install a response and obtain the previous one |
+| `signal.getsignal(signum)` | Inspect the current response |
+| `signal.raise_signal(signum)` | Send a signal to this process |
+| `global stopping` / `nonlocal stopping` | Assign the intended outer variable |
+| `finally` / `with` | Release resources when ordinary control leaves a scope |
+
+**Rules.** Register before printing readiness. Keep the stop flag true after repeated requests. Limit how long each operation can take. Decide the second-signal policy: either keep the same handler during cleanup, or restore the default after the first request so a second one forces exit. Use a proper message queue when every message must be counted and preserved.
+
+**Interview checks.** Why can handling SIGTERM lead to status zero? The application can complete cleanup and return normally. Why can a worker remain alive with a true stop flag? Its current operation may not have returned to a check. What should a shutdown test observe? Both termination and the intended resource outcome.
+
+**Connection.** The next lesson's daemon uses this policy for a process that outlives a terminal session. Separating notification from work also prepares you to reason about other forms of cooperative cancellation.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace one SIGTERM request from delivery to a loop boundary and completed cleanup.
+- Run the worker test and explain why readiness and journal assertions are both needed.
+- Review a shutdown plan for repeated requests, unbounded waits, and forced termination.
+</Checkpoint>
+
+<MasteryChecklist />

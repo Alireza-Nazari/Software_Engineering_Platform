@@ -1,0 +1,860 @@
+---
+id: s3/threads-and-scheduling/cfs-scheduler
+code: "3.09.08"
+title: "How Linux picks the next task: the CFS idea; in brief: Real-time scheduling"
+description: "Trace weighted CPU sharing with virtual runtime, distinguish classic CFS from EEVDF, and decide when an application needs more than fair scheduling."
+stage: 3
+module: threads-and-scheduling
+slug: cfs-scheduler
+order: 8
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.2"
+updated: 2026-11-13
+syllabusItems: [S3-M03-I025, S3-M03-I026]
+prerequisites: [s3/threads-and-scheduling/time-slices-and-context-switches]
+related: [s3/threads-and-scheduling/preemptive-vs-cooperative]
+usedLater: [s3/synchronization/race-conditions, s5/background-processing/long-running-jobs]
+forwardRefs: []
+estimatedMinutes: 60
+difficulty: intermediate
+tags: [linux, scheduling, cfs, vruntime, fairness, eevdf, real-time]
+objectives:
+  - "Trace which runnable task a simplified CFS scheduler chooses and update its virtual runtime."
+  - "Calculate ideal CPU shares from weights and explain why larger weights accumulate virtual runtime more slowly."
+  - "Explain how a run queue, a balanced tree, and runtime accounting support classic CFS."
+  - "Distinguish the classic minimum-vruntime rule from EEVDF's eligibility and virtual-deadline rule."
+  - "Choose between ordinary fair scheduling and a real-time investigation using an application's timing requirements."
+mastery:
+  recognize:
+    - "Identify running, runnable, and blocked tasks in a three-task scenario."
+  explain:
+    - "Explain a 1:2 CPU share using equal virtual-runtime growth and unequal physical CPU time."
+  implement:
+    - "Implement a deterministic minimum-vruntime picker that excludes blocked tasks."
+  debug:
+    - "Detect and repair an inverted weight formula using a larger-weight test case."
+  design:
+    - "Propose a CPU contention plan for a request service sharing a host with background workers."
+  evaluate:
+    - "Reject a deadline guarantee based only on nice values or a short average-throughput measurement."
+references:
+  - title: "CFS Scheduler"
+    author: "Linux kernel development community"
+    type: docs
+    url: https://docs.kernel.org/6.5/scheduler/sched-design-CFS.html
+    section: "1–3: Overview, implementation details, and the rbtree; 5–7: policies, classes, and groups"
+    version: "Linux 6.5; classic CFS before EEVDF"
+    why: "Explains the historical fair-scheduling model and its ordered run queue; read it with the newer EEVDF document."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "EEVDF Scheduler"
+    author: "Linux kernel development community"
+    type: docs
+    url: https://docs.kernel.org/6.12/scheduler/sched-eevdf.html
+    section: "Lag, eligibility, virtual deadlines, and sleeping tasks"
+    version: "Linux 6.12 documentation; transition began in Linux 6.6"
+    why: "Shows why modern fair scheduling cannot be described only as choosing the smallest virtual runtime."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "sched(7): overview of CPU scheduling"
+    author: "Linux man-pages project"
+    type: docs
+    url: https://man7.org/linux/man-pages/man7/sched.7.html
+    section: "Scheduling policies; SCHED_FIFO; SCHED_RR; SCHED_DEADLINE; nice value; autogroups; privileges and resource limits"
+    version: "Linux man-pages 6.19, 2026-02-08"
+    why: "Documents the Linux policy interfaces and real-time rules; use the kernel EEVDF reference for newer fair-class selection internals."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "Control Group v2"
+    author: "Tejun Heo and the Linux kernel development community"
+    type: docs
+    url: https://docs.kernel.org/6.12/admin-guide/cgroup-v2.html
+    section: "CPU: cpu.weight, cpu.max, and cpu.stat"
+    version: "Linux 6.12"
+    why: "Distinguishes a relative CPU weight from a bandwidth limit when several services share a machine."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "chrt(1): manipulate scheduling attributes"
+    author: "Robert Love, Karel Zak, and the util-linux project"
+    type: docs
+    url: https://man7.org/linux/man-pages/man1/chrt.1.html
+    section: "Options: --pid; Examples: retrieve an existing task's attributes"
+    version: "util-linux 2.43 development manual, 2026-08-03; read-only --pid interface"
+    why: "Provides a read-only command for inspecting a Linux task's policy without changing its priority."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+{/* Verification, 2026-11-13: all six Python cells matched their displayed outputs
+on CPython 3.13.1 and Pyodide/CPython 3.14.2 loaded from Node. All 13 exercise tests
+passed on solutions; both starters failed in Pyodide. The exercise trace, quiz
+calculation, and process-age choice were checked. Worker-limit and group-weight
+regression mutations failed the capacity guard on CPython. Diagram snapshots matched
+an executed trace, and all new lesson links resolved. The three static excerpts
+matched the supplied Linux 6.5 source; versioned source and documentation were also
+checked via the browser. Both shell blocks passed bash/zsh syntax checks; only the
+policy block's macOS branch was executed, in both shells. Linux commands and kernel
+code remain unexecuted: no Linux host, Docker, or VM is available here. MDX compilation
+with the lesson plugins and scoped content lint passed (0 errors, 0 warnings).
+Visual browser review was not performed in this revision. */}
+
+## Why this matters
+
+After a service increases its conversion workers from two to eight, the slowest 1% of requests jump from about 20 ms to 200 ms (illustrative figures, not measurements). A teammate's “fix” of setting `SCHED_FIFO` on a continuously runnable converter can starve the request handler entirely if real-time bandwidth safeguards do not intervene. Understanding CPU sharing helps you find the contention and bound the workers before changing policy.
+
+## Where it fits
+
+[Time slices and context switches](/learn/3-systems/threads-and-scheduling/time-slices-and-context-switches/) explained how execution moves between threads. This lesson asks which thread should receive the next turn. A **scheduler** is the operating-system component that makes that choice.
+
+Next comes [race conditions](/learn/3-systems/synchronization/race-conditions/): bugs whose result depends on the order in which concurrent operations happen. Fairly sharing a CPU does not make that order predictable or protect shared data.
+
+```mermaid caption="From switching tasks to choosing tasks" alt="Context switches lead to scheduling choices, which lead to reasoning about interleavings and race conditions."
+flowchart TB
+  C["Context switches"] -->|make a handoff possible| S["Choose the next task"]
+  S -->|produce different interleavings| R["Race conditions"]
+```
+
+Read downward: the boxes separate the handoff mechanism, the selection policy, and the correctness problem that remains after both work.
+
+**CFS** means **Completely Fair Scheduler**. We start with its classic rule: favor the task with the least weight-adjusted CPU use. Linux 6.5 is our historical baseline.
+
+<Callout type="deeper" title="Deeper dive: which Linux version?">
+Linux began moving to **EEVDF**, Earliest Eligible Virtual Deadline First, in 6.6. This newer method checks which tasks are owed service, then compares their virtual deadlines: due points on an accounting timeline. We explain those terms below using the [Linux 6.12 EEVDF documentation](https://docs.kernel.org/6.12/scheduler/sched-eevdf.html). Our simulator teaches classic CFS accounting; it does not predict a current kernel's exact sequence of choices.
+</Callout>
+
+## Intuitive explanation
+
+Imagine two people sharing one workshop machine. Both have work ready. A keeper records how many minutes each person has used it. When a turn ends, the person with less recorded use gets the next turn. Equal totals mean either person can go first.
+
+Now give Bea a membership worth twice Alex's share. For each real minute Alex uses, record one accounting minute. For each real minute Bea uses, record half an accounting minute. Keeping those accounts near each other gives Bea about twice as much real machine time.
+
+The machine represents one **logical CPU**: one hardware execution context that runs one task at a time. Each person represents a **task**, a thread the kernel can schedule. Recorded accounting time represents **virtual runtime**, usually written `vruntime`. A **weight** is a positive number that describes a task's relative share. A larger weight means a larger share when tasks compete.
+
+Start both accounts at zero. Let A have weight 1024 and B have weight 2048. For this example, give each turn one millisecond, abbreviated ms, and break ties by name:
+
+1. A runs. The accounts become A = 1, B = 0.
+2. B runs. They become A = 1, B = 0.5.
+3. B runs again. They become A = 1, B = 1.
+
+Both accounts advanced equally, but A received one real millisecond and B received two. A smaller increase in the account is an advantage because the picker prefers smaller accounts.
+
+There is one essential restriction: a person waiting for materials cannot use the machine. Likewise, a thread waiting for disk input cannot run just because its account is small. Scheduling begins by determining who can run.
+
+## Core explanation
+
+### Three states before any fairness calculation
+
+A calculates an image color. B has its next calculation ready but is waiting for the CPU. C is waiting for a disk read to finish. A is **running**. B is **ready**: it could execute if given the CPU. Both A and B are **runnable**, meaning able to execute. C is **blocked**, meaning an event must happen before it can execute again.
+
+A **run queue** is the scheduler's structure for tracking runnable work. Despite its name, it need not be a first-in, first-out queue. The CFS idea uses an ordering by virtual runtime rather than arrival time.
+
+Our first model has one CPU and two ordinary tasks. Both start together and always have work ready. They belong to the same scheduling group, a set of tasks that share an assigned portion of CPU capacity. No other work competes with them. Keep these conditions beside your trace: changing the competitors changes the result.
+
+### Accounting time is different from elapsed time
+
+A runs for two milliseconds and then waits for eight. Ten milliseconds pass, but A uses the CPU for only two. **CPU time** measures execution. **Wall-clock time** measures elapsed time, including waiting. Virtual runtime charges CPU time, adjusted by weight; waiting does not count as execution.
+
+The weighted virtual-runtime increment is:
+
+**increase in vruntime = elapsed CPU time × reference weight / task weight**
+
+Use 1024 as the reference weight. At weight 1024, one CPU millisecond adds one virtual millisecond. At weight 2048, it adds half a virtual millisecond. At weight 512, it adds two. The account grows more slowly for the task entitled to a larger share.
+
+Linux exposes this preference through a **nice value**, a number from -20 to 19 for ordinary tasks. Lower nice values give larger weights. **Contention** means tasks are competing for the same resource; nice values affect CPU sharing under contention. Nice 0 maps to weight 1024, while nice 5 maps to 335 in the [Linux 6.5 weight table](https://raw.githubusercontent.com/torvalds/linux/v6.5/kernel/sched/core.c).
+
+Each nice step is designed to change CPU share under contention by about 10% in the two-peer comparison described in the source comment. The underlying weight ratio is about 1.25 per step, as [sched(7)](https://man7.org/linux/man-pages/man7/sched.7.html) explains; the actual share still depends on all competitors. For two runnable peers, nice 0 versus nice 5 gives `1024 / (1024 + 335)` ≈ **75.3% versus 24.7%**, or about 75% versus 25%. The `service_budget.py` cell calculates this below.
+
+<Callout type="deeper" title="Deeper dive: teaching weights and kernel arithmetic">
+Weights 2048 and 512 make the examples easy to calculate. Neither is an entry in Linux 6.5's nice-to-weight table. Linux uses integer arithmetic and internal scaling to approximate the weighted charge. Our exact fractions show the mathematical relationship without that rounding. A nice value selects a relative weight; it does not specify a percentage or a time limit.
+</Callout>
+
+### Why the formula produces weighted shares
+
+Suppose A receives `t_A` units of CPU time and B receives `t_B`. To keep their virtual-runtime increases equal, the model needs:
+
+**t_A × 1024 / weight_A = t_B × 1024 / weight_B**
+
+Cancel 1024 and rearrange. The ratio of their CPU times must match the ratio of their weights. For a stable set of runnable peers, the ideal fraction for one task is therefore:
+
+**task weight / sum of competing weights**
+
+With weights 1024 and 2048, the sum is 3072. A's ideal fraction is one third; B's is two thirds. Of 90 milliseconds of available CPU execution, those fractions allocate 30 to A and 60 to B. A **long-run share** describes the allocation as observation time grows. A short observation can end before the accounts catch up.
+
+If B blocks, A can use the otherwise available CPU. A weight is not a ceiling. When another task joins, the denominator changes. Always name the competing tasks and the interval before predicting a share.
+
+### The simplified CFS loop
+
+The classic organizing rule is to favor runnable work with the smallest virtual runtime. A teaching implementation repeats four steps:
+
+1. Select the runnable task with the smallest account.
+2. Let it execute for a small interval.
+3. Add its weighted execution time to its account.
+4. Compare again; remove tasks that block and include tasks that become runnable.
+
+Suppose B's account falls only a tiny amount behind A's. Switching immediately can spend more time handing off the CPU than doing useful work. **Scheduling granularity** avoids excessive switching. Linux 6.5 uses `sched_min_granularity` for the minimum execution interval before ordinary tick-driven fair preemption, and `sched_wakeup_granularity` for the virtual-runtime advantage needed for wakeup preemption: the current task's account must be sufficiently ahead of the waking task's account. These are not protections against higher scheduling classes. In [Linux 6.5 fair.c](https://raw.githubusercontent.com/torvalds/linux/v6.5/kernel/sched/fair.c), the unscaled defaults are `sysctl_sched_min_granularity = 750000` ns (0.75 ms), `sysctl_sched_wakeup_granularity = 1000000` ns (1 ms), and `sysctl_sched_latency = 6000000` ns (6 ms); CPU-count scaling can change them. The [6.5 CFS design document](https://docs.kernel.org/6.5/scheduler/sched-design-CFS.html) names `/sys/kernel/debug/sched/min_granularity_ns`, which requires `CONFIG_SCHED_DEBUG`.
+
+<Callout type="deeper" title="Deeper dive: a selection rule is not a switching schedule">
+Our model compares accounts after every one-millisecond turn. Linux also decides when to interrupt the current task. That interruption is **preemption**. Granularity, wakeups, and other scheduling policies affect it. The smallest-account rule explains the fairness goal without specifying every handoff.
+</Callout>
+
+| Goal | Tempting but wrong | Better reasoning |
+|---|---|---|
+| Reward a larger weight | Multiply CPU time by the weight | Divide by the weight, so the account rises more slowly |
+| Choose the next task | Pick the oldest process | Compare runnable tasks' accounting state |
+| Predict CPU share | Interpret nice 10 as 10% | Find weights and competitors; see the nice calculation in `service_budget.py` and the nice-is-not-cap quiz |
+| Explain a sleeping task | Charge every elapsed millisecond | Charge execution; handle wakeup placement separately |
+| Guarantee completion time | Increase priority until tests pass | State a timing requirement and analyze the whole workload |
+
+### Real-time scheduling, in brief
+
+An audio task may need to produce its next buffer before playback empties the current one. Finishing the same amount of work eventually does not repair an audible gap. **Real-time** means that when a result arrives is part of whether the system succeeds. A **deadline** is the latest acceptable completion time. A soft deadline tolerates occasional misses with degraded quality; a hard deadline makes a miss unacceptable for the system's requirement.
+
+A **scheduling policy** defines how tasks receive turns. Ordinary Linux tasks normally use `SCHED_OTHER`. Linux also provides real-time policies:
+
+| Policy | How turns work |
+|---|---|
+| `SCHED_FIFO` | Uses fixed priority ranks. A task keeps running until it blocks, yields, or is preempted by higher-priority work. Equal-priority peers do not rotate on a timer. |
+| `SCHED_RR` | Adds round-robin rotation among equal-priority peers. Each gets a **time quantum**, a maximum turn before another peer may run. |
+| `SCHED_DEADLINE` | Uses an execution budget called **runtime**, a relative deadline measured from a job's arrival, and a **period** that describes the reservation's repeating interval. An **admission check** decides whether the kernel can accept that reservation. |
+
+The [policy manual](https://man7.org/linux/man-pages/man7/sched.7.html) explains these interfaces. Fixed-priority FIFO and RR work normally takes precedence over ordinary fair-scheduled work. Changing a nice value does not select one of these policies.
+
+<Callout type="deeper" title="Deeper dive: priority is not an end-to-end guarantee">
+Linux can limit real-time CPU bandwidth, so an exhausted budget can prevent execution. Admitted `SCHED_DEADLINE` work takes precedence over FIFO and RR work while it is runnable and within its runtime budget. Those rules still cannot remove an application's input delays or shared-resource waits. A deadline guarantee needs bounds on execution and waiting as well as a suitable policy.
+</Callout>
+
+You will encounter these policies in audio, industrial control, and other workloads with explicit timing requirements. Selecting a policy does not by itself prove an application will meet every deadline. Input delays, execution cost, shared resources, and the machine's configuration still matter. For ordinary requests and background jobs, start with fair scheduling and measurement.
+
+## Diagrams and flows
+
+### Follow the weighted accounts
+
+Predict the next choice before advancing the stepper. The first panel shows the starting state; each later panel shows state after a one-millisecond turn. “CPU ms” is time actually executed. “v” is virtual runtime, measured here in virtual milliseconds.
+
+<Stepper title="One share for A, two shares for B">
+<Step title="Start: A wins our alphabetical tie">
+<Figure caption="Initial state: both tasks are runnable" alt="A and B have zero CPU time and zero virtual runtime; A's weight is 1024 and B's is 2048.">
+<MemoryDiagram alt="Two task records with zero accounts." frames={[{ label: 'Runnable records', names: [{ name: 'A', ref: 'a' }, { name: 'B', ref: 'b' }] }]} objects={[{ id: 'a', type: 'task A', items: ['weight 1024', 'CPU ms 0', 'v 0'] }, { id: 'b', type: 'task B', items: ['weight 2048', 'CPU ms 0', 'v 0'] }]} />
+<Fragment slot="guide">
+**Components.** Two runnable names point to task records. Each record holds its weight, physical CPU milliseconds, and virtual runtime `v`.
+
+**How information moves.** Follow each name-to-record arrow as “refers to this task record,” then compare the two `v` fields.
+
+**What each step means.** Both accounts start at zero. The model breaks the tie alphabetically and selects A.
+
+**Why it is drawn this way.** Separate CPU and virtual fields let you track service independently from the account used to choose a task.
+
+**Simplification.** These are conceptual records for one CPU; alphabetical ties and fixed turns are teaching choices.
+</Fragment>
+</Figure>
+</Step>
+<Step title="After A runs: B has the smaller account">
+<Figure caption="One millisecond of A's execution adds one virtual unit" alt="A has CPU time 1 and virtual runtime 1; B remains at zero.">
+<MemoryDiagram alt="A's account changes to 1; B remains at zero." frames={[{ label: 'Runnable records', names: [{ name: 'A', ref: 'a' }, { name: 'B', ref: 'b' }] }]} objects={[{ id: 'a', type: 'task A', items: ['weight 1024', 'CPU ms 1', 'v 1'], state: 'changed' }, { id: 'b', type: 'task B', items: ['weight 2048', 'CPU ms 0', 'v 0'] }]} />
+<Fragment slot="guide">
+**Components.** A and B retain weights 1024 and 2048. The highlighted A record now has CPU ms 1 and `v` 1.
+
+**How information moves.** A’s one millisecond of execution is multiplied by 1024 / 1024 and charged only to A’s account.
+
+**What each step means.** Compare the updated `v` fields: B is still at zero, so B receives the next turn.
+
+**Why it is drawn this way.** Only A changes, making it visible that waiting for the CPU does not add an execution charge.
+
+**Simplification.** Both records stay visible even though the kernel keeps the running entity separately from queued entries.
+</Fragment>
+</Figure>
+</Step>
+<Step title="After B runs: B still has the smaller account">
+<Figure caption="B's larger weight halves its virtual-runtime increment" alt="A has CPU time 1 and virtual runtime 1; B has CPU time 1 and virtual runtime one half.">
+<MemoryDiagram alt="B gains one CPU millisecond but only half a virtual unit." frames={[{ label: 'Runnable records', names: [{ name: 'A', ref: 'a' }, { name: 'B', ref: 'b' }] }]} objects={[{ id: 'a', type: 'task A', items: ['weight 1024', 'CPU ms 1', 'v 1'] }, { id: 'b', type: 'task B', items: ['weight 2048', 'CPU ms 1', 'v 0.5'], state: 'changed' }]} />
+<Fragment slot="guide">
+**Components.** A has CPU ms 1 and `v` 1; highlighted B has CPU ms 1 and `v` 0.5. Their weights remain 1024 and 2048.
+
+**How information moves.** B’s one millisecond of execution is scaled by 1024 / 2048 before reaching its virtual account.
+
+**What each step means.** B’s account is still smaller than A’s, so the next turn also goes to B.
+
+**Why it is drawn this way.** Equal CPU fields beside unequal virtual fields show why a larger weight earns more service.
+
+**Simplification.** The half-unit is exact here; the kernel uses integer arithmetic with internal scaling.
+</Fragment>
+</Figure>
+</Step>
+<Step title="After B runs again: equal accounts, unequal service">
+<Figure caption="A complete 1:2 service cycle" alt="A has CPU time 1 and virtual runtime 1; B has CPU time 2 and virtual runtime 1.">
+<MemoryDiagram alt="Equal virtual runtime of 1 corresponds to one millisecond for A and two for B." frames={[{ label: 'Runnable records', names: [{ name: 'A', ref: 'a' }, { name: 'B', ref: 'b' }] }]} objects={[{ id: 'a', type: 'task A', items: ['weight 1024', 'CPU ms 1', 'v 1'] }, { id: 'b', type: 'task B', items: ['weight 2048', 'CPU ms 2', 'v 1'], state: 'changed' }]} />
+<Fragment slot="guide">
+**Components.** Both records now show `v` 1. A has CPU ms 1 at weight 1024; highlighted B has CPU ms 2 at weight 2048.
+
+**How information moves.** B’s second millisecond adds another half-unit, bringing its account level with A’s.
+
+**What each step means.** The three-turn cycle ends with equal accounts; the next alphabetical tie selects A.
+
+**Why it is drawn this way.** Comparing the CPU fields reveals the intended two-to-one allocation behind equal virtual accounts.
+
+**Simplification.** This completed cycle illustrates an ideal share, not a guarantee over every short observation window.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+These are conceptual task records, not a byte-for-byte picture of kernel memory. Both records remain visible while one executes so that you can compare the accounting.
+
+### Separate ready work from waiting work
+
+```mermaid caption="A task must be runnable before fairness can select it" alt="A ready task can be dispatched to run. A running task can be preempted back to ready, block waiting for an event, or finish. A completed event returns a blocked task to ready."
+stateDiagram-v2
+  state "Ready: waiting for CPU" as Ready
+  state "Running: has CPU" as Running
+  state "Blocked: waiting for event" as Blocked
+  [*] --> Ready: admitted
+  Ready --> Running: dispatch
+  Running --> Ready: preempt
+  Running --> Blocked: wait for input
+  Blocked --> Ready: input arrives
+  Running --> [*]: finish
+```
+
+**Components.** Ready, running, and blocked are task states; the start and finish markers bound the task's lifetime.
+
+**How information moves.** Follow the labeled arrows as events that change state, not as data transfers.
+
+**What each step means.** Admission makes a task ready; **dispatch** gives it the CPU; preemption returns it to ready. Waiting for input blocks it, and input arrival makes it ready again before it can receive service. Finishing ends execution.
+
+**Why it is drawn this way.** The blocked-to-ready path makes the missing event visible: a low virtual runtime cannot dispatch a blocked task.
+
+**Simplification.** Ready and running are both runnable; Linux's `R` status combines them. The picture omits other kernel task states.
+
+## Code laboratory
+
+All six cells were run with **CPython 3.13.1** and **Pyodide with CPython 3.14.2**, the course's browser Python runtime, loaded from Node for verification. Both produced the output shown. Each cell is independent and uses only the standard library. The fixed one-millisecond turns and alphabetical tie rule belong to our simulator; running it does not change your operating system's policy.
+
+### 1. Minimal: choose, run, charge
+
+B starts with less virtual runtime. Both tasks have weight 1024, so one millisecond of execution adds one virtual unit.
+
+```python run title="one_turn.py"
+vruntime = {"A": 2.0, "B": 1.0}
+chosen = min(vruntime, key=lambda name: (vruntime[name], name))
+vruntime[chosen] += 1.0 * 1024 / 1024
+print("chosen:", chosen)
+print(vruntime)
+```
+
+```output
+chosen: B
+{'A': 2.0, 'B': 2.0}
+```
+
+**Execution flow.** A **key** is the value used to compare entries. Here `min` compares the pair `(account, name)`, using the name only for ties. Only the selected task's account changes. Calling `min(vruntime)` without a key would compare task names instead.
+
+### 2. Intermediate: equal weights
+
+Predict all six choices before running this cell. Each line prints the completed turn, chosen task, and both updated accounts.
+
+```python run title="equal_weights.py"
+vruntime = {"A": 0, "B": 0}
+for tick in range(6):
+    chosen = min(vruntime, key=lambda name: (vruntime[name], name))
+    vruntime[chosen] += 1
+    print(tick + 1, chosen, vruntime["A"], vruntime["B"])
+```
+
+```output
+1 A 1 0
+2 B 1 1
+3 A 2 1
+4 B 2 2
+5 A 3 2
+6 B 3 3
+```
+
+**Common mistake.** This alternating result resembles round-robin scheduling, but the rule is different. The choice comes from accumulated accounts. Change A's initial account to 3 and explain why the first three choices change.
+
+### 3. Advanced: implement weighted accounting
+
+A **dataclass** is a Python class that generates record-handling methods from declared fields. Here it holds a task's name, weight, and two time accounts. `Fraction` stores a numerator and denominator exactly, so a half-millisecond charge stays exactly one half. This implements our selection and accounting loop.
+
+```python run title="weighted_model.py"
+from dataclasses import dataclass
+from fractions import Fraction
+
+@dataclass
+class Task:
+    name: str
+    weight: int
+    vruntime: Fraction = Fraction(0)
+    cpu_ms: int = 0
+
+tasks = [Task("A", 1024), Task("B", 2048)]
+for tick in range(6):
+    chosen = min(tasks, key=lambda task: (task.vruntime, task.name))
+    chosen.cpu_ms += 1
+    chosen.vruntime += Fraction(1024, chosen.weight)
+    state = " ".join(f"{task.name}={task.vruntime}" for task in tasks)
+    print(f"{tick + 1}: {chosen.name}; {state}")
+print("CPU ms:", {task.name: task.cpu_ms for task in tasks})
+```
+
+```output
+1: A; A=1 B=0
+2: B; A=1 B=1/2
+3: B; A=1 B=1
+4: A; A=2 B=1
+5: B; A=2 B=3/2
+6: B; A=2 B=2
+CPU ms: {'A': 2, 'B': 4}
+```
+
+**Execution flow.** The picker reads virtual runtime, while the report reads physical service. B receives four milliseconds and A receives two. Both finish at virtual runtime 2. Double B's weight and run more turns to explore the ratio; a short run may end partway through a service cycle.
+
+### 4. Alternative implementation: a standard-library heap
+
+The scan above examines every task on every turn. Python's [`heapq`](https://docs.python.org/3.13/library/heapq.html) maintains a **min-heap**, a tree-shaped structure whose root contains the smallest key. Here the key is the pair of virtual runtime and task name. Python stores the heap in a list; its first entry is the root.
+
+```python run title="heap_model.py"
+from fractions import Fraction
+import heapq
+
+weights = {"A": 1024, "B": 2048}
+queue = [(Fraction(0), name) for name in weights]
+heapq.heapify(queue)
+cpu_ms = {name: 0 for name in weights}
+trace: list[str] = []
+for _ in range(6):
+    virtual, name = heapq.heappop(queue)
+    trace.append(name)
+    cpu_ms[name] += 1
+    virtual += Fraction(1024, weights[name])
+    heapq.heappush(queue, (virtual, name))
+print(" ".join(trace))
+print(cpu_ms)
+```
+
+```output
+A B B A B B
+{'A': 2, 'B': 4}
+```
+
+**Common mistake.** Do not change a queued key in place and assume the heap repairs itself. This example removes the chosen entry, changes its account, and inserts it again. Supporting arbitrary blocking and wakeups needs more bookkeeping than this fixed-set model.
+
+With 1,000 tasks, a scan checks 1,000 accounts to choose a winner. A heap keeps the smallest entry at its root. After updating that entry, it restores order along a path through the tree. For `n` runnable entries, the operation costs are:
+
+| Structure | Find minimum | Remove and reinsert selected entry | Stored records |
+|---|---|---|---|
+| Unsorted list | O(n) scan | O(1) account update, with no physical removal | O(n) |
+| Binary min-heap | O(1) peek | O(log n) | O(n) |
+| Balanced tree with cached minimum | O(1) cached lookup | O(log n) | O(n) |
+
+**Big-O notation** describes how work grows with input size. O(1) stays bounded as the entry count grows. O(n) grows proportionally with that count. O(log n) grows with the height of a balanced tree: doubling the entries adds about one level. A **cached minimum** is a saved reference to the smallest entry, so finding it takes one lookup.
+
+<Callout type="deeper" title="Deeper dive: what the cost table counts">
+The table counts comparisons and data-structure updates. It treats each account calculation as constant cost; Python fractions with very large numerators or denominators cost more to calculate. These bounds describe queue operations, not the time needed to switch between running tasks. The tree rows concern a balanced tree with a saved minimum, not every search tree.
+</Callout>
+
+<Figure caption="How selection work grows with the runnable set" alt="Interactive growth chart comparing constant, logarithmic, and linear work as the number of tasks increases.">
+<Explorer id="big-o" curves={['c1', 'log', 'n']} maxN={64} scale="linear" />
+<Fragment slot="guide">
+**Components.** The horizontal axis is runnable-entry count `n`; the curves show constant, logarithmic, and linear work.
+
+**How information moves.** Increase or double `n`, then compare how far each curve rises.
+
+**What each step means.** Constant work represents a cached minimum lookup, logarithmic work represents balanced queue updates, and linear work represents scanning every entry.
+
+**Why it is drawn this way.** Overlaying growth shapes separates the cost of finding a minimum from the cost of maintaining the queue.
+
+**Simplification.** These curves are operation-growth models, not measured kernel timings; constants and cache effects are omitted.
+</Fragment>
+</Figure>
+
+### 5. Debugging demonstration: the weight points the wrong way
+
+A teammate's simulator gives a larger-weight task less CPU. Compare equal execution intervals at two weights before changing the picker.
+
+```python run title="debug_weight.py"
+def wrong_charge(elapsed_ms: float, weight: int) -> float:
+    return elapsed_ms * weight / 1024  # BUG: penalizes larger weights
+
+def charge(elapsed_ms: float, weight: int) -> float:
+    return elapsed_ms * 1024 / weight
+
+for weight in (1024, 2048):
+    print(weight, wrong_charge(2.0, weight), charge(2.0, weight))
+assert charge(2.0, 2048) < charge(2.0, 1024)
+```
+
+```output
+1024 2.0 2.0
+2048 4.0 1.0
+```
+
+**Debugging procedure.** First hold elapsed CPU time constant. Next increase only the weight. Check that the larger weight produces a smaller virtual charge. Finally rerun the weighted trace and compare physical service totals. Testing only weight 1024 would miss the bug because both formulas agree at the reference weight.
+
+### 6. Real world: catch a worker-count regression
+
+A conversion rollout raises the worker count from two to eight on a one-CPU-equivalent allocation. The slowest 1% of requests go from roughly 20 ms to 200 ms (illustrative figures, not measured). Model one request thread and equal-weight conversion workers, all runnable in the same group, to test whether the new contention can even supply the request's 30 CPU ms per 100 ms need. This is a model of ideal shares, **not a latency prediction**.
+
+```python run title="service_budget.py"
+def ideal_share(own_weight: int, peer_weight: int) -> float:
+    return own_weight / (own_weight + peer_weight)
+
+def require_share(share: float, floor: float) -> None:
+    assert share >= floor, "request share below floor"
+
+window_ms = 100.0
+need_ms = 30.0
+floor = need_ms / window_ms
+
+# Retain the general capacity check, including a single peer.
+for peers in (1, 3, 7):
+    service = window_ms * ideal_share(1024, peers * 1024)
+    print(f"{peers} peer(s): {service:.1f} ms; enough total service: {service >= need_ms}")
+
+nice_weights = {0: 1024, 5: 335}
+for nice, weight in nice_weights.items():
+    share = weight / sum(nice_weights.values())
+    print(f"nice {nice}: {share:.1%} ideal CPU share")
+
+for label, workers in (("before", 2), ("after", 8)):
+    share = ideal_share(1024, workers * 1024)
+    print(f"{label}: {workers} workers; request share {share:.1%}; "
+          f"service {window_ms * share:.1f} ms; enough: {share >= floor}")
+
+# Demonstrate that the regression guard rejects the bad configuration.
+try:
+    require_share(ideal_share(1024, 8 * 1024), floor)
+except AssertionError as error:
+    print(f"regression caught: {error}")
+else:
+    raise AssertionError("guard accepted eight ungrouped workers")
+
+bounded_workers = 2
+bounded_share = ideal_share(1024, bounded_workers * 1024)
+require_share(bounded_share, floor)
+print(f"bounded fix: {bounded_workers} workers; request share {bounded_share:.1%}; guard passed")
+
+# Alternative: two sibling groups, both busy, with a 1024:256 weight ratio.
+# Worker count divides only the conversion group's share.
+for workers in (2, 8):
+    request_share = ideal_share(1024, 256)
+    conversion_worker_share = (1 - request_share) / workers
+    require_share(request_share, floor)
+    assert abs(request_share + workers * conversion_worker_share - 1) < 1e-12
+    print(f"group fix: {workers} workers; request share {request_share:.1%}; "
+          f"each converter {conversion_worker_share:.1%}; guard passed")
+```
+
+```output
+1 peer(s): 50.0 ms; enough total service: True
+3 peer(s): 25.0 ms; enough total service: False
+7 peer(s): 12.5 ms; enough total service: False
+nice 0: 75.3% ideal CPU share
+nice 5: 24.7% ideal CPU share
+before: 2 workers; request share 33.3%; service 33.3 ms; enough: True
+after: 8 workers; request share 11.1%; service 11.1 ms; enough: False
+regression caught: request share below floor
+bounded fix: 2 workers; request share 33.3%; guard passed
+group fix: 2 workers; request share 80.0%; each converter 10.0%; guard passed
+group fix: 8 workers; request share 80.0%; each converter 2.5%; guard passed
+```
+
+**Execution flow.** More equal-weight workers enlarge the denominator: the request's ideal share falls from 33.3% to 11.1%, below its 30% capacity floor. `require_share()` rejects that configuration. Bounding active workers at two passes; alternatively, separating requests and conversions into sibling groups with weights 1024 and 256 gives the request group 80% under contention regardless of conversion worker count. That assumes only those two groups compete, no additional CPU limits, and one runnable request thread; it is not a reservation.
+
+Keep the uncaught assertions beside the actual worker limit or group weights in a regression test. Changing `bounded_workers` back to eight makes the check fail; the caught failure above only demonstrates the original bug. A passing capacity check still does not bound when service arrives or time spent blocked on input, so repeat request-latency measurements under representative load.
+
+## Mental model
+
+> **Prefer the runnable task whose weighted CPU-use account is furthest behind. Running raises the account; a larger weight raises it more slowly.**
+
+Use this rule for the classic single-CPU model. Keep two columns: real CPU time and virtual runtime. The picker reads virtual runtime. The task makes progress during real CPU time. EEVDF keeps the accounting idea but changes how the next task is selected, as the next section explains.
+
+Where this is a simplification: the picture leaves out multi-CPU queues and migration, wakeup placement, granularity and preemption, scheduling groups, and EEVDF selection.
+
+## How it works underneath
+
+### The account lives beside the task
+
+Our `Task` record keeps the weight beside the two time accounts. Linux likewise keeps accounting data in a **scheduling entity**, a record used in fair scheduling. An entity can represent a task or a task group. A group entry lets the kernel divide capacity between groups before dividing a group's share between its members.
+
+In Linux 6.5, `update_curr()` measures the current entity's execution interval, adds it to actual runtime, and adds a weight-adjusted amount to `vruntime`. `calc_delta_fair()` performs the adjustment. The current entity is kept separately from the queued tree entries while it executes. When it yields the CPU but remains runnable, it can return to the tree. These details can be checked in [Linux 6.5's fair.c](https://raw.githubusercontent.com/torvalds/linux/v6.5/kernel/sched/fair.c).
+
+These are static source excerpts, not command output or code executed on this macOS host. The second excerpt trims `update_curr()`; `/* ... */` marks omitted lines.
+
+```text title="kernel/sched/fair.c, Linux 6.5"
+/*
+ * delta /= w
+ */
+static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
+{
+	if (unlikely(se->load.weight != NICE_0_LOAD))
+		delta = __calc_delta(delta, NICE_0_LOAD, &se->load);
+
+	return delta;
+}
+```
+
+```text title="kernel/sched/fair.c, Linux 6.5"
+	delta_exec = now - curr->exec_start;
+	/* ... */
+	curr->sum_exec_runtime += delta_exec;
+	/* ... */
+	curr->vruntime += calc_delta_fair(delta_exec, curr);
+	update_min_vruntime(cfs_rq);
+```
+
+`delta_exec` measures elapsed CPU execution since `exec_start`; `sum_exec_runtime` records that unweighted service. `NICE_0_LOAD` is the internally scaled form of the lesson's 1024 reference, and `se->load.weight` is the task weight in the same internal units. `calc_delta_fair()` scales the interval by their ratio, and the addition advances `vruntime`; `update_min_vruntime()` maintains the queue's reference position.
+
+Linux 6.6+ (EEVDF) keeps `update_curr()`-style accounting but replaces the minimum-vruntime pick with eligibility and a virtual deadline: `calc_delta_fair()` still scales runtime by weight, while selection no longer simply takes the leftmost vruntime; check the [versioned source](https://raw.githubusercontent.com/torvalds/linux/v6.12/kernel/sched/fair.c) because these functions evolve.
+
+### Why an ordered tree helps
+
+Classic CFS uses a **red-black tree**, a search tree with rules that keep paths short as entries are added and removed. Its height grows logarithmically with the number of entries. Ordering entries by virtual runtime puts smaller accounts toward the left. The kernel's [tree documentation](https://docs.kernel.org/6.5/core-api/rbtree.html#cached-rbtrees) explains how a saved pointer makes the leftmost entry quick to find.
+
+The following is an illustrative ordered tree, not the exact shape produced by a particular kernel insertion sequence. The cached leftmost pointer lets the scheduler find the smallest queued account without walking from the root each time.
+
+```mermaid caption="Classic CFS: ordered entries plus a cached minimum" alt="An illustrative tree has root B at virtual runtime 4, left child A at 2, and right child C at 7. A cached minimum pointer also points directly to A."
+flowchart TB
+  Q["Fair run queue"] -->|tree root| B["B: v = 4"]
+  B -->|smaller key| A["A: v = 2"]
+  B -->|larger key| C["C: v = 7"]
+  Q -->|cached leftmost| A
+```
+
+**Components.** The fair run queue points to tree root B and cached minimum A; each task box displays its virtual-runtime key.
+
+**How information moves.** Child arrows express smaller/larger key ordering. The direct cached-leftmost arrow gives access to A without walking down from B.
+
+**What each step means.** Compare keys 2, 4, and 7 to identify A as the minimum. After execution changes an account, removal and reinsertion must preserve ordering and balance.
+
+**Why it is drawn this way.** The two paths separate cheap minimum lookup from the logarithmic work needed to maintain the balanced tree.
+
+**Simplification.** This is an illustrative shape, not a kernel insertion trace; red/black colors, balancing operations, and the separately running entity are omitted.
+
+A kernel scheduler must also remove tasks that block, account for wakeups, and handle migration. A **migration** moves a task to another CPU's run queue. A heap is enough for our small fixed-set simulation; that does not make it a drop-in replacement for the kernel's structure and operations.
+
+### New arrivals and sleepers need placement rules
+
+Suppose the existing virtual-runtime values are near one million. Inserting a newly created task at zero would make it appear enormously underserved. Keeping a sleeping task's old value forever creates a similar problem after a long absence.
+
+Classic CFS maintains `min_vruntime`, a reference position for one fair run queue. It moves forward or stays still; it does not move backward. New and waking tasks receive positions relative to that timeline. A new task therefore does not get to claim all the service given out before it existed. Our examples start every task together to keep this placement step out of the trace.
+
+The wakeup threshold comes from this static `place_entity()` excerpt in [Linux 6.5 fair.c](https://raw.githubusercontent.com/torvalds/linux/v6.5/kernel/sched/fair.c). Omitted code is marked `/* ... */`; this kernel code was not executed here.
+
+```text title="kernel/sched/fair.c, Linux 6.5"
+	u64 vruntime = cfs_rq->min_vruntime;
+	/* ... */
+	/* sleeps up to a single latency don't count. */
+	if (!initial) {
+		unsigned long thresh;
+
+		if (se_is_idle(se))
+			thresh = sysctl_sched_min_granularity;
+		else
+			thresh = sysctl_sched_latency;
+
+		/*
+		 * Halve their sleep time's effect, to allow
+		 * for a gentler effect of sleepers:
+		 */
+		if (sched_feat(GENTLE_FAIR_SLEEPERS))
+			thresh >>= 1;
+
+		vruntime -= thresh;
+	}
+```
+
+For a non-idle waking task with `GENTLE_FAIR_SLEEPERS` enabled, the placement floor is `min_vruntime` minus half of `sched_latency`: the unscaled 6 ms default gives at most a 3 ms head start. A sleeper whose old account is below that floor is placed at the floor, not left at its stale old value. The following code normally takes the maximum of the old account and this floor, so an account already ahead is retained; very long sleepers have a separate reset path. CPU-count scaling, idle tasks, and feature settings change this example.
+
+<Callout type="deeper" title="Deeper dive: each run queue has its own timeline">
+Two virtual-runtime values from different CPUs need not have the same reference point. Migration must account for that difference. Linux 6.5's `place_entity()` also limits how far a waking task can lag behind the local timeline. Check the versioned [implementation](https://raw.githubusercontent.com/torvalds/linux/v6.5/kernel/sched/fair.c) before interpreting raw values or predicting wakeup behavior.
+</Callout>
+
+### What EEVDF changes
+
+Imagine a task was entitled to four units of CPU service but received only three. It is owed one unit: its **lag** is positive. If it received five, its lag would be negative. In EEVDF, lag means fair entitlement minus service received. A task is **eligible** when its lag is zero or positive.
+
+The Linux 6.12 EEVDF model first filters for eligibility. It then selects the earliest **virtual deadline**, a due point on the scheduler's accounting timeline. That value depends on the task's requested slice and weight. A shorter slice can give a task an earlier virtual deadline, helping it receive service sooner.
+
+Suppose a request must finish within 100 milliseconds of arrival. EEVDF does not infer that requirement from the program. Its virtual deadline orders CPU service requests; the application's deadline measures completion on the wall clock. The [EEVDF documentation](https://docs.kernel.org/6.12/scheduler/sched-eevdf.html) explains the selection model.
+
+<Callout type="deeper" title="Deeper dive: sleeping does not erase excess service">
+In Linux 6.12, a sleeping task can remain recorded on the run queue while removal is deferred. It still cannot execute while blocked. This bookkeeping lets its lag decay and prevents a brief sleep from immediately wiping out negative lag. Our simulator does not model this mechanism or EEVDF's preemption details.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Fair means every process gets exactly the same time">
+Fair sharing depends on weights, runnable demand, and group boundaries. Linux schedules threads. A process with several runnable threads is not automatically equivalent to one single-threaded peer. Equal weights produce equal ideal shares only when the other assumptions also match.
+
+With `CONFIG_SCHED_AUTOGROUP` enabled and autogrouping active (a common desktop default), task nice values compare tasks inside the same autogroup. Two equally weighted, busy autogroups sharing one CPU each get about half, even if one has many more threads. Thus “renice did nothing” can mean the competitors are in different groups. The per-autogroup nice value is set through `/proc/<pid>/autogroup`. CPU-controller placement in a non-root cgroup overrides autogrouping. See [sched(7), The autogroup feature](https://man7.org/linux/man-pages/man7/sched.7.html).
+</Callout>
+
+<Callout type="misconception" title="A bigger weight should add more virtual runtime">
+That would punish the task you wanted to favor. The picker prefers a smaller account, so larger weights must make the account grow more slowly. Keep physical service and accounting service in separate columns when checking the direction.
+</Callout>
+
+<Callout type="misconception" title="The smallest account always runs immediately on Linux">
+A blocked task cannot run. Classic CFS also considers practical preemption behavior, and other scheduling policies can take precedence. Newer fair scheduling uses EEVDF eligibility and virtual deadlines. The classroom selection rule is useful because it isolates one idea.
+</Callout>
+
+<Callout type="misconception" title="Nice 10 limits my program to ten percent CPU">
+Nice is a relative preference, not a percentage cap. A low-weight task can use an otherwise idle CPU. To limit a service's CPU bandwidth, investigate a group-level limit; do not infer one from a nice number.
+</Callout>
+
+<Callout type="misconception" title="Real-time just means very fast, so it will fix slow requests">
+Real-time work has explicit timing requirements. A task that is fast on average may still miss them. Giving a task precedence also changes what other tasks can run; it cannot remove disk delays, missing capacity, or shared-data bugs.
+</Callout>
+
+<Callout type="still-confused" title="Use two measuring cups">
+Forget priority numbers. A and B each need to fill an accounting cup to the mark labeled 1. Every millisecond of A's execution pours in one unit; every millisecond of B's execution pours in half a unit. To reach the same mark, A needs one millisecond and B needs two.
+
+Now write two columns: “real milliseconds” and “cup level.” Only the task that runs gets either column updated. The picker reads the cup level; the user experiences the real milliseconds. If B's physical CPU-time total grows faster while the cup levels stay close, weighted fairness is working.
+</Callout>
+
+## In practice
+
+Run the request service first without conversions, then with them. Measure request completion time and CPU use in both runs. When a request slows down, determine whether its thread is executing, waiting for CPU, or blocked on input. More CPU preference can help CPU waiting; it cannot complete a disk read that is still pending.
+
+A thread may wait on one busy CPU while another CPU sits idle. **CPU affinity** is the set of CPUs on which the thread may run. Check that set before calling the scheduler unfair. If the idle CPU is outside the set, the thread cannot move there. With several CPUs, placement matters as well as each queue's sharing rule.
+
+Suppose a service launches eight conversion workers. Giving the whole service one resource budget is easier to maintain than adjusting workers separately. A **cgroup**, or control group, organizes Linux processes for resource management. For ordinary fair-scheduled work in cgroup v2, `cpu.weight` sets relative group shares. `cpu.max` sets a **bandwidth limit**, the CPU time a group may consume per period. `cpu.stat` reports CPU use and, when the controller is enabled, throttling statistics. **Throttling** means withholding execution after the group uses its budget. See the [Linux 6.12 CPU controller documentation](https://docs.kernel.org/6.12/admin-guide/cgroup-v2.html).
+
+Use the following read-only commands on Linux after replacing the quoted placeholders. **They were not executed on this macOS host: no Linux host, Docker, or VM is available.** Output and available counters vary by kernel and configuration, so no output is shown.
+
+```bash title="Classify a thread: running, waiting for CPU, or blocked (Linux; not executed here)"
+pid='REPLACE_WITH_PROCESS_ID'
+tid='REPLACE_WITH_THREAD_ID'
+group='REPLACE_WITH_CGROUP_PATH'
+ps -L -o pid,tid,cls,ni,pri,stat,comm -p "$pid"
+cat "/proc/$pid/schedstat"
+cat "/proc/$pid/task/$tid/schedstat"
+cat "/sys/fs/cgroup/$group/cpu.stat"
+```
+
+- `pid` selects the process, `tid` selects a thread reported by `ps`, and `group` is the service's cgroup path relative to `/sys/fs/cgroup`. `ps -L` lists threads; `-p` filters the process; `-o` chooses columns: process ID (`PID`), thread ID (`TID`), scheduling class (`CLS`), nice value (`NI`), displayed priority (`PRI`), state and flags (`STAT`), and command name (`COMM`). `STAT` beginning with `R` means running **or runnable**; `S` and `D` mean interruptible and uninterruptible sleep, respectively. See [ps(1)](https://man7.org/linux/man-pages/man1/ps.1.html).
+- `/proc/$pid/schedstat` describes the process's main thread, not the sum of all threads; the `task/$tid` path selects another thread. Its three fields are nanoseconds on CPU, nanoseconds waiting on a run queue, and number of timeslices run. Compare counter differences over the same interval: CPU time growing means execution occurred; `R` with substantial run-queue wait growing indicates waiting for CPU. `R` alone cannot distinguish them. `S`/`D` indicates blocking at the sampled instant, not necessarily disk I/O. Wait accounting must be enabled for useful wait counters; zero alone is inconclusive. See [scheduler statistics](https://docs.kernel.org/6.5/scheduler/sched-stats.html).
+- `cpu.stat` includes `usage_usec`, `user_usec`, and `system_usec` for CPU consumption. With the CPU controller enabled it also reports `nr_periods` (bandwidth periods), `nr_throttled` (periods with throttling), and `throttled_usec` (throttled time in microseconds). With a finite `cpu.max`, growing `throttled_usec` indicates a bandwidth limit, rather than merely contention for CPU. Check limiting ancestor groups too. These counters are described by the [cgroup v2 CPU documentation](https://docs.kernel.org/6.12/admin-guide/cgroup-v2.html).
+
+For a read-only policy check, use the following shell block. On Linux with util-linux installed, it queries the current shell. `$$` is the shell's process ID. The operating-system check lets you also run the block on macOS.
+
+```bash title="Inspect policy: macOS branch executed; Linux branch unexecuted"
+if [ "$(uname -s)" = "Linux" ]; then
+    chrt --pid "$$"
+else
+    printf '%s\n' 'Policy inspection requires Linux and util-linux chrt.'
+fi
+```
+
+Output from the verification host, **macOS**:
+
+```output
+Policy inspection requires Linux and util-linux chrt.
+```
+
+The macOS branch was executed. The Linux query remains untested here because this host has no Linux kernel or `chrt` executable. This is a platform limitation, not a sandbox denial. On Linux, the [documented `--pid` query](https://man7.org/linux/man-pages/man1/chrt.1.html) prints the task's policy and priority; the process ID and returned attributes vary. With no policy-setting options or priority argument, it reads attributes without changing them. For a service, inspect the relevant worker thread IDs too.
+
+**Performance and scale.** Adding workers after all CPUs are busy can increase waiting and handoff costs. Measure the **response-time tail**, the slowest part of the observed response times. Also measure **throughput**, work completed per unit of time. A batch can finish sooner while the slowest interactive requests get worse.
+
+**Security and concurrency.** Treat privileged scheduling changes as resource-control decisions. A continuously runnable high-priority real-time task can deny normal work timely CPU access when safeguards do not intervene. Fair scheduling also supplies no synchronization: shared-memory operations still need the correctness mechanisms taught next.
+
+**When not to tune.** Leave scheduling policy alone when the bottleneck is input waiting, an inefficient algorithm, or demand beyond available capacity. Reducing unnecessary work or bounding the number of active workers is often the first useful experiment.
+
+## Design perspective
+
+Suppose a service handles interactive requests and launches background conversions. First state the requirement: keeping requests responsive under typical load differs from proving every response finishes before a hard deadline. Next decide whether resource control belongs to an individual thread or to the service as a whole.
+
+| Approach | Useful goal | Trade-off or limit |
+|---|---|---|
+| Default fair policy | General-purpose sharing | No application deadline guarantee |
+| Nice adjustment | Favor one normal thread relative to its peers | Share depends on demand and grouping |
+| Group CPU weight | Share capacity between services | Relative share is not a fixed cap |
+| Group bandwidth limit | Bound one service's CPU consumption | Throttling may delay that service's work |
+| Real-time policy investigation | Meet an explicit timing requirement | Requires workload bounds and system-level analysis |
+
+```mermaid caption="Choose a response to CPU contention" alt="A decision flow asks whether CPU waiting is the bottleneck, then whether timing bounds are needed, then whether control is needed for a whole service or a thread."
+flowchart TB
+  Q{"Waiting for CPU?"} -->|no| I["Investigate actual bottleneck"]
+  Q -->|yes| D{"Timing bounds needed?"}
+  D -->|yes| T["Analyze real-time feasibility"]
+  D -->|no| G{"Whole service needs control?"}
+  G -->|yes| C["Evaluate group weight or limit"]
+  G -->|no| N["Measure default policy or nice"]
+```
+
+Follow the labeled branches from the measured bottleneck. A **timing bound** is an upper limit on execution or waiting time. Both hard deadlines and demanding soft deadlines can require timing analysis. Each leaf names the next investigation; a priority setting alone cannot establish a bound.
+
+- **Investigate actual bottleneck:** [cProfile](/learn/1-python/profiling/cprofile/) locates costly calls; [I/O devices, interrupts, and DMA](/learn/3-systems/hardware/buses-and-io-devices/) explains device work and completion events behind I/O waits.
+- **Analyze real-time feasibility:** full response-time and schedulability analysis is covered in a later lesson.
+- **Evaluate group weight or limit:** [long-running jobs](/learn/5-backend/background-processing/long-running-jobs/) develops background job boundaries, progress, and bounded worker concurrency. Detailed cgroup deployment is covered in a later lesson.
+- **Measure default policy or nice:** [timeit](/learn/1-python/profiling/timeit/) teaches repeatable workload comparisons; combine those habits with this lesson's Linux run-queue and throttling checks for a service under load.
+
+For the conversion service, begin by bounding concurrent conversions and measuring requests under load. If conversions still consume too much shared capacity, compare a lower group weight with a bandwidth limit. A weight allows background work to use spare capacity; a limit can constrain it even when capacity is otherwise available. The choice depends on whether the requirement is relative preference or a ceiling.
+
+Keep the service boundary visible in deployment configuration. A policy attached to one worker is easy to lose when workers are replaced. A resource budget assigned to the service expresses the design more directly. Validate assumptions again when the worker count, CPU allocation, or workload changes.
+
+<Callout type="design" title="The review question">
+“What service are we promising, against which competitors, over what interval, and what happens when the assumption fails?” An answer should name the measurement, the control boundary, and the overload behavior. “We increased priority” answers none of those questions by itself.
+</Callout>
+
+## Exercises
+
+Start by classifying task states, then trace accounts without running code. The implementation and debugging exercises test separate responsibilities: selecting runnable work and charging execution correctly. Finish by defending a contention-control design.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and formulas worth keeping
+
+| Term or expression | Meaning |
+|---|---|
+| Runnable | Able to execute; may be waiting for a CPU |
+| Virtual runtime | Weight-adjusted execution account used in fair scheduling |
+| `delta_cpu * 1024 / weight` | Teaching formula for the account increment |
+| `weight / total_weight` | Ideal share among the assumed competing peers |
+| `min_vruntime` | Classic fair-run-queue reference that advances over time |
+| Lag | Fair service entitlement minus service received |
+| Virtual deadline | EEVDF selection value on its accounting timeline |
+| Application deadline | Latest acceptable completion time for useful work |
+
+### Rules and interview checks
+
+Keep CPU time, elapsed time, and virtual runtime separate. Record the kernel version before interpreting an implementation detail. Never compare observed CPU percentages with a formula until you know the runnable set, affinity, and group controls.
+
+Ask yourself: why can B run twice in a row and still be fair? Why does a blocked task's small account not make it runnable? Why does a correct long-run share fail to establish a deadline? Answer each with a concrete trace rather than a scheduler name.
+
+Balanced trees connect this lesson to earlier data structures. The [next lesson on race conditions](/learn/3-systems/synchronization/race-conditions/) shows why the many valid interleavings left by scheduling still matter to program correctness.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the CFS document for the historical mechanism, then compare it with EEVDF. Read the policy manual for interfaces rather than assuming its historical introductory description specifies every newer kernel's internals. The models, diagrams, and exercises here are original teaching material.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace six turns for two different weights, showing physical CPU time and virtual runtime separately.
+- Repair the inverted-weight bug and explain why a blocked task must be excluded from selection.
+- Explain why weighted fairness does not guarantee a deadline, and choose a measured next step for a busy service.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,942 @@
+---
+id: s5/background-processing/long-running-jobs
+code: "5.16.08"
+title: "Long-running jobs and progress reporting"
+description: "Build progress reporting that survives retries, exposes truthful job states, and lets workers resume or cancel at safe boundaries."
+stage: 5
+module: background-processing
+slug: long-running-jobs
+order: 8
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I020]
+prerequisites: [s5/background-processing/job-idempotency-and-dead-letters]
+related:
+  - s5/background-processing/celery-results-and-task-design
+  - s5/rest-api-design/bulk-and-long-running-operations
+usedLater: [s5/background-processing/outbox-pattern]
+forwardRefs: [s5/real-time/long-polling-and-sse]
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [background-jobs, progress, checkpoints, cancellation, recovery]
+objectives:
+  - "Distinguish acceptance, saved progress, worker liveness, and successful completion."
+  - "Calculate progress from committed units and handle an unknown or empty total."
+  - "Implement chunk boundaries that support recovery and cooperative cancellation."
+  - "Diagnose progress that skips work, moves backward, or comes from an obsolete worker."
+  - "Choose a status transport and a retention policy for a long-running export."
+mastery:
+  recognize:
+    - "Identify terminal states and distinguish a cancellation request from confirmed cancellation."
+  explain:
+    - "Explain why a heartbeat and a checkpoint answer different questions."
+  implement:
+    - "Commit output and its checkpoint together, then resume from the saved position."
+  debug:
+    - "Reproduce a crash between a progress update and an output write, and remove the skipped work."
+  design:
+    - "Specify an authorized status resource with bounded polling, cancellation, and result retention."
+  evaluate:
+    - "Compare small and large chunks using write overhead, repeated work, and cancellation delay."
+references:
+  - title: "RFC 9110: HTTP Semantics"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke (IETF)"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3
+    section: "15.3.3: 202 Accepted"
+    version: "RFC 9110, June 2022"
+    why: "Defines acceptance without promising completion and explains the role of a status monitor."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; retain the document notices"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Tasks"
+    author: "Celery Project"
+    type: docs
+    url: https://docs.celeryq.dev/en/v5.6.0/userguide/tasks.html#custom-states
+    section: "States: PENDING, STARTED, and Custom states"
+    version: "Celery 5.6.0"
+    why: "Shows how task metadata can report progress and why PENDING does not prove that a job exists."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "sqlite3: DB-API 2.0 interface for SQLite databases"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control
+    section: "Transaction control; How to use the connection context manager"
+    version: "Python 3.13"
+    why: "Explains the explicit transaction mode and commit-or-rollback behavior used in the recovery laboratory."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for code examples"
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Polling Long Running Operations"
+    author: "Google Cloud"
+    type: docs
+    url: https://cloud.google.com/service-infrastructure/docs/polling-operations
+    section: "Polling an operation with operations.get"
+    version: "Service Infrastructure documentation, accessed 2026-11-12"
+    why: "Provides a public example of a named operation with progress metadata and a separate completion flag."
+    free: true
+    offline: true
+    license: "CC BY 4.0 for documentation, except where otherwise noted"
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+A customer requests an export that takes eight minutes, but the web request times out after thirty seconds. Moving the export to a worker frees the request, yet the customer still needs to know whether the file is ready. If progress records attempted work instead of saved work, a restarted worker can skip rows while the screen confidently shows success.
+
+## Where it fits
+
+[Job idempotency and dead-letter handling](/learn/5-backend/background-processing/job-idempotency-and-dead-letters/) covered safe repetition and jobs that exhaust their retries. This lesson adds a recoverable position inside one job. The earlier [long-running API operations lesson](/learn/5-backend/rest-api-design/bulk-and-long-running-operations/) established the acceptance response and status resource; here we build the worker behavior behind them.
+
+<Figure caption="From safe repetition to resumable work" alt="Idempotent jobs lead to progress and checkpoints, which lead to reliable dispatch with an outbox.">
+```mermaid alt="Read downward from safe repetition through saved progress to reliable dispatch."
+flowchart TB
+  I["Idempotent jobs"] -->|repeat safely| P["Progress and checkpoints"]
+  P -->|dispatch reliably| O["Transactional outbox"]
+```
+<Fragment slot="guide">
+**Components.** Three boxes: idempotent jobs, progress and checkpoints, and the transactional outbox.
+
+**How information moves.** Read downward. Each arrow names the guarantee the next box adds.
+
+**What each step means.** Repeating a job safely comes first. Remembering where a job got to is this lesson. Reliably starting jobs comes next.
+
+**Why it is drawn this way.** A single vertical chain shows that each lesson builds on the previous one rather than competing with it.
+</Fragment>
+</Figure>
+
+The next lesson introduces the [transactional outbox](/learn/5-backend/background-processing/outbox-pattern/): a database record saved alongside business data so another process can reliably publish a message.
+
+## Intuitive explanation
+
+Imagine a print shop producing a 100-page booklet. The order number identifies the booklet. The worker stores finished pages on a shelf and keeps a card that says “40 pages stored.” Another employee answers a customer's status question by reading only that card.
+
+The card must describe the shelf. If the worker writes “60” before the next twenty pages arrive, a replacement might start at page 61 and leave a gap. If the worker shelves the pages first and updates the card afterward, a crash between those actions leaves pages on the shelf that the card does not mention, and they get printed twice.
+
+So the shop adopts one rule: the worker staples the new pages and the updated card into one sealed envelope, then drops the envelope on the shelf in a single move. A dropped envelope means both the pages and the card are there, or neither is. That envelope is the **atomic commit**.
+
+Three more parts of the shop map to this lesson:
+
+- A numbered badge on the worker. When the manager replaces a worker, the new one gets a higher number, and the shelf accepts envelopes only from the current badge. An old worker returning with an old badge cannot write. This is the **attempt** number.
+- The worker waves from the window every minute. A wave shows the worker is awake, not that pages are arriving. That is the **heartbeat**.
+- A note on the bench that says “stop.” The worker reads it between batches, finishes the batch in hand, then stops. That is **cooperative cancellation**.
+
+For our export, rows replace pages, the job ID replaces the order number, and the job row replaces the card. A **checkpoint** is saved information that says where processing can safely resume. A **chunk** is a bounded group of items processed before saving another checkpoint. The analogy breaks in one place: a real database transaction can also roll back and undo its own pending writes, while a dropped envelope cannot be taken back.
+
+Here is the smallest progress report. All Python output in this lesson was produced with CPython 3.13.1 (SQLite 3.45.3 for the database cells).
+
+```python run title="saved_progress.py"
+saved_rows = ["row-1", "row-2"]
+total_rows = 5
+print(f"Saved {len(saved_rows)} of {total_rows} rows")
+print(100 * len(saved_rows) // total_rows)
+```
+
+```output
+Saved 2 of 5 rows
+40
+```
+
+That is 40 percent of the rows, not necessarily 40 percent of the elapsed time. Some rows can cost more to process than others.
+
+## Core explanation
+
+### One export, four rows
+
+Follow a four-row export through one crash before meeting any field names. Positions are numbered from 0, and the **cursor** is the number of rows saved, which is also the index of the next row to process. The lesson uses this one convention everywhere, including the diagrams and the laboratory code.
+
+| Moment | What is saved | Who may write |
+|---|---|---|
+| 1. Accepted | Job `queued`, cursor 0, nothing stored | Nobody yet |
+| 2. Chunk 1 saved | Rows at positions 0 and 1 stored, cursor 2, `running` | Worker 1 (attempt 1) |
+| 3. Worker 1 dies | Unchanged: cursor 2; rows 2 and 3 were never committed | Nobody until recovery notices |
+| 4. Replacement resumes | Rows 0 to 3 stored, cursor 4, `running` until the result is published | Worker 2 (attempt 2) |
+
+The job table is the whole record of this story. These six fields are enough for the code in this lesson. Names are application choices, not a queue protocol.
+
+| Field | Question it answers |
+|---|---|
+| `job_id` | Which request is this? |
+| `state` | Queued, running, retrying, or in a terminal state? |
+| `completed`, `total` | How much committed work exists, out of how much known work? |
+| `cursor` | Where does a replacement resume? (Rows saved = next index.) |
+| `attempt` | Which execution may write? Claiming a job increments it, and every write must carry it. |
+| `cancel_requested` | Has someone asked the job to stop? |
+
+A production system adds more fields, one line each:
+
+| Production field | Purpose |
+|---|---|
+| `owner_id` | Who may read, cancel, or download this job |
+| `phase`, `unit` | Which activity is running (`transforming`, `publishing`) and what is counted |
+| `heartbeat_at`, `progress_at` | When the worker last checked in, and when committed work last advanced |
+| `revision` | Counter that lets clients tell a newer snapshot from an older one |
+| `input_version` | Identity of the frozen input the cursor refers to |
+| `result_ref`, `error_code` | Where the finished file is, or the safe reason it failed |
+
+A **job** is the user's requested work, identified across its lifetime. An **attempt** is one execution of that job by a worker; a retry starts another attempt without a new user request. **Durable** data survives the process that wrote it; an ordinary Python dictionary does not. A **heartbeat** is a periodic signal that a worker is responsive. It can advance while completed work stays unchanged. A **revision** is a number increased with each published status change.
+
+### Give states precise meanings
+
+Use `queued` before ownership is assigned and `running` while an attempt owns the work. Use `retrying` while waiting for a permitted retry. The **terminal states** are `succeeded`, `failed`, and `canceled`: no automatic work remains for that job.
+
+The worker marks success only after publishing the usable result. `completed == total` can mean “all rows transformed” while the file still needs packaging. Keep the phase visible, for example `transforming` followed by `publishing`. For unknown totals, show a count and phase; do not invent a percentage. For empty input, complete with an empty result once finalization succeeds.
+
+The operational sequence is:
+
+1. Validate the request and save an authorized job record before promising recoverable acceptance.
+2. Claim a queued job so one current attempt owns its writes.
+3. Read a bounded chunk from the fixed input and perform the work.
+4. Save output and the resume checkpoint consistently, then expose committed progress.
+5. Check cancellation before another chunk; otherwise continue or publish the final result.
+
+**Cooperative cancellation** means recording a request to stop and letting the worker act at a safe boundary. A cancellation response acknowledges the request; it does not prove the worker has stopped. Already committed effects remain unless the application explicitly reverses them.
+
+| Goal | Wrong way | Right way |
+|---|---|---|
+| Report progress | Count loop iterations before saving | Count committed units |
+| Estimate completion | Treat elapsed time as measured percent | Label estimates; expose counts and phases |
+| Resume | Skip `completed` rows in changing input | Use a stable input version and saved cursor |
+| Cancel | Set `canceled` while the worker keeps writing | Request cancellation, then confirm it at a boundary |
+| Finish | Infer success from 100 percent | Publish the result, then commit success |
+
+## Diagrams and flows
+
+This design uses a database job table as its work queue: workers discover queued records there. A separate broker is another option. The distinction matters because committing a row and publishing a broker message are two separate operations; the outbox lesson handles that gap.
+
+<Figure caption="Containers and deployment boundaries for an export service" alt="A browser talks to an API on a web host. A worker on a separate host reads and writes a shared database containing jobs, output, and results.">
+```mermaid alt="The API and worker run separately and communicate through durable database records."
+flowchart TB
+  C["Browser"]
+  subgraph WEB["Web host"]
+    A("API process")
+  end
+  subgraph COMPUTE["Worker host"]
+    W("Export worker")
+  end
+  subgraph DATA["Database host"]
+    J[("Job records and output")]
+  end
+  C -->|submit, poll, cancel| A
+  A -->|create job or request stop| J
+  J -->|status and result| A
+  J -.->|queued job discovered| W
+  W -->|claim, checkpoint, finish| J
+```
+<Fragment slot="guide">
+**Components.** A browser, an API process on a web host, an export worker on its own host, and a database holding job records, output, and results.
+
+**How information moves.** The browser submits, polls, and cancels through the API. The API writes job records and reads status. The worker discovers queued jobs in the database (dotted line), then claims, checkpoints, and finishes through writes to the same records.
+
+**What each step means.** The API never talks to the worker directly. Everything they share lives in the database, so the job table is the contract between the two.
+
+**Why it is drawn this way.** Separate hosts show that a web restart does not stop the worker, and a worker crash does not erase what the API can report.
+
+**Simplification.** The diagram omits a message broker and a file store for large results. A broker would add an acknowledgement that is separate from the database commit; the outbox lesson covers that gap.
+</Fragment>
+</Figure>
+
+<Figure caption="Numbered request flow from acceptance to progress" alt="The client submits to the API, which saves a job before returning 202. A worker claims it and commits a chunk. A later GET returns the saved running status.">
+```mermaid alt="Follow the numbered messages; the initial response ends before the worker commits its first chunk."
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant D as Database
+  participant W as Worker
+  C->>A: 1. POST export
+  A->>D: 2. Commit queued job
+  D-->>A: 3. Saved
+  A-->>C: 4. 202 and status URL
+  W->>D: 5. Atomically claim job
+  D-->>W: 6. Input and checkpoint
+  W->>D: 7. Commit output and cursor
+  C->>A: 8. GET status URL
+  A->>D: 9. Read authorized job
+  D-->>A: 10. running, 2 of 5
+  A-->>C: 11. 200 and snapshot
+```
+<Fragment slot="guide">
+**Components.** Four participants: client, API, database, worker.
+
+**How information moves.** Messages 1 to 4 end with the 202 response, after the job is committed. Messages 5 to 7 are the worker, which runs independently. Messages 8 to 11 are a later status read.
+
+**What each step means.** Message 2 commits the job before the 202, so an acknowledged request cannot be lost. Message 5 is an atomic claim. Message 7 commits output and cursor together. Message 10 reports saved counts, not attempted ones.
+
+**Why it is drawn this way.** The numbering shows that the client's first response finishes before any work does, and that the status read never waits on the worker.
+</Fragment>
+</Figure>
+
+<Figure caption="Job lifecycle, including retry and cancellation" alt="Queued work becomes running or canceled. Running work can succeed, fail, cancel, or wait for retry. Retrying work becomes running or canceled.">
+```mermaid alt="Follow labels to see which event permits each state transition; terminal states have no outgoing arrows."
+stateDiagram-v2
+  queued --> running: claim
+  queued --> canceled: cancel before claim
+  running --> retrying: retryable failure
+  retrying --> running: claim next attempt
+  retrying --> canceled: cancel while waiting
+  running --> succeeded: result published
+  running --> failed: permanent error or exhausted retries
+  running --> canceled: stop confirmed at boundary
+```
+<Fragment slot="guide">
+**Components.** Six states: queued, running, retrying, succeeded, failed, canceled. Arrows carry event labels.
+
+**How information moves.** Start at queued and follow the labelled arrows. Only succeeded, failed, and canceled have no outgoing arrow.
+
+**What each step means.** A cancellation request is not an arrow by itself: running work reaches canceled only when the worker confirms the stop at a boundary. Retrying means a permitted retry is waiting for its next claim.
+
+**Why it is drawn this way.** Missing arrows are the rules. There is no arrow out of a terminal state, so a late progress update must be rejected.
+</Fragment>
+</Figure>
+
+<Figure caption="A checkpoint trace across interruption and resumption" alt="Four pictures of the output table and the job row. Rows 0 and 1 commit with cursor 2, a worker dies, and attempt 2 commits rows 2 and 3 with cursor 4." download={false}>
+<Stepper title="Predict the saved state after each event">
+<Step title="1. Job accepted">
+
+<svg viewBox="0 0 360 150" role="img" aria-labelledby="s1-t" class="w-full h-auto max-w-lg mx-auto block">
+<title id="s1-t">Job saved: queued, attempt 0, cursor 0, nothing stored</title>
+<g font-size="11" class="fill-fg-muted"><text x="10" y="16">output table (position 0 to 3)</text><text x="10" y="86">job row</text></g>
+<rect x="10" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="38.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">0: empty</text>
+<rect x="72" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="100.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">1: empty</text>
+<rect x="134" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="162.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">2: empty</text>
+<rect x="196" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="224.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">3: empty</text>
+<text x="50" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">state</text>
+<rect x="10" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="50.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">queued</text>
+<text x="136" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">attempt</text>
+<rect x="96" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="136.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">0</text>
+<text x="222" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">cursor</text>
+<rect x="182" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="222.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">0</text>
+<text x="308" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">completed</text>
+<rect x="268" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="308.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">0</text>
+</svg>
+
+The API committed the job row before returning 202. No output exists. Cursor 0 means no rows saved, and the next row to process is position 0.
+
+</Step>
+<Step title="2. Chunk 1 commits">
+
+<svg viewBox="0 0 360 150" role="img" aria-labelledby="s2-t" class="w-full h-auto max-w-lg mx-auto block">
+<title id="s2-t">Positions 0 and 1 stored, cursor 2, attempt 1, running</title>
+<g font-size="11" class="fill-fg-muted"><text x="10" y="16">output table (position 0 to 3)</text><text x="10" y="86">job row</text></g>
+<rect x="10" y="24" width="56" height="30" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="38.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">0: 1</text>
+<rect x="72" y="24" width="56" height="30" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="100.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">1: 4</text>
+<rect x="134" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="162.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">2: empty</text>
+<rect x="196" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="224.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">3: empty</text>
+<text x="50" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">state</text>
+<rect x="10" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="50.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">running</text>
+<text x="136" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">attempt</text>
+<rect x="96" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="136.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">1</text>
+<text x="222" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">cursor</text>
+<rect x="182" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="222.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">2</text>
+<text x="308" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">completed</text>
+<rect x="268" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="308.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">2</text>
+</svg>
+
+Worker 1 claimed the job (attempt 1), then committed rows 0 and 1 together with cursor 2. The highlighted cells changed in one transaction.
+
+</Step>
+<Step title="3. Worker 1 dies mid-chunk">
+
+<svg viewBox="0 0 360 150" role="img" aria-labelledby="s3-t" class="w-full h-auto max-w-lg mx-auto block">
+<title id="s3-t">Same stored state as step 2; positions 2 and 3 were never committed</title>
+<g font-size="11" class="fill-fg-muted"><text x="10" y="16">output table (position 0 to 3)</text><text x="10" y="86">job row</text></g>
+<rect x="10" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="38.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">0: 1</text>
+<rect x="72" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="100.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">1: 4</text>
+<rect x="134" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="162.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">2: empty</text>
+<rect x="196" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="224.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">3: empty</text>
+<text x="50" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">state</text>
+<rect x="10" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="50.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">running</text>
+<text x="136" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">attempt</text>
+<rect x="96" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="136.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">1</text>
+<text x="222" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">cursor</text>
+<rect x="182" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="222.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">2</text>
+<text x="308" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">completed</text>
+<rect x="268" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="308.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">2</text>
+</svg>
+
+Rows 2 and 3 were computed but the transaction never committed, so nothing changed. A dead process cannot update its own state; recovery must notice the silence.
+
+</Step>
+<Step title="4. Replacement resumes">
+
+<svg viewBox="0 0 360 150" role="img" aria-labelledby="s4-t" class="w-full h-auto max-w-lg mx-auto block">
+<title id="s4-t">Positions 0 to 3 stored, cursor 4, attempt 2, still running</title>
+<g font-size="11" class="fill-fg-muted"><text x="10" y="16">output table (position 0 to 3)</text><text x="10" y="86">job row</text></g>
+<rect x="10" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="38.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">0: 1</text>
+<rect x="72" y="24" width="56" height="30" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="100.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">1: 4</text>
+<rect x="134" y="24" width="56" height="30" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="162.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">2: 9</text>
+<rect x="196" y="24" width="56" height="30" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="224.0" y="43.0" text-anchor="middle" font-size="11" class="fill-fg">3: 16</text>
+<text x="50" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">state</text>
+<rect x="10" y="108" width="80" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="50.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">running</text>
+<text x="136" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">attempt</text>
+<rect x="96" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="136.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">2</text>
+<text x="222" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">cursor</text>
+<rect x="182" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="222.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">4</text>
+<text x="308" y="104" text-anchor="middle" font-size="10" class="fill-fg-muted">completed</text>
+<rect x="268" y="108" width="80" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="308.0" y="126.0" text-anchor="middle" font-size="11" class="fill-fg">4</text>
+</svg>
+
+Recovery claimed the job as attempt 2. It read cursor 2, redid rows 2 and 3, and committed them with cursor 4. State stays running until the result is published.
+
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Each picture has the output table (four positions, 0 to 3) above the job row (state, attempt, cursor, completed). Highlighted boxes changed in that step.
+
+**How information moves.** Advance one step at a time. Output cells and the job row change in the same step or not at all. In step 3 nothing changes, because the failed chunk never committed.
+
+**What each step means.** Cursor is the number of rows saved, which is also the index of the next row to process. Cursor 2 means positions 0 and 1 are saved and position 2 is next. Attempt 2 in step 4 is what lets recovery write while attempt 1 may not.
+
+**Why it is drawn this way.** Showing both tables together makes the invariant visible: the cursor always equals the number of contiguous stored rows. If a picture ever showed cursor 4 with an empty position 3, that would be the bug the debugging cell reproduces.
+**Simplification.** Real jobs hold more fields (heartbeat, revision, result reference) and use many more rows per chunk.
+</Fragment>
+</Figure>
+
+<Figure caption="Three crash windows for one chunk" alt="Three timelines. Cursor first leaves a cursor ahead of missing output. Output first leaves stored output ahead of the cursor. One transaction leaves neither change visible after a crash." download={false}>
+<svg viewBox="0 0 360 340" role="img" aria-labelledby="cw-t" class="w-full h-auto max-w-lg mx-auto block">
+<title id="cw-t">Three orderings of the cursor write and the output write, with the crash point and what recovery sees</title>
+<text x="10" y="20" font-size="12" font-weight="600" class="fill-fg">A. Cursor first, then output</text>
+<line x1="10" y1="42" x2="350" y2="42" class="stroke-border" stroke-width="1"/>
+<rect x="10" y="28" width="160" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="90.0" y="46.0" text-anchor="middle" font-size="11" class="fill-fg">save cursor = 3</text>
+<rect x="180" y="28" width="160" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="260.0" y="46.0" text-anchor="middle" font-size="11" class="fill-fg">write output row</text>
+<line x1="175" y1="24" x2="175" y2="64" class="stroke-fg" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="175" y="78" text-anchor="middle" font-size="11" class="fill-fg">crash</text>
+<text x="10" y="94" font-size="11" class="fill-fg-muted">Recovery sees: cursor 3, row missing: skipped</text>
+<text x="10" y="130" font-size="12" font-weight="600" class="fill-fg">B. Output first, then cursor</text>
+<line x1="10" y1="152" x2="350" y2="152" class="stroke-border" stroke-width="1"/>
+<rect x="10" y="138" width="160" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="90.0" y="156.0" text-anchor="middle" font-size="11" class="fill-fg">write output row</text>
+<rect x="180" y="138" width="160" height="28" rx="3" class="fill-surface stroke-border" stroke-width="1"/><text x="260.0" y="156.0" text-anchor="middle" font-size="11" class="fill-fg">save cursor = 3</text>
+<line x1="175" y1="134" x2="175" y2="174" class="stroke-fg" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="175" y="188" text-anchor="middle" font-size="11" class="fill-fg">crash</text>
+<text x="10" y="204" font-size="11" class="fill-fg-muted">Recovery sees: row stored, cursor 2: row repeated</text>
+<text x="10" y="240" font-size="12" font-weight="600" class="fill-fg">C. One transaction</text>
+<line x1="10" y1="262" x2="350" y2="262" class="stroke-border" stroke-width="1"/>
+<rect x="10" y="248" width="330" height="28" rx="3" class="fill-accent-soft stroke-accent" stroke-width="2.5"/><text x="175.0" y="266.0" text-anchor="middle" font-size="11" class="fill-fg">output row + cursor = 3, commit</text>
+
+<line x1="175" y1="244" x2="175" y2="284" class="stroke-fg" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="175" y="298" text-anchor="middle" font-size="11" class="fill-fg">crash</text>
+<text x="10" y="314" font-size="11" class="fill-fg-muted">Recovery sees: neither change exists: replay chunk</text>
+</svg>
+<Fragment slot="guide">
+**Components.** Three timelines, each with the two writes needed for one chunk: the cursor update and the output write. The dashed line marks a crash. The line under each timeline says what a replacement worker would see.
+
+**How information moves.** Read left to right: writes happen in order, and the crash lands between them. In A the cursor is already 3 but the output row does not exist. In B the row exists but the cursor is still 2. In C both writes sit inside one transaction, so the crash leaves neither.
+
+**What each step means.** A skips work: recovery starts after the missing row. B repeats work: recovery redoes a row that already exists, which is safe only if the write tolerates repetition. C is the only ordering where recovery can trust what it reads.
+
+**Why it is drawn this way.** The crash is shown as a point on a line because the bug is about timing. The same two writes are safe or unsafe depending only on whether a boundary falls between them.
+**Simplification.** The picture ignores a crash inside the commit itself; the database guarantees that commit is all-or-nothing.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Each cell is self-contained and uses the Python standard library. The examples isolate one mechanism at a time; they do not run a web server or a distributed worker pool.
+
+### 1. Minimal: an honest progress label
+
+Keep the state separate from the count. Unknown totals use `None`, and a known empty input never causes division by zero.
+
+```python run title="progress_label.py"
+def progress_label(completed: int, total: int | None, state: str) -> str:
+    if completed < 0 or (total is not None and total < completed):
+        raise ValueError("invalid counts")
+    if state == "succeeded":
+        return "Ready"
+    if total is None:
+        return f"{completed} rows saved; total unknown"
+    if total == 0:
+        return "No rows; finalizing"
+    return f"{100 * completed // total}% of rows saved; {state}"
+
+print(progress_label(2, 5, "running"))
+print(progress_label(2, None, "running"))
+print(progress_label(0, 0, "running"))
+print(progress_label(5, 5, "running"))
+print(progress_label(5, 5, "succeeded"))
+```
+
+```output
+40% of rows saved; running
+2 rows saved; total unknown
+No rows; finalizing
+100% of rows saved; running
+Ready
+```
+
+**Execution flow.** Validate counts, handle success and unknown totals, then divide only when the total is positive. A real status page also displays failed or canceled outcomes prominently.
+
+### 2. Intermediate: stop at a chunk boundary
+
+This in-memory model squares input values. The caller requests cancellation between worker steps.
+
+```python run title="cooperative_cancel.py"
+from dataclasses import dataclass, field
+
+@dataclass
+class Job:
+    state: str = "queued"
+    cancel_requested: bool = False
+    output: list[int] = field(default_factory=list)
+
+def step(job: Job, source: list[int], size: int) -> None:
+    if size <= 0:
+        raise ValueError("size must be positive")
+    if job.state not in {"queued", "running"}:
+        return
+    if job.cancel_requested:
+        job.state = "canceled"
+        return
+    job.state = "running"
+    start = len(job.output)
+    chunk = source[start:start + size]
+    job.output.extend(value * value for value in chunk)
+    if len(job.output) == len(source):
+        job.state = "succeeded"
+
+job = Job()
+step(job, [1, 2, 3, 4], 2)
+job.cancel_requested = True
+print("requested:", job.state, job.output)
+step(job, [1, 2, 3, 4], 2)
+print("confirmed:", job.state, job.output)
+step(job, [1, 2, 3, 4], 2)
+print("later call:", job.state, job.output)
+```
+
+```output
+requested: running [1, 4]
+confirmed: canceled [1, 4]
+later call: canceled [1, 4]
+```
+
+**Common mistake.** Treating cancellation as undo. Two results remain. This model runs sequentially; a production worker must recheck ownership and cancellation in its final database transition to settle races with completion.
+
+### 3. Advanced: reject an obsolete writer
+
+Suppose attempt 1 pauses, recovery assigns attempt 2, and then attempt 1 wakes up. An **ownership generation** is an increasing number assigned when ownership changes; here it is simply the `attempt` number. Requiring it on every write prevents an old owner from replacing current status.
+
+```python run title="ownership_guard.py"
+from dataclasses import dataclass
+
+@dataclass
+class Progress:
+    attempt: int = 2
+    completed: int = 2
+    total: int = 5
+    state: str = "running"
+
+def publish(job: Progress, attempt: int, completed: int) -> bool:
+    if job.state != "running" or attempt != job.attempt:
+        return False
+    if not job.completed <= completed <= job.total:
+        return False
+    job.completed = completed
+    return True
+
+job = Progress()
+print("old attempt:", publish(job, 1, 5), job.completed)
+print("current attempt:", publish(job, 2, 4), job.completed)
+publish(job, 2, 5)
+job.state = "succeeded"
+print("late update:", publish(job, 2, 5), job.state)
+```
+
+```output
+old attempt: False 2
+current attempt: True 4
+late update: False succeeded
+```
+
+**Execution flow.** The guard checks state, ownership, and count bounds before changing anything. A Python check followed by a separate write is vulnerable to another worker changing ownership between them. The next cell shows how a database makes the check and the write one step.
+
+### 4. Atomic guard: a conditional UPDATE in SQLite
+
+Cell 3 checked ownership in Python. A database can do the check and the write as one statement: the `WHERE` clause holds the guards, and `rowcount` says whether the row matched. Zero matched rows means the write was refused.
+
+```python run title="atomic_guard.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=True)
+db.execute("""CREATE TABLE job (id INTEGER PRIMARY KEY, state TEXT, attempt INTEGER,
+              completed INTEGER, cursor INTEGER)""")
+db.execute("INSERT INTO job VALUES (1, 'running', 2, 2, 2)")
+
+def publish(attempt: int, completed: int) -> bool:
+    cur = db.execute(
+        "UPDATE job SET completed = ?, cursor = ? "
+        "WHERE id = 1 AND attempt = ? AND state = 'running' AND completed <= ?",
+        (completed, completed, attempt, completed))
+    return cur.rowcount == 1
+
+def row():
+    return db.execute("SELECT state, attempt, completed FROM job").fetchone()
+
+print("old attempt:", publish(1, 5), row())
+print("current attempt:", publish(2, 4), row())
+db.execute("UPDATE job SET state = 'succeeded'")
+print("late update:", publish(2, 5), row())
+db.close()
+```
+
+```output
+old attempt: False ('running', 2, 2)
+current attempt: True ('running', 2, 4)
+late update: False ('succeeded', 2, 4)
+```
+
+**Execution flow.** The statement changes the row only when the attempt number matches, the state is `running`, and the count does not move backward. Attempt 1 matches no row, so `rowcount` is 0 and the stored row is untouched. After the job is marked `succeeded`, even the current attempt is refused. No other worker can slip between the check and the write, because both happen inside the one statement.
+
+### 5. Real world: commit output and checkpoint together, with guards
+
+This export saves each squared row and its cursor in one SQLite transaction, and the cursor update carries the same ownership guard as cell 4: `attempt`, `state`, and the expected starting cursor. The database lives in memory for a repeatable browser exercise: it survives the simulated exception, but it does **not** survive process exit. Real recovery requires persistent storage.
+
+```python run title="checkpoint_export.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+db.execute("""CREATE TABLE job (id INTEGER PRIMARY KEY, state TEXT, attempt INTEGER,
+              cursor INTEGER)""")
+db.execute("CREATE TABLE output (position INTEGER PRIMARY KEY, value INTEGER)")
+db.execute("INSERT INTO job VALUES (1, 'running', 2, 0)")
+db.commit()
+source = (1, 2, 3, 4)
+
+def write_chunk(attempt: int, start: int, stop: int, fail: bool = False) -> bool:
+    if not 0 <= start < stop <= len(source):
+        raise ValueError("invalid chunk")
+    with db:
+        cur = db.execute(
+            "UPDATE job SET cursor = ? "
+            "WHERE id = 1 AND attempt = ? AND state = 'running' AND cursor = ?",
+            (stop, attempt, start))
+        if cur.rowcount == 0:
+            return False  # obsolete attempt, finished job, or replayed chunk
+        for position in range(start, stop):
+            db.execute("INSERT INTO output VALUES (?, ?)",
+                       (position, source[position] ** 2))
+        if fail:
+            raise RuntimeError("simulated interruption before commit")
+    return True
+
+def cursor() -> int:
+    return db.execute("SELECT cursor FROM job WHERE id = 1").fetchone()[0]
+
+try:
+    write_chunk(2, 0, 2, fail=True)
+except RuntimeError:
+    count = db.execute("SELECT COUNT(*) FROM output").fetchone()[0]
+    print("after rollback:", cursor(), count)
+
+print("old attempt accepted:", write_chunk(1, 0, 2))
+write_chunk(2, 0, 2)
+print("saved cursor:", cursor())
+print("replayed chunk accepted:", write_chunk(2, 0, 2))
+write_chunk(2, cursor(), 4)
+
+with db:
+    db.execute("CREATE TABLE result (job_id INTEGER PRIMARY KEY, body TEXT)")
+    body = ",".join(str(r[0]) for r in db.execute("SELECT value FROM output ORDER BY position"))
+    db.execute("INSERT INTO result VALUES (1, ?)", (body,))
+    db.execute("UPDATE job SET state = 'succeeded' WHERE id = 1 AND attempt = 2 AND state = 'running'")
+print("result:", db.execute("SELECT body FROM result").fetchone()[0])
+print("state:", db.execute("SELECT state FROM job").fetchone()[0])
+db.close()
+```
+
+```output
+after rollback: 0 0
+old attempt accepted: False
+saved cursor: 2
+replayed chunk accepted: False
+result: 1,4,9,16
+state: succeeded
+```
+
+**Execution flow.** The guarded `UPDATE` runs first inside the transaction. If it matches no row (obsolete attempt, finished job, or replayed chunk), the function returns `False` before writing any output. If it matches, the inserts follow, and a failure rolls back both. The simulated interruption leaves cursor 0 and zero rows. A stale attempt 1 and a replay of the committed chunk are both refused, and processing resumes at cursor 2. Finally the result and success state commit together, with the success transition guarded too. Python 3.13's [SQLite transaction documentation](https://docs.python.org/3.13/library/sqlite3.html#transaction-control) explains `autocommit=False` and the connection context manager.
+
+**Alternative implementations.** Store large exports as separate file chunks, then publish a small manifest listing the completed chunks. A database transaction cannot roll back an external file upload. Use stable chunk identifiers, safe replacement or deduplication, and a recovery procedure that can discover already uploaded chunks before advancing the database cursor.
+
+### 6. Debugging demonstration: the missing row
+
+The buggy worker saves the cursor first and then writes the output row. The failure is injected between those two writes. The same worker, with both writes inside one transaction, runs under the same injection for comparison.
+
+```python run title="debug_skipped_row.py"
+import sqlite3
+
+def run(one_transaction: bool) -> list[str]:
+    db = sqlite3.connect(":memory:", autocommit=True)
+    db.execute("CREATE TABLE job (cursor INTEGER)")
+    db.execute("CREATE TABLE output (position INTEGER PRIMARY KEY, value TEXT)")
+    db.execute("INSERT INTO job VALUES (0)")
+    source = ["A", "B", "C"]
+
+    def save_cursor(n: int) -> None:
+        db.execute("UPDATE job SET cursor = ?", (n,))
+
+    def write_output(i: int, fail: bool) -> None:
+        if fail:
+            raise RuntimeError("crash between the two writes")
+        db.execute("INSERT INTO output VALUES (?, ?)", (i, source[i]))
+
+    def worker(crash_at: int | None) -> None:
+        start = db.execute("SELECT cursor FROM job").fetchone()[0]
+        for i in range(start, len(source)):
+            fail = i == crash_at
+            if one_transaction:
+                db.execute("BEGIN")
+                try:
+                    save_cursor(i + 1)
+                    write_output(i, fail)
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
+            else:
+                save_cursor(i + 1)      # BUG: cursor first
+                write_output(i, fail)   # crash can land here
+
+    try:
+        worker(crash_at=0)
+    except RuntimeError:
+        pass
+    worker(crash_at=None)  # replacement resumes from the saved cursor
+    stored = [r[0] for r in db.execute("SELECT value FROM output ORDER BY position")]
+    db.close()
+    return [x for x in source if x not in stored]
+
+print("cursor first, missing:", run(one_transaction=False))
+print("one transaction, missing:", run(one_transaction=True))
+```
+
+```output
+cursor first, missing: ['A']
+one transaction, missing: []
+```
+
+**Reading the result.** In the first run, the cursor says row `A` is saved, but the crash happened before its insert. The replacement trusts the cursor, starts at row `B`, and `A` is never written. In the second run the rollback undoes the cursor change too, so the replacement starts at `A` and nothing is missing.
+
+To investigate a failure like this:
+
+1. Compare the checkpoint with the output actually stored.
+2. Find the first missing unit; the bug sits at the write just before it.
+3. Inject a failure before and after each write, one at a time, and record what recovery sees.
+4. Move the writes into one transaction and replay the same failures; checking only the successful path would miss the bug.
+
+## Mental model
+
+**Progress is a receipt for saved work; a checkpoint is the address of the next safe step.**
+
+This is a simplification: progress may be a delayed display snapshot, while the checkpoint controls correctness. Never resume from a browser's displayed percentage. A heartbeat is a separate “still here” signal, not another receipt.
+
+## How it works underneath
+
+The database commits a chunk as one transaction: either the output and cursor both become committed, or neither does. After a crash, the next attempt reads the checkpoint and tolerates repetition.
+
+A **lease** is ownership that expires unless the worker renews it. Say worker 1 stops renewing for two minutes, so a recovery process hands the job to worker 2. Worker 1 may only be paused, not dead, and it can wake up and write. So claiming raises the attempt number, and every write to output, progress, and final state must carry it. This lesson uses the attempt number as the ownership generation: one field, incremented on every claim. The general idea is called a **fencing token**, a number that grows with each new owner and that the protected resource checks. Search for that term to find the full treatment.
+
+Claiming must be atomic too, or two workers could both take the job. In SQLite 3.35 or newer, one statement can claim a queued job or a job whose lease expired, and return the new attempt number:
+
+```sql
+UPDATE job
+SET state = 'running', attempt = attempt + 1, lease_until = ?
+WHERE id = (SELECT id FROM job
+            WHERE state = 'queued' OR (state = 'running' AND lease_until < ?)
+            LIMIT 1)
+RETURNING id, attempt
+```
+
+Run with lease times, the statement behaves as follows: the first claim at time 0 returns `(1, 1)`, a second claim at time 30 returns nothing because the lease is live, and a claim at time 100 returns `(1, 2)` because the lease expired. PostgreSQL workers usually use `SELECT ... FOR UPDATE SKIP LOCKED` so concurrent workers skip rows another worker has already locked.
+
+If you use a broker such as RabbitMQ or Redis instead of the job table, a worker can die after its database commit but before acknowledging the broker message. The acknowledgement and the commit are two separate actions, so the broker may deliver the message again. The next attempt must read the checkpoint and tolerate repetition. Keeping the two in step is the job of the [transactional outbox](/learn/5-backend/background-processing/outbox-pattern/), the next lesson.
+
+Calls to outside services need the same guard, or must be safe to repeat. Guarding only the progress row cannot stop a duplicate email or upload.
+
+Parallel chunks need extra care. Suppose chunks 1 and 3 finished but chunk 2 did not. “Two chunks complete” is a fine count, but resuming after chunk 3 would skip chunk 2. Either store which chunks are done, or move the cursor forward only past an unbroken run of finished chunks. Also freeze the input. If new rows are inserted before the cursor's position, the cursor would silently point at different data.
+
+<Callout type="deeper" title="Celery progress is task metadata">
+In Celery 5.6.0, a bound task can publish a custom `PROGRESS` state with `update_state` and counts in `meta`. This requires a configured result backend for clients to retrieve it. `STARTED` reporting is opt-in, and `PENDING` also covers unknown task IDs. Maintain your application's authorized job record instead of treating every pending task ID as an accepted export. These semantics are documented in [Celery's task states](https://docs.celeryq.dev/en/v5.6.0/userguide/tasks.html#custom-states).
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A 202 means my export will succeed">
+It means processing was accepted, with completion still unresolved. Read the job's final state. The status request can return HTTP 200 while its body describes a failed job; [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3) defines the separate meaning of acceptance.
+</Callout>
+
+<Callout type="misconception" title="A fresh heartbeat means progress is advancing">
+A worker can check in while waiting for a slow dependency. Compare heartbeat age with the time since committed work last advanced.
+</Callout>
+
+<Callout type="misconception" title="Retrying means I should reset progress to zero">
+Preserve committed work when the input and checkpoint remain valid. If recovery truly restarts a phase, show that explicitly instead of silently changing what the percentage means.
+</Callout>
+
+<Callout type="misconception" title="Clicking Cancel stops the worker immediately">
+The worker must observe the request and reach a safe stopping point. A blocked operation needs its own timeout; a hard process kill cannot promise cleanup or reverse committed effects.
+</Callout>
+
+<Callout type="still-confused" title="Ask three separate questions">
+Write three lines: “What is saved?”, “Who may write next?”, and “Is the result usable?” For two saved rows, attempt 2, and no published file, the answers are “2 rows,” “attempt 2,” and “no.” That is a running job even if attempt 1 sends a late message saying “finished.” Counts, ownership, and outcome are separate facts.
+</Callout>
+
+## In practice
+
+**Status transport.** Start with polling: repeated authorized GET requests for a status snapshot. Stop on every terminal state. Space requests apart, increase the delay after unchanged responses or transient errors, and add a small random variation called **jitter** so clients do not all reconnect together. A lost browser connection does not cancel the job.
+
+With 1,000 viewers polling every two seconds, the status endpoint receives about 500 requests per second. Limit concurrent polls, slow down hidden tabs, and bound each request's timeout. Publish status at chunk boundaries or a modest time interval rather than writing once per row.
+
+[Server-sent events](/learn/5-backend/real-time/long-polling-and-sse/) carry server-to-browser updates over an HTTP stream. They can reduce polling delay, but reconnecting clients still need the current saved snapshot. Include revisions so an older response cannot overwrite a newer display. Streaming changes delivery, not the worker's durability guarantees.
+
+**Operations and security.** Log job ID, attempt, phase, cursor, and safe error codes. Measure queue wait, execution duration, time since progress, and cancellation delay separately. Alert on abandoned work, not merely old jobs. Authorize submission, status reads, cancellation, and result downloads against the owner; knowing an unguessable ID is not permission. Keep private input and stack traces out of public status messages.
+
+Bound chunk size, worker concurrency, and dependency timeouts. A smaller chunk reduces repeated work and cancellation delay but increases checkpoint overhead. Put heavy exports on workers with appropriate memory limits so they cannot starve short jobs. Document when status records and result files expire, and expose expiry separately from failure.
+
+**Local tooling.** Copy laboratory cell 5 into a file of your own, for example `checkpoint_export.py`. From that file's directory, run:
+
+```bash
+python3 -I checkpoint_export.py
+```
+
+`-I` runs Python in isolated mode: it ignores `PYTHON*` environment variables and the user site-packages directory, and it does not add the script's directory to `sys.path`. The command prints the cell's six output lines. The example needs no service, credentials, or Linux-specific commands.
+
+**Celery progress.** With Celery, a bound task reports counts like this:
+
+```python
+@app.task(bind=True)
+def export(self, job_id):
+    for done in range(1, total + 1):
+        ...  # commit one chunk
+        self.update_state(state="PROGRESS", meta={"done": done, "total": total})
+```
+
+```python
+result = AsyncResult(task_id)
+result.state   # "PROGRESS"
+result.info    # {"done": 40, "total": 100}
+```
+
+- `self.update_state(state="PROGRESS", meta=...)` stores a custom state and a small dictionary in the result backend.
+- `AsyncResult(id).info` reads that dictionary back (or the exception when the task failed).
+- `task_track_started = True` in the Celery configuration reports `STARTED` when a worker picks the task up; without it, a running task still shows `PENDING`.
+- This metadata is a display aid. Keep the job table as the source of truth for recovery.
+
+**Monitoring query.** An alert for abandoned work looks for running jobs with no recent check-in (PostgreSQL syntax):
+
+```sql
+SELECT id FROM job
+WHERE state = 'running' AND heartbeat_at < now() - interval '2 minutes';
+```
+
+Pair it with a second query on `progress_at`, because a fresh heartbeat with stale progress is a stuck job.
+
+**When not to bother.** A bounded calculation that reliably finishes within the request budget may be simpler inline. Background processing adds scheduling delay, stored state, recovery policy, and a status interface. Use it when those costs buy needed isolation or recoverability.
+
+## Design perspective
+
+Architecturally, the job table becomes a shared contract between the API and the worker. Schema changes must stay compatible with jobs that are still in flight, so add columns with defaults before deploying code that requires them.
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| Finish inside the request | One response and fewer moving parts | Work must fit the request deadline |
+| Queued job with polling | Simple reconnect behavior and durable inspection | Repeated reads and polling delay |
+| Queued job with event streaming | Faster visible updates | Connections, reconnects, and snapshot recovery |
+| Smaller chunks | Faster cancellation and less repeated work | More commits and scheduling overhead |
+| Larger chunks | Fewer checkpoints | More work lost per interrupted attempt |
+
+<Figure caption="Execution and status delivery choices" alt="A decision tree first checks the request deadline, then the required speed of visible updates." download={false}>
+<DecisionTree
+  title="Choose the execution and status path"
+  root={{
+    question: 'Does bounded work reliably fit the request deadline?',
+    options: [
+      { label: 'Yes', next: { answer: 'Finish in the request', why: 'Return the result directly unless isolation or independent recovery is required.', lesson: 's5/rest-api-design/bulk-and-long-running-operations' } },
+      { label: 'No', next: {
+        question: 'Does the user need updates faster than a reasonable polling interval?',
+        options: [
+          { label: 'No', next: { answer: 'Queue work and poll saved status', why: 'A durable job record supports reloads, retries, and inspection.', lesson: 's5/rest-api-design/bulk-and-long-running-operations' } },
+          { label: 'Yes', next: { answer: 'Queue work and stream status changes', why: 'Keep the same durable snapshot for reconnects and missed events.', lesson: 's5/real-time/long-polling-and-sse' } },
+        ],
+      } },
+    ],
+  }}
+/>
+<Fragment slot="guide">
+**Components.** Two questions and three answers: finish in the request, queue and poll, or queue and stream.
+
+**How information moves.** Start at the deadline question. Only a "No" leads to the second question about update speed.
+
+**What each step means.** Queueing is the cost you pay only when the work cannot fit the request. Streaming is the cost you pay only when polling is too slow.
+
+**Why it is drawn this way.** The questions are ordered by cost, cheapest answer first, so you stop at the simplest design that works.
+</Fragment>
+</Figure>
+
+**Public case study.** Google Cloud Service Infrastructure returns named operation resources for slow operations such as service rollouts. Its guide shows clients polling `operations.get`, with progress in metadata and a separate `done` flag. The lesson for our export is a design inference: clients can reconnect to a stable operation identity without keeping the original request open. This describes the public API, not Google's internal worker implementation. See [Polling Long Running Operations](https://cloud.google.com/service-infrastructure/docs/polling-operations).
+
+<Callout type="design" title="The design-review question">
+“If the worker dies after this write, what will the next attempt trust, repeat, or skip?” Ask it at the output write, checkpoint update, result publication, and acknowledgement. Include the cancellation-versus-completion race in the review.
+</Callout>
+
+## Exercises
+
+Trace the saved state before editing code. Then inject failure and verify both recovery and repeated execution.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and fields to remember
+
+A job spans attempts. A checkpoint controls resumption. A heartbeat reports responsiveness. A lease grants temporary ownership, and the attempt number, used as a fencing token, prevents an obsolete owner from writing. A terminal state ends automatic processing.
+
+| Operation or field | Practical meaning |
+|---|---|
+| `100 * completed // total` | Integer percentage, only for a positive known total |
+| `with db:` | Commit on normal exit or roll back on failure in this transaction mode |
+| `cancel_requested` | Stop request that the worker must acknowledge |
+| `attempt` | Which execution this is; this lesson also uses it as the ownership generation (fencing token) checked before writes |
+| `revision` | Ordering of status snapshots for clients |
+
+### Rules and interview questions
+
+Keep resumable work independent of a browser session. Preserve stable input identity. Never infer success from a fraction alone, and never let a terminal record return to running through a late progress update.
+
+1. Why can a job show 100 percent and still be running? The counted phase is complete, but publishing the result may remain.
+2. Why is a heartbeat insufficient for recovery? It reports responsiveness, while the checkpoint identifies saved work and ownership controls who may continue.
+3. What makes cancellation latency unbounded? A chunk can block indefinitely unless its underlying operations have timeouts.
+
+These rules extend earlier idempotency work to individual chunks. The next lesson's outbox connects durable acceptance to message publication when a separate broker enters the design.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace a worker interruption and identify exactly which rows the next attempt will repeat or skip.
+- Implement progress and cancellation without claiming success before result publication.
+- Choose chunk size and status transport, and explain their costs for recovery, responsiveness, and load.
+
+</Checkpoint>
+
+<MasteryChecklist />

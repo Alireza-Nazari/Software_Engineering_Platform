@@ -12,7 +12,9 @@ export const meta = {
 const REPO = '/Users/alireza/Coding/Software_Engineering'
 const STAGES = (args && args.stages) || [0,1,2,3,4,5,6,7,8,9]
 const MAX = (args && args.max) || 3        // lessons in flight at once (RAM: 16 GB machine)
-const BATCH = (args && args.batch) || 12   // merge into master after every BATCH lessons
+const BATCH = (args && args.batch) || 12
+const NO_CODEX = !!(args && args.noCodex)  // Codex out of usage: Sonnet drafts and applies fixes itself
+const NOCODEX_NOTE = NO_CODEX ? 'CODEX IS UNAVAILABLE (usage limit): never launch or wait for Codex. Wherever these instructions say to draft or edit with Codex, do that work yourself, following docs/codex-brief.md exactly and to the same standard (set codexFallback: true when you write the draft). Do not wait for the background drafter or its claim directories.\n' : ''   // merge into master after every BATCH lessons
 const RUN = (args && args.run) || 'x'
 const SIGN = 'Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>'
 
@@ -54,7 +56,7 @@ const STAGE_FNS = [
     const br = `team/l-${L.id.replace(/\//g, '-')}`
     const folder = `content/stages/${L.stageDir}/${L.module}/${L.slug}`
     return tryAgent(`draft:${L.id}`, `You are a Sonnet engineer on SE Academy (${REPO}). You are in an isolated git worktree (your cwd). Lesson: ${L.id} "${L.title}".
-SETUP: \`ln -s ${REPO}/node_modules node_modules\`; \`npm run syllabus:quiet\` (plan.json is generated, never commit it); branch \`${br}\` (create; if it exists and is free check it out and continue; if checked out elsewhere, cd to that worktree path from \`git worktree list\` and continue there).
+${NOCODEX_NOTE}SETUP: \`ln -s ${REPO}/node_modules node_modules\`; \`npm run syllabus:quiet\` (plan.json is generated, never commit it); branch \`${br}\` (create; if it exists and is free check it out and continue; if checked out elsewhere, cd to that worktree path from \`git worktree list\` and continue there).
 00. BACKGROUND DRAFTER (do this BEFORE the SETUP branch step): a separate Codex drafter (scripts/codex-drafter.py) drafts lessons ahead of you. Claim dir: ${REPO}/.git/sea-drafting/${L.id.replace(/\//g, '-')}.
    - If branch ${br} has a commit whose message starts with "Codex draft ${L.id}": Codex already wrote the draft. Check out the branch (wait until no other worktree has it checked out: poll \`git worktree list\` every 60s, up to 30 min), SKIP step 1, and do steps 2-5 on it (record codexFinished: true). If that commit message says "self-verified" (a second Codex pass already ran the code, fixed outputs and did the beginner pass; its notes may be in ${REPO}/.git/sea-verify-notes/${L.id.replace(/\//g, '-')}.txt), do a LIGHTER step 3: spot-check a few code blocks and the exercise tests, check every RUN-OUTSIDE marker and anything the notes say could not be verified, and fix only what is wrong; still do steps 2, 4 and 5. Save Claude usage: do not re-run what Codex already verified unless a spot-check fails.
    - Else if the claim dir exists: the drafter is writing it now. Wait: poll every 60s (python3 sleep loop, at most 9 minutes per call, repeat) for that commit to appear, up to 90 minutes. When it appears, continue as above. If the claim dir disappears without a commit, or 90 minutes pass, claim it yourself and do step 1.
@@ -105,7 +107,7 @@ const reviseFn = (
     if (!review) return r
     const needs = review.overall < 8 || review.pedagogy < 8 || review.accuracy < 8 || (review.errors || []).length > 0
     if (!needs) return { ...r, revised: false }
-    const fix = await tryAgent(`revise:${L.id}`, `You are a Sonnet engineer. Lesson ${L.id} is in the git worktree ${d.worktree} on branch ${d.branch} (folder ${d.folder}). If that worktree no longer exists, run \`git -C ${REPO} worktree add ${REPO}/.claude/worktrees/rev-${L.slug}-${L.stage} ${d.branch}\`, symlink node_modules there, run \`npm run syllabus:quiet\`, and work there.
+    const fix = await tryAgent(`revise:${L.id}`, `You are a Sonnet engineer. ${NOCODEX_NOTE}Lesson ${L.id} is in the git worktree ${d.worktree} on branch ${d.branch} (folder ${d.folder}). If that worktree no longer exists, run \`git -C ${REPO} worktree add ${REPO}/.claude/worktrees/rev-${L.slug}-${L.stage} ${d.branch}\`, symlink node_modules there, run \`npm run syllabus:quiet\`, and work there.
 The Opus reviewer scored it overall ${review.overall}, accuracy ${review.accuracy}, pedagogy ${review.pedagogy}. Fix EVERY item below. USE CODEX FOR THE EDITS (saves Claude usage): write the errors and required fixes into fixes.md in the worktree, then run detached \`nohup sh -c 'codex exec -m gpt-6-astra -c model_reasoning_effort="\\"xhigh\\"" -c sandbox_workspace_write.network_access=true -s workspace-write -C "$PWD" -o codex-last.txt "Apply every fix listed in fixes.md to the lesson in ${d.folder}/ only. Verify each fix by running the code. Run node scripts/lint-content.mjs until zero errors for this lesson." > codex.log 2>&1; echo $? > codex.done' > /dev/null 2>&1 &\` and wait with \`${WAIT}\` (repeat until DONE). Then check each listed item yourself (read the changed parts, run any changed code) and fix whatever Codex missed. If Codex is unusable (usage limit), make the fixes yourself. Delete fixes.md and codex.* files; never commit them. Verify each fix by running code/commands; re-run lint-content (zero errors for this lesson); commit only the lesson folder (message "Revise ${L.id} after Opus review" ending with "${SIGN}").
 ERRORS: ${JSON.stringify(review.errors)}
 REQUIRED FIXES: ${JSON.stringify(review.requiredFixes)}

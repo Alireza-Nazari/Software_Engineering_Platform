@@ -33,11 +33,19 @@ if (selected === '--list') {
     const browser = await chromium.launch({ headless: true });
     try {
       console.log(`Chromium ${browser.version()}`);
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       const pageErrors: string[] = [];
-      page.on('pageerror', (error) => pageErrors.push(error.message));
+      // A fresh context per case keeps each example's top-level `const` declarations
+      // in their own JavaScript realm, so one example cannot break the next.
+      const freshPage = async (): Promise<Page> => {
+        const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+        const created = await context.newPage();
+        created.on('pageerror', (error) => pageErrors.push(error.message));
+        return created;
+      };
+      let page = await freshPage();
       for (const name of cases.filter((name) => selected === 'all' || name === selected)) {
-        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.context().close();
+        page = await freshPage();
         await page.setContent(htmlBlocks.get(name)!, { waitUntil: 'load' });
         if (name === 'first-box') {
           const width = await borderWidth(page, '.card');
@@ -102,6 +110,17 @@ if (selected === '--list') {
       }
 
       if (selected === 'all') {
+        // Parent-child margin collapse figure: margin escapes unless padding or flow-root intervenes.
+        const parentTop = async (parentStyle: string): Promise<number> => {
+          await page.context().close();
+          page = await freshPage();
+          await page.setContent('<!doctype html><style>body{margin:0}.p{' + parentStyle + '}.c{margin-top:24px;height:20px}</style><div class="p"><div class="c">child</div></div>');
+          return page.locator('.p').evaluate((el) => el.getBoundingClientRect().top);
+        };
+        assert.equal(await parentTop(''), 24);
+        assert.equal(await parentTop('padding-top:1px'), 0);
+        assert.equal(await parentTop('display:flow-root'), 0);
+        console.log('Parent-child collapse: checks passed');
         const data = YAML.parse(readFileSync(join(lessonDir, 'exercises.yaml'), 'utf8'));
         const reading = data.exercises.find((exercise: { id: string }) => exercise.id === 'predict-box-dimensions');
         const design = data.exercises.find((exercise: { id: string }) => exercise.id === 'design-order-panel');
@@ -110,10 +129,20 @@ if (selected === '--list') {
           assert.ok(match, 'Exercise needs a complete HTML example');
           return match[1];
         };
+        await page.context().close();
+        page = await freshPage();
         await page.setContent(htmlFrom(reading.prompt));
         assert.equal(await borderWidth(page, '.card'), 276);
         await page.locator('.card').evaluate((el) => { (el as HTMLElement).style.boxSizing = 'border-box'; });
         assert.equal(await borderWidth(page, '.card'), 240);
+        const field = data.exercises.find((exercise: { id: string }) => exercise.id === 'fix-overflowing-field');
+        await page.setContent(htmlFrom(field.prompt));
+        assert.equal(await borderWidth(page, '.panel'), 300);
+        assert.equal(await borderWidth(page, '.field'), 328);
+        await page.locator('.field').evaluate((el) => { (el as HTMLElement).style.boxSizing = 'border-box'; });
+        assert.equal(await borderWidth(page, '.field'), 300);
+        await page.context().close();
+        page = await freshPage();
         await page.setContent(htmlFrom(design.answer));
         for (const width of [1440, 390, 320]) {
           await page.setViewportSize({ width, height: 900 });

@@ -20,14 +20,12 @@ class Seats:
 
 seats = Seats(1)
 ready = Barrier(2)
-responses: list[bool] = []
+responses: dict[str, bool] = {}
 
 
 def customer_request(customer: str) -> None:
     ready.wait()  # Both requests arrive before either tries to reserve.
-    accepted = seats.try_reserve(customer)
-    with seats.guard:
-        responses.append(accepted)
+    responses[customer] = seats.try_reserve(customer)
 
 
 workers = [Thread(target=customer_request, args=(name,))
@@ -37,10 +35,10 @@ for worker in workers:
 for worker in workers:
     worker.join()
 
-print("successful responses:", responses.count(True))
-print("rejected responses:", responses.count(False))
+print("successful responses:", list(responses.values()).count(True))
+print("rejected responses:", list(responses.values()).count(False))
 print("accepted:", len(seats.accepted))
 print("remaining:", seats.remaining)
-assert sorted(responses) == [False, True]
+assert sorted(responses.values()) == [False, True]
 assert len(seats.accepted) == 1
 assert seats.remaining == 0

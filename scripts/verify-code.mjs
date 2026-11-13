@@ -79,6 +79,9 @@ function findPython(target) {
   const candidates = [];
   if (opt('python')) candidates.push(opt('python'));
   if (process.env.PYTHON) candidates.push(process.env.PYTHON);
+  // Shared verification venv with the course's third-party packages (django, fastapi, pydantic, ...).
+  const venvPy = join(ROOT, '.verify-env/bin/python');
+  if (existsSync(venvPy)) candidates.push(venvPy);
   if (minor) {
     const uv = spawnSync('uv', ['python', 'find', minor], { encoding: 'utf8' });
     if (uv.status === 0 && uv.stdout.trim()) candidates.push(uv.stdout.trim());

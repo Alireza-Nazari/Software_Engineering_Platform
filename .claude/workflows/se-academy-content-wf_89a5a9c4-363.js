@@ -60,6 +60,7 @@ SETUP: \`ln -s ${REPO}/node_modules node_modules\`; \`npm run syllabus:quiet\` (
    - Else if the claim dir exists: the drafter is writing it now. Wait: poll every 60s (python3 sleep loop, at most 9 minutes per call, repeat) for that commit to appear, up to 90 minutes. When it appears, continue as above. If the claim dir disappears without a commit, or 90 minutes pass, claim it yourself and do step 1.
    - Else claim it yourself first (\`mkdir -p ${REPO}/.git/sea-drafting && mkdir ${REPO}/.git/sea-drafting/${L.id.replace(/\//g, '-')}\`; if that mkdir fails, the drafter just claimed it: follow the previous bullet) and continue normally.
 0. ALREADY DRAFTED? If the branch already has a commit whose message starts with "Lesson ${L.id}" (a finished, verified draft from an earlier session) and no later "WIP:" commit, do NOT redraft: if the tracked tree contains scratch folders (.verify, .checks, .preview, .venv, __pycache__) under ${folder}, remove them with \`git rm -r --cached\` and commit; run \`node scripts/lint-content.mjs\`, fix any errors for this lesson, then return (codexFinished: true, draftProblemsFound: []). If the last commit is "WIP: partial lesson draft (paused)", the draft was interrupted: keep what exists, remove any scratch folders from the index, and continue from step 1 only if the lesson is clearly incomplete (otherwise go to step 2).
+READ ONLY WHAT YOU NEED (saves tokens, same standard): docs/codex-brief.md and docs/review-rubric.md are your standard; do not read SPEC.md, docs/golden-lesson.md or the whole golden lesson unless a specific question needs one part of them. Run checks for this lesson only and keep output short: \`node scripts/lint-content.mjs ${folder.replace('content/stages/', '')}\` and \`node scripts/verify-code.mjs ${folder}\`, piping long output through \`tail -40\`.
 RAM IS LIMITED: never start a dev server, astro build, preview, Playwright or browser; never leave background processes running (except the single Codex job you wait for). Use \`node scripts/lint-content.mjs\` and \`node scripts/verify-code.mjs\` with a filter for this lesson only.
 NEVER commit scratch folders (.verify, .checks, .preview, .venv, __pycache__, node_modules) or codex.* files: always \`git add ${folder}\` after checking \`git status\` shows only lesson files.
 1. DRAFT WITH CODEX (best model). Launch detached:
@@ -73,14 +74,32 @@ If codex.log shows a usage/rate limit: wait (repeat the wait call on a fresh lau
 5. \`node scripts/lint-content.mjs\` must show zero errors for this lesson. Commit ONLY ${folder} (git add that path) with message "Lesson ${L.id}: ${L.title.replace(/"/g, "'")}" ending with "${SIGN}". Remove codex.log/codex.done/codex-last.txt from the tree (never commit them).
 Return the structured result; worktree = absolute path of the worktree holding the branch; folder = "${folder}".`, { phase: 'Draft+verify', model: 'sonnet', schema: DRAFT_SCHEMA, isolation: 'worktree' })
   },
-  // 2. Opus review
-  async (d, L) => {
-    if (!d || !d.lintPassed) return { L, d, review: null, skipped: 'draft failed' }
-    const review = await tryAgent(`review:${L.id}`, `You are the Opus consultant-reviewer for SE Academy. Read ${REPO}/docs/golden-lesson.md and the golden lesson ${REPO}/content/stages/1-python/basics/mutability-and-aliasing/ (10/10 reference). Review lesson ${L.id} at ${d.worktree}/${d.folder}/ (index.mdx and its yaml files; if that path is gone, use \`git -C ${REPO} show ${d.branch}:${d.folder}/index.mdx\` etc.). Do not edit anything.
-Score 0-10: accuracy (verify claims; run a few code blocks/commands yourself), depth, pedagogy (beginner clarity: short concrete sentences, example before abstraction, terms defined, appropriate length for ${L.minutes || 'its'} minutes), exercisesAndQuiz, diagrams, references, overall. List every factual/technical error, and requiredFixes: concrete, actionable edits that would bring it to golden quality (empty if none needed). Be strict.`, { phase: 'Opus review', model: 'opus', schema: REVIEW_SCHEMA }, 3)
-    return { L, d, review }
-  },
-  // 3. Revise if below bar
+]
+const REVIEW_ONE = `Score 0-10: accuracy (verify claims; run a few code blocks/commands yourself), depth, pedagogy (beginner clarity: short concrete sentences, example before abstraction, terms defined, appropriate length for the planned minutes), exercisesAndQuiz, diagrams, references, overall. List every factual/technical error, and requiredFixes: concrete, actionable edits that would bring it to golden quality (empty if none needed). Be strict.`
+const REVIEW_INTRO = `You are the Opus consultant-reviewer for SE Academy. Read ${REPO}/docs/review-rubric.md: it is the full golden standard and checklist (sections copied from docs/golden-lesson.md). The golden lesson ${REPO}/content/stages/1-python/basics/mutability-and-aliasing/index.mdx is the 10/10 reference: open the matching part only when you need to compare a specific section. Do not edit anything.`
+const where = (d) => `${d.worktree}/${d.folder}/ (index.mdx and its yaml files; if that path is gone, use \`git -C ${REPO} show ${d.branch}:${d.folder}/index.mdx\` etc.)`
+const MULTI_SCHEMA = { type: 'object', properties: { reviews: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, ...REVIEW_SCHEMA.properties }, required: ['id', ...REVIEW_SCHEMA.required] } } }, required: ['reviews'] }
+
+async function reviewGroup(group) {
+  if (group.length === 1) {
+    const { L, d } = group[0]
+    const review = await tryAgent(`review:${L.id}`, `${REVIEW_INTRO}\nReview lesson ${L.id} (${L.minutes || 'its'} planned minutes) at ${where(d)}.\n${REVIEW_ONE}`, { phase: 'Opus review', model: 'opus', schema: REVIEW_SCHEMA }, 3)
+    return [{ ...group[0], review }]
+  }
+  // Several short lessons share one reviewer (the rubric is read once); each still gets its own full, independent review.
+  const list = group.map(({ L, d }) => `- ${L.id} (${L.minutes || '?'} planned minutes) at ${where(d)}`).join('\n')
+  const out = await tryAgent(`review:${group.map((g) => g.L.slug).join('+')}`, `${REVIEW_INTRO}\nReview EACH of these ${group.length} lessons separately and independently, with the same depth and strictness you would give a single lesson; do not let one lesson's quality influence another's scores:\n${list}\nFor each lesson: ${REVIEW_ONE}\nReturn one entry per lesson in reviews[], with id exactly as listed.`, { phase: 'Opus review', model: 'opus', schema: MULTI_SCHEMA }, 3)
+  const byId = new Map(((out && out.reviews) || []).map((r) => [r.id, r]))
+  const res = []
+  for (const g of group) {
+    let review = byId.get(g.L.id) || null
+    if (!review) review = (await reviewGroup([g]))[0].review // missing entry: review it alone
+    res.push({ ...g, review })
+  }
+  return res
+}
+
+const reviseFn = (
   async (r) => {
     const { L, d, review } = r
     if (!review) return r
@@ -92,40 +111,67 @@ ERRORS: ${JSON.stringify(review.errors)}
 REQUIRED FIXES: ${JSON.stringify(review.requiredFixes)}
 Return a short report of what you changed and anything you could not fix.`, { phase: 'Revise', model: 'sonnet' }, 3)
     return { ...r, revised: true, fix }
-  },
-]
-async function processLesson(L) {
-  let r = await STAGE_FNS[0](L)
-  r = await STAGE_FNS[1](r, L)
-  return STAGE_FNS[2](r, L)
-}
+  }
+)
+
+let batchNo = 0
 async function mergeBranches(branches, tag) {
   if (!branches.length) return 'nothing to merge'
-  return tryAgent(`merge:${tag}`, `You are a Sonnet integrator in ${REPO} (master). Merge these lesson branches into master with \`git merge --no-ff --no-edit\` (other runs may be merging at the same time). FIRST take the merge lock: run \`python3 -c "import os,time\nwhile True:\n  try: os.mkdir('${REPO}/.git/sea-merge-lock'); break\n  except FileExistsError: time.sleep(20)"\` (if the lock directory is older than 3 hours, a crashed run left it: remove it and retry). Hold it for the whole merge, checks and commit, and ALWAYS remove it at the end with \`rmdir ${REPO}/.git/sea-merge-lock\`, even on failure. If you still hit index.lock or a moving HEAD, wait a minute and retry; never force anything:
-${branches.join('\n')}
-Each branch should only add its lesson folder; if one touches other files, keep only its lesson folder. If a branch's history contains scratch folders (.verify, .checks, .preview, .venv, __pycache__) or binaries, do NOT merge it: instead copy only the lesson files with \`git checkout <branch> -- <lesson folder>\`, remove any scratch folders from the index, and commit that as "Lesson <id>" (so large junk never enters master history). Then run \`npm run syllabus:quiet\`, \`node scripts/lint-content.mjs\`, \`node scripts/check-coverage.mjs\`, and \`node scripts/verify-code.mjs\` for the merged lessons; fix lesson-level failures in the lessons (not by weakening checks). Run \`npm run build\` once; if it fails because of a merged lesson, fix it. Update PROGRESS.md (lessons now written per stage, next step). Commit (message ends with "${SIGN}"). Then remove the merged lessons' worktrees (\`git worktree remove\` on each worktree whose branch is merged and clean) and \`git worktree prune\`.
-Return: merged count, failures, check results.`, { phase: 'Merge', model: 'sonnet' }, 3)
+  batchNo++
+  const buildFlag = batchNo % 3 === 0 ? '--build ' : ''
+  const run = (list, label) => tryAgent(label, `In ${REPO}, run this merge script and report its JSON result. It takes the merge lock itself, merges each branch only if its lesson passes lint and code verification, and can take 10-40 minutes. Run it detached and poll:
+\`cd ${REPO} && rm -f .git/merge-${tag}.json && nohup node scripts/merge-lessons.mjs ${buildFlag}--out=.git/merge-${tag}.json ${list.join(' ')} > /dev/null 2>&1 &\`
+then repeat \`python3 -c "import os,time; t=time.time()\nwhile not os.path.exists('${REPO}/.git/merge-${tag}.json') and time.time()-t<570: time.sleep(10)\nprint(open('${REPO}/.git/merge-${tag}.json').read() if os.path.exists('${REPO}/.git/merge-${tag}.json') else 'STILL RUNNING')"\` until it prints JSON. Return that JSON object exactly (merged, failed, duplicates, build, coverage, error).`, { phase: 'Merge', model: 'haiku', effort: 'low', schema: { type: 'object', properties: { merged: { type: 'array' }, failed: { type: 'array', items: { type: 'object', properties: { branch: { type: 'string' }, reason: { type: 'string' }, output: { type: 'string' } } } }, duplicates: { type: 'array' }, build: {}, coverage: {}, error: {} }, required: ['merged', 'failed'] } }, 3)
+  const first = await run(branches, `merge:${tag}`)
+  const failed = ((first && first.failed) || []).filter((f) => f.branch && f.reason !== 'branch not found')
+  let second = null
+  if (failed.length) {
+    // Only failures cost a Sonnet agent: fix the lesson on its branch, then retry the merge once.
+    await parallel(failed.map((f) => () => limit(() => tryAgent(`fixmerge:${f.branch}`, `You are a Sonnet engineer on SE Academy (${REPO}). Branch ${f.branch} failed its merge checks: ${f.reason}.\nOutput:\n${(f.output || '').slice(-1500)}\nFind its worktree with \`git -C ${REPO} worktree list\` (or create one under ${REPO}/.claude/worktrees/ and symlink node_modules; run \`npm run syllabus:quiet\`). Fix the lesson (for a merge conflict: rebase or merge master into the branch and resolve keeping the lesson's best content). Check with \`node scripts/lint-content.mjs <stageDir/module/slug>\` and \`node scripts/verify-code.mjs <lesson folder>\` (tail the output). Commit only the lesson folder (message ends with "${SIGN}"). Report what you fixed.`, { phase: 'Merge', model: 'sonnet' }, 2))))
+    second = await run(failed.map((f) => f.branch), `merge:${tag}-retry`)
+  }
+  return { first, second }
+}
+
+async function processChunk(chunk) {
+  // 1. Draft + Sonnet check, up to MAX at once.
+  const drafted = await parallel(chunk.map((L) => () => limit(() => STAGE_FNS[0](L).then((d) => ({ L, d })))))
+  const good = drafted.filter((x) => x && x.d && x.d.lintPassed)
+  // 2. Opus review: lessons of 35 minutes or less are reviewed in groups of up to 3; longer ones alone.
+  const groups = []
+  let cur = []
+  for (const x of good) {
+    if ((x.L.minutes || 40) > 35) { groups.push([x]); continue }
+    cur.push(x)
+    if (cur.length === 3) { groups.push(cur); cur = [] }
+  }
+  if (cur.length) groups.push(cur)
+  const reviewed = (await parallel(groups.map((g) => () => limit(() => reviewGroup(g))))).filter(Boolean).flat()
+  // 3. Revise below the bar.
+  const revised = await parallel(reviewed.map((r) => () => limit(() => reviseFn(r))))
+  const failedDrafts = drafted.map((x, i) => (x && x.d && x.d.lintPassed ? null : { L: chunk[i], d: x && x.d })).filter(Boolean)
+  return [...revised.filter(Boolean), ...failedDrafts]
 }
 
 const all = []
 const merges = []
 for (const stage of STAGES) {
   phase('Select')
-  const sel = await agent(`In ${REPO}: run \`npm run syllabus:quiet\` if coverage/plan.json is missing. Load coverage/plan.json. A lesson is WRITTEN only if content/stages/<stageDir>/<module>/<slug>/index.mdx exists on master (\`git ls-tree -r --name-only master content\`). Lessons that exist only on an unmerged team/l-* branch are NOT written: include them (they will be finished, reviewed and merged). Return, in plan order, every UNWRITTEN lesson whose stage is in [${stage}]: id (s<stage>/<module>/<slug>), stage, stageDir, module, slug, title, minutes. Order them so lessons whose branch team/l-<id with / replaced by -> already has a commit whose message starts with "Lesson " come FIRST (they only need review), then lessons whose branch has a "Codex draft" commit, then the rest in plan order. Do not modify anything.`, {
-  phase: 'Select', model: 'sonnet', label: `select:s${stage}`,
-  schema: { type: 'object', properties: { lessons: { type: 'array', items: { type: 'object', properties: {
-    id: { type: 'string' }, stage: { type: 'number' }, stageDir: { type: 'string' }, module: { type: 'string' }, slug: { type: 'string' }, title: { type: 'string' }, minutes: { type: 'number' } },
-    required: ['id', 'stageDir', 'module', 'slug', 'title'] } } }, required: ['lessons'] },
-})
+  const sel = await agent(`Run \`cd ${REPO} && node scripts/select-lessons.mjs ${stage}\` and return its JSON output exactly (the lessons array, unchanged and in the same order).`, {
+    phase: 'Select', model: 'haiku', effort: 'low', label: `select:s${stage}`,
+    schema: { type: 'object', properties: { lessons: { type: 'array', items: { type: 'object', properties: {
+      id: { type: 'string' }, stage: { type: 'number' }, stageDir: { type: 'string' }, module: { type: 'string' }, slug: { type: 'string' }, title: { type: 'string' }, minutes: { type: 'number' } },
+      required: ['id', 'stageDir', 'module', 'slug', 'title'] } } }, required: ['lessons'] },
+  })
   const lessons = (sel && sel.lessons) || []
   log(`Run ${RUN}: stage ${stage}: ${lessons.length} lessons to finish`)
   for (let i = 0; i < lessons.length; i += BATCH) {
     const chunk = lessons.slice(i, i + BATCH)
-    const res = await parallel(chunk.map((L) => () => limit(() => processLesson(L))))
+    const res = await processChunk(chunk)
     all.push(...res)
     const ok = res.filter((r) => r && r.d && r.d.lintPassed)
     merges.push(await mergeBranches(ok.map((r) => r.d.branch), `s${stage}-${i / BATCH + 1}`))
-    log(`stage ${stage}: ${Math.min(i + BATCH, lessons.length)}/${lessons.length} processed, ${ok.length} merged in this batch`)
+    log(`stage ${stage}: ${Math.min(i + BATCH, lessons.length)}/${lessons.length} processed`)
   }
 }
 const results = all

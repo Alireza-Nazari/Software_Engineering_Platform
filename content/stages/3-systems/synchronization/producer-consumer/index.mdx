@@ -1,0 +1,761 @@
+---
+id: s3/synchronization/producer-consumer
+code: "3.10.12"
+title: "Classic problem: producer-consumer with a bounded buffer"
+description: "Build a bounded producer-consumer buffer, explain its waiting rules, and choose an overload and shutdown policy for a worker pipeline."
+stage: 3
+module: synchronization
+slug: producer-consumer
+order: 12
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.1"
+updated: 2026-11-13
+syllabusItems: [S3-M03-I041]
+prerequisites: [s3/synchronization/livelock-and-starvation, s3/synchronization/condition-variables]
+related: [s3/synchronization/critical-sections-and-mutexes, s3/synchronization/semaphores]
+usedLater: [s3/synchronization/readers-writers]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [producer-consumer, bounded-buffer, conditions, semaphores, queues, backpressure]
+objectives:
+  - "Trace a bounded buffer through empty, partly occupied, and full states."
+  - "Implement put and get with a shared mutex and condition variables."
+  - "Diagnose a stale condition check and an incorrect semaphore acquisition order."
+  - "Use queue.Queue to bound waiting work and shut down consumers cleanly."
+  - "Choose a capacity and overload policy from an application's constraints."
+mastery:
+  recognize:
+    - "Identify producers, consumers, the shared buffer, and its capacity in a pipeline."
+  explain:
+    - "Explain why wait releases the mutex and why a woken thread must check again."
+  implement:
+    - "Write a bounded FIFO with separate not-empty and not-full conditions sharing one mutex."
+  debug:
+    - "Construct an interleaving that breaks an if-based wait and repair it with a loop."
+  design:
+    - "Specify what happens when the buffer fills and when production ends."
+  evaluate:
+    - "Distinguish a bound on queued items from a bound on total memory or outstanding work."
+references:
+  - title: "threading — Thread-based parallelism"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/threading.html#condition-objects
+    section: "Condition objects; Semaphore objects"
+    version: "Python 3.13"
+    why: "Check the lock, wait, and notification contracts used in the custom buffer."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "queue — A synchronized queue class"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/queue.html#queue-objects
+    section: "Queue Objects; Terminating queues"
+    version: "Python 3.13; shutdown added in 3.13"
+    why: "Look up capacity, nonblocking operations, completion accounting, and graceful shutdown."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "CPython 3.13.1: Lib/queue.py"
+    author: Python Software Foundation and CPython contributors
+    type: repo
+    url: https://github.com/python/cpython/blob/v3.13.1/Lib/queue.py
+    section: "Queue.__init__, put, get, task_done, join, and shutdown"
+    version: "CPython v3.13.1"
+    why: "Compare the lesson's small buffer with the standard library's shared mutex and three conditions."
+    free: true
+    offline: true
+    license: "PSF License Agreement"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "collections — deque objects"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/collections.html#collections.deque
+    section: "deque objects; append and popleft"
+    version: "Python 3.13"
+    why: "Check end-operation costs and why maxlen discards old items instead of blocking."
+    free: true
+    offline: true
+    license: "PSF License Agreement; documentation code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+## Why this matters
+
+A program reads photos faster than another part can resize them. Waiting photos pile up in memory. Limiting that pile requires the two parts to coordinate: otherwise they can lose photos or wait forever. You will build a handoff that waits when its storage is full or empty.
+
+## Where it fits
+
+[Condition variables](/learn/3-systems/synchronization/condition-variables/) let a thread wait for shared state to change. The [previous lesson](/learn/3-systems/synchronization/livelock-and-starvation/) distinguished doing work from merely staying active, and explained starvation: one participant repeatedly misses its chance to progress. Here you combine those ideas into a complete handoff between workers.
+
+Read the arrows downward: waiting rules become a buffer, then the same reasoning extends to a different sharing policy.
+
+```mermaid caption="From synchronization primitives to a work pipeline" alt="Condition variables and progress reasoning lead to a bounded buffer, which leads to the readers-writers problem."
+flowchart TB
+  C["Condition variables"] -->|wait for state| B["Bounded buffer"]
+  L["Progress and starvation"] -->|check who can proceed| B
+  B -->|adapt the admission rules| R["Readers-writers"]
+```
+
+The next lesson, [readers-writers](/learn/3-systems/synchronization/readers-writers/), coordinates many readers of shared data with writers that need exclusive access. This lesson instead coordinates adding and removing work.
+
+## Intuitive explanation
+
+Imagine a cook placing meals on a two-position counter and a server taking them away. The cook can prepare the next meal while the server delivers the previous one. Neither person needs to work at the other's exact speed.
+
+When both positions are occupied, the cook waits for space. When both are empty, the server waits for a meal. A bell can tell someone to look again, but a bell does not reserve a meal or an empty position.
+
+The cook is the **producer**, which creates work. The server is the **consumer**, which removes and processes work. The counter is the **buffer**, temporary storage between them. Its **capacity** is the maximum number of waiting items: two here.
+
+This sequential sketch shows the handoff before we add threads. A **FIFO** queue removes items in insertion order: first in, first out. Python's **deque** (pronounced “deck”) is a container with operations at both ends. Here, `append` adds at the back and `popleft` removes from the front.
+
+```python run title="counter_sketch.py"
+from collections import deque
+
+counter: deque[str] = deque()
+counter.append("soup")
+counter.append("salad")
+print("waiting:", list(counter))
+meal = counter.popleft()
+print("serving:", meal)
+print("waiting:", list(counter))
+```
+
+```output
+waiting: ['soup', 'salad']
+serving: soup
+waiting: ['salad']
+```
+
+The sketch has no capacity check or synchronization yet. Notice that taking soup frees a counter position immediately, even though delivering it takes longer. That distinction between *waiting* work and *in-progress* work will matter throughout the lesson.
+
+## Core explanation
+
+### One shared state, two reasons to wait
+
+With soup and salad on the two-position counter, the next meal must wait. This is a **bounded buffer**: storage that rejects or delays additions when full. Our `put(item)` waits for room; our `get()` waits for an item. **Blocking** means suspending the caller until it can proceed. The caller does not keep checking in a tight loop.
+
+Let `N` be a positive capacity and `n` the **occupancy**, the number of queued items. An **invariant** is a rule that must remain true as operations run. Our rule is `0 <= n <= N`. Each successful put adds one item; each successful get removes one. After removal, the consumer is responsible for processing the item.
+
+A **predicate** is a true-or-false statement about state. For example, `n < N` asks whether there is room for another item.
+
+| Operation | Predicate that permits progress | State change | Who may now proceed? |
+|---|---|---|---|
+| `put(item)` | `n < N` | Append item; increase `n` | A consumer waiting for work |
+| `get()` | `n > 0` | Remove oldest item; decrease `n` | A producer waiting for space |
+
+Suppose two producers both see the last free position. If both insert, they exceed capacity. A **mutex** is a lock that lets only one participant enter the protected code at a time. Hold the same mutex for both the predicate check and the buffer change.
+
+Keeping a third meal off a two-position counter is **safety**: a forbidden event never happens. Letting a waiting cook proceed after a server frees space is **liveness**: useful work can make progress. We need both. An implementation that never allows anyone to insert is safe from overflow but useless.
+
+### The condition-variable protocol
+
+An empty-buffer consumer waits for work. A full-buffer producer waits for space. Give these groups separate **condition variables**, `not_empty` and `not_full`. A condition variable lets a caller release its lock while waiting, then acquire it again before continuing. Both conditions share one mutex because both protect the same buffer.
+
+For a producer:
+
+1. Acquire the shared mutex.
+2. While the buffer is full, wait on `not_full`.
+3. Append the item while still holding the mutex.
+4. Notify `not_empty`, then release the mutex.
+
+The consumer mirrors those steps: wait while empty, remove the oldest item, notify `not_full`, and release the mutex. Process the item afterward, outside the protected region.
+
+<Callout type="deeper" title="Deeper dive: one condition or two">
+One shared condition also works if each change calls `notify_all()`. That wakes all waiters to recheck. Calling only `notify()` can wake another consumer when the thread that needs to run is a producer. Work can then stall. Two conditions let each operation notify the group that can benefit.
+</Callout>
+
+`wait()` releases the mutex while the caller sleeps and reacquires it before returning. `notify()` makes a waiter eligible to resume; it does not release the notifier's lock. The waiting thread must inspect the predicate again. These are the contracts described in the [Python 3.13 condition documentation](https://docs.python.org/3.13/library/threading.html#condition-objects).
+
+Why a loop? Suppose consumer A wakes because an item arrived. Before A reacquires the mutex, consumer B can acquire it and take that item. A must wait again. The loop handles this ordinary scheduling case even without assuming any unexplained wakeups.
+
+| Tempting wrong way | Correct approach | Reason |
+|---|---|---|
+| Check fullness, then acquire the lock | Check and modify under one mutex | The earlier observation can become stale. |
+| Use `if empty: wait()` | Use `while empty: wait()` | A wakeup does not reserve an item. |
+| Sleep while holding the mutex | Call the condition's `wait()` | Other workers need the mutex to change the state. |
+| Treat a notification as a stored item | Publish the item and notify while holding the lock | Notifications are not saved for future waiters. The item stays in the buffer. |
+| Resize the photo inside the queue lock | Remove it, unlock, then resize | Other workers can keep handing off items. |
+
+### What a bounded queue promises
+
+The photo reader fills the queue, then its next put waits. It cannot read the next photo until that call returns. This is **backpressure**: limited processing capacity slows the source of work. The queue absorbs short bursts before the reader has to pause.
+
+Suppose 12 jobs arrive each second while busy workers remove 8 per second. The **backlog**, work waiting to be processed, grows by `12 - 8 = 4` jobs per second. Starting empty, 20 positions absorb about `20 / 4 = 5` seconds of excess arrivals. Then producers must wait, receive a rejection, or deliberately drop work. Choosing among these responses is an **overload policy**.
+
+Two consumers can take jobs A then B while B finishes first. FIFO describes removal order, not completion order.
+
+<Callout type="deeper" title="Deeper dive: progress and rate estimates">
+The five-second estimate treats arrivals and removals as steady rates. Real jobs arrive in bursts and take different amounts of time. Workers also need time to start. Measure those effects before choosing capacity.
+
+FIFO does not promise **fairness**, a turn for every waiting thread. A correct buffer still depends on workers being scheduled and finishing their processing. It cannot rescue a consumer that never returns.
+</Callout>
+
+## Diagrams and flows
+
+### Trace a full buffer
+
+Read each state as the counter *after* the named event; an item held by a producer or consumer is outside the two-slot queue.
+
+<Figure caption="A two-position handoff, including work outside the buffer" alt="A four-step trace shows a full buffer containing A and B, a producer waiting with C, a consumer removing A, and the producer appending C.">
+<Stepper title="Predict which participant can move next">
+<Step title="1. Two puts fill the buffer">
+<MemoryDiagram
+  alt="The buffer contains A and B; both positions are occupied."
+  frames={[{ label: 'Shared state', names: [{ name: 'buffer', ref: 'Q' }] }]}
+  objects={[{ id: 'Q', type: 'FIFO', note: 'n = 2, N = 2', items: ['A', 'B'] }]}
+/>
+
+The producer has filled both positions. Another put cannot change this state until a consumer removes something.
+</Step>
+<Step title="2. A producer waits with C">
+<MemoryDiagram
+  alt="The buffer still contains A and B. The producer holds C separately while waiting without the mutex."
+  frames={[{ label: 'Producer: waiting', names: [{ name: 'buffer', ref: 'Q' }, { name: 'pending', ref: 'C' }] }]}
+  objects={[{ id: 'Q', type: 'FIFO', note: 'n = 2, mutex released', items: ['A', 'B'] }, { id: 'C', type: 'job', value: 'C' }]}
+/>
+
+Waiting has not inserted C. The producer releases the mutex so a consumer can free a position.
+</Step>
+<Step title="3. A consumer removes A">
+<MemoryDiagram
+  alt="The buffer now contains B and one free position. The consumer holds A for processing; the waiting producer still holds C."
+  frames={[{ label: 'Consumer', names: [{ name: 'buffer', ref: 'Q' }, { name: 'processing', ref: 'A' }] }, { label: 'Producer', names: [{ name: 'pending', ref: 'C' }] }]}
+  objects={[{ id: 'Q', type: 'FIFO', note: 'n = 1, not_full notified', items: ['B', 'free'], state: 'changed' }, { id: 'A', type: 'job', value: 'A' }, { id: 'C', type: 'job', value: 'C' }]}
+/>
+
+The consumer notifies a waiting producer and unlocks. Processing A does not occupy a queue position.
+</Step>
+<Step title="4. The producer rechecks and inserts C">
+<MemoryDiagram
+  alt="The buffer contains B and C, and the consumer is still processing A outside it."
+  frames={[{ label: 'Shared state', names: [{ name: 'buffer', ref: 'Q' }] }, { label: 'Consumer', names: [{ name: 'processing', ref: 'A' }] }]}
+  objects={[{ id: 'Q', type: 'FIFO', note: 'n = 2, N = 2', items: ['B', 'C'], state: 'changed' }, { id: 'A', type: 'job', value: 'A' }]}
+/>
+
+After reacquiring the mutex, the producer sees room and inserts C. There are now three unfinished jobs, although only two are queued.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+The queue box shows waiting positions. Arrows show references, and separate boxes show jobs held outside the queue. This is a picture of the capacity limit, not a layout of bytes in memory.
+</Fragment>
+</Figure>
+
+The same capacity-two buffer has three occupancy states. Follow a labeled put or get to see the next state; a waiting attempt leaves occupancy unchanged.
+
+```mermaid caption="Legal occupancy changes for capacity two" alt="An empty buffer becomes one item after put; one becomes full after another put. Get reverses each transition. Gets wait when empty and puts wait when full."
+stateDiagram-v2
+  direction TB
+  Empty --> One: put
+  One --> Full: put
+  Full --> One: get
+  One --> Empty: get
+  Empty --> Empty: get waits
+  Full --> Full: put waits
+```
+
+### Follow one empty-buffer wait
+
+Read downward in time: the consumer releases the mutex before the producer can fill the queue, and reacquires it before removing the item.
+
+```mermaid caption="An empty consumer waits without excluding its producer" alt="Consumer acquires the shared mutex, sees an empty queue, and waits. Producer acquires the mutex, appends A, notifies the consumer, and releases the mutex. Consumer reacquires, rechecks, removes A, and releases."
+sequenceDiagram
+  participant C as Consumer
+  participant M as Shared mutex
+  participant P as Producer
+  C->>M: Acquire
+  Note over C: Empty queue<br/>Call not_empty.wait()
+  C->>M: Release as part of wait
+  P->>M: Acquire
+  Note over P: Append A under mutex
+  P-->>C: Notify not_empty
+  P->>M: Release
+  C->>M: Reacquire before wait returns
+  Note over C: Recheck and remove A<br/>Notify not_full
+  C->>M: Release
+```
+
+The dashed notification makes the consumer eligible to run. The later acquisition determines when it can actually inspect shared state. No arrow transfers ownership of the lock directly from producer to consumer.
+
+## Code laboratory
+
+All Python listings and terminal commands were run with **CPython 3.13.1 on macOS**. The three browser cells and both tested exercises were also checked with **Pyodide, CPython 3.14.2**. Browser cells use sequential models that always print the same result.
+
+Run the threaded examples in a local terminal with Python 3.13 or later. Save each listing under its shown filename, or use the matching companion `.py` file. Run its command from that file's folder. Printing only final results keeps the output independent of which thread runs first.
+
+### 1. Minimal: enforce the capacity in a model
+
+Predict which request must wait. This model reports a rejected attempt instead of suspending a real thread.
+
+```python run title="capacity_model.py"
+from collections import deque
+
+items: deque[str] = deque()
+capacity = 2
+for job in ("A", "B", "C"):
+    if len(items) == capacity:
+        print(job, "must wait")
+    else:
+        items.append(job)
+        print(job, "accepted")
+print("take:", items.popleft())
+items.append("C")
+print("queued:", list(items))
+```
+
+```output
+A accepted
+B accepted
+C must wait
+take: A
+queued: ['B', 'C']
+```
+
+**Execution flow.** Two insertions use both positions. Removing A enables the previously rejected insertion. In concurrent code, every check and matching mutation belongs inside the same protected operation.
+
+### 2. Intermediate: build the waiting mechanism
+
+This integer buffer uses two condition variables sharing one lock. The main thread produces four items; one consumer removes exactly four. The fixed count makes termination explicit for this first example.
+
+```python title="bounded_buffer.py"
+from collections import deque
+from threading import Condition, Lock, Thread
+
+
+class BoundedBuffer:
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self.items: deque[int] = deque()
+        mutex = Lock()
+        self.not_empty = Condition(mutex)
+        self.not_full = Condition(mutex)
+
+    def put(self, item: int) -> None:
+        with self.not_full:
+            while len(self.items) == self.capacity:
+                self.not_full.wait()
+            self.items.append(item)
+            self.not_empty.notify()
+
+    def get(self) -> int:
+        with self.not_empty:
+            while not self.items:
+                self.not_empty.wait()
+            item = self.items.popleft()
+            self.not_full.notify()
+            return item
+
+
+def main() -> None:
+    buffer = BoundedBuffer(2)
+    received: list[int] = []
+
+    def consume() -> None:
+        for _ in range(4):
+            item = buffer.get()
+            received.append(item * item)
+
+    worker = Thread(target=consume)
+    worker.start()
+    for item in (1, 2, 3, 4):
+        buffer.put(item)
+    worker.join()
+    print(received)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 bounded_buffer.py
+```
+
+```output
+[1, 4, 9, 16]
+```
+
+**Execution flow.** Start the consumer before filling the bounded buffer. Each get returns after its `with` block releases the lock, so squaring and recording happen outside it. Only the consumer modifies `received`; the main thread reads it after `Thread.join()` confirms that thread has ended.
+
+**Common mistake.** Different locks would let both sides enter their protected regions at once. Their checks and changes would no longer share one protected operation. Both conditions must share one lock. Leave `items` and `capacity` unchanged from outside the class.
+
+<Callout type="deeper" title="Deeper dive: limits of this teaching buffer">
+The fixed count tells the consumer when to stop. If the producer supplies fewer than four items, the consumer waits forever. This class has no timeout or close operation. Later, `queue.Queue` will handle shutdown and count unfinished work for us.
+
+Using `deque(maxlen=2)` is a different policy. Appending to that full deque discards an item from the opposite end. It does not wait for space. Use it only when discarding old data is intended.
+</Callout>
+
+### 3. Advanced alternative: count permits with semaphores
+
+Picture two tickets for free positions. A producer takes a ticket before inserting a meal; a consumer returns a ticket after removing one. A **semaphore** counts these tickets, called **permits**. Acquiring consumes one and waits if none exist. Releasing supplies one. Start `spaces` at capacity and `available` at zero. Reserve the required permit before taking the mutex.
+
+```python title="semaphore_buffer.py"
+from collections import deque
+from threading import Lock, Semaphore, Thread
+
+
+class SemaphoreBuffer:
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.items: deque[int] = deque()
+        self.mutex = Lock()
+        self.spaces = Semaphore(capacity)
+        self.available = Semaphore(0)
+
+    def put(self, item: int) -> None:
+        self.spaces.acquire()
+        with self.mutex:
+            self.items.append(item)
+        self.available.release()
+
+    def get(self) -> int:
+        self.available.acquire()
+        with self.mutex:
+            item = self.items.popleft()
+        self.spaces.release()
+        return item
+
+
+def main() -> None:
+    buffer = SemaphoreBuffer(1)
+    received: list[int] = []
+
+    def consume() -> None:
+        for _ in range(3):
+            received.append(buffer.get())
+
+    worker = Thread(target=consume)
+    worker.start()
+    for item in (7, 8, 9):
+        buffer.put(item)
+    worker.join()
+    print(received)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 semaphore_buffer.py
+```
+
+```output
+[7, 8, 9]
+```
+
+**Execution flow.** Every successful insertion converts a space reservation into an available-item permit. Every removal converts an item reservation into a space permit. The mutex protects the actual container; permits coordinate availability.
+
+**Common mistake.** Acquiring the mutex before waiting for space can deadlock a full buffer: the consumer needs that mutex to free space. Unlike `Condition.wait()`, `Semaphore.acquire()` does not release an unrelated lock.
+
+<Callout type="deeper" title="Deeper dive: reserved permits and failures">
+This example assumes operations finish normally. If insertion fails, the producer must return its reserved space permit. Interrupted operations also need a policy for returning permits or completing the handoff.
+
+The two semaphore counters sum to capacity only when no operation is partway through. A thread can hold a permit between acquiring it and releasing the opposite permit. During that interval, the counters alone do not describe occupancy.
+</Callout>
+
+### 4. Real world: bounded workers with graceful shutdown
+
+The next **pipeline**, a series of work stages, squares valid records and records negative ones as failures. A worker that handles `-1` has finished an attempt, even though it produced no square. We need to track that completion separately from removing `-1` from the queue.
+
+Prefer `queue.Queue` for application code. A positive `maxsize` limits waiting items. Call `task_done()` once after handling each retrieved item. `Queue.join()` waits until all accepted items have been accounted for this way. `Thread.join()` waits for a particular thread to exit.
+
+Python 3.13 added **graceful shutdown**: stop accepting new work while allowing existing work to drain. Call `shutdown()` to begin it. Later puts raise `ShutDown`; gets raise `ShutDown` once the queue is empty. See the [queue API](https://docs.python.org/3.13/library/queue.html#queue-objects).
+
+```python title="worker_pipeline.py"
+from queue import Queue, ShutDown
+from threading import Lock, Thread
+
+
+def main() -> None:
+    jobs: Queue[int] = Queue(maxsize=2)
+    results: list[int] = []
+    failures: list[int] = []
+    record_lock = Lock()
+
+    def consume() -> None:
+        while True:
+            try:
+                item = jobs.get()
+            except ShutDown:
+                return
+            try:
+                if item < 0:
+                    raise ValueError("negative record")
+                result = item * item
+                with record_lock:
+                    results.append(result)
+            except ValueError:
+                with record_lock:
+                    failures.append(item)
+            finally:
+                jobs.task_done()
+
+    workers = [Thread(target=consume) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for item in (3, -1, 2, 5):
+        jobs.put(item)
+    jobs.shutdown()
+    jobs.join()
+    for worker in workers:
+        worker.join()
+    print("results:", sorted(results))
+    print("failed:", sorted(failures))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 worker_pipeline.py
+```
+
+```output
+results: [4, 9, 25]
+failed: [-1]
+```
+
+**Execution flow.** Consumers start, the producer submits a finite batch, and shutdown announces that no more items will arrive. Consumers drain the queue and exit when get raises `ShutDown`. The two joins establish separate facts: every accepted attempt was accounted for, and every worker has stopped.
+
+With multiple producers, wait for all of them to finish before normal shutdown.
+
+<Callout type="deeper" title="Deeper dive: unexpected worker failures">
+The example handles negative records, its expected error. An unexpected exception can still kill a worker. A **supervisor**, code that monitors workers, must report the failure and decide how to stop or recover. Otherwise producers may stay blocked after all consumers disappear.
+
+The result lists also grow with the input batch. For a long-running stream, write results to a separate destination or limit retained results. Queue capacity alone cannot bound those lists.
+</Callout>
+
+**Alternative termination.** Before Python 3.13, a common approach is a **sentinel**, a reserved value meaning “stop.” After all producers finish, enqueue one sentinel per consumer. Count each retrieved sentinel with `task_done()` too. Never choose a sentinel that can also be ordinary data.
+
+### 5. Debugging: reproduce a stale observation
+
+Do not hope that repeated threaded runs happen to expose a bug. Write down a legal **interleaving**, the order in which different threads' steps occur. This deterministic model forces another consumer to take the notified item first.
+
+```python run title="stale_wakeup.py"
+from collections import deque
+
+items: deque[str] = deque()
+print("A checks empty:", not items)
+items.append("job")
+print("producer adds and notifies A")
+print("B takes:", items.popleft())
+try:
+    print("A takes:", items.popleft())
+except IndexError:
+    print("A used a stale check")
+print("A must wait again:", not items)
+```
+
+```output
+A checks empty: True
+producer adds and notifies A
+B takes: job
+A used a stale check
+A must wait again: True
+```
+
+To debug a wait:
+
+1. Write down the predicate the thread needs.
+2. List the steps between checking it and using the item.
+3. Insert another worker's legal action between those steps.
+4. Check whether the original thread's next action is still safe.
+
+Here, B's removal makes A's old check useless. Repair the loop, then test that schedule. Adding a delay only changes when the bug appears. Exercise 3 replaces the real wait with controlled returns so you can test the repair without threads.
+
+## Mental model
+
+**The mutex protects the counter; the conditions describe when you may touch it; notifications mean “look again.”**
+
+This picture simplifies the protected state. The mutex guards the stored items and any shutdown or completion counts too. Before writing a wait, say what must become true and which thread can make it true.
+
+## How it works underneath
+
+### Why releasing and waiting belong together
+
+Suppose a consumer sees an empty queue, unlocks, and only then joins the waiting group. Between those last two steps, a producer could insert a job and notify nobody. The consumer then sleeps with a job already waiting. This is a **lost wakeup**: an incorrect check-to-wait sequence misses a notification needed for progress.
+
+The condition's `wait()` closes that gap. It joins the waiting group before releasing the mutex. The producer can then take the mutex, insert, and notify a registered waiter.
+
+If the producer inserts before the consumer checks, there is no problem either. The consumer sees the stored item and skips waiting. A notification need not be saved because the item is still there.
+
+A blocked thread does not continuously execute the checking loop. The runtime and operating system arrange suspension and later scheduling. After a notification, the awakened thread may still wait to acquire the mutex. Correctness therefore cannot depend on a particular wakeup order or scheduling delay.
+
+### Storage, locks, and completion are separate
+
+In [CPython 3.13.1's queue source](https://github.com/python/cpython/blob/v3.13.1/Lib/queue.py), FIFO storage is a deque. `not_empty`, `not_full`, and `all_tasks_done` share one mutex. The last condition belongs to unfinished-task accounting, a different fact from queue occupancy.
+
+Put one job: queued and unfinished counts are both one. Get it: queued becomes zero, but unfinished stays one. Call `task_done()` after handling it: unfinished becomes zero too. Empty and finished are different facts.
+
+| Operation or resource | Cost in this buffer model | Qualification |
+|---|---|---|
+| Append or remove at a deque end | O(1): roughly constant container work as length grows | Waiting and scheduling can dominate elapsed time. |
+| Queue storage | O(N): space for up to N item references | Each item can hold a different amount of data. |
+| Processing | Application dependent | Runs outside the queue mutex. |
+| Waiting duration | No fixed upper bound | Depends on other workers and scheduling. |
+
+If a system uses a fixed array instead, it can implement a **ring buffer**: read and write positions wrap to zero after the last slot. The synchronization rules remain the same. Storage choice determines where items live; the protocol determines who may change them.
+
+## Misconceptions
+
+<Callout type="misconception" title="I locked append, so my capacity check is safe">
+The check and insertion must share one protected region. Locking only append still lets two producers make decisions using the same last free position.
+</Callout>
+
+<Callout type="misconception" title="A notification means the item is mine">
+A notification prompts a recheck. A different consumer may remove the item before you reacquire the mutex. Keep the predicate in a while loop.
+</Callout>
+
+<Callout type="misconception" title="An empty queue means all work is finished">
+Consumers may be holding removed items. Track completion separately, and distinguish finishing work from stopping the worker threads.
+</Callout>
+
+<Callout type="misconception" title="A capacity of ten limits the whole program to ten jobs">
+Ten is the queued limit. Consumers hold in-progress jobs, and blocked producers may already hold their next inputs. Upstream collections and stored results can retain even more.
+</Callout>
+
+<Callout type="misconception" title="A larger buffer will fix slow consumers">
+More room delays the moment overload becomes visible. Sustained excess arrivals still require slower admission, less work, more processing capacity, or rejection.
+</Callout>
+
+<Callout type="still-confused" title="Keep two ledgers">
+Write “queued” and “unfinished” in two columns. Start both at zero. Put adds one to both. Get subtracts only from queued. Finishing an attempt subtracts only from unfinished.
+
+For put A, put B, get A, finish A, the pairs are `(1, 1)`, `(2, 2)`, `(1, 2)`, `(1, 1)`. Capacity tests read the first column. Completion waits read the second. Now add get B: `(0, 1)` proves that empty and finished are different.
+</Callout>
+
+## In practice
+
+Use bounded handoffs when reading files, transforming records, or preparing output can proceed independently. Keep direct function calls for a short sequential job with no useful overlap. Introducing workers adds shutdown, failure propagation, and scheduling concerns that a plain loop avoids.
+
+Choose an explicit overload policy. A background importer can often wait. An interactive request may need a deadline and a clear rejection response. A live preview may intentionally discard obsolete frames. Silently dropping a payment request would violate a very different contract.
+
+For Python's queue, `put(item, timeout=seconds)` can raise `Full`, and `get_nowait()` can raise `Empty`. Do not turn `empty()`, `full()`, or `qsize()` observations into permission to act: another thread can change the queue before your next call. Perform the operation and handle its outcome. Also, `Queue(maxsize=0)` is unbounded, not a zero-position handoff. These details are documented in the [queue reference](https://docs.python.org/3.13/library/queue.html#queue-objects).
+
+Observe queue depth, time waiting to submit, processing time, and failure counts together. A continuously full queue suggests work arrives faster than it is removed. A mostly empty queue can mean balanced fast workers, slow producers, or consumers already holding expensive work. One metric alone cannot identify the cause.
+
+A queue of two enormous images can still exhaust memory. Limit each **payload**, the data carried by an item, as well as the item count. This matters especially when clients control the input size. Also limit how many producers can wait. Thousands of blocked producer threads can each hold another image outside the queue.
+
+Reproduce the local examples from the repository root with:
+
+```bash
+cd content/stages/3-systems/synchronization/producer-consumer
+python3 bounded_buffer.py
+python3 semaphore_buffer.py
+python3 worker_pipeline.py
+```
+
+```output
+[1, 4, 9, 16]
+[7, 8, 9]
+results: [4, 9, 25]
+failed: [-1]
+```
+
+The `cd` command enters the lesson folder. The next three commands run the condition buffer, semaphore buffer, and standard-library pipeline in order.
+
+Test capacity one, an empty-buffer consumer, a full-buffer producer, and multiple producers and consumers. For queues that support shutdown, also test threads waiting when shutdown begins. Coordinate the steps explicitly. Sleeping for a millisecond does not prove another thread ran.
+
+## Design perspective
+
+A photo reader submits an image and starts reading the next one. The first image has been accepted, but resizing has not necessarily finished. Tell callers which event your interface promises: acceptance or completion. Also decide who may change the image after submission.
+
+Our queues pass references to objects; they do not copy payloads. Use an **ownership** rule: the producer stops changing an item after a successful put, and the consumer takes responsibility after get. The queue's lock protects the handoff, not later changes to that object.
+
+| Choice | Advantage | Cost or limit |
+|---|---|---|
+| Direct calls | Simple control flow and error propagation | Caller waits for processing. |
+| Bounded queue, blocking put | Bounded waiting storage with natural backpressure | Producer stalls; dependency cycles can deadlock. |
+| Bounded queue, timeout or rejection | Limits admission delay | Caller needs a retry or failure policy. |
+| Unbounded queue | Producers rarely wait for space | Backlog can exhaust memory. |
+| Custom condition buffer | Can express a specialized predicate | You own shutdown, wakeup, and failure correctness. |
+
+Follow the questions downward to choose the handoff policy before tuning capacity.
+
+```mermaid caption="Choose a handoff and overload policy" alt="If independent workers are unnecessary, use direct calls. Otherwise choose blocking admission if producers may wait, or explicit rejection, timeout, or deliberate dropping if they cannot."
+flowchart TB
+  A{"Need independent workers?"} -->|no| D["Direct calls"]
+  A -->|yes| B{"May producers wait?"}
+  B -->|yes| Q["Bounded blocking queue"]
+  B -->|no| C{"May work be discarded?"}
+  C -->|no| R["Reject or use a deadline"]
+  C -->|yes| X["Explicit drop policy"]
+```
+
+Suppose each payload is at most 64 KiB and the queued-payload budget is 16 MiB. A **KiB** is 1,024 bytes; a **MiB** is 1,024 KiB. The budget holds `16 × 1,024 / 64 = 256` maximum-sized payloads. A capacity of 20 uses at most `20 × 64 = 1,280 KiB`, or 1.25 MiB, for those payloads.
+
+Budget separately for the queue's storage overhead, items held by workers, unread input, and results. The 256-item calculation bounds queued payload bytes only.
+
+Prefer measuring burst size and acceptable waiting time over selecting a large round number. Increasing capacity trades fewer immediate admission stalls for more retained data and potentially longer waits. It cannot improve the consumers' sustained processing rate.
+
+Use graceful shutdown when accepted work must drain. Decide who ends production and how failures reach the caller. An in-memory queue loses its contents when the process exits; preserving work through a crash needs persistent storage and a recovery policy.
+
+<Callout type="deeper" title="Deeper dive: immediate shutdown">
+Python 3.13's `shutdown(immediate=True)` discards queued items and subtracts those items from the unfinished count. Items already taken by workers still need `task_done()`. A returning `join()` therefore does not prove that every accepted job ran. Shutdown also does not interrupt a worker already processing an item. Stopping that work needs a separate cancellation policy.
+</Callout>
+
+<Callout type="design" title="The review question">
+“When this queue is full, which participant waits, and can that participant be holding something the consumers need?” Then ask who ends production and how every waiting thread learns that no more work is coming.
+</Callout>
+
+## Exercises
+
+Work from state tracing to implementation and design. The coding exercises use sequential models or controlled waits so their tests run without native threads; the laboratory demonstrates the actual threaded protocol.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** A producer submits work; a consumer takes responsibility for it. Capacity limits queued items. A predicate controls admission to an operation. Backpressure makes downstream limits visible upstream. A sentinel is a reserved termination item. A lost wakeup is a missed notification caused by an incorrect check-to-wait protocol.
+
+| API or rule | Remember |
+|---|---|
+| `with condition:` | Acquire that condition's associated mutex. |
+| `condition.wait()` | Release while waiting; reacquire before return. |
+| `condition.notify()` | Prompt a waiting thread to recheck. |
+| `Queue(maxsize=N)` | Use a positive N for bounded storage. |
+| `task_done()` / `Queue.join()` | Account for handled items / wait for that accounting. |
+| `shutdown()` / `Thread.join()` | End admission and allow draining / wait for thread exit. |
+
+**Rules and pitfalls.** Protect the predicate and mutation together. Wait in loops. Keep processing outside queue locks. Do not infer fairness, completion order, or crash recovery from FIFO removal.
+
+**Interview checks.** Explain the deadlock caused by waiting for a semaphore while holding the buffer mutex. Construct a wakeup where the predicate becomes false before the waiter resumes. Explain why an empty queue can still have unfinished work. A convincing answer names the state changes and the participating threads.
+
+**Connection.** The next readers-writers problem changes the predicate from “space or work exists” to “this kind of access is permitted.” Naming the protected state and proving progress remain the same skills.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace a capacity-two buffer and identify which operation waits at each step.
+- Explain and implement the lock, predicate loop, mutation, and notification sequence.
+- Specify capacity, overload, failure, and shutdown behavior for a small worker pipeline.
+
+</Checkpoint>
+
+<MasteryChecklist />

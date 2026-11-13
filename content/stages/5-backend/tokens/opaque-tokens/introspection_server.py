@@ -7,8 +7,11 @@ from typing import Any
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
-NOW = 100
-API_CREDENTIALS = "orders-api:s3cret"  # the API's own service credential
+NOW = 100  # fixed test seconds, not the wall clock
+SERVICE_CREDENTIALS = {
+    "orders-api:s3cret": "orders-api",
+    "billing-api:billing-secret": "billing-api",
+}
 DEMO_TOKEN = "demo-token-not-for-production"
 RECORDS: dict[str, dict[str, Any]] = {
     sha256(DEMO_TOKEN.encode()).hexdigest(): {
@@ -28,27 +31,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def authenticated(self) -> bool:
+    def authenticated_service(self) -> str | None:
         header = self.headers.get("Authorization", "")
         if not header.startswith("Basic "):
-            return False
+            return None
         try:
-            supplied = base64.b64decode(header[6:]).decode()
+            supplied = base64.b64decode(header[6:], validate=True)
         except ValueError:
-            return False
-        return hmac.compare_digest(supplied, API_CREDENTIALS)
+            return None
+        for credential, service in SERVICE_CREDENTIALS.items():
+            if hmac.compare_digest(supplied, credential.encode()):
+                return service
+        return None
 
     def do_POST(self) -> None:
         if self.path != "/introspect":
             return self.reply(404, {"error": "not_found"})
         length = int(self.headers.get("Content-Length", "0"))
         form = parse_qs(self.rfile.read(length).decode())
-        if not self.authenticated():
+        caller = self.authenticated_service()
+        if caller is None:
             return self.reply(401, {"error": "invalid_client"},
                               {"WWW-Authenticate": 'Basic realm="introspect"'})
         token = form.get("token", [""])[0]
         row = RECORDS.get(sha256(token.encode()).hexdigest())
-        if row is None or row["revoked"] or NOW >= row["exp"]:
+        if row is None or row["revoked"] or NOW >= row["exp"] or row["aud"] != caller:
             return self.reply(200, {"active": False})
         self.reply(200, {"active": True, "sub": row["sub"], "aud": row["aud"],
                          "scope": row["scope"], "exp": row["exp"],

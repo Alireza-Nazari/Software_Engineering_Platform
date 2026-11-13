@@ -1,0 +1,1019 @@
+---
+id: s5/input-config-logging/correlation-ids
+code: "5.15.07"
+title: "Correlation and request IDs with middleware and contextvars"
+description: "Connect a request's logs, response, and downstream calls with one ID while keeping overlapping requests isolated."
+stage: 5
+module: input-config-logging
+slug: correlation-ids
+order: 7
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-12
+syllabusItems: [S5-M08-I012]
+prerequisites: [s5/input-config-logging/structured-logging]
+related:
+  - s5/input-config-logging/configuring-logging
+  - s5/web-backend/wsgi-and-asgi
+  - s1/concurrency/asyncio-fundamentals
+usedLater:
+  - s5/input-config-logging/what-never-to-log
+  - s8/cross-service-observability/distributed-tracing
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [logging, correlation-ids, request-ids, middleware, contextvars, asgi]
+objectives:
+  - "Find the events belonging to one request in interleaved logs."
+  - "Explain why a global string and thread-local storage cannot isolate asyncio requests."
+  - "Implement middleware that selects, binds, returns, and resets a request ID."
+  - "Attach the current ID to log records and outgoing request headers."
+  - "Test overlapping requests and failures, then choose an inbound ID trust policy."
+mastery:
+  recognize:
+    - "Identify request_id as a grouping field rather than a user identity or access credential."
+  explain:
+    - "Trace set, get, and reset across two tasks and a nested request scope."
+  implement:
+    - "Connect an HTTP request header, a ContextVar, a log filter, and a response header."
+  debug:
+    - "Reproduce incorrect IDs with forced task overlap and verify cleanup after an exception."
+  design:
+    - "Specify which callers may supply IDs and how services carry IDs across process boundaries."
+  evaluate:
+    - "Judge whether tests cover isolation, malformed headers, streaming, cancellation, and error handling."
+references:
+  - title: "contextvars — Context Variables"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/contextvars.html#contextvars.ContextVar
+    section: "Context Variables; Manual Context Management; asyncio support"
+    version: "Python 3.13"
+    why: "Defines context-local lookup, restoration tokens, and how context differs from a global value."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Logging Cookbook"
+    author: Vinay Sajip / Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/howto/logging-cookbook.html#use-of-contextvars
+    section: "Use of contextvars; Using Filters to impart contextual information"
+    version: "Python 3.13"
+    why: "Shows how context-local request information can enrich standard logging records."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Coroutines and Tasks"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/asyncio-task.html#asyncio.Task
+    section: "Task Object; Running in Threads; Task Cancellation"
+    version: "Python 3.13"
+    why: "Explains context copying at task creation, to_thread propagation, and cancellation cleanup."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "HTTP & WebSocket ASGI Message Format"
+    author: ASGI contributors
+    type: spec
+    url: https://asgi.readthedocs.io/en/stable/specs/www.html#response-start-send-event
+    section: "HTTP Connection Scope; Response Start; Response Body"
+    version: "ASGI 3.0; HTTP sub-specification 2.5 (2024-06-05)"
+    why: "Defines the request header list and response-start message wrapped by the example middleware."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-12"
+  - title: "Trace Context"
+    author: W3C Distributed Tracing Working Group
+    type: spec
+    url: https://www.w3.org/TR/2021/REC-trace-context-1-20211123/
+    section: "3.2 Traceparent Header; 6 Privacy Considerations; 7 Security Considerations"
+    version: "W3C Recommendation, 23 November 2021"
+    why: "Distinguishes a standard trace context from a custom request ID header."
+    free: true
+    offline: true
+    license: W3C permissive document license
+    verified: true
+    verifiedAt: "2026-11-12"
+---
+
+## Why this matters
+
+Two customers submit orders at the same time, and the service prints two “started” events followed by one “failed” event. Without a shared label on each request's events, support cannot tell which order failed. A label stored in one global variable is worse: the second request can overwrite it, making the first request's failure appear to belong to someone else.
+
+## Where it fits
+
+[Structured logging](/learn/5-backend/input-config-logging/structured-logging/) gave events named fields. This lesson supplies one field consistently: `request_id`. It assumes you can read JSON logs and recognize a logger, handler, and formatter; [logging configuration](/learn/5-backend/input-config-logging/configuring-logging/) covers that setup.
+
+**Middleware** is code that wraps application execution, doing work before and after a request handler. The handler is the function that performs the requested operation. Here the wrapper owns the ID's lifetime, so individual handlers cannot forget to establish it.
+
+```mermaid caption="One wrapper supplies context to the whole request path" alt="The server calls request ID middleware, which calls a handler. The handler creates log records, and a handler filter reads the current context before formatting them."
+flowchart TB
+  S(["HTTP server"]) -->|request| M(["ID middleware"])
+  M -->|bind then call| H(["Request handler"])
+  H -->|event| F["Log filter and formatter"]
+  M -->|set current ID| C["Task context"]
+  C -->|ID at log time| F
+```
+
+Read downward along the call path, then follow the context branch: the middleware sets the value that the log filter reads while the handler runs.
+
+The next lesson covers [what never to log](/learn/5-backend/input-config-logging/what-never-to-log/): keeping secrets and personal data out of events. Later, [distributed tracing](/learn/8-distributed/cross-service-observability/distributed-tracing/) connects timed operations across services into a parent-child history.
+
+## Intuitive explanation
+
+Imagine a repair shop gives each incoming bicycle a ticket. The inspection note, parts request, and collection receipt all carry that ticket number. Two mechanics can work at once because each bicycle keeps its own ticket. A shared whiteboard labeled “current ticket” would fail as soon as the mechanics overlap.
+
+Here is the analogy mapped to Python, one piece at a time:
+
+| In the shop | In the program |
+|---|---|
+| A mechanic | An asyncio task (one request being handled) |
+| The ticket clipped to one bicycle | That task's context binding of `request_id` |
+| The shared whiteboard | A module-level global string |
+| Writing a new ticket number over an old one, and later restoring the old one | `set(value)` returning a token, and `reset(token)` |
+| The notes, the receipt, the parts request | Log records, the response header, an outgoing call to another service |
+
+Now the same idea in six lines of code. Predict the output before you read it: the global is one slot for everybody, while the context binding belongs to whoever is running.
+
+```python run title="whiteboard_vs_ticket.py"
+from contextvars import ContextVar
+
+whiteboard = "-"
+ticket: ContextVar[str] = ContextVar("ticket", default="-")
+
+whiteboard = "bike-1"
+token = ticket.set("bike-1")
+print(whiteboard, ticket.get())
+ticket.reset(token)
+print(whiteboard, ticket.get())
+```
+
+```output
+bike-1 bike-1
+bike-1 -
+```
+
+With one task, both look the same. The difference appears after `reset`: the ticket goes back to its earlier value, `-`, while the whiteboard still says `bike-1` because nobody restored it. The lesson's overlap demonstration later shows the bigger difference: two tasks, one whiteboard, wrong answer.
+
+Suppose the event order is: request A starts, request B starts, request A fails. Sorting by time does not separate the requests. Filtering by `request_id=A` does. The ID does not explain the failure; it collects the evidence you need to explain it.
+
+The ticket must be assigned once at the request boundary. Creating a new ticket for every note destroys the connection. Using a customer number also fails: the same customer can bring in two bicycles. We want one operation's identity, not a person's identity.
+
+## Core explanation
+
+### Decide what the ID identifies
+
+A **request ID** labels a request. A **correlation ID** connects related work, potentially across several requests or services. Teams use these names differently, so document the scope rather than inferring it from the field name.
+
+Our convention uses one `request_id` for an incoming request and its downstream service calls. Services preserve that value within a trusted internal path. A system that needs a separate ID for every service invocation can keep both a local `request_id` and a shared `correlation_id`.
+
+| Identifier | What it connects | What it does not establish |
+|---|---|---|
+| Request ID | Events from a defined request scope | Who may access the resource |
+| Correlation ID | Work participating in a larger operation | Execution order or duration |
+| User ID | Actions attributed to an account | Which concurrent request produced an event |
+| Trace ID | Operations in a distributed trace | Permission to read trace data |
+
+A **trace** records connected operations, and a **span** represents one timed operation within it. A flat ID cannot show which downstream call caused which other call. W3C `traceparent` carries a defined trace format; `X-Request-ID` here is our application convention, not a substitute for that format. See [W3C Trace Context](https://www.w3.org/TR/2021/REC-trace-context-1-20211123/).
+
+### Give one component ownership
+
+The middleware follows five steps:
+
+1. Select an ID at entry: accept an allowed incoming value or generate a new one.
+2. **Bind** it: associate that value with the current execution context.
+3. Run the handler. Its logs read the bound value; outgoing requests carry it explicitly.
+4. Add the same ID to the response header so the caller can report it.
+5. Restore the previous context value in `finally`, whether execution succeeds or fails.
+
+An **execution context** is the set of values that the running code can look up. A `ContextVar` is the key for one such value; here the key is `request_id`. Declare the key once at module level. When task A calls `request_id.get()` it receives A's value. When task B calls `get()` it receives B's value, even though both use the same key object.
+
+Python's `asyncio` runs **tasks**: coroutines that the event loop schedules independently. Tasks take turns on one operating-system thread. When task A calls `set("A")`, task B's binding stays as it was. See [Python's context variable API](https://docs.python.org/3.13/library/contextvars.html#contextvars.ContextVar).
+
+`set(value)` returns a **token**, a handle that remembers the old binding. Keep it and pass it to `reset(token)` in the same context. Do not write `set("")` to clean up: if an outer request had bound `outer`, that would erase `outer`. The failure example below shows the difference.
+
+### Choose a boundary policy
+
+Incoming headers are input. A **trust boundary** is the point where data moves between parties with different authority. Syntax validation answers “does this fit our format?” It does not prove who chose the value.
+
+At a public entry point, this lesson generates a fresh random UUID4. A UUID is a standard ID format, and version 4 is built from random bits. Two requests almost never get the same one. A UUID is still only a label. A caller who knows it gains no access, and it does not prove who sent the request.
+
+Only a service reached through a trusted internal path may reuse an incoming ID. We accept 1–64 ASCII letters, digits, underscores, or hyphens. If the header is missing, repeated, empty, or malformed, we generate a new ID. This is our own policy, not an HTTP rule. It keeps log lines short and blocks control characters. We never "fix" a bad value by trimming it.
+
+| Common wrong way | Right way | Reason |
+|---|---|---|
+| Store the current ID in a global string | Use a `ContextVar` binding | Overlapping tasks need separate values |
+| Generate an ID at each log call | Generate or accept once at entry | Events must share a label |
+| Reset only after a successful return | Reset in `finally` using the token | Failure must not leave stale context |
+| Trust every well-formed client ID | Separate trust policy from validation | Clients can deliberately reuse a value |
+| Expect context to cross HTTP automatically | Copy the value into an outgoing header | Context lives inside an execution environment |
+
+## Diagrams and flows
+
+<Figure caption="The same ticket crosses the service boundary explicitly" alt="A client reaches middleware without an accepted ID. Middleware binds A, the handler logs A and calls inventory with header A, and middleware returns A to the client before restoring context.">
+
+```mermaid alt="Flow of ID generation, binding, logging, downstream propagation, response, and cleanup."
+flowchart TB
+  C(["Client"]) -->|"1 request, no accepted ID"| M["ID middleware: generate and bind A"]
+  M -->|"2 run with context A"| H["Handler: log order.checked with A"]
+  H -->|"3 header X-Request-ID: A"| I["Inventory: validate and bind A locally"]
+  I -->|"4 inventory response"| H
+  H -->|"5 response start and body"| M
+  M -->|"6 response header X-Request-ID: A"| C
+  M -->|"7 reset previous binding"| R["Context restored"]
+```
+
+<Fragment slot="guide">
+**Components.** Four participants: the client, the ID middleware, the handler, and the inventory service. Inventory is a separate process with its own context.
+
+**How information moves.** Follow the numbers 1 to 7. The middleware generates A and binds it. The handler's log call reads A from the context. The only way A reaches Inventory is the `X-Request-ID` header the handler sends. A returns to the client in a response header.
+
+**What each step means.** "Validate and bind A locally" is Inventory running its own middleware. "Reset previous binding" (7) is the last step: it happens after the response has gone out.
+
+**Why it is drawn this way.** Numbered arrows keep the order visible, and a top-to-bottom flowchart stays readable on a narrow phone screen. The response header (6) and the cleanup (7) are separate events.
+</Fragment>
+</Figure>
+
+<Figure caption="Two tasks, one ContextVar key, separate bindings" alt="Four steps show request A binding A, request B binding B, request A reading A after B has bound B, and both tasks restoring their previous values.">
+<Stepper title="Predict each task's next lookup">
+<Step title="1. Task A runs line 2: it binds A">
+
+```python {2}
+async def handle(label):
+    token = request_id.set(label)
+    await other_task_runs()
+    print(request_id.get())
+    request_id.reset(token)
+```
+
+| Task | Bound | `get()` reads |
+|---|---|---|
+| **A** | A | A |
+| B | none | none |
+
+A calls `set("A")`. The token remembers that A's context had no binding before.
+
+**Predict before Next:** what will Task A's row say after line 3 runs, while B is also running?
+
+</Step>
+<Step title="2. A waits at line 3; Task B runs line 2">
+
+```python {2-3}
+async def handle(label):
+    token = request_id.set(label)
+    await other_task_runs()
+    print(request_id.get())
+    request_id.reset(token)
+```
+
+| Task | Bound | `get()` reads |
+|---|---|---|
+| A (waiting) | A | A |
+| **B** | B | B |
+
+B calls `set("B")`, and the call writes into B's own context. A is suspended, so A's row cannot change. This is how `gather` set things up: each Task runs in a copy of the parent's context, so B has no row to share with A.
+
+**Predict before Next:** B has just written `B`. When A resumes, will A read `A` or `B`?
+
+</Step>
+<Step title="3. A resumes at line 4 and reads">
+
+```python {4}
+async def handle(label):
+    token = request_id.set(label)
+    await other_task_runs()
+    print(request_id.get())
+    request_id.reset(token)
+```
+
+| Task | Bound | `get()` reads |
+|---|---|---|
+| **A** (running) | A | **A** |
+| B (waiting) | B | B |
+
+The scheduler resumes A with A's context, so `get()` consults A's row and returns `A`, even though B bound its value later in wall-clock time. A module global would have returned `B` here.
+
+**Predict before Next:** what will each task's row say after its own `reset`?
+
+</Step>
+<Step title="4. Each task runs line 5: reset">
+
+```python {5}
+async def handle(label):
+    token = request_id.set(label)
+    await other_task_runs()
+    print(request_id.get())
+    request_id.reset(token)
+```
+
+| Task | Bound | `get()` reads |
+|---|---|---|
+| **A** | unbound | `-` |
+| **B** | unbound | `-` |
+
+Each task resets its own token. If an outer value such as `outer` had existed before `set`, reset would restore `outer` instead of leaving the row unbound.
+
+**Predict before Next:** if A reset B's token by mistake, what error would Python raise? (Answer: `ValueError`, because the token belongs to a different context.)
+
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Two rows, one per task context, and a column showing what `get()` would return if that task called it right now. The code above each table is the shared handler, with the current line highlighted.
+
+**How information moves.** Nothing moves between the rows. A `set` writes only into the row of the task that called it, and a `get` reads only that row. Only the highlighted line changes from step to step.
+
+**What each step means.** Step 3 is the point of the lesson: A reads `A` after B has written `B`. Step 4 shows `reset` undoing only that task's own `set`.
+
+**Why it is drawn this way.** Rows in a table make it easy to see which entry a lookup consults. Showing the code beside it ties each state to a line you could change.
+
+**Simplification.** Real contexts are immutable mappings that Python copies when a task is created. They are not rows in one shared table. The table is a picture of "each task sees its own mapping", not of the data structure.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These examples were executed with **CPython 3.13.1**. The two runnable cells also produced matching output with **Pyodide, CPython 3.14.2**. They use only the standard library. The middleware implements the **ASGI 3.0** call interface and HTTP messages from sub-specification **2.5**. ASGI is the contract between an asynchronous Python web server and its application; [WSGI and ASGI](/learn/5-backend/web-backend/wsgi-and-asgi/) explains that boundary.
+
+### Minimal: collect one request's events
+
+This deliberately interleaved list models three records. Run it to recover A's history without depending on adjacent lines.
+
+```python run title="select_events.py"
+events = [
+    {"event": "started", "request_id": "A"},
+    {"event": "started", "request_id": "B"},
+    {"event": "failed", "request_id": "A"},
+]
+for event in events:
+    if event["request_id"] == "A":
+        print(event["event"], event["request_id"])
+```
+
+```output
+started A
+failed A
+```
+
+**Execution flow.** Filtering selects events by identity. It does not infer ownership from timestamp order.
+
+### Intermediate: restore an enclosing value after failure
+
+Here `"-"` means “no request” in a small demonstration. Predict whether the failure leaves `req-A`, `outer`, or `-` visible to the caller.
+
+```python run title="context_demo.py"
+from contextvars import ContextVar
+
+request_id: ContextVar[str] = ContextVar("request_id", default="-")
+
+
+def handle() -> None:
+    token = request_id.set("req-A")
+    try:
+        print("inside", request_id.get())
+        raise ValueError("bad order")
+    finally:
+        request_id.reset(token)
+
+
+outer = request_id.set("outer")
+try:
+    try:
+        handle()
+    except ValueError:
+        print("after failure", request_id.get())
+finally:
+    request_id.reset(outer)
+print("outside", request_id.get())
+```
+
+```output
+inside req-A
+after failure outer
+outside -
+```
+
+**Execution flow.** The inner `finally` restores `outer`. The outer `finally` restores the default. Cleanup does not swallow the error: the enclosing `except` handles it after restoration.
+
+### Advanced and debugging: force two requests to overlap
+
+An `asyncio.Event` is a signal one task sets while another awaits it. In `overlap_demo.py` the signals force A to read only after B has written. There are no timing guesses or network calls. Run it in the page, or save it and run it in a terminal.
+
+```python run title="overlap_demo.py"
+import asyncio
+from contextvars import ContextVar
+
+shared_id = "-"
+request_id: ContextVar[str] = ContextVar("request_id", default="-")
+
+
+async def main() -> None:
+    a_bound = asyncio.Event()
+    b_bound = asyncio.Event()
+    a_read = asyncio.Event()
+
+    async def handle(label: str) -> None:
+        global shared_id  # Deliberate bug: every task writes the same string slot.
+        if label == "B":
+            await a_bound.wait()
+        shared_id = label
+        token = request_id.set(label)
+        try:
+            if label == "A":
+                a_bound.set()
+                await b_bound.wait()
+            else:
+                b_bound.set()
+                await a_read.wait()
+            print(label, "global=" + shared_id, "context=" + request_id.get())
+            if label == "A":
+                a_read.set()
+        finally:
+            request_id.reset(token)
+
+    await asyncio.gather(handle("A"), handle("B"))
+    print("parent context=" + request_id.get())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+```output
+A global=B context=A
+B global=B context=B
+parent context=-
+```
+
+In a terminal the command is `python3 -B overlap_demo.py`.
+
+Why does `parent context=-` stay unchanged? `asyncio.gather` wraps each coroutine in its own Task, and each Task runs in a copy of the parent's context. A's and B's `set()` calls write into those copies and never touch the parent's context. Each `reset` only matters inside its own copy. `-B` in the terminal command stops Python from writing bytecode cache files; it does not change context behavior.
+
+### Debugging procedure: wrong request ID in the logs
+
+Use these four steps whenever two requests seem to swap IDs. Each step has a concrete check.
+
+1. **Reproduce with forced overlap.** Use `asyncio.Event` signals, as above, so request B writes before request A reads. A test that only runs requests one after another cannot show this bug.
+2. **Print both values at the same point.** Print the suspect shared value and `request_id.get()` together. Above, `A global=B context=A` shows that the global holds B's label while A is running, and the context still holds A's.
+3. **Find where the shared value is written.** Search for the global, a module-level dictionary, or a mutable attribute on a shared object such as one middleware instance. Every writer is a suspect.
+4. **Replace it with a `ContextVar` and keep the overlap test.** After the fix, the test must print `A` for A and `B` for B. Keep it, so a later change cannot bring the shared slot back.
+
+### Real world: bind at entry, enrich logs, return the ID
+
+Save these two files together. `correlation.py` provides the wrapper. `demo.py` acts as a server in memory, calling it and collecting response messages. Run the driver in a terminal; it does not need an installed framework or an open port.
+
+The ASGI `scope` dictionary describes the request. `receive` obtains incoming messages; `send` emits outgoing ones. The type aliases name these shapes; `Any` permits the different value types in protocol dictionaries. The example reads no body, so it passes `receive` through unchanged.
+
+**Python version.** `type Message = ...` is a type alias statement, which needs Python 3.12 or later. On older versions, write `Message: TypeAlias = ...` after `from typing import TypeAlias`. The statement only gives a name to a type for readers and for mypy; it does nothing when the program runs.
+
+```python title="correlation.py"
+import json
+import logging
+import re
+import sys
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from typing import Any
+from uuid import uuid4
+
+type Message = dict[str, Any]
+type Receive = Callable[[], Awaitable[Message]]
+type Send = Callable[[Message], Awaitable[None]]
+type App = Callable[[Message, Receive, Send], Awaitable[None]]
+
+request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
+SAFE_ID = re.compile(rb"[A-Za-z0-9_-]{1,64}")
+logger = logging.getLogger("orders")
+
+
+def choose_id(headers: list[tuple[bytes, bytes]], *, trusted: bool) -> str:
+    candidates = [v for k, v in headers if k.lower() == b"x-request-id"]
+    if trusted and len(candidates) == 1:
+        value = candidates[0]
+        if SAFE_ID.fullmatch(value):
+            return value.decode("ascii")
+    return uuid4().hex
+
+
+class RequestIdFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = request_id.get()
+        return True
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps({
+            "event": record.getMessage(),
+            "request_id": record.__dict__["request_id"],
+        }, sort_keys=True)
+
+
+def configure_logging() -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.addFilter(RequestIdFilter())
+    handler.setFormatter(JsonFormatter())
+    logger.handlers = [handler]
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+
+class RequestIdMiddleware:
+    def __init__(self, app: App, *, trusted: bool = False) -> None:
+        self.app = app
+        self.trusted = trusted
+
+    async def __call__(self, scope: Message, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        rid = choose_id(scope.get("headers", []), trusted=self.trusted)
+        token = request_id.set(rid)
+
+        async def send_with_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v) for k, v in message.get("headers", [])
+                    if k.lower() != b"x-request-id"
+                ]
+                headers.append((b"x-request-id", rid.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            logger.info("request.started")
+            await self.app(scope, receive, send_with_id)
+            logger.info("request.finished")
+        except Exception:
+            logger.error("request.failed")
+            raise
+        finally:
+            request_id.reset(token)
+
+
+def downstream_headers() -> dict[str, str]:
+    rid = request_id.get()
+    return {} if rid is None else {"X-Request-ID": rid}
+```
+
+**Execution flow.** `choose_id` selects the value before binding. The filter attaches it to each log record before formatting. `send_with_id` copies the response-start dictionary and replaces only ID headers, retaining other repeated headers. The `finally` covers application and sending failures.
+
+The real wrapper uses `None` for absent context. Unlike `"-"`, `None` cannot be confused with a valid incoming ID. `JsonFormatter` turns it into JSON `null` for logs outside requests. The formatter reads `record.__dict__["request_id"]` instead of `record.request_id` because `request_id` is not a declared attribute of `logging.LogRecord`. The filter adds it at run time, and `mypy --strict` rejects the plain attribute read. The formatter is intentionally small; the earlier lesson covers a complete structured logging configuration. Failure logs here record the event and ID without copying exception text.
+
+```python title="demo.py"
+import asyncio
+
+from correlation import (
+    Message, Receive, RequestIdMiddleware, Send,
+    configure_logging, downstream_headers, logger, request_id,
+)
+
+
+async def endpoint(scope: Message, receive: Receive, send: Send) -> None:
+    logger.info("order.checked")
+    print("outbound", downstream_headers())
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"ok"})
+
+
+async def main() -> None:
+    configure_logging()
+    messages: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    # This harness stands in for an authenticated internal caller.
+    app = RequestIdMiddleware(endpoint, trusted=True)
+    scope: Message = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.5"},
+        "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": "/orders", "raw_path": b"/orders", "query_string": b"",
+        "root_path": "", "headers": [(b"x-request-id", b"demo-A")],
+    }
+    await app(scope, receive, send)
+    print("response", messages[0]["headers"])
+    print("outside", request_id.get())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+```bash
+python3 -B demo.py
+```
+
+```output
+{"event": "request.started", "request_id": "demo-A"}
+{"event": "order.checked", "request_id": "demo-A"}
+outbound {'X-Request-ID': 'demo-A'}
+{"event": "request.finished", "request_id": "demo-A"}
+response [(b'x-request-id', b'demo-A')]
+outside None
+```
+
+**Common mistake.** `trusted=True` is server configuration, not proof supplied by a header. This driver models a caller whose trust is already established. Keep the default `False` at a public entry point; generated UUID values vary between runs. A private service must also prevent callers from bypassing the trusted gateway, the service that mediates entry.
+
+`downstream_headers()` prepares metadata; it sends nothing. Pass its result to your HTTP client's headers parameter for the intended internal destination. The receiving service still needs its own middleware. Never copy these headers indiscriminately to unrelated external services.
+
+**Alternative implementations.** Passing an ID parameter through a small call chain makes dependencies explicit. A logging adapter can carry fixed extra fields, but must not become a shared mutable “current request” object. With the preceding lesson's structlog pipeline, use its context integration consistently instead of adding an unrelated second source for `request_id`.
+
+## Mental model
+
+**One ticket per operation; one binding per context; an explicit handoff at every service boundary.**
+
+Ask where the ticket was chosen, where the current context stores it, and how the next service receives it. A missing answer marks a likely break in the log history.
+
+“One binding per request” is a simplification. Python knows about contexts and tasks, not HTTP requests. The middleware creates the link between them. A child task created during request A starts with a copy that says `A`, and that copy can outlive the request. When middleware resets A's token, A's own context goes back to its old value. A child task that was created earlier still holds its own copy of `A`, and the reset cannot reach it.
+
+## How it works underneath
+
+A context maps `ContextVar` objects to values. The module-level variable is the shared key, not a shared mutable request string. The debug name `"request_id"` is not a registry key: constructing another `ContextVar` with that same name creates a different variable. Other modules must import the original object.
+
+An ordinary awaited function runs within its caller's task and sees that task's binding. By default, creating an `asyncio` task copies the current context for the new task. Later rebinding in the parent does not update the child. The event loop resumes each task under its associated context. See [the Task documentation](https://docs.python.org/3.13/library/asyncio-task.html#asyncio.Task).
+
+Context copying does not deep-copy arbitrary objects stored as values. A mutable dictionary can still be shared through copied bindings. Store an immutable string ID, and avoid a shared mutable dictionary as the default “request state.”
+
+Restoration tokens record prior binding state, including “unset.” They are not IDs, cannot be reused, and belong to the variable and context that created them. `finally` executes during normal exception propagation and cancellation unwinding. It cannot promise cleanup if the process is killed outright.
+
+The logging filter runs synchronously in the code emitting the record. Attaching it to the output handler also covers child logger records that reach that handler. If records move to a queue consumed elsewhere, attach context before enqueueing; reading context in the consumer consults the consumer's execution, not the request's. The [Logging Cookbook](https://docs.python.org/3.13/howto/logging-cookbook.html#use-of-contextvars) develops this enrichment pattern.
+
+ASGI sends headers in `http.response.start`, followed by body messages. The wrapper adds the ID at that moment and keeps context bound until the application returns, including awaited streaming work. It does not create an HTTP error response. An error handler inside this wrapper can send a response with the ID; a server-generated response outside it may bypass the header injection. Review wrapper ordering using the actual [response message contract](https://asgi.readthedocs.io/en/stable/specs/www.html#response-start-send-event).
+
+## Misconceptions
+
+<Callout type="misconception" title="A global is safe because I only have one thread">
+Two asyncio tasks can share one thread and still interleave. A global string records the last writer, not the currently running request. The overlap demonstration exposes that difference without threads.
+</Callout>
+
+<Callout type="misconception" title="Thread-local storage gives every request a private ID">
+Thread-local storage separates threads. Several asyncio requests can run on the same thread. Use task-aware context bindings for this model, and verify any framework boundary that moves work elsewhere.
+</Callout>
+
+<Callout type="misconception" title="Reset just means set it to nothing">
+Reset means restore the previous binding. An enclosing operation may already have a value. Replacing it with nothing silently loses that outer context.
+</Callout>
+
+<Callout type="misconception" title="A ContextVar automatically reaches other services">
+An HTTP request carries bytes, not your Python execution context. Send the ID as agreed metadata, then validate and bind it at the receiving boundary.
+</Callout>
+
+<Callout type="misconception" title="Knowing a request ID proves the caller owns the request">
+The ID helps find events. A caller might learn or choose it. Authorization, the decision about permitted access, must still check the authenticated user's permissions.
+</Callout>
+
+<Callout type="still-confused" title="Track two ledgers">
+Draw a ledger for A and another for B. In each, write a row labeled `request_id`. A set changes one ledger's row; a get reads the ledger of the running task. A reset restores that ledger's previous entry. At an HTTP boundary, the second service has a new ledger: a header carries the text needed to fill it.
+</Callout>
+
+## In practice
+
+Configure logging once at startup. Select and bind the ID before emitting request logs, including validation failures. Every participating service should agree on the header name, accepted format, field name, and trust policy. Search exact field values alongside service and time range; a reused incoming value can group unrelated events.
+
+Save the test file below next to `correlation.py`, then run it from that directory:
+
+```bash
+python3 -B test_correlation.py
+```
+
+```output
+10 middleware checks passed
+```
+
+The ten checks, by name:
+
+1. `test_accept_valid_trusted_values`: a trusted caller's well-formed ID is kept.
+2. `test_replace_invalid_missing_and_duplicate_values`: bad, missing, and repeated headers get a fresh ID.
+3. `test_public_value_is_replaced`: an untrusted caller's ID is never used.
+4. `test_logs_headers_and_parent_restore`: logs and response header carry the ID, and the outer binding returns afterward.
+5. `test_failure_logs_before_restore_and_reraises`: a failing handler logs with the ID, then the error propagates.
+6. `test_cancellation_restores_in_same_task`: cancellation still resets the token.
+7. `test_overlapping_requests_keep_their_ids`: two forced-overlap requests keep separate IDs.
+8. `test_streaming_keeps_context_until_app_returns`: the ID stays bound across several body messages.
+9. `test_non_http_is_passed_through`: non-HTTP scopes bypass the middleware.
+10. `test_absent_context_and_valid_dash_are_distinct`: `None` for "no request" differs from a real ID of `-`.
+
+```python title="test_correlation.py"
+"""Socket-free boundary checks; run with python3 -B test_correlation.py."""
+
+import asyncio
+import io
+import json
+import logging
+import unittest
+from uuid import UUID
+
+from correlation import (
+    App, JsonFormatter, Message, Receive, RequestIdFilter, RequestIdMiddleware,
+    Send, choose_id, downstream_headers, logger, request_id,
+)
+
+
+async def invoke(app: App, headers: list[tuple[bytes, bytes]]) -> list[Message]:
+    messages: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    await app({"type": "http", "headers": headers}, receive, send)
+    return messages
+
+
+class CorrelationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.old_handlers = logger.handlers[:]
+        self.old_level = logger.level
+        self.old_propagate = logger.propagate
+        self.output = io.StringIO()
+        handler = logging.StreamHandler(self.output)
+        handler.addFilter(RequestIdFilter())
+        handler.setFormatter(JsonFormatter())
+        logger.handlers = [handler]
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+
+    def tearDown(self) -> None:
+        logger.handlers = self.old_handlers
+        logger.setLevel(self.old_level)
+        logger.propagate = self.old_propagate
+
+    def test_accept_valid_trusted_values(self) -> None:
+        for value in [b"A_1-z", b"a" * 64, b"-"]:
+            self.assertEqual(
+                choose_id([(b"X-Request-ID", value)], trusted=True),
+                value.decode("ascii"),
+            )
+
+    def test_replace_invalid_missing_and_duplicate_values(self) -> None:
+        cases = [[], [(b"x-request-id", b"one"), (b"X-Request-ID", b"two")]]
+        for value in [b"", b"a" * 65, b"two words", b"a\n", b"a\r\n", b"\xff", b"a,b"]:
+            cases.append([(b"x-request-id", value)])
+        for headers in cases:
+            rid = choose_id(headers, trusted=True)
+            self.assertEqual(len(rid), 32)
+            self.assertEqual(UUID(hex=rid).version, 4)
+
+    def test_public_value_is_replaced(self) -> None:
+        rid = choose_id([(b"x-request-id", b"caller-chosen")], trusted=False)
+        self.assertNotEqual(rid, "caller-chosen")
+        self.assertEqual(UUID(hex=rid).version, 4)
+
+    async def test_logs_headers_and_parent_restore(self) -> None:
+        original: Message = {
+            "type": "http.response.start", "status": 200,
+            "headers": [(b"X-Request-ID", b"old"), (b"set-cookie", b"a=1"),
+                        (b"set-cookie", b"b=2")],
+        }
+
+        async def endpoint(scope: Message, receive: Receive, send: Send) -> None:
+            self.assertEqual(downstream_headers(), {"X-Request-ID": "req-A"})
+            logging.getLogger("orders.payment").info("payment.checked")
+            await send(original)
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        outer = request_id.set("parent")
+        try:
+            messages = await invoke(RequestIdMiddleware(endpoint, trusted=True),
+                                    [(b"x-request-id", b"req-A")])
+            self.assertEqual(request_id.get(), "parent")
+        finally:
+            request_id.reset(outer)
+        self.assertEqual(messages[0]["headers"], [
+            (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2"),
+            (b"x-request-id", b"req-A"),
+        ])
+        self.assertEqual(original["headers"][0], (b"X-Request-ID", b"old"))
+        rows = [json.loads(line) for line in self.output.getvalue().splitlines()]
+        self.assertEqual([r["request_id"] for r in rows], ["req-A"] * 3)
+        self.assertEqual(rows[1]["event"], "payment.checked")
+
+    async def test_failure_logs_before_restore_and_reraises(self) -> None:
+        async def broken(scope: Message, receive: Receive, send: Send) -> None:
+            raise ValueError("broken")
+
+        with self.assertRaisesRegex(ValueError, "broken"):
+            await invoke(RequestIdMiddleware(broken, trusted=True),
+                         [(b"x-request-id", b"failed-A")])
+        row = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertEqual(row, {"event": "request.failed", "request_id": "failed-A"})
+        self.assertIsNone(request_id.get())
+
+    async def test_cancellation_restores_in_same_task(self) -> None:
+        async def cancelled(scope: Message, receive: Receive, send: Send) -> None:
+            raise asyncio.CancelledError
+
+        outer = request_id.set("parent")
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                await invoke(RequestIdMiddleware(cancelled, trusted=True),
+                             [(b"x-request-id", b"cancel-A")])
+            self.assertEqual(request_id.get(), "parent")
+        finally:
+            request_id.reset(outer)
+
+    async def test_overlapping_requests_keep_their_ids(self) -> None:
+        ready = asyncio.Event()
+        arrived = 0
+        observed: list[str | None] = []
+
+        async def endpoint(scope: Message, receive: Receive, send: Send) -> None:
+            nonlocal arrived
+            before = request_id.get()
+            arrived += 1
+            if arrived == 2:
+                ready.set()
+            await ready.wait()
+            observed.append(request_id.get())
+            self.assertEqual(request_id.get(), before)
+            await send({"type": "http.response.start", "status": 200})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        app = RequestIdMiddleware(endpoint, trusted=True)
+        first, second = await asyncio.gather(
+            invoke(app, [(b"x-request-id", b"A")]),
+            invoke(app, [(b"x-request-id", b"B")]),
+        )
+        self.assertCountEqual(observed, ["A", "B"])
+        self.assertEqual(first[0]["headers"], [(b"x-request-id", b"A")])
+        self.assertEqual(second[0]["headers"], [(b"x-request-id", b"B")])
+        self.assertIsNone(request_id.get())
+
+    async def test_streaming_keeps_context_until_app_returns(self) -> None:
+        async def streaming(scope: Message, receive: Receive, send: Send) -> None:
+            await send({"type": "http.response.start", "status": 200})
+            await send({"type": "http.response.body", "body": b"one", "more_body": True})
+            await asyncio.sleep(0)
+            self.assertEqual(request_id.get(), "stream-A")
+            await send({"type": "http.response.body", "body": b"two"})
+
+        messages = await invoke(RequestIdMiddleware(streaming, trusted=True),
+                                [(b"x-request-id", b"stream-A")])
+        self.assertEqual(len(messages), 3)
+        self.assertIsNone(request_id.get())
+
+    async def test_non_http_is_passed_through(self) -> None:
+        seen: list[Message] = []
+        scope: Message = {"type": "lifespan"}
+
+        async def app(inner: Message, receive: Receive, send: Send) -> None:
+            self.assertIs(inner, scope)
+            self.assertIsNone(request_id.get())
+            await send({"type": "lifespan.startup.complete"})
+
+        async def receive() -> Message:
+            return {"type": "lifespan.startup"}
+
+        async def send(message: Message) -> None:
+            seen.append(message)
+
+        await RequestIdMiddleware(app)(scope, receive, send)
+        self.assertEqual(seen, [{"type": "lifespan.startup.complete"}])
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_absent_context_and_valid_dash_are_distinct(self) -> None:
+        self.assertEqual(downstream_headers(), {})
+        logger.info("startup")
+        self.assertIsNone(json.loads(self.output.getvalue())["request_id"])
+        token = request_id.set("-")
+        try:
+            self.assertEqual(downstream_headers(), {"X-Request-ID": "-"})
+        finally:
+            request_id.reset(token)
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CorrelationTests)
+    result = unittest.TestResult()
+    suite.run(result)
+    for test, detail in result.failures + result.errors:
+        print(test, detail)
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print(f"{result.testsRun} middleware checks passed")
+```
+
+These checks use the same middleware as the driver. A server integration test should additionally check your framework's error wrapper ordering and its access logs.
+
+**Using the middleware in a real framework.** `RequestIdMiddleware` is a plain ASGI middleware, so Starlette and FastAPI accept it unchanged. Save this as `app.py` next to `correlation.py`:
+
+```python title="app.py"
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+
+from correlation import RequestIdMiddleware, configure_logging, logger
+
+
+async def orders(request):
+    logger.info("order.checked")
+    return PlainTextResponse("ok")
+
+
+configure_logging()
+app = Starlette(routes=[Route("/orders", orders)])
+app.add_middleware(RequestIdMiddleware, trusted=False)
+```
+
+```bash
+python3 -m pip install "starlette==1.10.0" "uvicorn==0.54.0"
+python3 -m uvicorn app:app --port 8000
+curl -i -H "X-Request-ID: client-1" http://127.0.0.1:8000/orders
+```
+
+What each command does. `pip install` adds the framework and the server (both versions were the ones this lesson was checked with, on CPython 3.13). `uvicorn app:app` imports the `app` object from `app.py` and serves it. `curl -i` prints the response headers; because `trusted=False`, the `x-request-id` in the response is a fresh 32-character value, not `client-1`. In FastAPI the call is the same: `app.add_middleware(RequestIdMiddleware, trusted=False)` on a `FastAPI()` object (checked with FastAPI 0.162.5).
+
+If you would rather not maintain your own middleware, the `asgi-correlation-id` package (version 5.0.1 checked) provides a maintained `CorrelationIdMiddleware` and a log filter. Compare its trust policy to yours before adopting it. Server access logs are a separate case: in a run with uvicorn 0.54.0, the access record was created inside the response-start `send` call and a filter on `uvicorn.access` read the bound ID. That is a detail of the server, not a guarantee. Error responses that the server or an outer layer produces outside your middleware carry no ID. Check this for your own stack.
+
+**Work that leaves the request.** `asyncio.to_thread` propagates the current context to its worker in Python 3.13. Do not assume every executor or framework bridge does so. Test that boundary. Long-lived child tasks may retain copied request IDs after the parent resets; deliberately choose whether their work belongs to that request. For an independent background job, give it a job ID and carry any originating correlation ID as explicit message metadata.
+
+**Cost and security.** Each event gains bytes, and storing or indexing many unique IDs costs space. Avoid using request IDs as metric labels: metrics aggregate measurements, and one series per request destroys useful aggregation. Keep IDs opaque, meaning they contain no business meaning or personal information. Validate every incoming ID and encode it as a JSON string. Both steps matter. Neither one makes a client's chosen value trustworthy: a client can still send `shared-ticket` on purpose, and then two requests share one ID.
+
+**When not to add machinery.** A short script with one operation may need only an explicit local ID. Context variables earn their place when deep helper calls need request metadata and requests overlap. They do not replace informative event names, error handling, or access controls.
+
+## Design perspective
+
+Choose the smallest mechanism that preserves the operation's identity at the boundaries you actually have.
+
+| Approach | Benefit | Cost or limit |
+|---|---|---|
+| Explicit ID parameter | Visible dependency; easy unit tests | Every helper needs to carry it |
+| Request object field | Simple access inside handlers | Deep helpers must receive the object |
+| ContextVar plus middleware | Helpers and log filters can read it consistently | A helper depends on middleware having bound `request_id`, and no function signature shows that |
+| Distributed tracing | Parent-child structure and timings across services | Requires instrumentation and trace collection |
+
+```mermaid caption="Choose an ID transport by the boundary it must cross" alt="If an ID must leave the process, use explicit transport metadata and bind on receipt. Within one process, choose explicit parameters for a short call chain or middleware and context variables for deep logging paths."
+flowchart TB
+  Q{"Leaves the process?"} -->|yes| H["Send agreed metadata"]
+  H -->|at receiving service| B["Validate and bind locally"]
+  Q -->|no| D{"Only a few functions?"}
+  D -->|yes| P["Pass an ID parameter"]
+  D -->|no| C["Bind context in middleware"]
+```
+
+Follow the labeled branches from top to bottom: transport handles process boundaries, while parameters or context handle access inside each process. The two mechanisms often work together.
+
+Consider an order service that calls inventory twice because the first attempt times out. Both attempts may share the operation's correlation ID, while an `attempt` field distinguishes them. A retry from the public client receives a new request ID under our policy. If both attempts represent one business operation, track that separately; log correlation alone cannot prevent duplicate work.
+
+Placing middleware around every route makes ID ownership a service-level decision. It prevents individual handlers from inventing incompatible rules. The trade-off is hidden context: tests and background jobs must establish it deliberately. Keep the public format small and documented, and let a tracing library manage `traceparent` if you later need spans.
+
+<Callout type="design" title="The review question">
+“Who chooses this ID, which execution owns its binding, and what happens when execution fails or crosses a boundary?” Require an answer for the outgoing call, the error response, and any child job, not just the successful handler.
+</Callout>
+
+## Exercises
+
+Work from identifying the ticket to repairing cleanup and designing two service boundaries. The coding tasks use only the standard library.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep separate.** Correlation groups related work. Propagation carries its label to the next boundary. Context isolation separates bindings within the process. Cleanup restores a prior binding; it does not delete already-written log records.
+
+| Operation | Meaning |
+|---|---|
+| `ContextVar("request_id", default=None)` | Declare a key and fallback |
+| `token = request_id.set(value)` | Bind in the current context and save restoration state |
+| `request_id.get()` | Read the current context's value |
+| `request_id.reset(token)` | Restore the prior binding in that context |
+| `X-Request-ID` | This lesson's HTTP transport convention |
+
+**Rules.** Import one shared key object. Bind at entry. Enrich logs while the context is active. Transmit deliberately. Restore in `finally`. Test overlap and failure, not only two sequential successful calls.
+
+**Interview checks.** Why can one thread mix IDs? Its tasks share ordinary globals. Why use a token? It preserves nesting. Why can a background task keep an old ID? It copied the context when created. Why is an ID insufficient for a trace? It supplies grouping without parent-child timings.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain the two-task overlap output and fix an implementation that stores its current ID globally.
+- Implement and test one ID across request context, logs, outgoing metadata, and response headers, including failure cleanup.
+- Choose a public versus internal trust policy and explain when a separate job ID or distributed trace is needed.
+</Checkpoint>
+
+<MasteryChecklist />

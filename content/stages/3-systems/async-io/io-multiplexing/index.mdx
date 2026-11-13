@@ -1,0 +1,835 @@
+---
+id: s3/async-io/io-multiplexing
+code: "3.11.04"
+title: "I/O multiplexing: select, poll, epoll and kqueue"
+description: "Use readiness notifications to serve several streams safely, and choose between select, poll, epoll and kqueue."
+stage: 3
+module: async-io
+slug: io-multiplexing
+order: 4
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.1"
+updated: 2026-11-13
+syllabusItems: [S3-M03-I046]
+prerequisites: [s3/async-io/c10k-problem]
+related: [s3/async-io/blocking-vs-non-blocking-io, s3/os-foundations/system-calls]
+usedLater: [s3/async-io/the-event-loop]
+forwardRefs: []
+estimatedMinutes: 55
+difficulty: intermediate
+tags: [io, multiplexing, readiness, select, poll, epoll, kqueue, selectors]
+objectives:
+  - "Predict which streams a readiness wait reports, including partial reads and end of stream."
+  - "Compare how select, poll, epoll and kqueue represent interests and deliver events."
+  - "Implement a bounded stream receiver using nonblocking sockets and DefaultSelector."
+  - "Diagnose busy polling, unnecessary write interest and lost progress with edge triggering."
+  - "Choose an I/O strategy using connection count, active fraction, portability and handler cost."
+mastery:
+  recognize:
+    - "Distinguish read readiness, completed application messages and completed asynchronous operations."
+  explain:
+    - "Trace registration, kernel waiting, event delivery and a subsequent nonblocking read."
+  implement:
+    - "Keep unread message fragments and unsent output between readiness notifications."
+  debug:
+    - "Repair a handler that discards the unsent suffix after a partial write."
+  design:
+    - "Specify connection ownership, buffer limits and cleanup for a multiplexed service."
+  evaluate:
+    - "Explain when persistent interest registration helps and why epoll does not make total work constant."
+references:
+  - title: "selectors — High-level I/O multiplexing"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/selectors.html
+    section: "Introduction; BaseSelector; DefaultSelector"
+    version: "Python 3.13"
+    why: "Defines the portable registration, event-mask, waiting and cleanup interface used in the laboratory."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "select — Waiting for I/O completion"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/select.html
+    section: "select(); Polling objects; epoll objects; Kqueue objects; Kevent objects"
+    version: "Python 3.13"
+    why: "Documents all four native interfaces, platform availability and their different timeout units."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "epoll(7) — I/O event notification facility"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man7/epoll.7.html
+    section: "DESCRIPTION: Level-triggered and edge-triggered; Questions and answers; Possible pitfalls"
+    version: "Linux man-pages online edition, accessed 2026-11-13"
+    why: "Explains persistent interests, ready lists, draining to EAGAIN and starvation risks."
+    free: true
+    offline: true
+    license: "GPL-2.0-or-later"
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "kqueue(2) — Kernel event notification mechanism"
+    author: Apple
+    type: docs
+    url: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html
+    section: "DESCRIPTION: kevent, EV_ADD, EV_CLEAR, EVFILT_READ and EVFILT_WRITE"
+    version: "Archived BSD manual; compare with the manual on your installed macOS release."
+    why: "Describes event filters and change lists; explains why kqueue is more than a socket-read API."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-13"
+  - title: "select(2) — Synchronous I/O multiplexing"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/select.2.html
+    section: "DESCRIPTION: fd_set; NOTES; BUGS"
+    version: "Linux man-pages online edition, accessed 2026-11-13"
+    why: "Separates the C API's overwritten descriptor sets and FD_SETSIZE limit from Python's list interface."
+    free: true
+    offline: true
+    license: "Linux-man-pages-copyleft"
+    verified: true
+    verifiedAt: "2026-11-13"
+---
+
+{/* Verification, 2026-11-13: all 11 executable fences ran on CPython 3.13.1/macOS,
+and all 8 output fences were refreshed from stdout. All 3 browser cells and both
+exercise suites also ran on Pyodide/CPython 3.14.2. Solutions pass 17 tests;
+the debugging starter fails 4 of 7, and the coding starter fails 10 of 10.
+The quiz output, 10 external URLs/anchors, MDX compilation and all 4 Mermaid
+parsers were checked. Native code fences match the adjacent .py files.
+Limits: Linux epoll I/O was not executed (this host lacks epoll); its availability
+message was executed. Browser visual inspection was blocked by Chrome aborting
+at launch. These limits are not evidence of failed native socket commands. */}
+
+## Why this matters
+
+A chat server has two connected clients: Ada is thinking, while Ben has already sent a message. If the server waits inside a read from Ada, Ben's message sits untouched. **Input/output (I/O)** means transferring data between a program and an external resource. **I/O multiplexing** lets the server share one wait across both connections and learn which one needs attention.
+
+{/* Section 2, Objectives and prerequisites, is rendered from front matter. */}
+
+## Where it fits
+
+The [C10K problem](/learn/3-systems/async-io/c10k-problem/) asks how a server can maintain thousands of connections. A **thread** is one sequence of instructions that the operating system schedules. Giving every connection a waiting thread uses resources even when most clients are silent.
+
+[Nonblocking I/O](/learn/3-systems/async-io/blocking-vs-non-blocking-io/) returns control when an operation cannot currently progress. **Readiness** reports that an operation can proceed without waiting for more I/O. Together they answer two questions: which connection should we try, and how do we avoid getting stuck on it?
+
+A **handler** is a function that processes an event. An **event loop** repeatedly waits for events and **dispatches** work: it chooses and calls handlers. The [next lesson](/learn/3-systems/async-io/the-event-loop/) builds that scheduler and connects it to Python's asynchronous programming library, `asyncio`. Here we focus on the operating-system wait.
+
+```mermaid caption="From individual reads to a scheduler" alt="Nonblocking I/O leads to readiness multiplexing, which supplies events to an event loop."
+flowchart TB
+  NB["Nonblocking I/O"] -->|try without waiting| M["Readiness multiplexing"]
+  C["Many waiting connections"] -->|share one wait| M
+  M -->|ready operations| L["Event loop"]
+```
+
+Read downward: the first two boxes supply the problem and the safe operation, while multiplexing supplies notifications to the later scheduler.
+
+## Intuitive explanation
+
+Imagine a receptionist serving several numbered service windows. Standing at window A until its visitor speaks prevents the receptionist from helping anyone else. Walking continuously between all windows wastes effort when nobody needs help. Instead, each window has an indicator, and the receptionist waits at a panel that shows which windows need attention.
+
+The windows correspond to open **streams**, which deliver ordered sequences of bytes. The panel corresponds to a readiness wait. Visiting a lit window corresponds to attempting a read. The light does not contain the visitor's request. A lit window tells the receptionist where to try next, even if the visitor has only started speaking.
+
+Now translate the example into three concrete buffers, meaning storage holding bytes until the application reads them. Ada and Cy have empty buffers; Ben's contains `hi`. This small model chooses Ben without touching Ada:
+
+```python run title="ready_model.py"
+queued = {"Ada": b"", "Ben": b"hi", "Cy": b""}
+ready = [name for name, data in queued.items() if data]
+print(ready)
+print(queued[ready[0]].decode("ascii"))
+```
+
+```output
+['Ben']
+hi
+```
+
+The first print identifies Ben. The second shows his bytes. These are separate steps: finding a ready source does not read from it. Later examples make the operating system do the waiting.
+
+<Callout type="deeper" title="Deeper dive: what the model leaves out">
+This dictionary model checks every entry in Python. It does not sleep or recognize closed connections and errors. It illustrates the two steps, not the operating system's implementation.
+</Callout>
+
+## Core explanation
+
+### The contract between the application and the kernel
+
+Ben sends `hi` through a **socket**, an endpoint for communication. A **stream socket** delivers ordered bytes without preserving message boundaries. The **kernel**, the operating-system component that manages resources, holds those bytes until the application reads them.
+
+A **file descriptor**, or **fd**, is an integer identifying an open resource within a Unix process. A **system call** asks the kernel to perform an operation. When the application waits for readiness, the kernel can put its thread to sleep until a watched connection needs attention.
+
+The kernel reports that Ben's socket is readable. The handler then tries a read to find out what happened. Keep those steps separate: the notification identifies a condition; the read returns bytes or reports why none were read.
+
+A nonblocking read that has no data yet raises `BlockingIOError` in Python. This is the **would-block** condition: try later. At the operating-system boundary it is named `EAGAIN` or `EWOULDBLOCK`. It does not mean the connection is broken.
+
+<Callout type="deeper" title="Deeper dive: readiness does not reserve bytes">
+Another reader can consume the bytes after the notification but before your read. Some systems can also report readiness that no longer leads to data. Keep sockets nonblocking and handle would-block. Errors and a closed input stream can also make a read return immediately. [Linux select manual](https://man7.org/linux/man-pages/man2/select.2.html)
+</Callout>
+
+Use this sequence:
+
+1. Put each managed socket in nonblocking mode.
+2. Register **interest**, the operations you want to hear about, such as reading.
+3. Wait for a ready subset or a **timeout**, the limit on how long the wait may sleep.
+4. Attempt the reported operations, retaining any unfinished application state.
+5. Update interest or remove closed resources, then wait again.
+
+The wait itself can block while no useful work exists. That is compatible with nonblocking sockets: one deliberate shared wait replaces accidental waiting inside a particular client's handler.
+
+### Three read outcomes, not two
+
+Suppose Ben sends `hello` followed by a newline. Your **protocol**, the agreement for interpreting bytes, uses that newline to end each message. A call to `recv(8)` asks for at most eight bytes. It can return just `b"he"`; keep those bytes until the rest arrives.
+
+For a stream read with a positive size, distinguish these results:
+
+| Result | Meaning | Next action |
+|---|---|---|
+| Nonempty bytes | Some input arrived | Save it and look for complete messages |
+| `BlockingIOError` | No input is available now | Keep the connection and try later |
+| `b""` | **End of stream (EOF)**: the peer ended its sending side and earlier bytes are consumed | Remove read interest |
+
+Other exceptions report errors and need their own cleanup policy. The actual read decides which case occurred. [Python socket operations](https://docs.python.org/3.13/library/socket.html#socket.socket.recv)
+
+EOF remains observable by later reads. Leaving an EOF socket registered can make waits return over and over. Remove its read interest so the program can sleep again.
+
+<Callout type="deeper" title="Deeper dive: input can end before output">
+A connection has two directions. Ben can stop sending and still wait for your reply. EOF ends your input; it does not automatically end your output. Finish any reply required by the protocol before closing the socket.
+</Callout>
+
+Offer `b"HELLO"` to `send`. If it returns `2`, it accepted `HE`, and you must keep `LLO`. The accepted beginning is the **prefix**; the remaining ending is the **suffix**. This is a **partial write**, also called a **short send**.
+
+**Write readiness** tells you to attempt output; it does not promise room for the whole reply. Use the count returned by `send`. [Python send](https://docs.python.org/3.13/library/socket.html#socket.socket.send)
+
+### Four interfaces to the same question
+
+You want to watch Ada, Ben and Cy for reading. With `select`, you pass that collection each time you wait. With `epoll`, you register it once and change it when connections arrive or leave. An **API**, or application programming interface, defines these operations and their inputs and results.
+
+| Interface | What the application supplies | What comes back | Typical availability |
+|---|---|---|---|
+| `select` | Read, write and exceptional-condition sets on every call | Ready subsets | Unix; sockets on Windows |
+| `poll` | An array of descriptors and requested event bits | Returned event bits for entries | Unix, including Linux and macOS |
+| `epoll` | Persistent registrations, changed separately | A batch of ready events | Linux |
+| `kqueue` | Persistent filters, updated through change lists | A batch of event records | BSD and macOS |
+
+An **event mask** stores conditions as bits in an integer. A **bit** is one binary digit, either zero or one. Each **flag** assigns one bit to a condition. If the read flag is `1` and the write flag is `2`, a mask of `3` contains both. Test `mask & flag` to check one condition; `mask == flag` would miss this combined result.
+
+<Callout type="deeper" title="Deeper dive: C and Python interfaces differ">
+The C `select` function replaces its input sets with ready sets. C callers rebuild them for the next wait. Python's `select.select` returns new lists and leaves the input lists intact.
+
+On Linux, the ordinary C library's `fd_set` is a **bitmap**, a collection with one bit per descriptor number. It supports numbers below 1024. A single socket numbered 1050 exceeds that limit, even if your program has few sockets. Other platforms have different limits. The “exceptional” set handles special conditions such as urgent data; it does not collect every socket error. [Linux select manual](https://man7.org/linux/man-pages/man2/select.2.html)
+</Callout>
+
+`poll` accepts an array instead of that fixed bitmap. Each kernel wait still receives the whole array. Python's `poll` object remembers the array between calls, saving the caller some work. **Persistent kernel registration** goes further: `epoll` and `kqueue` keep the interests inside the kernel across waits.
+
+Python's `selectors.DefaultSelector` chooses a **backend**, the operating-system interface doing the waiting. Standard CPython builds use `EpollSelector` on Linux and `KqueueSelector` on macOS. Your code uses the same read/write methods on both. This wrapper exposes a common set of operations, rather than every native flag. [Python 3.13 selectors](https://docs.python.org/3.13/library/selectors.html)
+
+### Level and edge triggering
+
+Six bytes arrive; your handler reads two. Four remain. With **level-triggered** notification, a later wait can report those four again because the readable condition still holds. With **edge-triggered** notification, you cannot rely on another reminder for those same bytes. It reports changes in readiness.
+
+Linux `epoll` defaults to level triggering. `EPOLLET` requests edge triggering. With edge triggering, keep reading a nonblocking stream until it would block, reaches EOF or fails. Waiting again after just one small read can strand bytes. Events can be combined, so do not count notifications as messages. [Linux `epoll(7)`](https://man7.org/linux/man-pages/man7/epoll.7.html)
+
+Python's default selector uses repeated readiness for these stream sockets. Start there: after a small read, a later wait can report the remaining bytes.
+
+<Callout type="deeper" title="Deeper dive: kqueue filters">
+A kqueue **filter** specifies a condition to monitor. `EVFILT_READ` monitors reading. `EV_CLEAR` resets an event's state after delivery, giving change-oriented behavior for applicable filters. Kqueue flags and epoll flags are not interchangeable; check the filter's rules. CPython's `KqueueSelector` registers socket read/write filters without requesting `EV_CLEAR`. [Apple kqueue manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html)
+</Callout>
+
+| Goal | Common wrong way | Working rule |
+|---|---|---|
+| Await input | Repeatedly call a zero-timeout wait | Sleep in a wait when no work is pending |
+| Read a message | Assume one event means one full message | Retain bytes until the protocol says the message is complete |
+| Send a reply | Discard the whole buffer after `send` | Discard only the accepted prefix |
+| Await output | Watch write readiness forever | Watch it while queued output needs sending |
+| Close a connection | Close and leave stale application registration | Unregister before closing |
+
+## Diagrams and flows
+
+<Figure caption="A notification and a read are separate operations" alt="The handler registers with the kernel, waits, receives a readiness event after peer data arrives, then requests the bytes.">
+
+```mermaid alt="Sequence between the application handler, kernel and peer."
+sequenceDiagram
+  participant A as Handler
+  participant K as Kernel
+  participant P as Peer
+  A->>K: Register read interest
+  A->>K: Wait for ready events
+  P->>K: Supply bytes
+  K-->>A: Return read-ready event
+  A->>K: Nonblocking recv
+  K-->>A: Bytes, EOF, would-block or error
+```
+
+<Fragment slot="guide">
+Read downward: the three columns separate the handler, kernel and peer, and the final exchange shows why returning an event does not itself transfer the bytes to the handler.
+</Fragment>
+</Figure>
+
+<Figure caption="A read registration through its lifetime" alt="An open stream alternates between waiting and reading, then removes its registration on EOF or an error.">
+
+```mermaid alt="Read-side state transitions, with labels explaining each operation."
+stateDiagram-v2
+  [*] --> Waiting: register
+  Waiting --> Reading: read-ready
+  Reading --> Waiting: bytes or would-block
+  Reading --> Removed: EOF or fatal error
+  Removed --> [*]: unregister then close
+```
+
+<Fragment slot="guide">
+Follow the labeled arrows for one input-only connection: bytes return it to waiting, while EOF or failure removes it, preventing repeated notifications for work that will never resume.
+</Fragment>
+</Figure>
+
+This lifecycle closes an input-only connection. A bidirectional service with pending output would add a state that drains its reply before closing.
+
+<Figure caption="Two bytes, two small reads, then an empty stream" alt="An interactive trace shows a registered input containing AB, then B, then no bytes while its peer remains open.">
+<Stepper title="Predict whether the next wait reports read readiness">
+<Step title="1. Register before bytes arrive">
+
+| Interest | Kernel input | Application bytes | Next immediate wait |
+|---|---|---|---|
+| Read | Empty, peer open | Empty | No event |
+
+Registration records what matters. It neither starts a read nor changes the socket's blocking mode.
+</Step>
+<Step title="2. The peer sends AB">
+
+| Interest | Kernel input | Application bytes | Next immediate wait |
+|---|---|---|---|
+| Read | `AB` | Empty | Read-ready |
+
+The event identifies the source. Both bytes still sit in the kernel buffer.
+</Step>
+<Step title="3. Read one byte">
+
+| Interest | Kernel input | Application bytes | Next immediate wait |
+|---|---|---|---|
+| Read | `B` | `A` | Read-ready with level triggering |
+
+Reading a prefix does not clear the remaining input. With edge triggering, do not depend on another notification for that remainder.
+</Step>
+<Step title="4. Read the second byte">
+
+| Interest | Kernel input | Application bytes | Next immediate wait |
+|---|---|---|---|
+| Read | Empty, peer open | `AB` | No event |
+
+Another nonblocking read would raise `BlockingIOError`. If the peer then closes its sending side, the next readable condition can instead lead to EOF.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+Move forward one step at a time and compare the kernel-input column with the application-bytes column; their separate contents explain both partial reads and repeated level notifications.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The select, poll, kqueue and default-selector examples were run with **CPython 3.13.1 on macOS**. These are **native** programs: they run directly on the host operating system. The epoll command prints an availability message here; its Linux operation remains untested. All shown output comes from these runs.
+
+`socket.socketpair()` creates two connected local stream endpoints. No external server or listening port is needed. Each **fixture**, a controlled test setup, sends a tiny fixed message. Messages use **ASCII**, a text encoding with one byte per character in its character set.
+
+Browser cells are deterministic models. Their output and both coding exercises were also checked with **Pyodide's CPython 3.14.2**. Run native files from a terminal: the browser's Python runtime cannot provide these kernel socket and selector APIs. All commands below assume the repository root as the working directory.
+
+### Minimal: one input through four native interfaces
+
+`api_probe.py` asks the same question through each available backend. Read the `select` branch first. The other branches change registration and event retrieval; the final read stays the same. The availability check reports a missing API before opening sockets.
+
+```python title="api_probe.py (native Python)"
+"""Compare readiness interfaces using one local socket pair (native Python)."""
+
+from contextlib import closing
+import select
+import socket
+import sys
+
+
+def probe(backend: str) -> None:
+    if backend not in ("select", "poll", "epoll", "kqueue"):
+        raise ValueError("unknown backend")
+    if not hasattr(select, backend):
+        print(f"{backend}: unavailable on {sys.platform}")
+        return
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        reader.setblocking(False)
+        writer.sendall(b"hi")  # Tiny, bounded fixture; writer is not a handler.
+        fd = reader.fileno()
+        if backend == "select":
+            readable, _, _ = select.select([reader], [], [], 1.0)
+            ready = reader in readable
+        elif backend == "poll":
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            ready = any(n == fd and mask & select.POLLIN
+                        for n, mask in poller.poll(1000))
+            poller.unregister(fd)
+        elif backend == "epoll":
+            with select.epoll() as epoller:
+                epoller.register(fd, select.EPOLLIN)
+                ready = any(n == fd and mask & select.EPOLLIN
+                            for n, mask in epoller.poll(1.0))
+                epoller.unregister(fd)
+        elif backend == "kqueue":
+            with closing(select.kqueue()) as queue:
+                change = select.kevent(fd, filter=select.KQ_FILTER_READ,
+                                       flags=select.KQ_EV_ADD)
+                events = queue.control([change], 1, 1.0)
+                ready = any(e.ident == fd and e.filter == select.KQ_FILTER_READ
+                            and not e.flags & select.KQ_EV_ERROR for e in events)
+                remove = select.kevent(fd, filter=select.KQ_FILTER_READ,
+                                       flags=select.KQ_EV_DELETE)
+                queue.control([remove], 0, 0)
+        if not ready:
+            raise TimeoutError("fixture did not become readable")
+        print(backend, "ready:", ready)
+        print("received:", reader.recv(2).decode("ascii"))
+
+
+if __name__ == "__main__":
+    probe(sys.argv[1] if len(sys.argv) > 1 else "select")
+```
+
+```bash
+python3 -B content/stages/3-systems/async-io/io-multiplexing/api_probe.py select
+python3 -B content/stages/3-systems/async-io/io-multiplexing/api_probe.py poll
+python3 -B content/stages/3-systems/async-io/io-multiplexing/api_probe.py kqueue
+```
+
+```output
+select ready: True
+received: hi
+poll ready: True
+received: hi
+kqueue ready: True
+received: hi
+```
+
+**Execution flow.** The fixture queues two bytes before waiting. Each available API reports read readiness. Only the final `recv` transfers bytes into Python. Kqueue combines registration and event retrieval in one call. In this example, `KQ_EV_ERROR` would report a registration error, so it does not count as read readiness.
+
+**Common mistake.** Python's `poll.poll(1000)` requests a timeout of 1000 **milliseconds**. `select.select`, `epoll.poll`, `kqueue.control` and `selector.select` take **seconds**. These timeout arguments all express one second. [Python 3.13 select](https://docs.python.org/3.13/library/select.html)
+
+<Callout type="deeper" title="Deeper dive: a timeout is not an exact alarm">
+Ready data can make the wait return immediately, as it does here. If no data arrives, clock rounding and operating-system scheduling can make the actual wait longer than requested. Use a **deadline**, a fixed time by which work must finish, when several waits share one time budget. [Linux poll manual](https://man7.org/linux/man-pages/man2/poll.2.html)
+</Callout>
+
+The epoll operation is **Linux-only**. Running the same command on this macOS host produces the availability message below. On Linux it attempts the native epoll registration and read; that path still needs a Linux run.
+
+```bash
+python3 -B content/stages/3-systems/async-io/io-multiplexing/api_probe.py epoll
+```
+
+```output
+epoll: unavailable on darwin
+```
+
+### Intermediate: reproduce the stepper with real readiness
+
+`readiness.py` reads one byte at a time, then distinguishes temporary emptiness from EOF. Predict every Boolean before running it.
+
+```python title="readiness.py (native Python)"
+"""Readiness survives a partial read and can also report end of stream."""
+
+import selectors
+import socket
+
+
+reader, writer = socket.socketpair()
+with reader, writer, selectors.DefaultSelector() as selector:
+    reader.setblocking(False)
+    selector.register(reader, selectors.EVENT_READ)
+    print("empty:", bool(selector.select(0)))
+    writer.sendall(b"AB")
+    print("after send:", bool(selector.select(1)))
+    print("first:", reader.recv(1))
+    print("still ready:", bool(selector.select(0)))
+    print("second:", reader.recv(1))
+    try:
+        reader.recv(1)
+    except BlockingIOError:
+        print("drained: would block")
+    writer.shutdown(socket.SHUT_WR)
+    print("after shutdown:", bool(selector.select(1)))
+    print("EOF:", reader.recv(1))
+    selector.unregister(reader)
+```
+
+```bash
+python3 -B content/stages/3-systems/async-io/io-multiplexing/readiness.py
+```
+
+```output
+empty: False
+after send: True
+first: b'A'
+still ready: True
+second: b'B'
+drained: would block
+after shutdown: True
+EOF: b''
+```
+
+**Execution flow.** The sender first queues `AB`. Two reads consume it. The next read would block because the sender is still open. `shutdown(SHUT_WR)` then closes only its sending direction, making EOF observable without inventing another data byte.
+
+The zero-timeout waits check known checkpoints without sleeping. Repeating them continuously is **busy polling**: checking again and again when there is no work. The `with` blocks close two kinds of resource separately: the selector and the sockets it watches.
+
+### Advanced: preserve the unsent suffix
+
+A peer can consume output slowly. This model forces a short send, meaning fewer bytes are accepted than were offered. Keeping the accepted count explicit makes the accounting testable without depending on machine buffer sizes.
+
+```python run title="partial_write_model.py"
+def after_send(pending: bytes, accepted: int) -> bytes:
+    if not 0 <= accepted <= len(pending):
+        raise ValueError("invalid accepted count")
+    return pending[accepted:]
+
+pending = b"HELLO"
+pending = after_send(pending, 2)
+print(pending)
+print("watch write:", bool(pending))
+pending = after_send(pending, 3)
+print(pending)
+print("watch write:", bool(pending))
+```
+
+```output
+b'LLO'
+watch write: True
+b''
+watch write: False
+```
+
+**Execution flow.** Remove the accepted prefix from the application queue. Keep the suffix on that connection. A real handler calls `send`, uses its returned count, and watches for writing while bytes remain. If `send` would block, keep the entire buffer.
+
+<Callout type="deeper" title="Deeper dive: an accepted byte is not a delivered reply">
+A successful `send` counts bytes accepted locally. It does not prove that the peer's application processed them. The exercise also defines a policy for a zero-byte result on nonempty input: treat it as failure, so retries cannot loop forever without progress.
+</Callout>
+
+### Real world: a slow partial request cannot delay a complete one
+
+The slow peer sends `hel`. The fast peer sends `ok` and a newline. `line_receiver.py` must finish the fast message first. Only then does the fixture release the slow peer's remaining `lo` and newline.
+
+The protocol allows ASCII lines with at most 16 bytes before each newline. A **parser** finds those boundaries and turns the bytes into messages. Each connection needs its own unfinished bytes; otherwise one client's fragment could become part of another client's message.
+
+The fixture sets a two-second deadline for the whole run. `time.monotonic()` reads a clock that does not jump when the system clock is adjusted. Subtract two readings to measure elapsed time. Each wait gets only the time remaining until the deadline. [Python monotonic clock](https://docs.python.org/3.13/library/time.html#time.monotonic)
+
+```python title="line_receiver.py (native Python)"
+"""Bounded line intake from two local streams, without threads or a listener."""
+
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+import selectors
+import socket
+import time
+
+LIMIT = 16  # Maximum bytes before the newline in this teaching protocol.
+
+
+@dataclass
+class Connection:
+    name: str
+    pending: bytearray = field(default_factory=bytearray)
+
+
+def consume(state: Connection, chunk: bytes) -> list[str]:
+    state.pending.extend(chunk)
+    lines: list[str] = []
+    while b"\n" in state.pending:
+        end = state.pending.index(b"\n")
+        if end > LIMIT:
+            raise ValueError("line too long")
+        lines.append(bytes(state.pending[:end]).decode("ascii"))
+        del state.pending[:end + 1]
+    if len(state.pending) > LIMIT:
+        raise ValueError("line too long")
+    return lines
+
+
+def main() -> None:
+    messages: list[str] = []
+    with ExitStack() as resources:
+        selector = resources.enter_context(selectors.DefaultSelector())
+        writers: dict[str, socket.socket] = {}
+        for name in ("slow", "fast"):
+            reader, writer = socket.socketpair()
+            resources.enter_context(reader)
+            resources.enter_context(writer)
+            reader.setblocking(False)
+            selector.register(reader, selectors.EVENT_READ, Connection(name))
+            writers[name] = writer
+        writers["slow"].sendall(b"hel")
+        writers["fast"].sendall(b"ok\n")
+        writers["fast"].shutdown(socket.SHUT_WR)
+        released = False
+        deadline = time.monotonic() + 2.0
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("fixture deadline exceeded")
+                for key, mask in selector.select(remaining):
+                    source = key.fileobj
+                    state = key.data
+                    assert isinstance(source, socket.socket)
+                    reader = source
+                    assert isinstance(state, Connection)
+                    if not mask & selectors.EVENT_READ:
+                        continue
+                    try:
+                        chunk = reader.recv(4)  # One bounded read per turn.
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        if state.pending:
+                            raise ValueError("EOF inside a line")
+                        selector.unregister(reader)
+                        reader.close()
+                        continue
+                    for line in consume(state, chunk):
+                        messages.append(f"{state.name}: {line}")
+                        if state.name == "fast" and not released:
+                            writers["slow"].sendall(b"lo\n")
+                            writers["slow"].shutdown(socket.SHUT_WR)
+                            released = True
+        finally:
+            for key in list(selector.get_map().values()):
+                selector.unregister(key.fileobj)
+        print("\n".join(messages))
+        print("registrations:", len(selector.get_map()))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 -B content/stages/3-systems/async-io/io-multiplexing/line_receiver.py
+```
+
+```output
+fast: ok
+slow: hello
+registrations: 0
+```
+
+**Execution flow.** Each registration carries its own `Connection` and unfinished bytes. A handler reads at most four bytes per turn. The parser returns complete lines and saves the remaining suffix. EOF with leftover bytes is an error because this protocol requires a final newline.
+
+At first, the slow buffer holds `hel`, which has no newline. The fast buffer produces `ok`, so the handler records it and releases the rest of the slow message. That dependency fixes the output order even if the selector reports the sockets in a different order.
+
+`ExitStack` groups resource cleanup for the surrounding `with` block. It closes the sockets and selector even when parsing raises an exception. The `finally` block removes remaining registrations before the sockets close. [Python ExitStack](https://docs.python.org/3.13/library/contextlib.html#contextlib.ExitStack)
+
+<Callout type="deeper" title="Deeper dive: fixture limits and service limits">
+The fixture uses blocking `sendall` only for tiny fixed messages. A service handler needs partial-write handling for replies. It also needs separate connection deadlines and error handling; this fixture stops as a whole if either peer misbehaves.
+
+The 16-byte line limit bounds each unfinished message. The four-byte reads bound each new chunk. A long-running service must also bound its completed-message queue; collecting every line in `messages` is suitable only for this finite fixture.
+</Callout>
+
+### Debugging demonstration: why is an idle connection using CPU?
+
+A connected stream is often writable even when the application has nothing to send. This model compares an always-enabled write subscription with an interest derived from queued output:
+
+```python run title="write_interest_bug.py"
+ready = {"read": False, "write": True}
+pending = b""
+buggy_interest = {"read", "write"}
+fixed_interest = {"read"}
+if pending:
+    fixed_interest.add("write")
+print("buggy:", sorted(event for event in buggy_interest if ready[event]))
+print("fixed:", sorted(event for event in fixed_interest if ready[event]))
+```
+
+```output
+buggy: ['write']
+fixed: []
+```
+
+Debug the real incident in four steps. First, record whether waits return immediately despite no completed requests. Second, inspect each returned event mask. Third, compare write-ready events with that connection's pending-output length. Finally, remove write interest when the buffer empties, and enable it again when output is queued.
+
+An alternative cause is repeated read-ready events followed by `b""`: the application forgot to unregister EOF. An arbitrary sleep hides both symptoms while delaying valid work. Fix the registration state instead.
+
+## Mental model
+
+> The event tells you where to try. The read or write tells you what happened.
+
+Think of three records: what you asked to watch, what the kernel reported, and what the operation returned. For Ben, those might be `READ`, `READ`, and `b"he"`. Only the last record contains message bytes. This model simplifies scheduling; it does not promise that every reported event leads to a successful transfer.
+
+## How it works underneath
+
+### Where the waiting moves
+
+A socket's receive buffer can contain bytes while the application thread is asleep. The kernel tracks the socket and can wake an interested waiter when its state changes. The application does not have to visit every socket repeatedly in user code. Sleeping releases the CPU for other runnable work; it does not create a new application thread for every descriptor.
+
+For `select` and `poll`, each wait supplies the collection to inspect. For epoll, the application first creates an instance, adjusts its interest list through `epoll_ctl`, and retrieves events with `epoll_wait`. The ready list holds references to interesting resources, not copies of their complete application messages. Registration and event delivery remain work even though the entire interest list is not resubmitted on every wait.
+
+For kqueue, imagine watching socket 7 for both reading and writing. The socket number names the resource; the filter names the condition. These are separate registrations. A **change list** adds, modifies or deletes registrations, and an **event list** receives reports. Native kqueue also watches other kinds of resource. Python's `selectors` provides a common read/write interface.
+
+### What “scales better” actually measures
+
+Suppose 10,000 connections are open, but only 12 need attention. A full scan visits a much larger collection than the useful result. Keeping interests registered avoids submitting that collection for each wait.
+
+Let **n** count registered descriptors and **k** count returned ready events. Let **m** be one more than the highest descriptor number. For descriptors 4 and 900, n is 2 but m is 901. This explains why scanning a descriptor range differs from scanning a list of watched descriptors.
+
+| Interface | Repeated work to watch a mostly idle set | Additional work that remains |
+|---|---|---|
+| `select` | Scan descriptor sets over a range related to m | Build sets and process ready descriptors |
+| `poll` | Pass and inspect n array entries | Find returned events and run handlers |
+| `epoll` / `kqueue` | Keep interests registered; retrieve ready batches | Update registrations, maintain readiness and process k events |
+
+If all 10,000 connections need service, the application still has 10,000 pieces of work. No wait interface makes reading bytes, parsing messages or producing replies take the same total time regardless of their number.
+
+<Callout type="deeper" title="Deeper dive: this is a cost model, not a benchmark">
+Opening and closing connections also costs work because registrations change. A small, mostly active set may gain little from a different API. Measure handler time, transferred bytes, connection count and **active fraction**, the share of connections doing work. Kernel implementations and workloads affect the actual timings.
+</Callout>
+
+### Why draining is a correctness rule with edge triggering
+
+Suppose the kernel has six bytes and the handler reads two. A level notification can keep pointing at the four remaining bytes. An edge notification need not provide that reminder. The application must preserve knowledge that work remains, usually by reading until `BlockingIOError`.
+
+Draining one extremely busy connection forever would delay everyone else. **Fairness** means giving other ready connections opportunities to run. A more advanced edge-triggered scheduler can impose a work budget and put an unfinished connection on an application-owned ready queue. It must revisit that queue before sleeping for another kernel event. That extra bookkeeping is one reason to start with level behavior.
+
+Imagine submitting “read up to 100 bytes” and receiving the result later. That is **completion-based I/O**. Readiness instead says “try reading now”; your code still calls `recv`. Both approaches need application rules for message boundaries and scheduling work.
+
+## Misconceptions
+
+<Callout type="misconception" title="One readable event means one message arrived">
+A stream exposes bytes. A message may span several reads, and a single read may contain several messages. Keep parsing state, as the line receiver does, until a delimiter or length rule identifies complete messages.
+</Callout>
+
+<Callout type="misconception" title="Ready means my blocking read is safe forever">
+Readiness can become stale before the read. Another consumer can drain the bytes. Keep managed sockets nonblocking and handle `BlockingIOError`; the notification does not reserve data for you.
+</Callout>
+
+<Callout type="misconception" title="An empty read means I should try again later">
+For a positive-size read from a stream socket, `b""` means EOF. Temporary lack of input on a nonblocking stream raises `BlockingIOError`. Confusing them either discards live connections or creates an endless EOF loop.
+</Callout>
+
+<Callout type="misconception" title="epoll is constant time, so every server becomes faster">
+Avoiding a repeated full interest-set scan helps a particular cost. Processing the returned events and their bytes still takes work, and registration updates have costs. Measure the whole workload before choosing a backend for speed.
+</Callout>
+
+<Callout type="misconception" title="Edge triggering tells me exactly how many arrivals happened">
+Notifications can combine activity. They do not count packets or messages, and unread bytes need not cause another reminder. Read until you would block, or explicitly schedule remaining work yourself.
+</Callout>
+
+<Callout type="still-confused" title="Keep three separate records">
+Write three rows on paper: interest is `READ`, notification is `READ`, operation result is `b"he"`. Only the final row contains application bytes. Your line parser still lacks a newline, so it saves `he` and waits again. Later, `b"llo\n"` completes one message. If the final row instead says `BlockingIOError`, save everything and retry later; if it says `b""`, handle EOF. The first two rows never tell you which of those results occurred.
+</Callout>
+
+## In practice
+
+Teams often use an event-loop library or Python's `selectors` for a small custom service. Keep handlers short. Give one component responsibility for each connection's registration, buffers and closure. After a socket closes, its descriptor number can be reused for another socket. Clear ownership helps prevent an old event from acting on the new connection.
+
+The native lab commands are also useful diagnostic probes. On a deployment machine, inspect the selected implementation before assuming it matches your laptop:
+
+```bash
+python3 -I -B -c 'import selectors; s = selectors.DefaultSelector(); print(type(s).__name__); s.close()'
+```
+
+```output
+KqueueSelector
+```
+
+That output was produced on this macOS host; a normal Linux build prints `EpollSelector`. The command reports the implementation only. It does not measure throughput or prove that an application handles closure correctly.
+
+Track wait duration, ready-event count, bytes actually moved and maximum handler duration together. Immediate waits plus zero useful bytes suggest a state bug. Long handlers suggest that choosing a faster polling backend will not solve the main problem. Exact timing varies with load; none of the laboratory outputs depends on a particular scheduling delay.
+
+Suppose a slow reader has 100 replies queued, but keeps sending requests. Accepting more requests keeps growing its output buffer. **Backpressure** means reducing intake when later processing or sending cannot keep up. Pause request intake or reject work when the queue reaches its limit. Restore read interest when space becomes available.
+
+Set limits on unfinished input, queued output and total connections. A writable notification does not limit how much response data your application allocates; that remains your responsibility.
+
+These limits also defend against clients that send endless unterminated lines or read replies extremely slowly. Give incomplete requests deadlines. Validate lengths before allocating large messages. The example's 16-byte limit is a teaching choice; choose production limits from the protocol and workload.
+
+Multiplexing does not make blocking file operations or expensive calculations harmless inside a handler. Ordinary file I/O has different readiness behavior across platforms, and a socket-oriented selector is not a general disk-completion engine. Move unavoidable blocking work to a suitable worker or use an API designed for that resource.
+
+**When not to bother.** A short command-line tool reading one small response may be clearer with blocking I/O and a timeout. A modest service whose libraries block may fit a bounded thread pool, meaning a fixed maximum number of worker threads. Use multiplexing when many mostly waiting connections justify explicit per-connection state.
+
+## Design perspective
+
+| Strategy | What becomes simpler | What you take responsibility for |
+|---|---|---|
+| Blocking I/O with a timeout | Straight-line control flow | Waiting ties up the caller |
+| Bounded worker threads | Existing blocking libraries | Worker limits, coordination and queued work |
+| `DefaultSelector` | Portable readiness waiting | Per-connection state, deadlines, short handlers and cleanup |
+| Native epoll or kqueue | Access to platform-specific controls | Portability and more detailed event semantics |
+
+```mermaid caption="Choose from the workload, then specialize only when necessary" alt="A decision flow chooses blocking I/O for few streams, workers for blocking handlers, selectors for portable readiness, or native APIs for a demonstrated feature requirement."
+flowchart TB
+  A{"Many mostly idle streams?"} -->|no| B["Blocking I/O and timeout"]
+  A -->|yes| C{"Handlers must block?"}
+  C -->|yes| D["Bounded workers or redesign"]
+  C -->|no| E{"Need a native feature?"}
+  E -->|no| F["DefaultSelector"]
+  E -->|yes| G["Native epoll or kqueue"]
+```
+
+Follow the questions downward: each branch names a workload constraint, so a native interface is justified by a needed capability rather than its reputation.
+
+Consider an internal service with 5,000 open connections and a few dozen active clients per second. Its messages are short lines. A selector-based intake can keep waiting costs low, but the architecture must store unfinished lines separately for each client. A limit on line length and a request deadline are part of that design, not optional cleanup after it works.
+
+Now suppose processing each line requires a slow blocking library call. Putting that call directly after `recv` holds up every other ready client. Introduce bounded workers, with a bounded queue and a policy for excess work, or choose a different library. This changes the service's ownership and scheduling design; swapping `poll` for `epoll` alone does not address it.
+
+The main trade is explicit state for fewer waiting threads. Native edge triggering can reduce repeated notifications, but requires more careful progress tracking and fairness. Portable level behavior is often easier to review. Neither choice removes the need to measure resource use under slow-client and burst-load scenarios.
+
+<Callout type="design" title="The review question">
+For every return from this handler, who owns the remaining bytes, which interests stay enabled, and what will cause progress next? Require an answer for partial transfer, would-block, EOF, error and timeout.
+</Callout>
+
+## Exercises
+
+Start with the state distinctions, then repair the byte accounting. The coding exercises use deterministic socket substitutes so they can run in the browser without native networking.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Vocabulary.** A descriptor identifies a resource; interest names desired conditions; a notification reports a condition; a transfer result tells you what happened. A buffer holds unfinished bytes. EOF ends the input stream, while would-block leaves it open. Level and edge triggering describe when notifications are delivered.
+
+| Python operation | Remember |
+|---|---|
+| `sock.setblocking(False)` | Registration does not set this for you |
+| `selector.register(sock, EVENT_READ, state)` | Attach the connection's own state |
+| `selector.select(timeout)` | Timeout is in seconds; zero checks immediately |
+| `mask & EVENT_READ` | Test a bit; several conditions may be present |
+| `selector.modify(sock, events, state)` | Supply the state again when changing interests |
+| `selector.unregister(sock)` | Remove interest before closing |
+| `sock.recv(positive_size)` | Bytes, EOF, would-block or another error |
+| `sock.send(pending)` | Retain bytes beyond the returned count |
+
+**Rules to carry into reviews.** Do not equate a notification with a message. Do not watch writable sockets without pending output. Do not let an unfinished message grow without bounds. Close the resource as well as the selector. Keep a reason for every future wakeup; “the kernel will remind me” is insufficient with edge triggering.
+
+**Interview checks.** Why can a readable stream return no bytes? Explain EOF. Why can one high-numbered descriptor defeat `select` even in a small program? Explain the bitmap's range. Why can a program with epoll still consume an entire core while idle? Explain write interest, EOF loops and zero-timeout polling.
+
+**Connection to what comes next.** An event loop combines these readiness reports with a policy for deciding which work runs next. The next lesson adds that scheduling layer; the operating-system contracts established here still apply underneath it.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the Python references for exact calling conventions, the Linux manual for edge-triggered failure cases, and the kqueue manual for filter behavior. Check the local operating-system manual before relying on a native flag not exposed by `selectors`.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace registration, a partial read, would-block and EOF without confusing a readiness event with a complete message.
+- Run the two-stream receiver and explain why `fast: ok` appears before `slow: hello`.
+- Repair a partial-write handler and justify an API choice using workload, portability, fairness and resource limits.
+</Checkpoint>
+
+<MasteryChecklist />

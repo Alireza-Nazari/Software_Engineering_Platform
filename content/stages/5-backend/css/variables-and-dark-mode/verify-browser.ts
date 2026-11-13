@@ -13,11 +13,11 @@ import YAML from 'yaml';
 const lessonDir = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(lessonDir, 'index.mdx'), 'utf8');
 const requested = process.argv[2] ?? 'all';
-const names = ['minimal', 'scoped', 'fallbacks', 'theme', 'exercises'];
+const names = ['minimal', 'scoped', 'fallbacks', 'registered', 'colorscheme', 'theme', 'lightdark', 'contrast', 'exercises'];
 assert(names.includes(requested) || requested === 'all', `Choose all or ${names.join(', ')}.`);
 
-function example(name: string): string {
-  const pattern = new RegExp('```html title="' + name + '\\.html"\\n([\\s\\S]*?)\\n```');
+function example(name: string, lang = 'html'): string {
+  const pattern = new RegExp('```' + lang + ' title="' + name + '\\.' + lang + '"\\n([\\s\\S]*?)\\n```');
   const match = source.match(pattern);
   assert(match, `Missing HTML example: ${name}`);
   return match[1];
@@ -172,6 +172,79 @@ async function verifyTheme(browser: Browser) {
   console.log('theme: live preference changes, widths, keyboard focus, reload, invalid/blocked storage, and no-script checks passed');
 }
 
+async function verifyRegistered(browser: Browser) {
+  const { context, page } = await fixture(browser, example('registered'));
+  const bad = await color(page, '#bad');
+  const plain = await color(page, '#plain');
+  assert.equal(bad, 'rgb(0, 0, 128)');
+  assert.equal(plain, 'rgb(0, 0, 128)');
+  console.log(`registered bad (--ink: 12px dropped at parse time): ${bad}; plain: ${plain}`);
+  const scope = await page.evaluate(() => {
+    const outer = document.querySelector('#outer')!;
+    const inner = document.querySelector('#inner')!;
+    return { outer: getComputedStyle(outer).color, inner: getComputedStyle(inner).color,
+      innerToken: getComputedStyle(inner).getPropertyValue('--local') };
+  });
+  assert.equal(scope.outer, 'rgb(0, 128, 128)');
+  assert.equal(scope.inner, 'rgb(0, 0, 128)');
+  console.log(`registered inherits:false, notice paragraph: ${scope.inner}; section itself: ${scope.outer}`);
+  await context.close();
+}
+
+async function verifyColorScheme(browser: Browser) {
+  const { context, page } = await fixture(browser, example('color-scheme-only'));
+  const seen = await page.evaluate(() => {
+    const body = getComputedStyle(document.body);
+    const card = getComputedStyle(document.querySelector('.card')!);
+    const probe = getComputedStyle(document.querySelector('#probe')!);
+    return { canvas: probe.backgroundColor, canvasText: probe.color,
+      bodyText: body.color, card: card.backgroundColor };
+  });
+  console.log(`color-scheme only: ${JSON.stringify(seen)}`);
+  assert.equal(seen.card, 'rgb(255, 255, 255)');
+  assert.notEqual(seen.canvas, 'rgb(255, 255, 255)');
+  await context.close();
+}
+
+async function verifyLightDark(browser: Browser) {
+  const css = example('theme-light-dark', 'css');
+  const html = `<!doctype html><html lang="en" data-theme="system"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>t</title><style>${css}
+body{margin:0;background:var(--surface);color:var(--text)} .card{background:var(--surface);color:var(--text);border:1px solid var(--edge)}</style></head><body><main class="card">Card</main></body></html>`;
+  for (const system of ['light', 'dark'] as const) {
+    for (const saved of ['system', 'light', 'dark'] as const) {
+      const { context, page } = await fixture(browser, html, system);
+      await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, saved);
+      const expected = saved === 'system' ? system : saved;
+      assert.deepEqual(await cardValues(page), palettes[expected]);
+      console.log(`light-dark saved=${saved}, browser=${system}: ${JSON.stringify(await cardValues(page))}`);
+      await context.close();
+    }
+  }
+}
+
+function luminance(hex: string): number {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function ratio(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+async function verifyContrast() {
+  const pairs: [string, string, string, number][] = [
+    ['light text', '#172033', '#ffffff', 4.5],
+    ['dark text', '#f3f4f6', '#172033', 4.5],
+    ['light border', '#596579', '#ffffff', 3],
+    ['dark border', '#aab4c4', '#172033', 3],
+  ];
+  for (const [label, fg, bg, min] of pairs) {
+    const value = ratio(fg, bg);
+    assert(value >= min, `${label} must reach ${min}:1`);
+    console.log(`contrast ${label}: ${fg} on ${bg} = ${value.toFixed(2)}:1 (needs ${min}:1)`);
+  }
+}
+
 async function verifyExercises(browser: Browser) {
   const { exercises } = YAML.parse(readFileSync(join(lessonDir, 'exercises.yaml'), 'utf8'));
   for (const exercise of exercises.filter((e: { tests?: string }) => e.tests)) {
@@ -213,7 +286,7 @@ let browser: Browser | undefined;
 try {
   browser = await chromium.launch({ headless: true });
   console.log(`Browser: Chromium ${browser.version()}`);
-  const checks = { minimal: verifyMinimal, scoped: verifyScoped, fallbacks: verifyFallbacks, theme: verifyTheme, exercises: verifyExercises };
+  const checks = { minimal: verifyMinimal, scoped: verifyScoped, fallbacks: verifyFallbacks, registered: verifyRegistered, colorscheme: verifyColorScheme, theme: verifyTheme, lightdark: verifyLightDark, contrast: verifyContrast, exercises: verifyExercises };
   for (const name of names) {
     if (requested === 'all' || requested === name) await checks[name as keyof typeof checks](browser);
   }

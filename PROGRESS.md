@@ -281,3 +281,12 @@ Merged team/l-s3-virtual-memory-swapping (final revision) and team/l-s3-c-progra
 Lint 0 errors; build ok (core bundle 51.6 MB, over the 50.0 MB budget warning). verify-code: no failures in these lessons.
 Lessons complete: Stage 0 31/32, Stage 1 150/194, Stage 2 7/180, Stage 3 19/206, Stage 5 35/300, others none.
 Next: remaining Stage 3 lessons, install pydantic/django/fastapi/httpx in the verify interpreter, remaining Stage 1 lessons, Stage 2, rest of Stage 5; trim core bundle under 50 MB.
+
+## Merge update (Stage 5 input-config-logging and background-processing)
+Merged 13 Stage 5 lesson branches (input-config-logging: environment-config-and-secrets, feature-flags, configuring-logging,
+structured-logging, correlation-ids, what-never-to-log, error-tracking-with-sentry; background-processing: task-queues-and-celery,
+celery-routing-and-retries, scheduled-jobs, celery-alternatives, job-idempotency-and-dead-letters, long-running-jobs).
+Fixed celery-alternatives pickle snippet (class pickling failed under the runner). Lessons complete: Stage 0 31/32, Stage 1 150/194,
+Stage 2 7/180, Stage 3 19/206, Stage 5 37/300. lint 0 errors, build ok (core bundle over 50 MB budget warning, non-strict).
+Remaining verify-code failures are pre-existing missing-package (pydantic, fastapi, etc.) in other lessons.
+Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of Stage 5.

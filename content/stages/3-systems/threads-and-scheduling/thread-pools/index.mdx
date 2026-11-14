@@ -1,0 +1,740 @@
+---
+id: s3/threads-and-scheduling/thread-pools
+code: "3.09.05"
+title: "Thread pools: reusing threads for many tasks"
+description: "Build a thread pool from a queue and a few looping threads, then size it, bound it and shut it down without deadlocks or silent failures."
+stage: 3
+module: threads-and-scheduling
+slug: thread-pools
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-14
+syllabusItems: [S3-M03-I021]
+prerequisites: [s3/threads-and-scheduling/user-vs-kernel-threads, s1/concurrency/concurrent-futures]
+related: [s1/concurrency/threading]
+usedLater: []
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [threads, thread-pool, work-queue, concurrency, sizing, backpressure, deadlock]
+objectives:
+  - "Explain what a thread pool reuses and why a cap on concurrency matters more than saved creation time."
+  - "Build a working pool from a queue and looping worker threads, including shutdown."
+  - "Estimate a pool size from arrival rate and time per task, for CPU-bound and wait-heavy work."
+  - "Choose a queue bound and a full-queue policy, and explain what an unbounded queue hides."
+  - "Diagnose a pool that deadlocks on itself or silently loses workers."
+mastery:
+  recognize:
+    - "Spot the worker loop, the queue and the stop signal in a pool implementation."
+  explain:
+    - "Explain why a pool of 4 workers finishes 20 wait-heavy tasks in about 5 rounds."
+    - "Explain why a task that waits for another task in the same pool can freeze the pool."
+  implement:
+    - "Write a minimal pool with one stop signal per worker."
+  debug:
+    - "Find a pool that never stops because it has fewer stop signals than workers."
+  design:
+    - "Size and bound a pool for a service from its request rate and per-request time."
+  evaluate:
+    - "Judge whether an unbounded queue is acceptable for a given workload."
+references:
+  - title: "concurrent.futures: ThreadPoolExecutor"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/concurrent.futures.html#threadpoolexecutor
+    section: "ThreadPoolExecutor, including the deadlock examples and the shutdown method"
+    version: "Python 3.13"
+    why: "The standard-library pool this lesson compares with. It documents the default worker count, thread_name_prefix and the self-deadlock example."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "queue: A synchronized queue class"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/queue.html
+    section: "Queue objects: put, get, task_done, join and shutdown"
+    version: "Python 3.13"
+    why: "Defines the blocking and bounded behavior that the hand-built pool relies on, and the queue shutdown method added in 3.13."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "ThreadPoolExecutor (Java SE 21 API)"
+    author: Oracle
+    type: docs
+    url: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html
+    section: "Core and maximum pool sizes, Queuing, Rejected tasks"
+    version: "Java SE 21"
+    why: "A second, more configurable pool design. It shows the three queue strategies and the four rejection policies in one place."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-14"
+---
+
+## Why this matters
+
+A web server gets a request. It needs a thread to handle it. The easy plan is to start a new thread for every request. That works at 50 requests per second. At 20,000 in a few seconds, the server has 20,000 threads, each with its own stack, and it falls over.
+
+A **thread pool** fixes this. It starts a few threads once and reuses them for every task. Extra tasks wait in line. The machine stays at a steady load, and you decide what happens when the line gets too long.
+
+## Where it fits
+
+In [user vs kernel threads](/learn/3-systems/threads-and-scheduling/user-vs-kernel-threads/) you saw that a thread is a unit the operating system schedules, and that each one has a cost. In [concurrent.futures](/learn/1-python/concurrency/concurrent-futures/) you used `ThreadPoolExecutor` without looking inside. This lesson opens it up: a queue, some looping threads, and a few rules for sizing and stopping.
+
+```mermaid caption="Where thread pools sit in this module" alt="Flowchart. User versus kernel threads leads to thread pools. Concurrent futures also leads to thread pools. Thread pools lead to scheduling topics such as time slices and context switches."
+flowchart TB
+  UK["User vs kernel threads"] -->|a thread has a cost| TP["Thread pools"]
+  CF["concurrent.futures<br/>(Stage 1)"] -->|the executor API| TP
+  TP -->|how workers share cores| TS["Scheduling and<br/>context switches"]
+```
+
+Read downward: the two lessons on the left feed this one, and the next topic asks how the operating system shares cores among all those threads.
+
+## Intuitive explanation
+
+Think of a bakery counter. Customers arrive and each wants an order filled.
+
+- **One thread per task** is like hiring a new clerk for every customer, then firing the clerk when the order is done. With 3 customers it is fine. With 3,000 customers you rent a building for 3,000 clerks, and most of them stand around.
+- **A thread pool** is like 4 clerks and one line. A clerk finishes an order, then calls the next customer. If 3,000 customers show up, the line is long, but the building holds 4 clerks.
+
+Four words map to this picture.
+
+- A **task** is one piece of work: a function call with its arguments.
+- A **worker thread** is a clerk. It runs tasks one after another.
+- The **work queue** is the line. It is first in, first out.
+- **Submitting** a task means putting it at the back of the line.
+
+An idle clerk does not walk around the building. It sleeps at the counter until someone arrives. In a pool, an idle worker is blocked on the queue and uses no CPU.
+
+Now the same picture in code. Here is the worst version: one thread per task.
+
+```python run title="thread_per_task.py"
+import threading
+import time
+
+peak = 0
+lock = threading.Lock()
+
+def slow_task(_):
+    global peak
+    with lock:
+        peak = max(peak, threading.active_count())
+    time.sleep(0.3)
+
+threads = [threading.Thread(target=slow_task, args=(i,)) for i in range(500)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print("thread per task, peak threads alive:", peak)
+```
+
+```output
+thread per task, peak threads alive: 501
+```
+
+500 tasks made 500 threads, all alive at once, plus the main thread. A pool of 8 would have kept the number at 9. Both versions did the same work.
+
+## Core explanation
+
+### What a pool is made of
+
+A thread pool has two parts:
+
+1. A **fixed set of worker threads**, started once.
+2. A **work queue** shared by all of them.
+
+Every worker runs the same loop. It takes a task from the queue, runs it, and takes the next one. If the queue is empty, `get()` blocks and the thread sleeps. That is the whole design.
+
+```mermaid caption="A pool: callers submit, workers loop" alt="Flowchart. Three callers submit tasks into one work queue. Three worker threads each take tasks out of the queue and run them."
+flowchart LR
+  C1["Caller A"] -->|submit| Q[("Work queue<br/>first in, first out")]
+  C2["Caller B"] -->|submit| Q
+  C3["Caller C"] -->|submit| Q
+  Q -->|take next| W1["Worker 1"]
+  Q -->|take next| W2["Worker 2"]
+  Q -->|take next| W3["Worker 3"]
+```
+
+Read left to right: many callers put tasks into one line, and a fixed number of workers pull from it. The queue is the only place where callers and workers meet.
+
+### Why it helps
+
+A pool gives you two things.
+
+1. **Reuse.** Starting a thread costs time: the operating system must allocate a stack and register the thread. A pool pays this once. On the machine used for this lesson, starting 2,000 trivial threads took about 0.07 seconds, so for tiny tasks the saving is small. Reuse matters more when threads are costly to set up or when tasks are very short and very many.
+2. **A limit.** This is the bigger gain. A pool caps how many threads exist. A spike makes the line longer, not the thread count higher. Each live thread reserves a stack and kernel bookkeeping, and the scheduler must track it. Other limits are usually hit first, such as open files or database connections.
+
+### A pool in 25 lines
+
+Here is a complete pool built from `queue.Queue` and `threading.Thread`.
+
+```python run title="tiny_pool.py"
+import queue
+import threading
+import time
+
+class TinyPool:
+    def __init__(self, workers):
+        self._tasks = queue.Queue()
+        self._threads = [
+            threading.Thread(target=self._worker, name=f"worker-{i}")
+            for i in range(workers)
+        ]
+        for t in self._threads:
+            t.start()
+
+    def _worker(self):
+        while True:
+            item = self._tasks.get()      # sleeps here when there is no work
+            if item is None:              # shutdown signal
+                return
+            func, args = item
+            func(*args)
+
+    def submit(self, func, *args):
+        self._tasks.put((func, args))
+
+    def shutdown(self):
+        for _ in self._threads:
+            self._tasks.put(None)         # one stop signal per worker
+        for t in self._threads:
+            t.join()
+
+names = []
+
+def work(n):
+    time.sleep(0.05)              # pretend to work
+    names.append(threading.current_thread().name)
+
+pool = TinyPool(workers=2)
+for n in range(6):
+    pool.submit(work, n)
+pool.shutdown()
+print("tasks run:", len(names))
+print("worker names used:", sorted(set(names)))
+```
+
+```output
+tasks run: 6
+worker names used: ['worker-0', 'worker-1']
+```
+
+Which worker takes which task changes from run to run, so the code records only the totals. Six tasks ran on two threads.
+
+Read it in three parts.
+
+- `__init__` starts the workers. They begin at once and sleep on the empty queue.
+- `_worker` is the loop. It is the only code that runs on the worker threads.
+- `shutdown` puts **one `None` per worker** on the queue, then joins the threads. `None` is a **sentinel**: a special value that means "stop". Each `get()` removes one item, so each worker consumes exactly one sentinel. Because the sentinels go in after all the tasks, every task is taken before any worker stops.
+
+`queue.Queue` does the hard part. It locks itself, so many threads can `put` and `get` safely at the same time.
+
+### The real thing
+
+The standard library does the same with futures and error handling added.
+
+```python run title="executor_demo.py"
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+seen = set()
+lock = threading.Lock()
+
+def task(n):
+    with lock:
+        seen.add(threading.get_ident())
+    return n * n
+
+with ThreadPoolExecutor(max_workers=8) as pool:
+    results = list(pool.map(task, range(2000)))
+print("tasks run:", len(results))
+print("threads used, at most 8:", len(seen) <= 8)
+```
+
+```output
+tasks run: 2000
+threads used, at most 8: True
+```
+
+2,000 tasks, at most 8 threads. The `with` block calls `shutdown(wait=True)` on exit. It waits for queued tasks to finish and then stops the workers. In Python 3.13 the default for `max_workers` is `min(32, cpu_count + 4)`.
+
+An executor also wraps each task's result or exception in a **future**. You will see why that matters in the section on errors below.
+
+## Diagrams and flows
+
+A worker is always in one of three states. This diagram shows the life of one worker thread.
+
+```mermaid caption="States of one worker thread" alt="State diagram. A worker starts in Waiting, blocked on the queue. When a task arrives it moves to Running. When the task finishes it returns to Waiting. When it takes a stop signal it moves to Stopped."
+stateDiagram-v2
+  [*] --> Waiting
+  Waiting --> Running: task arrives
+  Running --> Waiting: task finishes
+  Waiting --> Stopped: takes stop signal
+  Stopped --> [*]
+```
+
+Follow the arrows: a worker alternates between Waiting and Running until it takes a stop signal. If a task raises an error and nothing catches it, the worker skips the arrow back and ends up dead, which is the bug shown later.
+
+The next diagram shows time. Two workers, five tasks.
+
+```mermaid caption="Two workers and five tasks over time" alt="Sequence diagram. The caller submits tasks 1 to 5 to the queue. Worker 1 takes task 1, worker 2 takes task 2. When worker 1 finishes it takes task 3, then worker 2 takes task 4, and so on."
+sequenceDiagram
+  participant C as Caller
+  participant Q as Queue
+  participant W1 as Worker 1
+  participant W2 as Worker 2
+  C->>Q: submit tasks 1 to 5
+  Q->>W1: task 1
+  Q->>W2: task 2
+  W1->>Q: done, next?
+  Q->>W1: task 3
+  W2->>Q: done, next?
+  Q->>W2: task 4
+  W1->>Q: done, next?
+  Q->>W1: task 5
+```
+
+Read it top to bottom: the caller never talks to a worker. Each worker asks the queue for its next task as soon as it is free. A fast worker handles more tasks than a slow one, which balances the load without any planning.
+
+The stepper below follows a pool of 2 workers through 4 tasks.
+
+<Stepper title="A pool of 2 workers and 4 tasks">
+<Step title="Start: workers wait">
+
+The pool starts 2 workers. The queue is empty, so both sleep.
+
+```text
+queue: []          worker 1: waiting     worker 2: waiting
+```
+</Step>
+<Step title="Submit 4 tasks">
+
+The caller puts tasks A, B, C and D in the queue. Submitting does not wait for anything, so the caller can move on.
+
+```text
+queue: [A, B, C, D]   worker 1: waiting     worker 2: waiting
+```
+</Step>
+<Step title="Workers take A and B">
+
+Each worker takes one task. C and D stay in the queue.
+
+```text
+queue: [C, D]      worker 1: running A   worker 2: running B
+```
+</Step>
+<Step title="A finishes first">
+
+Worker 1 is done, so it takes the next task from the queue: C. Worker 2 is still on B.
+
+```text
+queue: [D]         worker 1: running C   worker 2: running B
+```
+</Step>
+<Step title="The queue drains">
+
+Worker 2 finishes B and takes D. Nothing is left to wait.
+
+```text
+queue: []          worker 1: running C   worker 2: running D
+```
+</Step>
+<Step title="Shutdown">
+
+After the last tasks finish, the pool sends one stop signal per worker. Both workers stop. 4 tasks ran on 2 threads.
+
+```text
+queue: []          worker 1: stopped     worker 2: stopped
+```
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All outputs below were produced with CPython 3.13.1 on macOS. Timings vary from machine to machine, so treat them as shapes, not exact values.
+
+### 1. Minimal: queue order with one worker
+
+```python run title="one_worker.py"
+from concurrent.futures import ThreadPoolExecutor
+
+def show(n):
+    print("task", n)
+    return n
+
+with ThreadPoolExecutor(max_workers=1) as pool:
+    futures = [pool.submit(show, n) for n in range(3)]
+print([f.result() for f in futures])
+```
+
+```output
+task 0
+task 1
+task 2
+[0, 1, 2]
+```
+
+With one worker, tasks run one at a time in the order submitted.
+
+### 2. Intermediate: pool size and wait-heavy work
+
+The task below sleeps for 0.2 seconds. Sleeping stands in for waiting on a network or a disk: the thread does nothing, but it still cannot take another task.
+
+```python run title="sizing_wait_heavy.py"
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def fetch(i):
+    time.sleep(0.2)          # stands in for a network call: the thread just waits
+    return i
+
+for workers in (1, 5, 20):
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(fetch, range(20)))
+    print(f"{workers:>2} workers: {time.perf_counter() - start:.1f} s")
+```
+
+```output
+ 1 workers: 4.1 s
+ 5 workers: 0.8 s
+20 workers: 0.2 s
+```
+
+The shape is the point. 20 tasks of 0.2 s need 4 s on one worker, 4 rounds on 5 workers, and a single round on 20. For waiting work, more workers help until there is one per task. For CPU-heavy work, they would stop helping at the core count, because only one task can compute per core.
+
+### 3. Intermediate: a bounded queue pushes back
+
+The pool below allows only 2 waiting tasks. Its single worker needs 0.3 s per task.
+
+```python run title="bounded_queue.py"
+import queue
+import threading
+import time
+
+tasks = queue.Queue(maxsize=2)       # at most 2 waiting tasks
+
+def worker():
+    while True:
+        n = tasks.get()
+        if n is None:
+            return
+        time.sleep(0.3)              # slow work
+
+t = threading.Thread(target=worker)
+t.start()
+
+start = time.perf_counter()
+for n in range(6):
+    tasks.put(n)                     # blocks when the queue is full
+    print(f"submitted {n} after {time.perf_counter() - start:.1f} s")
+tasks.put(None)
+t.join()
+```
+
+```output
+submitted 0 after 0.0 s
+submitted 1 after 0.0 s
+submitted 2 after 0.0 s
+submitted 3 after 0.3 s
+submitted 4 after 0.6 s
+submitted 5 after 0.9 s
+```
+
+The first three submissions are instant: one task goes to the worker and two fill the queue. After that, each `put` blocks until the worker takes a task. The caller is slowed to the speed of the worker. This slowing is called **backpressure**: the pool tells the producer to ease off instead of hiding the overload.
+
+### 4. Advanced: the pool that deadlocks on itself
+
+```python run title="pool_self_wait.py"
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+pool = ThreadPoolExecutor(max_workers=1)
+
+def inner():
+    return "inner done"
+
+def outer():
+    f = pool.submit(inner)          # queued behind us; the only worker is busy running us
+    try:
+        return f.result(timeout=0.5)   # without a timeout this would wait forever
+    except TimeoutError:
+        return "gave up: inner never got a worker"
+
+print(pool.submit(outer).result())
+pool.shutdown()
+```
+
+```output
+gave up: inner never got a worker
+```
+
+The only worker runs `outer`. `outer` submits `inner` and waits for it. But `inner` needs a worker, and the only one is busy waiting. The timeout is the only reason this program ends. Without it, it would hang forever. The Python documentation shows the same trap with `pow(5, 2)`.
+
+### 5. Advanced: errors in tasks
+
+First, a hand-written worker with no error handling.
+
+```python run title="worker_dies.py"
+import queue
+import threading
+import time
+
+threading.excepthook = lambda args: None   # hide the tracebacks to keep the output short
+
+tasks = queue.Queue()
+
+def worker():
+    while True:
+        item = tasks.get()
+        if item is None:
+            return
+        item()                       # no try/except: an error ends this worker
+
+def bad():
+    raise ValueError("boom")
+
+def good():
+    pass
+
+threads = [threading.Thread(target=worker) for _ in range(2)]
+for t in threads:
+    t.start()
+tasks.put(bad)
+tasks.put(bad)
+time.sleep(0.2)
+print("workers still alive:", sum(t.is_alive() for t in threads))
+tasks.put(good)
+time.sleep(0.2)
+print("tasks left in queue:", tasks.qsize())
+```
+
+```output
+workers still alive: 0
+tasks left in queue: 1
+```
+
+Normally Python prints an `Exception in thread` traceback for each dead worker. The first line of the script hides them so the output stays short. Never do that in real code.
+
+Two bad tasks killed both workers. The pool is empty, but nothing crashed. The next task sits in the queue forever. This is a **silent failure**: the program keeps running and does nothing.
+
+Now the executor version.
+
+```python run title="executor_errors.py"
+from concurrent.futures import ThreadPoolExecutor
+
+def bad():
+    raise ValueError("boom")
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    failed = pool.submit(bad)
+    fine = pool.submit(lambda: "fine")
+    print(fine.result())
+    try:
+        failed.result()                  # the stored exception is raised here
+    except ValueError as err:
+        print("caught at result():", err)
+    print("pool still works:", pool.submit(lambda: 42).result())
+```
+
+```output
+fine
+caught at result(): boom
+pool still works: 42
+```
+
+The executor's worker catches the exception and stores it in the task's future. The worker lives on. The error comes back to you when you call `result()`. If you never call it, the error is never seen, so always check the futures.
+
+### 6. Real world: how many workers?
+
+A rule of thumb comes from counting. If tasks arrive at a rate of R per second and each holds a worker for S seconds, then on average R x S workers are busy. This relation is known as Little's law.
+
+```python run title="sizing.py"
+import math
+
+def workers_needed(arrivals_per_second, seconds_per_task, headroom=1.25):
+    """Average busy workers (rate x time), plus some headroom for bursts."""
+    busy = arrivals_per_second * seconds_per_task
+    return math.ceil(busy * headroom)
+
+def backlog_after(seconds, arrivals_per_second, seconds_per_task, workers):
+    """Tasks still waiting after `seconds`, if arrivals outrun the pool."""
+    capacity = workers / seconds_per_task          # tasks per second the pool can finish
+    growth = max(0, arrivals_per_second - capacity)
+    return round(growth * seconds)
+
+print(workers_needed(200, 0.05))                   # 200 req/s, 50 ms each
+print(backlog_after(60, 200, 0.05, workers=8))     # 8 workers finish 160/s
+print(backlog_after(60, 200, 0.05, workers=13))    # 13 workers finish 260/s
+```
+
+```output
+13
+2400
+0
+```
+
+200 requests per second at 50 ms each keeps 10 workers busy on average. With 25 percent headroom that is 13. With only 8 workers the pool finishes 160 per second, so the queue grows by 40 per second: 2,400 waiting tasks after one minute. With an unbounded queue, nothing warns you.
+
+The numbers describe an average. Bursts and uneven task times need headroom, and the final size should be checked by measuring.
+
+## Mental model
+
+**A pool is a fixed crew and one line.** The crew size sets how much runs at once. The line holds the rest. Every question about a pool is about one of two things: how big the crew is, or what the line does when it gets long.
+
+This is a simplification. Real pools can grow and shrink the crew (Java's `ThreadPoolExecutor` does), and some use several queues. The crew-and-line picture still holds for each of them.
+
+## How it works underneath
+
+A worker waiting on an empty queue is not spinning. `Queue.get()` waits on a condition variable, which asks the operating system to put the thread to sleep. The OS removes the thread from the list of runnable threads. It uses no CPU until a `put()` wakes it.
+
+Each thread has a stack. Its size is set by the OS and the runtime. Most of it is address space that is only used as the stack grows, but it still counts against limits, and the kernel keeps a record for every thread. A pool of 8 keeps these costs flat. That is why the cap, not the creation time, is the main benefit.
+
+Taking a task is cheap: one lock, one remove from a list. That makes pools good for many short tasks. For very short tasks the lock on the shared queue can itself become a bottleneck, and some pools give each worker its own queue and let idle workers steal from others. This is called **work stealing**, and Java's `ForkJoinPool` is built on it.
+
+For Python code, one more fact matters. In the standard build of CPython 3.13, only one thread runs Python bytecode at a time (the Global Interpreter Lock). A thread pool therefore speeds up waiting work and code that releases the lock, but not pure-Python computation. See [the GIL lesson](/learn/1-python/concurrency/concurrency-and-the-gil/). The pool design itself does not depend on this: in C, Java or Go, CPU-bound tasks do run in parallel on separate cores.
+
+## Misconceptions
+
+<Callout type="misconception" title="More threads always means faster">
+"If 8 workers are good, 800 must be better." For CPU-bound work, only as many tasks run at once as there are cores. Extra threads add switching and memory cost. For wait-heavy work, more workers help, but only up to a limit set by something downstream such as a database.
+</Callout>
+
+<Callout type="misconception" title="A fixed pool cannot run out of memory">
+"The pool has 8 threads, so memory is capped." The threads are capped. The queue is not, unless you bound it. If tasks arrive faster than workers finish them, an unbounded queue grows until the process runs out of memory.
+</Callout>
+
+<Callout type="misconception" title="One stop signal stops the pool">
+"I put one `None` on the queue, so the pool will stop." One `get()` removes one item. Only one worker stops, and the others keep waiting. Send one stop signal per worker.
+</Callout>
+
+<Callout type="misconception" title="Submitting a task means it has started">
+"After `submit` returns, my task is running." `submit` only puts the task in the line. It may wait behind many others. If you need to know it finished, wait on its future.
+</Callout>
+
+<Callout type="still-confused" title="Still confused about the deadlock?">
+Count the workers and count what each is waiting for. With 1 worker running `outer`, the worker is "full". `outer` waits for `inner`, and `inner` waits for a free worker. There is no free worker, and there never will be, because the only one is waiting. A deadlock is a circle of waiting. Draw it as arrows: outer waits for inner, inner waits for a worker, the worker is outer.
+</Callout>
+
+## In practice
+
+- **Use the standard pool.** In Python use `concurrent.futures.ThreadPoolExecutor`. In Java use the `ExecutorService` family. Write your own only to learn, as this lesson did.
+- **Name your threads.** `thread_name_prefix="db-pool"` makes logs and stack dumps readable.
+- **Match the pool to the work.** Wait-heavy work (network, disk, database) can use many workers. CPU-bound work needs about one worker per core, and in Python it usually needs processes instead of threads.
+- **Respect downstream limits.** A pool of 100 workers calling a database that allows 20 connections just moves the waiting into the database.
+- **Bound the queue.** Pick a size that holds a short burst. A full queue should mean something: block the caller, reject the task, or run the task on the caller's thread. Java's `ThreadPoolExecutor` calls these policies `AbortPolicy`, `CallerRunsPolicy` and `DiscardPolicy`, and it also has `DiscardOldestPolicy`.
+- **Never block inside a task on another task in the same pool.** Use a separate pool for the child work, or restructure so no task waits.
+- **Shut down on purpose.** `shutdown(wait=True)` lets queued work finish. `cancel_futures=True` (Python 3.9 and later) drops tasks that have not started. A running task is never stopped by either.
+- **Do not hide errors.** Check every future, or log inside the task.
+
+## Design perspective
+
+A pool is a decision about three things: how many workers, how long the line, and what happens when the line is full.
+
+<Comparison
+  caption="Three ways to run many tasks"
+  columns={['What it gives you', 'What it costs']}
+  rows={[
+    { label: 'Thread per task', cells: ['Simplest code; no queue to manage', 'No limit; a spike creates thousands of threads'] },
+    { label: 'Fixed pool, unbounded queue', cells: ['Steady thread count; absorbs bursts', 'Overload hides in a growing queue and rising wait times'] },
+    { label: 'Fixed pool, bounded queue', cells: ['Steady thread count; overload is visible', 'You must choose a size and a policy for a full queue'] },
+  ]}
+/>
+
+Read each row as a trade: the further down, the more you must decide, and the less the system surprises you.
+
+```mermaid caption="Choosing a pool design" alt="Decision tree. If you have only a handful of tasks, a thread per task is fine. If you have many tasks and the work is mostly CPU, use about one worker per core, or processes in Python. If the work is mostly waiting, use more workers, up to downstream limits. In every pooled case, bound the queue."
+flowchart TB
+  A{"How many tasks?"} -->|a handful, known up front| B["Thread per task is fine"]
+  A -->|many, or unbounded| C{"Mostly computing or mostly waiting?"}
+  C -->|computing| D["About one worker per core<br/>(processes in Python)"]
+  C -->|waiting| E["More workers, up to the<br/>downstream limit"]
+  D --> F["Bound the queue and pick a full-queue policy"]
+  E --> F
+```
+
+Follow the questions from top to bottom. Every path that uses a pool ends at the same step: bound the queue.
+
+<Callout type="design" title="The review question">
+When you review code that creates threads or a pool, ask: "What stops this from running 10,000 things at once, and what happens to the 10,001st?" If the answer is "nothing" or "it waits forever in memory", the design is not finished.
+</Callout>
+
+<Callout type="deeper" title="Dynamic pools and work stealing">
+Java's `ThreadPoolExecutor` has a core size and a maximum size. It starts new threads up to the core size, then queues tasks, and adds threads up to the maximum only when the queue is full. With an unbounded queue the maximum never matters. Other pools give each worker its own queue and let idle workers take tasks from busy ones. Both ideas are tuning on top of the same crew-and-line picture.
+</Callout>
+
+## Exercises
+
+Work through them in order: they climb from recall to design. Hints appear one at a time, and the solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Thread pool**: a fixed set of worker threads that take tasks from a shared queue.
+- **Task**: one unit of work, usually a function call.
+- **Work queue**: the first-in, first-out line of waiting tasks.
+- **Sentinel**: a special value such as `None` that tells a consumer to stop.
+- **Backpressure**: slowing or refusing new work when the queue is full.
+- **Future**: an object that holds a task's eventual result or exception.
+- **Deadlock**: a circle of waiting in which nothing can proceed.
+
+### Syntax reference
+
+| Operation | Meaning |
+|---|---|
+| `ThreadPoolExecutor(max_workers=n, thread_name_prefix="x")` | Create a pool of at most n workers |
+| `pool.submit(f, *args)` | Queue one task; returns a future |
+| `pool.map(f, items)` | Queue many tasks; results come back in input order |
+| `future.result(timeout=t)` | Wait for the result; re-raises the task's exception |
+| `pool.shutdown(wait=True, cancel_futures=False)` | Stop accepting tasks; optionally drop unstarted ones |
+| `queue.Queue(maxsize=n)` | A thread-safe queue; `put` blocks when n items wait |
+
+### Rules and pitfalls
+
+- A worker loop must catch exceptions, or the pool shrinks silently.
+- One stop signal per worker. Enqueue them after all the tasks.
+- Do not wait on another task of the same pool from inside a task.
+- Bound the queue, or accept that overload becomes memory growth.
+- `with ThreadPoolExecutor(...)` waits for all tasks on exit, so a hung task hangs the `with` block.
+
+### Interview questions
+
+1. Why use a thread pool instead of a thread per request? *(A cap on concurrency; reuse is a smaller gain.)*
+2. How do you pick the number of workers? *(Rate times time per task; cores for CPU work; downstream limits for waiting work.)*
+3. What can go wrong with an unbounded queue? *(Memory growth and growing latency under overload.)*
+4. How can a pool deadlock itself? *(Every worker waits for a subtask that needs a worker.)*
+5. What does a worker do when it has no task? *(It blocks on the queue and uses no CPU.)*
+
+### Connections
+
+Next in this module, scheduling lessons ask how the operating system shares cores among all the threads a pool creates. The Stage 1 [concurrent.futures lesson](/learn/1-python/concurrency/concurrent-futures/) shows the executor API in more detail, and the [threading lesson](/learn/1-python/concurrency/threading/) covers locks for tasks that share data.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Build a working pool from a queue and looping threads, including one stop signal per worker.
+- Estimate a pool size from request rate and time per request, and say what limits it.
+- Choose a queue bound and a full-queue policy, and explain what an unbounded queue hides.
+</Checkpoint>
+
+<MasteryChecklist />

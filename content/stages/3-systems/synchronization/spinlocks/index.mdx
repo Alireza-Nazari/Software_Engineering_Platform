@@ -1,0 +1,502 @@
+---
+id: s3/synchronization/spinlocks
+code: "3.10.06"
+title: "Spinlocks and when busy-waiting pays off"
+description: "Build a spinlock from an atomic test-and-set, measure what spinning costs, and learn when waiting on the CPU beats going to sleep."
+stage: 3
+module: synchronization
+slug: spinlocks
+order: 6
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-14
+syllabusItems: [S3-M03-I033]
+prerequisites: [s3/synchronization/condition-variables]
+related: [s3/synchronization/critical-sections-and-mutexes]
+usedLater:
+  - s3/synchronization/atomics-and-compare-and-swap
+  - s3/synchronization/livelock-and-starvation
+forwardRefs:
+  - s3/synchronization/read-write-locks
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [spinlock, busy-waiting, test-and-set, mutex, preemption, locks]
+objectives:
+  - "Explain how a spinlock waits and why its test-and-set step must be atomic."
+  - "Compare the CPU cost of spinning with sleeping for a given wait time."
+  - "Decide whether spinning pays off from hold time, CPU count and whether the holder can be preempted."
+  - "Implement a spinlock with a spin budget, and describe a hybrid lock that spins and then sleeps."
+mastery:
+  recognize:
+    - "Recognize busy-waiting in a loop that retries an atomic operation."
+  explain:
+    - "Explain why spinning on one core while the holder is preempted wastes the time slice."
+  implement:
+    - "Write a spinlock on top of a non-blocking acquire, with an optional attempt limit."
+  debug:
+    - "Find an off-by-one or a false success in a bounded spin loop."
+  design:
+    - "Choose between a spinlock, a sleeping mutex and a hybrid for a described workload."
+  evaluate:
+    - "Argue why a spinlock is a poor fit for CPython threads."
+references:
+  - title: "Operating Systems: Three Easy Pieces, Locks"
+    author: "Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau"
+    type: book
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf
+    section: "Chapter 28: 28.7 Building Working Spin Locks with Test-And-Set; 28.8 Evaluating Spin Locks; 28.12 Too Much Spinning; 28.16 Two-Phase Locks"
+    version: "Chapter 28 PDF, accessed 2026-11-14"
+    why: "A clear textbook treatment of test-and-set spinlocks, their fairness and cost on one CPU, and the two-phase fix."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "Lock types and their rules"
+    author: "The Linux kernel developers"
+    type: docs
+    url: https://docs.kernel.org/locking/locktypes.html
+    section: "Spinning locks: raw_spinlock_t and spinlock_t"
+    version: "Linux kernel documentation (7.4.0-rc2 when checked)"
+    why: "States that acquiring a raw spinlock disables preemption and that sleeping locks cannot be taken inside spinning-lock sections."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "atomic_flag_test_and_set"
+    author: "cppreference.com contributors"
+    type: docs
+    url: https://en.cppreference.com/w/c/atomic/atomic_flag_test_and_set
+    section: "Description and parameters"
+    version: "C11, <stdatomic.h>"
+    why: "Defines the atomic set-and-return-previous-value operation used in the C example."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "threading, Lock objects"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/threading.html#lock-objects
+    section: "Lock objects (acquire with blocking=False)"
+    version: "Python 3.13"
+    why: "Defines the non-blocking acquire that the Python spinlock uses as its atomic flag."
+    free: true
+    offline: true
+    license: "Python Software Foundation License Version 2; examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-14"
+---
+
+## Why this matters
+
+A mutex makes a waiting thread sleep. Sleeping and waking takes the operating system a few microseconds. If the lock is held for 30 nanoseconds, the waiter spends more time going to sleep than it would spend simply trying again. A **spinlock** is a lock whose waiters keep trying. It is the right tool in a narrow set of cases, and the wrong one in many others.
+
+## Where it fits
+
+In [critical sections and mutexes](/learn/3-systems/synchronization/critical-sections-and-mutexes/) you protected shared state with a lock, and waiters blocked. [Condition variables](/learn/3-systems/synchronization/condition-variables/) showed how threads sleep until something changes. A spinlock is the opposite choice: wait without sleeping. Later, [atomics and compare-and-swap](/learn/3-systems/synchronization/atomics-and-compare-and-swap/) covers the hardware operations a spinlock is built from.
+
+## Intuitive explanation
+
+You need the only bathroom in a small office. The door is locked. You can wait in two ways.
+
+**Option 1: spin.** Stand at the door and try the handle again and again. You get in the moment the person leaves. You also do nothing else while you stand there.
+
+**Option 2: sleep.** Go back to your desk and ask someone to tap your shoulder when the door is free. You can work meanwhile. But going back, being tapped and walking over costs time.
+
+If the person inside needs ten seconds, standing at the door is best. If they need half an hour, go back to your desk. Now add a twist: the person inside has been called away to a meeting and will not come back for a while. Standing at the door is pure waste.
+
+A thread faces the same three facts: how long the holder keeps the lock, how much a sleep and wake costs, and whether the holder is actually running.
+
+Here is the cost of spinning, measured. A "holder" works for 0.3 seconds while one waiter spins and another sleeps. We measure the CPU time each waiter used.
+
+```python run title="cpu.py: what waiting costs"
+import threading
+import time
+
+
+def wait_by_spinning(flag, out):
+    start = time.process_time()
+    while not flag.is_set():
+        pass  # busy-wait: burns CPU
+    out["cpu"] = time.process_time() - start
+
+
+def wait_by_blocking(flag, out):
+    start = time.process_time()
+    flag.wait()  # sleeps until set
+    out["cpu"] = time.process_time() - start
+
+
+def measure(waiter):
+    flag, out = threading.Event(), {}
+    t = threading.Thread(target=waiter, args=(flag, out))
+    t.start()
+    time.sleep(0.3)  # the "holder" works for 0.3 s
+    flag.set()
+    t.join()
+    return out["cpu"]
+
+
+print(f"spinning waiter CPU time:  {measure(wait_by_spinning):.1f} s")
+print(f"blocking waiter CPU time:  {measure(wait_by_blocking):.1f} s")
+```
+
+```output
+spinning waiter CPU time:  0.3 s
+blocking waiter CPU time:  0.0 s
+```
+
+The spinning thread ran the whole time. The sleeping thread used almost none. (Values are rounded to 0.1 s and vary slightly per run.) This is the price of busy-waiting: CPU time that no other thread can use.
+
+## Core explanation
+
+### Busy-waiting
+
+**Busy-waiting** means waiting by running a loop that checks a condition. A spinlock is busy-waiting applied to a lock:
+
+1. Try to take the lock with one atomic step.
+2. If you got it, enter the critical section.
+3. If not, go to step 1 right away.
+
+The atomic step is called **test-and-set**. It does two things as one indivisible operation: it sets a flag to "taken" and returns what the flag was before. If it returns "free," you won the lock. If it returns "taken," someone else holds it.
+
+Why atomic? Suppose you checked the flag with one instruction and set it with another. Two threads could both see "free" in between, and both would enter. The hardware provides test-and-set (or compare-and-swap) so that the check and the set cannot be split. The [atomics lesson](/learn/3-systems/synchronization/atomics-and-compare-and-swap/) goes deeper.
+
+To **release**, the holder sets the flag back to "free." Nothing else is needed. There is no queue and no sleeping thread to wake.
+
+### The cost model
+
+Let `S` be the cost of sleeping and waking a waiter, and `H` the time the lock is held. Spinning costs about `H` of CPU per waiter. Sleeping costs about `S`. So spinning pays off when `H < S` and the holder is running on another CPU.
+
+Two things break this:
+
+- **The holder is not running.** On a single CPU, the holder cannot run while the waiter spins. The spin only ends when the scheduler preempts the waiter. **Preemption** is the scheduler taking the CPU away from a thread.
+- **The holder blocks.** If the critical section reads a file or waits on the network, `H` becomes milliseconds. Every waiter then burns that long.
+
+A third cost is fairness. A plain test-and-set spinlock has no queue. Whoever tries right after a release wins, so one unlucky thread can wait indefinitely. A **ticket lock** fixes this by giving each waiter a number and serving them in order.
+
+<Callout type="deeper" title="Cache lines and test-and-test-and-set">
+Each failed test-and-set writes to the flag, and on a multi-core CPU that makes the cores pass the flag's cache line back and forth. With many waiters this traffic slows even the holder. A common improvement is **test-and-test-and-set**: spin with a plain read until the flag looks free, and only then try the atomic operation. Adding a small delay between tries (backoff) helps further. Fairness and these costs are covered in chapter 28 of OSTEP (see Go deeper).
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="The spin loop: retry until test-and-set returns free" alt="A flowchart with a test-and-set step. If the old value was taken, the arrow loops back to the test-and-set. If it was free, the thread enters the critical section, then releases by clearing the flag.">
+
+```mermaid alt="Flowchart of the spin loop: test-and-set, loop back while taken, enter critical section when free, release by clearing the flag."
+flowchart TB
+  A["test-and-set(flag)"] --> B{"old value?"}
+  B -->|"taken"| A
+  B -->|"free"| C["critical section"]
+  C --> D["clear flag (release)"]
+```
+
+<Fragment slot="guide">
+Start at the top box. If the old value was "taken," the arrow goes back to retry immediately, which is the spinning. If it was "free," the thread owns the lock, runs its critical section, and clears the flag.
+</Fragment>
+</Figure>
+
+<Figure caption="One CPU, preempted holder: B spins through its whole time slice" alt="A sequence diagram with threads A and B on one CPU. A takes the lock and is preempted. B spins until its time slice ends. Then A runs and releases.">
+
+```mermaid alt="Sequence on one CPU: A takes the lock, is preempted, B spins uselessly for its full time slice, then A runs again and releases."
+sequenceDiagram
+  participant A as Thread A (holder)
+  participant CPU as One CPU
+  participant B as Thread B (waiter)
+  A->>CPU: take lock
+  CPU-->>B: A preempted, B runs
+  B->>B: spin, spin, spin (lock still taken)
+  CPU-->>A: B's slice ends, A runs
+  A->>CPU: release lock
+  B->>CPU: next try succeeds
+```
+
+<Fragment slot="guide">
+Read downward in time. The long self-arrow on B is wasted CPU: A cannot release the lock until B gives up the CPU, so B's spinning cannot succeed.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+### 1. Minimal: a spinlock in C
+
+C has a real atomic flag. This program makes four threads each add 1 to a shared counter 200,000 times. First it uses a spinlock, then no lock. It compiles with `cc -pthread spin.c` on macOS or Linux.
+
+```c title="spin.c"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+
+#define THREADS 4
+#define LOOPS 200000
+
+static atomic_flag held = ATOMIC_FLAG_INIT;
+static long counter = 0;
+
+static void spin_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&held, memory_order_acquire)) {
+        /* busy-wait: the flag was already set, so try again */
+    }
+}
+
+static void spin_unlock(void) {
+    atomic_flag_clear_explicit(&held, memory_order_release);
+}
+
+static void *worker(void *arg) {
+    int use_lock = *(int *)arg;
+    for (int i = 0; i < LOOPS; i++) {
+        if (use_lock) spin_lock();
+        counter++;
+        if (use_lock) spin_unlock();
+    }
+    return NULL;
+}
+
+static long run(int use_lock) {
+    pthread_t t[THREADS];
+    counter = 0;
+    for (int i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, worker, &use_lock);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+    return counter;
+}
+
+int main(void) {
+    printf("expected: %d\n", THREADS * LOOPS);
+    printf("with spinlock: %ld\n", run(1));
+    printf("no lock: %ld\n", run(0));
+    return 0;
+}
+```
+
+```output
+expected: 800000
+with spinlock: 800000
+no lock: 432058
+```
+
+Output from an 8-core Mac (compiled with `-O0`, so the compiler does not rewrite the loops). The "no lock" number is a lost-update race and changes on every run (a second run gave 292162). The spinlock line is always exactly 800000. The `acquire` and `release` memory orders make the counter's writes visible to the next holder.
+
+### 2. Intermediate: a spinlock in Python
+
+Python has no atomic flag, but `Lock.acquire(blocking=False)` is one: it tests and sets in one step and returns immediately instead of waiting. A loop around it is a spinlock.
+
+```python run title="spinlock.py"
+import threading
+
+
+class SpinLock:
+    """A teaching spinlock. The inner Lock is used only as an atomic flag:
+    acquire(blocking=False) tests and sets it in one indivisible step."""
+
+    def __init__(self):
+        self._flag = threading.Lock()
+        self.spins = 0  # failed attempts, summed over all acquisitions
+
+    def acquire(self):
+        failed = 0
+        while not self._flag.acquire(blocking=False):
+            failed += 1  # busy-wait: try again immediately
+        self.spins += failed  # safe: we hold the lock now
+
+    def release(self):
+        self._flag.release()
+
+
+lock = SpinLock()
+count = 0
+
+
+def work():
+    global count
+    for _ in range(20_000):
+        lock.acquire()
+        count += 1
+        lock.release()
+
+
+threads = [threading.Thread(target=work) for _ in range(4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+
+print("expected:", 4 * 20_000)
+print("count:", count)
+```
+
+```output
+expected: 80000
+count: 80000
+```
+
+The count is right. In CPython the threads rarely collide here, because only one thread runs Python code at a time (the GIL) and each critical section is tiny. This is a teaching tool. A real Python program should use `threading.Lock` directly.
+
+### 3. Advanced: spin a little, then sleep
+
+Real mutexes often combine both strategies. They try for a small budget, then block. If the lock frees quickly, the waiter skips the sleep. If not, it stops wasting CPU. This is called a **two-phase lock**.
+
+```python run title="hybrid.py"
+import threading
+import time
+
+
+class HybridLock:
+    """Spin a few times, then give up the CPU and sleep until the lock frees."""
+
+    def __init__(self, spin_limit):
+        self._lock = threading.Lock()
+        self.spin_limit = spin_limit
+        self.slept = False
+
+    def acquire(self):
+        for _ in range(self.spin_limit):
+            if self._lock.acquire(blocking=False):
+                return
+        self.slept = True
+        self._lock.acquire()  # blocking call: the thread sleeps
+
+    def release(self):
+        self._lock.release()
+
+
+def try_it(hold_seconds):
+    lock = HybridLock(spin_limit=1000)
+    lock.acquire()  # the main thread is the holder
+    waiter = threading.Thread(target=lambda: (lock.acquire(), lock.release()))
+    waiter.start()
+    time.sleep(hold_seconds)
+    lock.release()
+    waiter.join()
+    return lock.slept
+
+
+print("holder keeps lock 0.2 s, waiter slept:", try_it(0.2))
+```
+
+```output
+holder keeps lock 0.2 s, waiter slept: True
+```
+
+One thousand tries take microseconds, far less than 0.2 seconds, so the waiter ran out of budget and slept. With a holder that releases within microseconds, the waiter would return from the first loop with `slept` staying `False`.
+
+### 4. Real world: where you meet spinlocks
+
+The Linux kernel uses spinlocks heavily. Its documentation says acquiring a `raw_spinlock_t` disables preemption, so a holder is never descheduled while others spin. It also says a sleeping lock cannot be acquired inside a section holding a spinning lock. Kernel code that must not sleep, such as parts of interrupt handling, has no choice but to spin. Application code usually does not have that constraint, and uses mutexes.
+
+## Mental model
+
+A spinlock is **standing at the door and rattling the handle**. It is fast when the wait is short and the person inside is actually in there. It is wasteful when the wait is long, or when the person inside is not coming back until you leave. The rule of thumb: spin only if the expected wait is shorter than a sleep and wake, and the holder is running on another core.
+
+This model leaves out fairness, which a plain spinlock lacks, and memory-ordering details that matter for correctness on real hardware.
+
+## How it works underneath
+
+On x86, test-and-set is typically an `xchg` instruction on a memory location; the CPU locks the cache line for the duration of the exchange. On ARM it is built from load-exclusive and store-exclusive instructions, or from a single atomic swap on newer chips. In C11 the portable name is `atomic_flag_test_and_set`.
+
+A mutex does more. When it cannot get the lock, it asks the kernel to put the thread to sleep on a wait queue, and the holder's release wakes a waiter. That kernel call and the context switch are the `S` in the cost model. On Linux, user-space mutexes avoid the kernel call when there is no contention, using a system call named `futex` only when a thread must actually sleep.
+
+<Callout type="deeper" title="Why Python threads and spinlocks mix poorly">
+In CPython, a thread runs Python code only while it holds the GIL. A spinning thread keeps the GIL until the interpreter's switch interval (5 milliseconds by default) asks it to release. The holder you are waiting for may be the thread being delayed. Free-threaded builds of Python 3.13 remove that constraint, but `threading.Lock` still sleeps its waiters, which is the better default.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Spinning is always faster than sleeping">
+Spinning is faster only when the wait is shorter than the sleep and wake cost, and the holder is running. On one core, or with a long critical section, spinning is much slower and starves other work.
+</Callout>
+
+<Callout type="misconception" title="A spinning thread is basically idle">
+It is running a loop at full speed. In the measurement above it used 0.3 seconds of CPU for a 0.3 second wait.
+</Callout>
+
+<Callout type="misconception" title="Spinlocks are for performance, so use them everywhere">
+They help for tiny critical sections on multi-core hardware. Most application code has I/O in or near its critical sections, and a sleeping mutex is the safe default. Measure before switching.
+</Callout>
+
+<Callout type="still-confused" title="If I spin, why can't the holder just hurry up?">
+The holder needs a CPU to run. If every core is busy with spinning waiters, or there is only one core, the holder gets no CPU time. Spinning only helps when the holder is on a different core.
+</Callout>
+
+## In practice
+
+- Most programmers never write a spinlock. Use the platform mutex; many mutex implementations already spin briefly before sleeping.
+- Keep a critical section under a spinlock tiny: no I/O, no allocation that may block, no calling unknown code.
+- If you do write one, set a spin budget and fall back to yielding or sleeping, as the hybrid example did.
+- Spinning has an energy cost too. A core spinning is a core drawing power for no useful work.
+- For a single counter, an atomic add is simpler than any lock.
+
+## Design perspective
+
+| Choice | Best when | Cost |
+|---|---|---|
+| Spinlock | Hold time under a sleep and wake, holder runs on another core, code cannot sleep | Burns CPU while waiting; disaster if the holder is preempted |
+| Sleeping mutex | Hold time unknown or long, or I/O inside | Sleep and wake latency on contention |
+| Hybrid (two-phase) | Waits are usually short but sometimes long | Slightly more complex; the spin budget needs tuning |
+| No lock (atomics, ownership) | One simple shared value, or one owner thread | Harder to extend to multi-field rules |
+
+<Figure caption="Choosing a waiting strategy" alt="A decision flowchart. If the code cannot sleep, use a spinlock. Otherwise, if hold time is long or involves I/O, use a sleeping mutex. Otherwise, if there are multiple CPUs and the holder runs, use a hybrid or spinlock; if not, use a sleeping mutex.">
+
+```mermaid alt="Decision flowchart for choosing a spinlock, a sleeping mutex or a hybrid lock."
+flowchart TB
+  Q1{"Code may not sleep?"} -->|yes| S["Spinlock, short critical section"]
+  Q1 -->|no| Q2{"Hold time long or includes I/O?"}
+  Q2 -->|yes| M["Sleeping mutex"]
+  Q2 -->|no| Q3{"Several CPUs and holder keeps running?"}
+  Q3 -->|yes| H["Hybrid, or spinlock"]
+  Q3 -->|no| M
+```
+
+<Fragment slot="guide">
+Start at the top. The first question catches code that cannot sleep. The next two check hold time and whether the holder runs in parallel. Anything uncertain ends at the sleeping mutex.
+</Fragment>
+</Figure>
+
+<Callout type="design" title="The review question">
+"How long is this lock held, what can the holder do while holding it, and will the holder be running on another CPU while I spin?" If you cannot answer all three, use a sleeping mutex.
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+- **Spinlock**: waiters loop on an atomic test-and-set.
+- **Busy-waiting**: waiting by running a loop; costs CPU time.
+- **Test-and-set**: atomic set that returns the old value. C11: `atomic_flag_test_and_set`. Python stand-in: `Lock.acquire(blocking=False)`.
+- **Two-phase lock**: spin for a budget, then sleep.
+- **Ticket lock**: numbered tickets, served in order.
+
+### Review and interview prompts
+
+- When does a spinlock beat a mutex? When does it lose?
+- Why is a spinlock a poor choice on a single-core machine?
+- Why does the Linux kernel disable preemption while a spinlock is held?
+- How would you add fairness to a test-and-set spinlock?
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Explain spinning, and give one case where it pays off and one where it wastes CPU.
+- Write a spinlock with a spin budget using a non-blocking acquire.
+- Choose between a spinlock, a sleeping mutex and a hybrid for a described workload.
+
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,922 @@
+---
+id: s3/synchronization/atomics-and-compare-and-swap
+code: "3.10.08"
+title: "Atomic operations and compare-and-swap; in brief: Lock-free data structures"
+description: "Update shared values with indivisible operations, build a retry loop on compare-and-swap, and see what lock-free structures gain and risk."
+stage: 3
+module: synchronization
+slug: atomics-and-compare-and-swap
+order: 8
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-11-14
+syllabusItems: [S3-M03-I035, S3-M03-I040]
+prerequisites: [s3/synchronization/read-write-locks]
+related:
+  - s3/synchronization/spinlocks
+  - s3/synchronization/race-conditions
+  - s3/synchronization/critical-sections-and-mutexes
+usedLater:
+  - s3/synchronization/deadlock-four-conditions
+estimatedMinutes: 65
+difficulty: advanced
+tags: [concurrency, atomics, compare-and-swap, lock-free, aba-problem, synchronization]
+objectives:
+  - "Explain what makes an operation atomic and why a plain increment is not."
+  - "Write a compare-and-swap retry loop and trace it when another thread interferes."
+  - "Build a lock-free stack push and pop on compare-and-swap, and name what its teaching version leaves out."
+  - "Explain the ABA problem and how a version tag prevents it."
+  - "Classify code as blocking, lock-free, or wait-free, and decide when a plain mutex is the better choice."
+mastery:
+  recognize:
+    - "Recognize a read-modify-write on shared data that needs an atomic operation or a lock."
+  explain:
+    - "Explain why a failed compare-and-swap means another thread made progress."
+  implement:
+    - "Implement an atomic add as a compare-and-swap retry loop."
+  debug:
+    - "Find the lost update in a loop that ignores the result of compare-and-swap."
+  design:
+    - "Choose between a mutex, an atomic counter, and a lock-free structure for a given workload."
+  evaluate:
+    - "Judge whether a lock-free design is worth its added risk using progress guarantees and measurements."
+references:
+  - title: "atomic_compare_exchange"
+    author: cppreference.com contributors
+    type: docs
+    url: https://en.cppreference.com/w/c/atomic/atomic_compare_exchange
+    section: "atomic_compare_exchange_weak and atomic_compare_exchange_strong"
+    version: "C11 and later"
+    why: "States the exact contract used in this lesson: the weak form may fail spuriously, and a failure loads the current value into the expected variable."
+    free: true
+    offline: false
+    license: "CC BY-SA 3.0; not bundled for offline redistribution"
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "Operating Systems: Three Easy Pieces: Locks"
+    author: Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau
+    type: book
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf
+    section: "28.9 Compare-And-Swap; 28.10 Load-Linked and Store-Conditional; 28.11 Fetch-And-Add"
+    version: "Current online edition"
+    why: "Shows how the hardware instructions behind this lesson are used to build spin locks, with short C examples."
+    free: true
+    offline: false
+    license: "Copyright the authors; not bundled for offline redistribution"
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "sync/atomic"
+    author: The Go Authors
+    type: docs
+    url: https://pkg.go.dev/sync/atomic
+    section: "Overview"
+    version: "Go standard library"
+    why: "A production language library that defines compare-and-swap in a few lines and promises that atomic operations behave as if executed in one sequentially consistent order."
+    free: true
+    offline: false
+    license: "BSD-3-Clause; not bundled for offline redistribution"
+    verified: true
+    verifiedAt: "2026-11-14"
+  - title: "ABA problem"
+    author: Wikipedia contributors
+    type: article
+    url: https://en.wikipedia.org/wiki/ABA_problem
+    section: "Examples; Workarounds (tagged state reference, deferred reclamation, hazard pointers)"
+    version: "Current article"
+    why: "Walks through the lock-free stack failure and lists the common fixes. Check the cited sources before relying on details."
+    free: true
+    offline: false
+    license: "CC BY-SA 4.0; not bundled for offline redistribution"
+    verified: true
+    verifiedAt: "2026-11-14"
+---
+
+## Why this matters
+
+Two threads each add 1 to a shared counter that holds 0. You expect 2. Often you get 1. Each thread read the old value, added 1 in its own register, and wrote the result back. The second write erased the first. This is a **lost update**.
+
+A mutex fixes it, but a mutex makes threads wait, and a thread that holds one can be descheduled while others pile up behind it. Modern CPUs offer something smaller: a single instruction that reads, changes, and writes a memory word with nobody able to interleave. This model replays the bad schedule in a fixed order, without real threads:
+
+```python run title="lost_update.py"
+counter = 0
+
+
+def run_schedule(order: list[str]) -> int:
+    """Run two workers that each do: tmp = counter; counter = tmp + 1."""
+    global counter
+    counter = 0
+    tmp = {}
+    for step in order:
+        worker, action = step[0], step[1:]
+        if action == "r":
+            tmp[worker] = counter          # read the shared value
+        else:
+            counter = tmp[worker] + 1      # write back read value + 1
+    return counter
+
+
+print("A runs, then B:      ", run_schedule(["Ar", "Aw", "Br", "Bw"]))
+print("both read, both write:", run_schedule(["Ar", "Br", "Aw", "Bw"]))
+```
+
+```output
+A runs, then B:       2
+both read, both write: 1
+```
+
+The two outcomes come from the same two workers. Only the interleaving differs. This lesson is about operations that cannot be interleaved, and about the data structures people build from them.
+
+## Where it fits
+
+The [race conditions lesson](/learn/3-systems/synchronization/race-conditions/) named the bug. [Mutexes](/learn/3-systems/synchronization/critical-sections-and-mutexes/) fix it by making other threads wait. [Spinlocks](/learn/3-systems/synchronization/spinlocks/) wait by looping. The previous lesson on [read-write locks](/learn/3-systems/synchronization/read-write-locks/) built a lock that tracks readers and writers. All of those locks need something underneath that cannot be interleaved. That something is the atomic operation in this lesson.
+
+<Figure caption="Atomics sit under locks and beside them" alt="Hardware atomic instructions feed both lock implementations and lock-free data structures.">
+```mermaid alt="Atomic instructions at the bottom support locks on one side and lock-free structures on the other."
+flowchart TB
+  H["Hardware atomic instruction"] --> A["Atomic operations in the language"]
+  A --> L["Locks: mutex, spinlock, read-write lock"]
+  A --> F["Lock-free structures: counters, stacks, queues"]
+```
+<Fragment slot="guide">
+**Components.** Four boxes: the hardware instruction, the language's atomic operations, locks, and lock-free structures.
+
+**How information moves.** Follow the arrows downward. The hardware provides the indivisible step, the language exposes it, and two kinds of software are built on it.
+
+**What each step means.** A lock uses an atomic operation to decide who owns it. A lock-free structure uses atomic operations directly on its data.
+
+**Why it is drawn this way.** Both branches start at the same box. Locks are not a different technology from atomics. They are one use of them.
+
+**Simplification.** Operating systems also use interrupts and scheduler help to put waiting threads to sleep.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Think of a shared whiteboard with one number on it. Two people want to add 1. The broken way: each reads the number, walks to their desk, adds 1, and walks back to write it. If both read 5, both write 6.
+
+The compare-and-swap way: each person walks back and says, "If the board still says 5, change it to 6." If another person already changed it, the board refuses. The person looks again, sees the new number, and tries again with the new answer.
+
+That sentence is the whole idea. **Compare-and-swap**, usually shortened to **CAS**, takes three things: an address, the value you expect to find there, and the value you want to store. It stores the new value only if the address still holds the expected one. It reports whether it did. The compare and the swap happen as one step, so no other thread can slip in between them.
+
+An **atomic operation** is an operation that other threads see as either not started or finished, never half done. The word comes from the Greek for "cannot be cut". A plain `counter = counter + 1` is not atomic. It is a read, an add, and a write. Another thread can run between any two of them.
+
+This pseudocode shows what CAS promises. The hardware runs all of it as one step:
+
+```text
+compare_and_swap(address, expected, new):
+    if value at address == expected:
+        value at address = new
+        return success
+    return failure
+```
+
+Now the retry loop that turns CAS into an increment:
+
+1. Read the current value into `seen`.
+2. Compute `seen + 1`.
+3. Call CAS with `expected = seen` and `new = seen + 1`.
+4. If it succeeded, stop. If it failed, someone else changed the value. Go to step 1.
+
+This model runs that loop. A pretend rival thread changes the cell between the read and the CAS on the first two attempts:
+
+```python run title="cas_loop.py"
+from collections.abc import Callable
+
+
+class Cell:
+    """A model of one memory word with a compare-and-swap operation.
+
+    Real hardware performs compare_and_swap as one indivisible step.
+    This Python class only models the contract: it is not itself thread-safe.
+    """
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def load(self) -> int:
+        return self.value
+
+    def compare_and_swap(self, expected: int, new: int) -> bool:
+        if self.value == expected:
+            self.value = new
+            return True
+        return False
+
+
+def add_one(cell: Cell, interfere: Callable[[int], None]) -> int:
+    """Add 1 with a CAS retry loop. Returns the number of attempts."""
+    attempts = 0
+    while True:
+        attempts += 1
+        seen = cell.load()
+        interfere(attempts)                  # another thread may run right here
+        if cell.compare_and_swap(seen, seen + 1):
+            return attempts
+
+
+cell = Cell(10)
+print("quiet:", add_one(cell, lambda n: None), "attempt(s), value", cell.value)
+
+cell = Cell(10)
+
+
+def two_rivals(attempt: int) -> None:
+    if attempt <= 2:                         # a rival wins the first two rounds
+        cell.value += 1
+
+
+print("rivals:", add_one(cell, two_rivals), "attempt(s), value", cell.value)
+```
+
+```output
+quiet: 1 attempt(s), value 11
+rivals: 3 attempt(s), value 13
+```
+
+With rivals, the loop needs three attempts and still adds exactly 1 to what it finally saw. Nothing was lost. Two rival updates and ours all count: 10 plus 3 is 13.
+
+## Core explanation
+
+### What "atomic" covers
+
+An atomic operation is indivisible for one memory word, or for one small fixed-size value. That is a narrow promise. The common operations are:
+
+| Operation | What it does | Typical use |
+|---|---|---|
+| Atomic load, store | Read or write a word with no torn value | Flags, published pointers |
+| Fetch-and-add | Add a number and return the old value | Counters, ticket numbers |
+| Exchange | Store a new value and return the old one | Simple locks |
+| Compare-and-swap | Store only if the word still equals the expected value | Everything else |
+
+Fetch-and-add and exchange are special cases that hardware can do directly. CAS is the general tool. With CAS you can build any "read, compute, write back if unchanged" update, such as maximum, bitwise or, or pointer swing.
+
+One atomic operation protects one word. It does not protect a relationship between two words. A shared `limit` and `version` pair from the previous lesson still needs a lock, or the pair must be packed into one word, or one atomic pointer must point at an immutable record that holds both.
+
+### The CAS retry loop and why failure is useful
+
+The loop in the previous section is the standard pattern: read, compute, try to publish, retry on failure. Two facts make it work.
+
+First, a CAS can only fail if the value changed since you read it. Someone else's CAS or store succeeded. So a failure tells you the system as a whole moved forward, just not your thread.
+
+Second, the computation between read and CAS must be safe to throw away. If you computed from stale data, you simply recompute. Do not do anything irreversible, such as printing or allocating a resource you cannot undo, between the read and the CAS.
+
+In C11, the call is `atomic_compare_exchange_weak(&object, &expected, desired)`. It returns true on success. On failure it writes the current value into `expected`, so the retry loop does not need another load. The **weak** form is allowed to fail even when the values match. This is called a **spurious failure**. It exists because on some CPUs the instruction pair underneath can fail for unrelated reasons. A loop retries anyway, so use weak in loops. Use **strong** when you do not loop.
+
+Run this C program on your own machine. Four threads each add 1 a hundred thousand times to three counters. One is a plain `int`, one uses `atomic_fetch_add`, and one uses a hand-written CAS loop:
+
+```c title="counter.c"
+// counter.c: three ways to add 1 to a shared counter from four threads.
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+
+#define THREADS 4
+#define PER_THREAD 100000
+
+static int plain_count = 0;            // ordinary int: updates can be lost
+static atomic_int fetch_count = 0;     // atomic fetch-and-add
+static atomic_int cas_count = 0;       // hand-written compare-and-swap loop
+
+static void *worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < PER_THREAD; i++) {
+        plain_count++;
+        atomic_fetch_add(&fetch_count, 1);
+        int seen = atomic_load(&cas_count);
+        while (!atomic_compare_exchange_weak(&cas_count, &seen, seen + 1)) {
+            // On failure, seen was refreshed with the current value; retry.
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    pthread_t t[THREADS];
+    for (int i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, worker, NULL);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+    printf("expected      %d\n", THREADS * PER_THREAD);
+    printf("plain int     %d\n", plain_count);
+    printf("fetch_add     %d\n", atomic_load(&fetch_count));
+    printf("CAS loop      %d\n", atomic_load(&cas_count));
+    return 0;
+}
+```
+
+Build it with `cc -std=c11 -pthread counter.c -o counter` and run `./counter`. This run, on a macOS laptop with Apple clang 16, printed:
+
+```text
+expected      400000
+plain int     364318
+fetch_add     400000
+CAS loop      400000
+```
+
+The plain `int` line varies from run to run and is almost always below 400000. A second run printed 349693. The two atomic lines were exactly 400000 every time. The plain counter is a data race: the C standard gives it no defined result at all, and the lost updates you see are only the mildest symptom. Never use that pattern in real code.
+
+### Progress guarantees
+
+Locks and CAS loops fail differently when threads misbehave. Three words name the difference. Each describes how a thread's progress depends on other threads.
+
+| Guarantee | Meaning | Example |
+|---|---|---|
+| Blocking | A stalled thread can stop everyone | Mutex holder is descheduled while holding the lock |
+| Obstruction-free | A thread finishes if it runs alone long enough | Some retry schemes that can livelock under contention |
+| Lock-free | Some thread always finishes in a finite number of steps | A CAS retry loop |
+| Wait-free | Every thread finishes in a bounded number of steps | `atomic_fetch_add` on hardware that supports it directly |
+
+**Lock-free** does not mean "uses no locks" in a casual way. It is a precise promise about the system as a whole: no matter how threads are scheduled or paused, at least one of them completes its operation. A CAS retry loop earns it because a failure means another thread's CAS succeeded.
+
+It does not promise that every thread finishes. This model shows a slow thread losing every round while the system keeps moving:
+
+```python run title="starved_thread.py"
+class Cell:
+    def __init__(self) -> None:
+        self.value = 0
+
+    def compare_and_swap(self, expected: int, new: int) -> bool:
+        if self.value == expected:
+            self.value = new
+            return True
+        return False
+
+
+cell = Cell()
+failures_of_slow = 0
+done_by_fast = 0
+
+# Each round, both threads read the cell. The fast thread always CASes first.
+for round_number in range(1, 6):
+    slow_seen = cell.value
+    fast_seen = cell.value
+    if cell.compare_and_swap(fast_seen, fast_seen + 1):     # fast thread wins
+        done_by_fast += 1
+    if not cell.compare_and_swap(slow_seen, slow_seen + 1):  # slow thread loses
+        failures_of_slow += 1
+
+print("fast thread finished", done_by_fast, "updates")
+print("slow thread failed", failures_of_slow, "times and finished 0")
+print("the system as a whole made progress every round")
+```
+
+```output
+fast thread finished 5 updates
+slow thread failed 5 times and finished 0
+the system as a whole made progress every round
+```
+
+Lock-free means the system moves. **Wait-free** is the stronger promise that each thread moves. Wait-free algorithms are harder to design and are used where a hard time bound matters. Most lock-free code that you will meet is lock-free, not wait-free.
+
+### Lock-free data structures, in brief
+
+A **lock-free data structure** is one whose operations use only atomic operations, usually CAS retry loops, and satisfy the lock-free guarantee. The classic first example is the **Treiber stack**, named for R. Kent Treiber, who described it in 1986.
+
+The stack is a singly linked list. A shared atomic pointer `top` points at the newest node. Both operations use the same pattern on `top`:
+
+- **Push.** Create a node. Set its `next` to the current `top`. CAS `top` from that old value to the new node. If CAS fails, `top` moved, so set `next` again and retry.
+- **Pop.** Read `top`. If it is null, the stack is empty. Otherwise CAS `top` from that node to its `next`. If CAS fails, retry.
+
+No thread ever holds anything while others wait. A thread that is paused halfway through a push has not blocked anyone, because it has changed nothing shared yet. Only the successful CAS changes the stack.
+
+```c title="treiber.c"
+// treiber.c: a lock-free stack (Treiber stack) built on compare-and-swap.
+// Teaching code: popped nodes are never freed, which sidesteps the memory-reclamation problem.
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct Node {
+    int value;
+    struct Node *next;
+} Node;
+
+static _Atomic(Node *) top = NULL;
+
+static void push(int value) {
+    Node *n = malloc(sizeof *n);
+    n->value = value;
+    n->next = atomic_load(&top);
+    // If top changed since we read it, the CAS fails and refreshes n->next.
+    while (!atomic_compare_exchange_weak(&top, &n->next, n)) {
+    }
+}
+
+static int pop(int *out) {
+    Node *old = atomic_load(&top);
+    while (old != NULL && !atomic_compare_exchange_weak(&top, &old, old->next)) {
+    }
+    if (old == NULL) return 0;
+    *out = old->value;      // the node is leaked on purpose (see the lesson)
+    return 1;
+}
+
+#define THREADS 4
+#define PER_THREAD 25000
+
+static void *pusher(void *arg) {
+    int base = (int)(long)arg * PER_THREAD;
+    for (int i = 0; i < PER_THREAD; i++) push(base + i);
+    return NULL;
+}
+
+int main(void) {
+    push(1); push(2); push(3);
+    int v;
+    printf("single thread pops:");
+    while (pop(&v)) printf(" %d", v);
+    printf("\n");
+
+    pthread_t t[THREADS];
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, pusher, (void *)i);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+
+    long count = 0;
+    while (pop(&v)) count++;
+    printf("pushed %d from %d threads, popped %ld\n", THREADS * PER_THREAD, THREADS, count);
+    return 0;
+}
+```
+
+Build with `cc -std=c11 -pthread treiber.c -o treiber`. Output:
+
+```text
+single thread pops: 3 2 1
+pushed 100000 from 4 threads, popped 100000
+```
+
+Last in, first out, and no push is lost under contention. The `&n->next` argument in `push` is the same trick as before: a failed CAS rewrites `n->next` with the current `top`, so the loop is ready to retry.
+
+This version cuts two corners on purpose. It never frees popped nodes, so it leaks memory. Freeing them safely is the hard part of real lock-free code, and the next section shows why.
+
+### The ABA problem
+
+CAS compares values, not history. If a word changes from A to B and back to A, CAS cannot tell. For a counter that does not matter. For pointers it can corrupt a structure.
+
+Here is the failure in a pop. The stack is A, B, C from top to bottom. Thread 1 starts a pop. It reads `top = A` and `A.next = B`, and then it is paused before its CAS. Meanwhile thread 2 pops A, pops B, frees B, and pushes A back. The stack is now A, C. Thread 1 resumes. Its CAS asks "is `top` still A?" Yes. So it sets `top` to B. But B was freed. The stack now points at garbage.
+
+```python run title="aba.py"
+class Node:
+    def __init__(self, name: str, next: "Node | None" = None) -> None:
+        self.name = name
+        self.next = next
+
+
+def show(top: Node | None) -> str:
+    names = []
+    while top:
+        names.append(top.name)
+        top = top.next
+    return " -> ".join(names) or "empty"
+
+
+# Stack: A -> B -> C.   Thread 1 starts a pop and reads top = A and A.next = B.
+c = Node("C")
+b = Node("B", c)
+a = Node("A", b)
+top = a
+t1_old, t1_next = top, top.next
+print("thread 1 read: top =", t1_old.name, "next =", t1_next.name)
+
+# Thread 2 runs completely: pop A, pop B, then push A back.
+top = top.next            # pop A  -> B -> C
+top = top.next            # pop B  -> C   (B is gone; imagine it was freed)
+a.next = top              # push A back on top of C
+top = a
+print("after thread 2:  ", show(top))
+
+# Thread 1 resumes: CAS(top, expected=A, new=B)
+if top is t1_old:         # the compare step: top is A again, so this "succeeds"
+    top = t1_next
+    print("CAS succeeded. stack now:", show(top), "(B was already removed)")
+```
+
+```output
+thread 1 read: top = A next = B
+after thread 2:   A -> C
+CAS succeeded. stack now: B -> C (B was already removed)
+```
+
+The CAS succeeded because the compare saw A. It was the right address with the wrong meaning.
+
+<Figure caption="One pop, interrupted by a second thread" alt="A step-by-step view of the ABA problem on a stack.">
+<Stepper title="ABA on a Treiber stack">
+<Step title="Thread 1 reads, then stalls">
+
+Stack: `A -> B -> C`. Thread 1 holds `old = A` and `next = B`. It has not written anything.
+
+</Step>
+<Step title="Thread 2 pops twice">
+
+Thread 2 pops A, then pops B. Stack: `C`. B is freed.
+
+</Step>
+<Step title="Thread 2 pushes A back">
+
+Stack: `A -> C`. The top is A again, the same address thread 1 remembers.
+
+</Step>
+<Step title="Thread 1 resumes">
+
+CAS compares `top` with A: equal. It stores B. Stack: `B -> C`, where B is freed memory. The structure is corrupt.
+
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Four steps, each with the stack drawn as arrows from top to bottom.
+
+**How information moves.** Advance one step at a time. Only thread 2 changes the stack in steps 2 and 3.
+
+**What each step means.** Step 1 captures stale knowledge. Steps 2 and 3 return the top to its old value by a different path. Step 4 is the CAS that trusts that equal value.
+
+**Why it is drawn this way.** The stale pair `(A, B)` is the point. The value matched, but the fact that B follows A was no longer true.
+
+**Simplification.** In real C the freed node's memory may be reused for something else, which makes the damage worse.
+</Fragment>
+</Figure>
+
+There are three standard defenses:
+
+- **Version tags.** Store a counter next to the pointer and bump it on every successful change. CAS compares the pair. A to B to A now reads as (A, 0) to (B, 1) to (A, 2), so the old (A, 0) no longer matches. It needs a CAS wide enough for pointer plus counter.
+- **Safe reclamation.** Never free a node while any thread might still hold a pointer to it. Techniques include hazard pointers, where each thread announces what it is using, and epoch-based reclamation, where memory is freed only after all threads have moved past an epoch.
+- **Garbage collection.** A garbage-collected runtime does not reuse a node's address while any thread still references it, so this form of ABA cannot happen. Value-level ABA can still occur.
+
+This model shows the tag defense:
+
+```python run title="aba_tag.py"
+class TaggedCell:
+    """A word that holds (value, tag). Every successful write bumps the tag."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+        self.tag = 0
+
+    def load(self) -> tuple[str, int]:
+        return self.value, self.tag
+
+    def compare_and_swap(self, expected: tuple[str, int], new_value: str) -> bool:
+        if (self.value, self.tag) == expected:
+            self.value = new_value
+            self.tag += 1
+            return True
+        return False
+
+
+top = TaggedCell("A")
+seen = top.load()                 # thread 1 reads ("A", 0)
+print("thread 1 read:", seen)
+
+top.compare_and_swap(("A", 0), "B")     # thread 2: A -> B
+top.compare_and_swap(("B", 1), "A")     # thread 2: B -> A, the value is A again
+print("now:          ", top.load())
+
+ok = top.compare_and_swap(seen, "X")    # thread 1 resumes
+print("thread 1 CAS succeeded:", ok)
+```
+
+```output
+thread 1 read: ('A', 0)
+now:           ('A', 2)
+thread 1 CAS succeeded: False
+```
+
+The value is A again, but the tag moved from 0 to 2, so the stale CAS fails and the thread retries with fresh data.
+
+<Callout type="deeper" title="Memory ordering, briefly">
+Atomic operations also say something about the order other threads see surrounding reads and writes. In C11, functions like `atomic_fetch_add` and `atomic_compare_exchange_weak` without an `_explicit` suffix use `memory_order_seq_cst`, the strongest and simplest order: all such operations behave as if they ran in one global order. Go's `sync/atomic` makes the same promise. C11 also offers weaker orders that can be faster and are far easier to get wrong. Start with the default. Learn the weaker orders only when a measurement demands it.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="Two threads race to publish an update" alt="A sequence where thread B's compare-and-swap succeeds and thread A's fails and retries.">
+```mermaid alt="Both threads read 5. B swaps first. A fails, rereads 6, and succeeds on the second try."
+sequenceDiagram
+  participant A as Thread A
+  participant M as Memory word
+  participant B as Thread B
+  A->>M: load, sees 5
+  B->>M: load, sees 5
+  B->>M: CAS expected 5, new 6
+  M-->>B: success, word is 6
+  A->>M: CAS expected 5, new 6
+  M-->>A: failure, word is 6
+  A->>M: load, sees 6
+  A->>M: CAS expected 6, new 7
+  M-->>A: success, word is 7
+```
+<Fragment slot="guide">
+**Components.** Two threads and one memory word. Time runs downward.
+
+**How information moves.** Solid arrows are requests from a thread. Dashed arrows are the replies from memory.
+
+**What each step means.** Both threads read 5. B's CAS lands first and wins. A's CAS still expects 5, so it fails and learns the word is now 6. A loads again and succeeds with 7.
+
+**Why it is drawn this way.** The word ends at 7, exactly two increments. A's failure cost one extra attempt, but nothing was lost and nobody waited on a lock.
+
+**Simplification.** On real hardware the two CAS requests are ordered by the cache system, and the order is not predictable.
+</Fragment>
+</Figure>
+
+<Figure caption="The retry loop as a flowchart" alt="Read, compute, CAS, and either finish or go back to read.">
+```mermaid alt="A loop: read the word, compute, try CAS, finish on success, repeat on failure."
+flowchart TB
+  R["Read current value"] --> C["Compute new value from it"]
+  C --> S{"CAS expected = value read"}
+  S -->|success| D["Done"]
+  S -->|failure| R
+```
+<Fragment slot="guide">
+**Components.** Three boxes and one decision. The decision is the CAS.
+
+**How information moves.** Start at "Read current value" and follow the arrows. The failure arrow loops back to the top.
+
+**What each step means.** "Compute" must be safe to repeat, because a failure throws its result away. Success is the only exit.
+
+**Why it is drawn this way.** The back arrow shows the cost of this design. Under heavy contention a thread can loop many times.
+
+**Simplification.** Real code often adds a short pause or backoff before retrying to reduce contention.
+</Fragment>
+</Figure>
+
+<Figure caption="From blocking to wait-free" alt="Four progress guarantees from weakest to strongest.">
+```mermaid alt="Blocking, obstruction-free, lock-free, wait-free in increasing strength."
+flowchart LR
+  B["Blocking"] --> O["Obstruction-free"] --> L["Lock-free"] --> W["Wait-free"]
+```
+<Fragment slot="guide">
+**Components.** Four boxes in one row, weakest on the left.
+
+**How information moves.** Read left to right. Each arrow means the next guarantee implies the previous one.
+
+**What each step means.** A wait-free algorithm is also lock-free and obstruction-free. A lock-free algorithm is also obstruction-free. The reverse does not hold.
+
+**Why it is drawn this way.** The order lets you place any design on one line before arguing about it.
+
+**Simplification.** Real systems also depend on memory reclamation and on what a thread does outside the atomic operations.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+### Minimal: a CAS retry loop in Python
+
+Use the `Cell` model from the intuition section to write the whole increment. This is the smallest correct update. Its lesson is the shape of the loop, not the speed:
+
+```python run title="fetch_add.py"
+class Cell:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def compare_and_swap(self, expected: int, new: int) -> bool:
+        if self.value == expected:
+            self.value = new
+            return True
+        return False
+
+
+def fetch_add(cell: Cell, delta: int) -> int:
+    """Add delta and return the old value."""
+    while True:
+        seen = cell.value
+        if cell.compare_and_swap(seen, seen + delta):
+            return seen
+
+
+cell = Cell(100)
+print("old value:", fetch_add(cell, 5))
+print("old value:", fetch_add(cell, 5))
+print("final:", cell.value)
+```
+
+```output
+old value: 100
+old value: 105
+final: 110
+```
+
+### Intermediate: a CAS update that is not an addition
+
+CAS handles any pure computation. This one records the largest value ever seen. If the candidate is not larger, it stops without any write at all:
+
+```python run title="atomic_max.py"
+class Cell:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def compare_and_swap(self, expected: int, new: int) -> bool:
+        if self.value == expected:
+            self.value = new
+            return True
+        return False
+
+
+def atomic_max(cell: Cell, candidate: int) -> bool:
+    """Raise the cell to candidate if larger. Return True if we changed it."""
+    while True:
+        seen = cell.value
+        if candidate <= seen:
+            return False
+        if cell.compare_and_swap(seen, candidate):
+            return True
+
+
+peak = Cell(7)
+print(atomic_max(peak, 5), peak.value)
+print(atomic_max(peak, 12), peak.value)
+print(atomic_max(peak, 12), peak.value)
+```
+
+```output
+False 7
+True 12
+False 12
+```
+
+### Advanced: a lock made from CAS
+
+A **spinlock** is a lock where a waiting thread loops until it can take ownership. This model gives the lock one word: 0 means free, 1 means held. Taking the lock is a CAS from 0 to 1. Because the model has no real threads, a second `acquire` attempt is just a call that reports failure:
+
+```python run title="cas_lock.py"
+class SpinWord:
+    def __init__(self) -> None:
+        self.state = 0                      # 0 = free, 1 = held
+
+    def try_acquire(self) -> bool:
+        if self.state == 0:                 # models CAS(state, 0, 1)
+            self.state = 1
+            return True
+        return False
+
+    def release(self) -> None:
+        self.state = 0
+
+
+lock = SpinWord()
+print("A acquires:", lock.try_acquire())
+print("B acquires:", lock.try_acquire())
+lock.release()
+print("B acquires after release:", lock.try_acquire())
+```
+
+```output
+A acquires: True
+B acquires: False
+B acquires after release: True
+```
+
+This is why the earlier statement holds: locks are one use of atomics. The [spinlocks lesson](/learn/3-systems/synchronization/spinlocks/) builds on exactly this one-word CAS.
+
+### Real-world: the C programs
+
+The two C programs in "Core explanation" are the real-world examples. Build them with the commands given there, and run each several times. Watch for two things. The plain counter changes from run to run. The atomic and CAS counters never do.
+
+Try this as an experiment. Change `PER_THREAD` in `counter.c` to 1000 and rerun. On the machine used here, five runs printed between 3527 and 3999 for the plain counter, always short of 4000. The loss is smaller with fewer updates, so a race can hide in a small test and still be a race.
+
+<Callout type="deeper" title="Why the Python models are not real threads">
+Real CAS runs as one hardware step, such as `lock cmpxchg` on x86 or a load-linked and store-conditional pair, or a dedicated CAS instruction, on ARM. The Python `Cell` class is plain Python and is not safe under real threads. It exists so you can control the exact interleaving and see each outcome. Treat its output as a model of the contract, not a benchmark.
+</Callout>
+
+## Mental model
+
+A CAS is a polite correction slip on a shared whiteboard: "I am changing 5 to 6, but only if it still says 5." The board does the check and the change in one motion. If the slip is refused, you do not wait in line. You read the board again and write a new slip.
+
+Where the picture misleads: the board remembers only what it says now, not what it said earlier. A board that went 5, 9, 5 accepts the same slip. That blind spot is the ABA problem.
+
+## How it works underneath
+
+Atomicity comes from the CPU and its caches. Two common designs exist:
+
+- **A single compare-and-swap instruction.** x86 provides `cmpxchg` with a `lock` prefix. Newer ARM processors provide CAS instructions too.
+- **Load-linked and store-conditional.** The CPU loads a word and marks it. A later conditional store succeeds only if no other core wrote that word since. Many ARM and RISC-V designs work this way. The store can also fail for reasons unrelated to the data, such as a context switch between the pair. This is where the weak CAS's spurious failure comes from.
+
+Either way, the core executing the instruction must hold the cache line containing the word in an exclusive state. Cores that all update the same word take turns getting that line, which moves it back and forth between their caches. An atomic increment is much cheaper than a context switch, but it is far from free when many cores target one word. A hot shared counter is a bottleneck even though it never blocks. A common remedy is to give each thread its own counter and add them up when someone needs the total.
+
+Language runtimes expose these instructions. C11 has `<stdatomic.h>`, C++ has `std::atomic`, Java has `java.util.concurrent.atomic`, and Go has `sync/atomic`. Locks such as a mutex use them internally to take ownership fast, and fall back to the operating system to sleep when the lock stays busy.
+
+## Misconceptions
+
+<Callout type="misconception" title="Atomic means thread-safe">
+Atomic describes one operation on one word. A structure with two atomic fields can still hold an impossible pair, just like the limit and version example in the last lesson. Atomicity does not compose by itself.
+</Callout>
+
+<Callout type="misconception" title="Lock-free means no waiting at all">
+Lock-free means the system as a whole always moves. An unlucky thread can retry many times, as the starved-thread model showed. Only wait-free bounds each thread.
+</Callout>
+
+<Callout type="misconception" title="A successful CAS means nothing changed in between">
+It means the value is equal to what you read. It might have changed and changed back. That is the ABA problem.
+</Callout>
+
+<Callout type="misconception" title="Lock-free is always faster than a mutex">
+Under light contention, a mutex is often just as fast. Under heavy contention on one word, a CAS loop wastes work on failures. Lock-free buys freedom from lock-holder stalls, not raw speed. Measure first.
+</Callout>
+
+<Callout type="still-confused" title="Why does a failed CAS give me the new value?">
+Imagine the board refuses your slip and also shows you what it says now. That saves one read. In C11 that is the `expected` argument, passed by pointer. After a failure, `expected` holds the current value, so the next attempt can compute from it directly.
+</Callout>
+
+## In practice
+
+Use the highest-level tool that does the job. For a counter or a flag, an atomic integer is simple and correct. For anything with more than one word of state, use a mutex first. It is easier to review, and a mutex bug usually shows up in testing. Lock-free bugs often appear once a month under load.
+
+Libraries already contain the hard cases. Java ships `ConcurrentLinkedQueue` and `AtomicInteger`. Go ships `sync/atomic` and `sync.Map`. C++ has `std::atomic`. Prefer these over writing your own Treiber stack. If you must write one, plan memory reclamation first, test with a thread sanitizer, and stress it on more than one CPU architecture.
+
+A thread sanitizer is a compiler-instrumented tool that reports data races while the program runs. Clang and GCC offer one through the `-fsanitize=thread` flag. Use it in test builds of any code that shares data between threads. It can fail to start on some operating system setups, so check your platform's documentation.
+
+Where lock-free matters most:
+
+- Code that must not block, such as an interrupt handler or a real-time audio thread.
+- Very hot, tiny shared state such as ticket counters or reference counts.
+- Runtime internals, such as the queues inside thread pools and schedulers.
+
+Where it usually does not:
+
+- Anything that needs several fields updated together.
+- Code that is not a measured bottleneck.
+- Teams that cannot afford a subtle bug that appears once in a billion runs.
+
+## Design perspective
+
+| Choice | Benefit | Cost or obligation |
+|---|---|---|
+| Mutex around the data | Simple, handles many fields | A stalled holder blocks everyone; contention puts threads to sleep |
+| Atomic counter or flag | Tiny, no lock, no deadlock | One word only |
+| CAS loop on one word or pointer | General single-word update, lock-free | Retries under contention; ABA for pointers |
+| Full lock-free structure | No lock-holder stalls | Memory reclamation, ABA, hard to test and review |
+| Per-thread data merged later | No sharing on the hot path | Merge cost; totals are slightly stale |
+
+<Figure caption="Choose from the shape of the shared state" alt="A decision flow from the number of shared words to a mutex, an atomic, or a lock-free structure.">
+```mermaid alt="One word of state leads to an atomic; several fields lead to a mutex unless measurements justify lock-free."
+flowchart TB
+  A{"How many words must change together?"} -->|one| B{"Is it a counter or flag?"}
+  A -->|several| C["Use a mutex"]
+  B -->|yes| D["Atomic integer"]
+  B -->|no| E{"Is a lock a measured problem?"}
+  E -->|no| C
+  E -->|yes| F["Consider a library lock-free structure"]
+```
+<Fragment slot="guide">
+**Components.** Three questions and four outcomes.
+
+**How information moves.** Start at the top and follow the labeled arrow from each question.
+
+**What each step means.** "Several words" leads straight to a mutex because one atomic operation cannot cover them. A non-counter single word still defaults to a mutex unless a lock is shown to be the bottleneck.
+
+**Why it is drawn this way.** The lock-free structure is the last leaf and says "library", because writing your own is the riskiest choice.
+
+**Simplification.** Real decisions also weigh real-time deadlines and the cost of a rare bug.
+</Fragment>
+</Figure>
+
+For the mutex branches, see [critical sections and mutexes](/learn/3-systems/synchronization/critical-sections-and-mutexes/). For what can still go wrong once you hold several locks, continue to [deadlock and its four conditions](/learn/3-systems/synchronization/deadlock-four-conditions/).
+
+<Callout type="design" title="The review question">
+Which single word does this atomic operation protect, and what could change that word and put it back?
+</Callout>
+
+## Exercises
+
+Predict each answer before running code. The exercises go from recognizing atomic steps through tracing and repairing CAS loops to choosing a design.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Working vocabulary and syntax
+
+An atomic operation is indivisible. CAS stores a new value only if the word equals the expected one. A retry loop repeats read, compute, CAS until it succeeds. Lock-free means some thread always finishes. Wait-free means every thread finishes in a bounded number of steps.
+
+| C11 call | Meaning |
+|---|---|
+| `atomic_load(&x)` | Read an atomic value |
+| `atomic_store(&x, v)` | Write an atomic value |
+| `atomic_fetch_add(&x, d)` | Add and return the old value |
+| `atomic_compare_exchange_weak(&x, &expected, desired)` | CAS; may fail spuriously; on failure updates `expected` |
+| `atomic_compare_exchange_strong(&x, &expected, desired)` | CAS; fails only if the value differs |
+
+Common pitfalls: using a plain variable where an atomic is needed, ignoring the result of CAS, doing irreversible work between the read and the CAS, freeing a node that another thread may still read, and assuming two atomic fields change together.
+
+**Interview check:** Why can a failed CAS be treated as progress by the system? Because it fails only when another thread changed the word, and that thread's change succeeded. What is the ABA problem? A word changes from A to B and back to A, so a CAS comparing with A succeeds although the structure behind it has changed. How do you prevent it? Use version tags or safe memory reclamation.
+
+<KeyPoints />
+
+## Go deeper
+
+Read [OSTEP chapter 28](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf), sections 28.9 to 28.11, to see CAS, load-linked and store-conditional, and fetch-and-add used to build locks. Then read the [cppreference page for atomic compare-exchange](https://en.cppreference.com/w/c/atomic/atomic_compare_exchange) and note the difference between the weak and strong forms.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a CAS retry loop with one rival update and give the value read, the CAS result, and the final value.
+- Explain the ABA problem on a stack pop and name two ways to prevent it.
+- Choose between a mutex, an atomic integer, and a lock-free library structure for a stated workload, and say what you would measure.
+</Checkpoint>
+
+<MasteryChecklist />

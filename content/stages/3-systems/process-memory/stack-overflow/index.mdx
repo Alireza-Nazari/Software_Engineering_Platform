@@ -2,7 +2,7 @@
 id: s3/process-memory/stack-overflow
 code: "3.04.03"
 title: "Stack overflow: when the call stack runs out"
-description: "Diagnose excessive call depth, distinguish Python's recursion limit from native stack exhaustion, and replace unsafe recursion with bounded iteration."
+description: "Diagnose excessive call depth, read RecursionError and SIGSEGV correctly, and replace unsafe recursion with bounded iteration."
 stage: 3
 module: process-memory
 slug: stack-overflow
@@ -24,7 +24,7 @@ difficulty: intermediate
 tags: [stack-overflow, recursion, stack-frames, memory, debugging]
 objectives:
   - "Identify missing progress, excessive valid depth, and large native local arrays as distinct causes of exhaustion."
-  - "Distinguish a Python RecursionError from exhaustion of a native thread stack."
+  - "Interpret a RecursionError as a CPython guard and a SIGSEGV or faulthandler dump as native stack exhaustion."
   - "Trace active frames and explain why total call count differs from maximum call depth."
   - "Replace a recursive traversal with an explicit worklist and a documented resource limit."
 mastery:
@@ -47,12 +47,24 @@ references:
     url: https://docs.python.org/3.13/library/sys.html#sys.setrecursionlimit
     section: "sys.getrecursionlimit and sys.setrecursionlimit"
     version: "Python 3.13"
-    why: "Defines the interpreter's depth limit and explains why raising it can be unsafe."
+    why: "Defines the interpreter's depth limit and explains why raising it too high can crash Python."
     free: true
     offline: true
     license: PSF License
     verified: true
     verifiedAt: "2026-11-10"
+  - title: "What's New In Python 3.12: sys"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/whatsnew/3.12.html#sys
+    section: "sys.setrecursionlimit() and sys.getrecursionlimit()"
+    version: "CPython 3.12 changes, documented in Python 3.13"
+    why: "States that the recursion limit now applies only to Python code and that builtins are protected by a different mechanism against virtual-machine crashes."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-11-14"
   - title: "What's New In Python 3.11"
     author: "Python Software Foundation; editor Pablo Galindo Salgado"
     type: docs
@@ -147,11 +159,38 @@ For a simplified native stack, estimate `used bytes = existing usage + depth × 
 | Catch every failure and return zero | A failed traversal looks like a valid empty result | Report failure explicitly |
 | Remove recursion from C | Large local arrays can still exhaust the stack | Inspect both depth and local storage |
 
-### Python has a separate depth limit
+### What a RecursionError tells you
 
-`RecursionError` is Python's exception for exceeding its supported recursion depth. `sys.getrecursionlimit()` reports the interpreter limit; it does not report bytes of free native stack. Raising that setting does not enlarge an OS-managed stack. See the [Python 3.13 limit documentation](https://docs.python.org/3.13/library/sys.html#sys.setrecursionlimit).
+`RecursionError` is the exception Python raises when a CPython **guard** trips. A guard is a check that stops a program before something worse happens. CPython has two of them:
 
-A Python exception is an error the interpreter can propagate through `try`/`except`. Exhausting native stack memory may instead terminate the process. Treat these as different observations when debugging.
+- **The Python depth limit.** It counts active Python calls. `sys.getrecursionlimit()` reports it, and the default is 1000. See the [Python 3.13 limit documentation](https://docs.python.org/3.13/library/sys.html#sys.setrecursionlimit).
+- **The C recursion guard.** Since CPython 3.12, the limit above applies only to Python code. Built-in functions, such as the code that builds `repr()` of a nested list, are protected by a separate guard, so they cannot crash the virtual machine ([What's New in Python 3.12](https://docs.python.org/3.13/whatsnew/3.12.html#sys)). In CPython 3.14 that guard compares the stack pointer with the thread's stack bounds. Both guards raise the same `RecursionError`.
+
+So a `RecursionError` means "a CPython guard tripped, and the process is still alive." It does not tell you which guard, and it does not prove that the native stack ran out. Raising `sys.setrecursionlimit()` moves only the first guard; it does not enlarge the OS-managed stack.
+
+This demo raises the Python limit to one million and then asks a built-in function to walk 200,000 nested lists. It is shown as static output because it is slow and can differ between versions.
+
+```python title="nested_repr.py (static: run it only if you want to)"
+import sys
+
+sys.setrecursionlimit(10**6)
+value = []
+for _ in range(200_000):
+    value = [value]
+
+try:
+    repr(value)
+except RecursionError as error:
+    print(error)
+```
+
+```text title="Observed CPython 3.13.1 on macOS"
+maximum recursion depth exceeded while getting the repr of an object
+```
+
+No Python function recursed here, and the raised limit was far above the depth reached. The C guard stopped `repr()` and the process survived. The message ends with "while getting the repr of an object", which names a built-in operation, not your own function.
+
+Only a crash tells you the native stack really ran out. On Linux and macOS that crash is the signal `SIGSEGV`, shown in lab example 5, and `faulthandler` (lab example 6) prints where Python was when it happened.
 
 ## Diagrams and flows
 
@@ -159,52 +198,127 @@ These are **logical Python frames**, not a map of native memory addresses. Each 
 
 <Stepper title="Count the waiting calls">
 <Step title="1. Enter count(2)">
+
+```python {2}
+def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n - 1)
+
+print(count(2))
+```
+
+Predict first: what does the frame list look like after `count(2)` starts and checks `n == 0`?
+
 <Figure caption="One active count call" alt="count(2) has n bound to integer 2 and waits for count(1).">
 <MemoryDiagram alt="One frame, count(2), refers to integer 2."
-  frames={[{ label: 'count(2): waits for count(1)', names: [{ name: 'n', ref: 'two' }] }]}
+  frames={[{ label: 'count(2): running', names: [{ name: 'n', ref: 'two' }] }]}
   objects={[{ id: 'two', type: 'int', value: '2' }]} />
 <Fragment slot="guide">
-Read the frame on the left and its reference on the right: `n - 1` will start another call while this call keeps its pending addition.
+**Components.** One frame box, `count(2)`, with one name `n`, and one integer object `2`.
+
+**How information moves.** The arrow from `n` to `2` means "refers to". Nothing else is active yet.
+
+**What each step means.** `n == 0` is false, so line 4 will make a second call. This call keeps its pending addition.
+
+**Why it is drawn this way.** A frame holds one call's names. Drawing the integer separately shows that each call has its own `n`.
 </Fragment>
 </Figure>
 </Step>
+
 <Step title="2. Enter count(1)">
+
+```python {2}
+def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n - 1)
+
+print(count(2))
+```
+
+Line 4 of `count(2)` called `count(1)`. The first call stays on the stack, waiting.
+
 <Figure caption="Two calls remain active" alt="count(2) waits while count(1), with a separate n binding, prepares to call count(0).">
 <MemoryDiagram alt="Frames count(2) and count(1) refer to integers 2 and 1."
   frames={[
     { label: 'count(2): waiting', names: [{ name: 'n', ref: 'two' }] },
-    { label: 'count(1): current', names: [{ name: 'n', ref: 'one', state: 'new' }] },
+    { label: 'count(1): running', names: [{ name: 'n', ref: 'one', state: 'new' }] },
   ]}
   objects={[{ id: 'two', type: 'int', value: '2' }, { id: 'one', type: 'int', value: '1' }]} />
 <Fragment slot="guide">
-Read frames from oldest to newest: the new `n` binding belongs to a second call, and the first call has not finished.
+**Components.** Two frame boxes, oldest first, and the integers `2` and `1`. The highlighted `n` binding is new.
+
+**How information moves.** Control moved from `count(2)` into `count(1)`. The older frame is untouched and still holds `n = 2`.
+
+**What each step means.** The call depth is now 2. The first call has not finished, so its addition is still pending.
+
+**Why it is drawn this way.** Listing frames oldest to newest matches the order in which calls must finish, newest first.
 </Fragment>
 </Figure>
 </Step>
+
 <Step title="3. Reach count(0)">
+
+```python {3}
+def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n - 1)
+
+print(count(2))
+```
+
+`count(0)` takes the base case and executes `return 0`. This is the deepest point of the program.
+
 <Figure caption="Peak depth includes the base case" alt="Three count frames remain active; count(0) can return without making another call.">
 <MemoryDiagram alt="Frames count(2), count(1), and count(0) refer to integers 2, 1, and 0."
   frames={[
     { label: 'count(2): waiting', names: [{ name: 'n', ref: 'two' }] },
     { label: 'count(1): waiting', names: [{ name: 'n', ref: 'one' }] },
-    { label: 'count(0): base case', names: [{ name: 'n', ref: 'zero', state: 'new' }] },
+    { label: 'count(0): returning 0', names: [{ name: 'n', ref: 'zero', state: 'new' }] },
   ]}
   objects={[{ id: 'two', type: 'int', value: '2' }, { id: 'one', type: 'int', value: '1' }, { id: 'zero', type: 'int', value: '0' }]} />
 <Fragment slot="guide">
-Count all three boxes: the base-case call still needs a frame, but it returns zero instead of growing the chain.
+**Components.** Three frame boxes and the integers `2`, `1`, `0`. The new `n` belongs to the base-case call.
+
+**How information moves.** No new call starts. The base case hands the value `0` back to the caller below it.
+
+**What each step means.** Peak depth is 3, one more than the starting input. The base case still needs its own frame.
+
+**Why it is drawn this way.** Seeing all three frames at once shows that a base case does not save the calls before it.
 </Fragment>
 </Figure>
 </Step>
+
 <Step title="4. Return from count(0)">
+
+```python {4}
+def count(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + count(n - 1)
+
+print(count(2))
+```
+
+`count(1)` resumes at line 4 with the returned `0` and computes `1 + 0`. Its `n` is still 1; only its status changed.
+
 <Figure caption="Returning releases active call state" alt="count(0) has returned zero; count(1) resumes while count(2) still waits.">
 <MemoryDiagram alt="Only count(2) and count(1) remain active after count(0) returns."
   frames={[
     { label: 'count(2): waiting', names: [{ name: 'n', ref: 'two' }] },
-    { label: 'count(1): resumes with 0', names: [{ name: 'n', ref: 'one', state: 'changed' }] },
+    { label: 'count(1): resumed with 0', names: [{ name: 'n', ref: 'one' }] },
   ]}
   objects={[{ id: 'two', type: 'int', value: '2' }, { id: 'one', type: 'int', value: '1' }]} />
 <Fragment slot="guide">
-Notice the missing third frame: `count(1)` can now return one, then `count(2)` returns two, removing waiting state in reverse order.
+**Components.** Two frame boxes remain. The `count(0)` frame is gone, and no binding is highlighted because no binding changed.
+
+**How information moves.** The value `0` flows from the finished call into the line that was waiting for it in `count(1)`.
+
+**What each step means.** `count(1)` can now return 1, then `count(2)` returns 2. Waiting state is released in reverse order.
+
+**Why it is drawn this way.** The missing third box is the point: a finished call gives its frame back, so depth falls as fast as it rose.
 </Fragment>
 </Figure>
 </Step>
@@ -224,7 +338,7 @@ print(count(2))
 
 ## Code laboratory
 
-Outputs were checked with **CPython 3.13.1** on macOS; all Python cells and exercise solutions also passed on the browser runtime, **Pyodide with CPython 3.14.2**. The C example uses **Apple Clang 16.0.0**, C17, with optimization disabled. Run Python cells independently; no example changes the recursion limit or deliberately exhausts native memory.
+Outputs were checked with **CPython 3.13.1** on macOS; all Python cells and exercise solutions also passed on the browser runtime, **Pyodide with CPython 3.14.2**. The C examples use **Apple Clang 16.0.0** (arm64, Darwin 25.6.0), C17, with optimization disabled. Run Python cells independently. The runnable cells never change the recursion limit or exhaust native memory. Sections 5 and 6 show static output from deliberate crashes; run those only in a terminal you can afford to lose a process in.
 
 ### 1. Minimal and debugging: a base case that is never reached
 
@@ -279,7 +393,7 @@ print(count_iterative(5000))
 5000
 ```
 
-**Execution flow:** each repetition changes two variables and returns to the loop condition. Depth stays constant. The recursive version needs O(n) active frames; this loop uses O(1) variables and both perform O(n) steps. For this particular toy function, simply returning `n` after validation is another implementation; the loop demonstrates the transformation.
+**Execution flow:** each repetition changes two variables and returns to the loop condition. Depth stays constant. The recursive version keeps n frames waiting at its peak. This loop keeps a fixed number of variables, no matter how large n is. Both take about n steps. For this particular toy function, simply returning `n` after validation is another implementation; the loop demonstrates the transformation.
 
 ### 3. Advanced: local bytes matter too
 
@@ -352,17 +466,132 @@ folder budget exceeded
 
 **Execution flow:** folder 0 schedules 1 and 2; the worklist visits 2, then 1, then 3. The failing run rejects scheduling folder 3. It never returns a partial count as success. The input already occupies memory; this budget bounds additional traversal work, not input loading.
 
-For n folders, traversal takes O(n) time and up to O(n) pending entries. Recursion uses O(h) active frames for tree height h. An explicit list moves storage into ordinary Python objects; it does not make memory unlimited. A generator-based traversal can avoid eagerly storing all siblings, but still needs its own resource policy.
+The **height** of a tree is the number of folders on its longest path from the root down to a leaf. A chain of 20,000 folders has height 20,000, and a tree where every folder has two children and every path is 10 folders long has height 10. For n folders, traversal does work proportional to n and can hold up to n pending entries. Recursion keeps one active frame per level, so it needs as many frames as the tree's height. An explicit list moves storage into ordinary Python objects; it does not make memory unlimited. A generator-based traversal can avoid eagerly storing all siblings, but still needs its own resource policy.
+
+### 5. Native overflow: watching the stack run out
+
+The Python examples above never reach the guard page. This C program does. Each call to `recurse` needs a 4 KiB local array and never returns. Running it under `ulimit -s 512` lowers the stack limit to 512 KiB for that shell, so the crash comes quickly. `ulimit -s` counts in KiB. `volatile` stops the compiler from deleting the unused array, and `fflush` makes the last printed depth survive the crash.
+
+```sh title="macOS or Linux terminal, in a writable working directory"
+cat > overflow.c <<'C'
+#include <stdio.h>
+
+static unsigned long recurse(unsigned long depth) {
+    volatile unsigned char scratch[4096];
+    scratch[0] = (unsigned char)depth;
+    if (depth % 100 == 0) {
+        printf("depth %lu\n", depth);
+        fflush(stdout);
+    }
+    return recurse(depth + 1) + scratch[0];
+}
+
+int main(void) {
+    return (int)recurse(1);
+}
+C
+cc -std=c17 -O0 -o overflow overflow.c
+sh -c 'ulimit -s 512; ./overflow > out.txt; echo "exit: $?"; tail -n 1 out.txt'
+rm -f overflow overflow.c out.txt
+```
+
+```text title="Observed output, Apple Clang 16.0.0, macOS (Darwin 25.6.0); shell wording differs on Linux"
+sh: line 1: 40855 Segmentation fault: 11  ./overflow > out.txt
+exit: 139
+depth 100
+```
+
+Read it in three parts. `Segmentation fault` is the shell's name for `SIGSEGV`. Exit status 139 is 128 plus signal number 11, the shell's convention for "killed by signal 11". The last printed depth is 100 because the program prints every 100 calls and died before reaching 200. With 512 KiB and about 4.1 KiB per frame, you expect about 125 frames. Before the crash there was no exception, no message and no chance to clean up. That is what native exhaustion looks like. A Python `RecursionError` looks like none of this.
+
+On Linux, expect the same signal and exit code 139. The default `ulimit -s` is usually 8192 KiB on both systems (this macOS machine reports 8176).
+
+### 6. Debugging aid: `faulthandler`
+
+A **core dump** is a file the operating system can write when a process crashes; debuggers read it. Python's `faulthandler` module needs no core file. After `faulthandler.enable()`, a fatal signal such as `SIGSEGV` makes Python print the Python-level stack to standard error before the process dies. You can also start any script with `python3 -X faulthandler script.py`.
+
+This demo causes a segmentation fault on purpose by reading address 0 through `ctypes`. It is not a stack overflow; it shows what the diagnostic output looks like.
+
+```python title="crash.py (static: this terminates the process)"
+import ctypes
+import faulthandler
+
+faulthandler.enable()
+
+
+def read_null() -> None:
+    ctypes.string_at(0)
+
+
+read_null()
+```
+
+```text title="Observed CPython 3.13.1, macOS; paths and thread id vary"
+Fatal Python error: Segmentation fault
+
+Current thread 0x00000001f6df6180 (most recent call first):
+  File "/Library/Frameworks/Python.framework/Versions/3.13/lib/python3.13/ctypes/__init__.py", line 538 in string_at
+  File "/path/to/crash.py", line 8 in read_null
+  File "/path/to/crash.py", line 11 in <module>
+```
+
+The process exited with status 139. When a real native overflow happens inside a deep Python call chain, the same dump lists the Python frames that were active, newest first. Dozens of identical lines mean repeated recursion; one line inside a C extension points at that extension.
 
 ## Mental model
 
-**Budget the work that is waiting, not the work already finished.** Deep recursion retains waiting calls; a loop reuses call state; a worklist makes waiting work explicit. This is a simplification: actual byte usage also depends on the runtime and the contents of each frame.
+> **Peak stack use = deepest chain of unfinished calls × size of each frame.**
+
+Test the rule by changing one factor at a time. Make the input deeper and the first factor grows. Add a 4 KiB local array and the second factor grows. Call a function a million times in a loop and neither factor changes, because each call finishes before the next starts.
+
+A loop reuses one set of variables. A worklist keeps waiting work in an ordinary list. Both change where waiting work is stored, so you must bound the list instead. This rule is a simplification: real frames differ in size, and other calls share the same stack.
 
 ## How it works underneath
 
 Native code adjusts a **stack pointer**, the machine's current stack-position marker, as it reserves and releases stack storage. The operating system controls which memory regions are accessible. A **guard page** is an inaccessible memory page placed at a stack boundary to detect access beyond usable storage. A page is a fixed-size unit of memory protection.
 
 An access into protected memory produces a fault rather than a normal function return. On Linux, reaching `RLIMIT_STACK` produces `SIGSEGV`, a signal reporting an invalid memory access. That signal can also have other causes, so its name alone does not diagnose stack overflow. See [getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html) and [thread guard areas](https://man7.org/linux/man-pages/man3/pthread_attr_setguardsize.3.html); these details describe Linux, not universal OS behavior.
+
+<Figure caption="A native stack growing toward its guard page" alt="Vertical diagram of one thread's native stack. Low addresses are at the top and high addresses at the bottom. At the top is a hatched guard page. Below it is unused stack space. Below that, filled from the bottom up, are four frames: main (small), parse (small), scan (about 4 KiB, a large local array) and a new frame being pushed. A stack pointer arrow marks the top edge of the newest frame. A bracket on the right labeled RLIMIT_STACK spans from the guard page to the stack base.">
+<svg viewBox="0 0 380 310" role="img" aria-labelledby="native-stack-title" class="w-full h-auto max-w-md mx-auto block">
+  <title id="native-stack-title">A native stack grows toward low addresses until it touches the guard page</title>
+  <text x="10" y="14" font-size="11" class="fill-fg-muted">low addresses</text>
+  <text x="10" y="304" font-size="11" class="fill-fg-muted">high addresses (stack base)</text>
+  <defs>
+    <pattern id="ns-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="6" class="stroke-fg-subtle" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <rect x="40" y="22" width="170" height="26" fill="url(#ns-hatch)" class="stroke-fg" stroke-width="1.5"/>
+  <text x="222" y="39" font-size="12" class="fill-fg">guard page: any access faults</text>
+  <rect x="40" y="48" width="170" height="68" fill="none" class="stroke-border" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="125" y="86" font-size="12" text-anchor="middle" class="fill-fg-muted">unused stack space</text>
+  <rect x="40" y="116" width="170" height="30" class="stroke-accent" stroke-width="2" fill="var(--accent-soft)"/>
+  <text x="125" y="135" font-size="12" text-anchor="middle" class="fill-fg">new frame (about 48 B)</text>
+  <rect x="40" y="146" width="170" height="100" class="stroke-border" stroke-width="1.5" fill="var(--surface)"/>
+  <text x="125" y="192" font-size="12" text-anchor="middle" class="fill-fg">scan: 4,096 B array + about 48 B</text>
+  <rect x="40" y="246" width="170" height="20" class="stroke-border" stroke-width="1.5" fill="var(--surface)"/>
+  <text x="125" y="260" font-size="12" text-anchor="middle" class="fill-fg">parse (about 48 B)</text>
+  <rect x="40" y="266" width="170" height="20" class="stroke-border" stroke-width="1.5" fill="var(--surface)"/>
+  <text x="125" y="280" font-size="12" text-anchor="middle" class="fill-fg">main (about 32 B)</text>
+  <line x1="300" y1="116" x2="214" y2="116" class="stroke-accent" stroke-width="2"/>
+  <polygon points="214,116 222,112 222,120" class="fill-accent"/>
+  <text x="304" y="120" font-size="12" class="fill-accent" font-weight="600">stack pointer</text>
+  <path d="M26 22 L20 22 L20 286 L26 286" fill="none" class="stroke-fg" stroke-width="1.5"/>
+  <text x="14" y="160" font-size="11" class="fill-fg-muted" transform="rotate(-90 14 160)" text-anchor="middle">RLIMIT_STACK (total size)</text>
+  <text x="304" y="244" font-size="11" class="fill-fg-muted">growth: toward low</text>
+  <text x="304" y="258" font-size="11" class="fill-fg-muted">addresses (up)</text>
+</svg>
+<Fragment slot="guide">
+**Components.** One thread's native stack drawn as a column. At the top is a hatched **guard page**. Below it is unused space. Four frames fill the column from the bottom: `main`, `parse`, `scan` and a new frame. The arrow marks the **stack pointer**. The bracket on the left marks the stack's total size, `RLIMIT_STACK` for the main thread.
+
+**How information moves.** Each call moves the stack pointer toward low addresses (up in this picture) by the size of the new frame. Each return moves it back down. Nothing is copied; only the pointer moves.
+
+**What each step means.** The gap between the stack pointer and the guard page is the remaining budget. A frame bigger than the gap, such as another 4 KiB array, puts the pointer inside the guard page. The next access there faults, and the kernel sends `SIGSEGV`.
+
+**Why it is drawn this way.** The `scan` frame is drawn much taller than the others so that frame size is visible as a second factor next to depth. Sizes are illustrative, not measured.
+
+**Simplification.** Real frames also hold saved registers, return addresses and padding. The guard is one or more pages, not a thin strip, and on macOS and Linux the main thread's stack limit and a worker thread's stack are set by different mechanisms (see In practice).
+</Fragment>
+</Figure>
 
 CPython 3.11 changed many Python-to-Python calls to run inside the existing C evaluation loop. Each still needs Python execution state, but does not necessarily add a native C call. Thus Python frame depth and native stack bytes are different measurements ([CPython implementation notes](https://docs.python.org/3.13/whatsnew/3.11.html#inlined-python-function-calls)). Native extensions can introduce different call paths and limits.
 
@@ -381,7 +610,7 @@ Only unfinished calls accumulate. Calls that return before the next begins reuse
 </Callout>
 
 <Callout type="misconception" title="`RecursionError` proves the machine ran out of stack bytes">
-It reports an interpreter depth check. Native memory exhaustion is a different failure.
+It means a CPython guard tripped: either the Python depth limit or, since 3.12, the C recursion guard that protects the native stack. The process survived, so the native stack did not actually run out. A crash with `SIGSEGV`, or a `faulthandler` dump, is the evidence that it did.
 </Callout>
 
 <Callout type="misconception" title="More RAM fixes every stack overflow">
@@ -398,17 +627,23 @@ Write `count(2) = 1 + ?`, then `count(1) = 1 + ?`, then `count(0) = 0`. At the d
 
 ## In practice
 
-Reproduce the smallest failing input and retain its nesting depth. Inspect the traceback for repeated functions and whether arguments approach a stopping point. For native failures, inspect the call chain in a debugger and check for large local arrays; compiler optimization can change frame layout.
+Reproduce the smallest failing input and record its nesting depth. Then decide which failure you have. A Python traceback ending in `RecursionError` means a CPython guard tripped. Read the repeated function names and check whether the arguments approach a stopping point. A crash with `Segmentation fault`, exit status 139 or a `Fatal Python error` means native code crashed. It is a native stack overflow only if the backtrace shows a very deep or very large-framed call chain, because `SIGSEGV` has other causes.
 
-This read-only terminal command reports the Python setting. Its output can vary by installation and startup configuration; this run printed 1000. It is not a recommended application depth.
+These are the tools to reach for. The "Ran on" column says what was actually executed for this lesson; `lldb` and `threading.stack_size()` were run, and no `gdb` is installed on this machine.
 
-```sh title="Inspect the Python depth setting"
-python3 -c 'import sys; print(sys.getrecursionlimit())'
-```
+| Command | What it tells you | Ran on |
+|---|---|---|
+| `ulimit -s` | The stack limit, in KiB, that new processes started from this shell get for their main thread. `ulimit -s 512` lowers it for this shell only. | zsh and sh, macOS: printed 8176 |
+| `python3 -c 'import sys; print(sys.getrecursionlimit())'` | The Python depth guard. It says nothing about the C guard or bytes. | CPython 3.13.1: printed 1000 |
+| `python3 -X faulthandler script.py` or `faulthandler.enable()` | Prints the Python stack to standard error on a fatal signal. | CPython 3.13.1 (lab example 6) |
+| `threading.stack_size()` | The stack size, in bytes, that new Python threads will get. 0 means "use the platform default". `threading.stack_size(262144)` sets 256 KiB for threads created afterward. | CPython 3.13.1: printed 0, then 262144 |
+| `lldb -b -o run ./program` | Runs a native program under the debugger and stops at the fault. Add `-o "bt"` to print the call chain (a backtrace). `gdb` has the same `run` and `bt` commands. | Apple lldb-1600.0.39.3 |
 
-```text title="Observed CPython 3.13.1 setting; may vary"
-1000
-```
+Run under `lldb`, the 512 KiB overflow from example 5 stopped with `stop reason = EXC_BAD_ACCESS`, inside `___chkstk_darwin`, a macOS routine that probes the stack when a frame is large. That is a debugger's view of the same event the shell reported as `SIGSEGV`. For a crash that already happened, a debugger can read a core dump with `lldb -c <core-file> ./program` and `bt`. macOS and many Linux setups do not write core files unless you allow it with `ulimit -c unlimited`; this was not run here.
+
+Two limits are easy to confuse. `ulimit -s` and `RLIMIT_STACK` set the main thread's stack. Worker threads get their own stacks, sized by `threading.stack_size()` in Python or by the thread attributes in C. Python reports 0 for the default, which is the platform's choice and can differ from the main thread's limit. On Pyodide, the browser runtime, the stack belongs to the WebAssembly engine, so neither `ulimit` nor `threading.stack_size()` applies, and its recursion limit and depth capacity can differ from desktop CPython. This was not measured here; test on the runtime you ship to.
+
+The default of 1000 is a fixed, conservative constant. It lets ordinary programs run and stops a runaway recursion quickly, and it is not computed from your stack size.
 
 Test empty inputs, the accepted boundary, one beyond it, and a long narrow chain. Wide trees test worklist growth; deep trees test recursive depth. Keep both shapes in regression tests.
 
@@ -460,7 +695,8 @@ Trace the small cases first, then repair the bug and build the bounded traversal
 | Operation | Meaning |
 |---|---|
 | `sys.getrecursionlimit()` | Read the interpreter depth limit |
-| `except RecursionError` | Handle Python's reported depth failure |
+| `except RecursionError` | Handle a tripped CPython guard; the process is still alive |
+| `ulimit -s`, `faulthandler`, `threading.stack_size()` | Main-thread stack limit, crash dump, worker-thread stack size |
 | `pending.append(item)` / `pending.pop()` | Add work / take the most recently added work |
 | `sizeof scratch` in C | Size of the array here, not the whole frame |
 

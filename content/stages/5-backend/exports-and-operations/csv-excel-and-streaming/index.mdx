@@ -150,6 +150,7 @@ CSV does not carry a type declaration for each cell. A reader might infer that `
 | Column order | Emit one header, then fields in that same order. |
 | Missing values | Decide whether empty means missing or an empty string. Default `csv.writer` renders both `None` and `""` as empty fields. |
 | Text encoding | Use UTF-8, the mapping from characters to bytes used here. |
+| Byte order mark (BOM) | Plain `utf-8` for machine importers; `utf-8-sig` (adds a BOM) when people double-click the file in Excel. Decide per consumer. |
 | Dates and money | Name the timezone and currency; avoid locale-dependent strings for machine imports. |
 | Ordering | Use a stable, unique ordering key so repeated exports have a defined row order. |
 
@@ -157,18 +158,24 @@ For file-based CSV, open the text file with `encoding="utf-8", newline=""`. This
 
 ### Separate generation from delivery
 
-**Serialization** turns values into an agreed representation. **Streaming** delivers that representation in successive chunks instead of building the entire response body first. A **chunk** is one piece of bytes offered to the server; it need not match one network packet or one CSV record at the client.
+Start with one record. Producing the text `0001,"ACME, Inc."` is **serialization**: turning values into an agreed representation. Sending that text to the user is delivery. The two can happen at different times.
+
+Now picture a report of a million orders. If the code builds the whole file and then sends it, memory holds the whole file. If it sends pieces while it builds them, memory holds one piece. That second approach is **streaming**: delivering the representation in successive chunks. A **chunk** is one piece of bytes handed to the server. It need not match one network packet or one CSV record at the client.
 
 The application pipeline has four steps:
 
 1. Read a row or a bounded batch of rows from the source.
 2. Apply the schema: select columns and convert values deliberately.
 3. Serialize CSV text, then encode it to UTF-8 bytes.
-4. Yield bytes and wait for the consumer to request more.
+4. Yield the bytes, then pause until the response layer asks for the next chunk.
 
-**Lazy** production means work happens when the next item is requested. Calling a generator function creates an iterator; it does not run the body yet. Each `next` resumes the body until the next `yield`. This controls when rows are fetched, provided the source also reads incrementally.
+A generator makes that pause natural. Calling `csv_chunks(rows)` creates an iterator and runs no body code. The first `next` runs until the first `yield`; the second `next` resumes from there. Work happens only when the next item is requested, which is **lazy** production. This controls when rows are fetched, provided the source also reads incrementally.
 
-**Backpressure** is a downstream slowdown that makes upstream production wait. A server can stop requesting chunks when its output buffers fill. Application, database driver, server, and proxy buffers all matter: one eager layer can defeat the memory or latency benefit. A proxy is an intermediary that forwards requests and responses.
+Now suppose the user's connection is slow. Chunks would pile up in memory unless something makes production wait. That wait is **backpressure**: a slow consumer makes upstream production pause. In ASGI, the Python interface between an asynchronous web application and its server, the pause shows up as an `await send(chunk)` call that does not return while the server's output buffers are full. The generator is not resumed until it returns.
+
+WSGI, the older synchronous interface, is pull-based: the server loops over the iterable the application returns. ASGI is push-with-await: Starlette's `StreamingResponse` runs inside the application, iterates the generator itself, and awaits `send()` for each chunk. The diagram below shows the ASGI model.
+
+Every layer between the generator and the user has its own buffers: the database driver, the server, and any **proxy**. A proxy is an intermediary that forwards requests and responses. One eager layer can defeat the memory or latency benefit of a lazy generator.
 
 | Goal | Common wrong way | Working approach |
 |---|---|---|
@@ -184,37 +191,79 @@ The application pipeline has four steps:
 
 Our CSV examples preserve raw data for machine import. For human spreadsheet downloads, prefer XLSX with explicit string cells for untrusted text. In the lab, setting `data_type = "s"` after assigning the value overrides openpyxl's formula inference. Do not later reassign that cell's value without reapplying the policy. Keep genuinely numeric columns numeric after validating them.
 
+### Opening CSV in Excel
+
+Unicode has one more trap. A CSV file is only bytes, and nothing inside it says "this is UTF-8." Excel, when a person opens a BOM-less UTF-8 CSV by double-click, may guess a legacy code page and show `ZoÃ«` instead of `Zoë`. The guess depends on the Excel version and the operating system's locale, so test your users' setup.
+
+A **BOM**, byte order mark, is the three bytes `EF BB BF` at the start of the file. Excel treats them as a sign that the file is UTF-8. Python writes them when you encode with `utf-8-sig`.
+
+```python run title="excel_bom.py"
+text = "name\r\nZoë\r\n"
+plain = text.encode("utf-8")
+with_bom = text.encode("utf-8-sig")
+print(with_bom[:3])
+print("legacy guess:", plain.decode("cp1252").splitlines()[1])
+print("BOM present: ", with_bom.decode("utf-8-sig").splitlines()[1])
+print("naive reader:", repr(with_bom.decode("utf-8").splitlines()[0]))
+```
+
+```output
+b'\xef\xbb\xbf'
+legacy guess: ZoÃ«
+BOM present:  Zoë
+naive reader: '\ufeffname'
+```
+
+**Common mistake.** Adding a BOM to every CSV. The last line shows why: a machine importer that decodes with plain `utf-8` sees the header as `'\ufeffname'`, and a lookup for the column `name` fails. The BOM is therefore a per-consumer contract choice. Use plain UTF-8 for machine importers and `utf-8-sig` for files meant for Excel users. The `cp1252` decode here only simulates Excel's legacy guess; it does not run Excel.
+
 ## Diagrams and flows
 
-Read the sequence downward: the endpoint checks the request before the response starts, and the server then pulls records as it can send them.
+The first picture shows one export request under ASGI. Read it downward: the application validates before the response starts, and then `StreamingResponse` pushes each chunk with `await send()`.
 
-```mermaid caption="A generated CSV response, from validation to completion" alt="Sequence between client, server, endpoint, generator, and row source. Validation precedes headers. Repeated pulls fetch and encode rows before bytes reach the client."
+<Figure caption="A generated CSV response under ASGI, from validation to completion" alt="Sequence between client, server, StreamingResponse inside the app, generator, and row source. Validation precedes headers. In a loop, StreamingResponse calls next on the generator, the generator fetches bounded rows and returns bytes, StreamingResponse awaits send, and the server writes to the client. A note says send waits while server buffers are full, which is backpressure.">
+
+```mermaid alt="Sequence between client, server, StreamingResponse, generator, and row source."
 sequenceDiagram
   participant C as Client
   participant S as Server
-  participant E as Endpoint
+  participant R as StreamingResponse (in app)
   participant G as Generator
   participant D as Row source
   C->>S: 1. Request export
-  S->>E: 2. Invoke endpoint
-  E->>E: 3. Validate access and filters
-  E-->>S: 4. Return streaming response
-  S-->>C: 5. Send status and headers
-  loop Capacity available
-    S->>G: 6. Request next chunk
-    G->>D: 7. Fetch bounded rows
-    D-->>G: 8. Return rows
-    G-->>S: 9. Return encoded bytes
-    S-->>C: 10. Send body bytes
+  S->>R: 2. Call the app; endpoint validates and returns the response
+  R->>S: 3. await send(status and headers)
+  S-->>C: 4. Status and headers
+  loop Until the generator is exhausted
+    R->>G: 5. next(generator)
+    G->>D: 6. Fetch bounded rows
+    D-->>G: 7. Rows
+    G-->>R: 8. Encoded bytes
+    R->>S: 9. await send(body)
+    S-->>C: 10. Write body bytes
+    Note over R,S: send() waits while server buffers are full = backpressure
   end
-  S-->>C: 11. End response
+  R->>S: 11. await send(final empty body)
+  S-->>C: 12. End response
 ```
 
-The generator also emits the header record without fetching a data row. The source can hold one bounded batch, and the server may buffer several chunks. The arrows show responsibility, not a guarantee that each chunk appears immediately on the user's screen.
+<Fragment slot="guide">
+**Components.** Five participants. The client is the user's browser. The server is the ASGI server. `StreamingResponse` is Starlette code that runs inside the application. The generator is your `csv_chunks`. The row source is the database or other store.
+
+**How information moves.** Steps 1 to 4 end with the status and headers on the wire. In the loop, `StreamingResponse` is the driver: it calls `next(generator)` (step 5), the generator fetches a bounded batch and returns bytes (steps 6 to 8), and `StreamingResponse` awaits `send(body)` (step 9). The server writes to the client (step 10).
+
+**What each step means.** The note under the loop is the key idea. If the client is slow and the server's buffers are full, `send()` does not return. The loop is stuck at step 9, so step 5 is not reached and no more rows are fetched. That is backpressure.
+
+**Why it is drawn this way.** Putting `StreamingResponse` between the server and the generator shows who calls whom. In a WSGI server, the server itself would pull from the iterable. Under ASGI the application pushes and waits.
+
+**Simplification.** Operating system socket buffers and any proxy buffers are omitted. They sit after step 10 and can hide the pause from the generator for a while. The header record is also yielded by the generator without a row fetch.
+</Fragment>
+</Figure>
 
 Read this state diagram from the first dot: crossing into `Started` is the point after which the application cannot choose a different response status.
 
-```mermaid caption="The response boundary that makes streaming errors different" alt="A request starts in validation. It either rejects before headers or starts streaming. A started response can complete or abort, but cannot return to validation."
+<Figure caption="The response boundary that makes streaming errors different" alt="A request starts in validation. It either rejects before headers or starts streaming. A started response can complete or abort, but cannot return to validation.">
+
+```mermaid alt="State diagram: Validate, Rejected or Started, then Complete or Aborted."
 stateDiagram-v2
   [*] --> Validate: Request arrives
   Validate --> Rejected: Check fails
@@ -226,26 +275,197 @@ stateDiagram-v2
   Aborted --> [*]: Cancel and clean up
 ```
 
-An aborted CSV may still have a plausible header and several valid rows. The lifecycle therefore distinguishes “some bytes arrived” from “the export completed.”
+<Fragment slot="guide">
+**Components.** Five states: `Validate`, `Rejected`, `Started`, `Complete`, and `Aborted`. The filled dot is the start and each `[*]` on the right is the end.
 
-<Stepper title="Predict how far a lazy export has read">
-<Step title="Create the iterator">
-No body code has run. Rows fetched: **0**. Chunks returned: **0**. The full dataset remains at the source.
+**How information moves.** One request takes exactly one path. A failed check goes to `Rejected` and ends with an error response. A passed check goes to `Started`, which then ends in `Complete` or `Aborted`.
+
+**What each step means.** `Started` means the status line and headers have been sent. From there the application can only finish or abort; no arrow goes back to `Validate`.
+
+**Why it is drawn this way.** The missing back-arrow is the point: it is why a late database failure cannot become a clean 500 response. An aborted CSV can still hold a valid header and several valid rows, so "some bytes arrived" is different from "the export completed."
+
+**Simplification.** Client disconnects are folded into `Aborted`, and retries are not drawn.
+</Fragment>
+</Figure>
+
+<Stepper title="Trace lazy_csv.py: predict before pressing Next">
+<Step title="Line 22: create the iterator">
+
+**Predict first:** what is in `fetched`, and has any generator code run?
+
+```python {22}
+import csv
+from collections.abc import Generator, Iterable, Iterator
+from io import StringIO
+
+def csv_chunks(rows: Iterable[tuple[str, str]]) -> Generator[bytes, None, None]:
+    with StringIO(newline="") as buffer:
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(["order_id", "customer"])
+        yield buffer.getvalue().encode("utf-8")
+        for row in rows:
+            buffer.seek(0)
+            buffer.truncate(0)
+            writer.writerow(row)
+            yield buffer.getvalue().encode("utf-8")
+
+fetched: list[int] = []
+def source() -> Iterator[tuple[str, str]]:
+    for number in range(1, 4):
+        fetched.append(number)
+        yield (f"{number:04d}", "ACME, Inc.")
+
+stream = csv_chunks(source())
+print("created:", fetched)
+print("header:", next(stream))
+print("after header:", fetched)
+print("row:", next(stream))
+print("after row:", fetched)
+stream.close()
+```
+
+| State | Value |
+|---|---|
+| `fetched` | `[]` |
+| buffer contents | not created yet |
+| chunks yielded | **0** |
+
+Calling `csv_chunks(source())` builds two generator objects and runs neither body. The line `print("created:", fetched)` would show `[]`. The full dataset remains at the source.
 </Step>
-<Step title="Request the header">
-The generator writes and yields column names. Rows fetched: **0**. Chunks returned: **1**. Execution pauses at the first yield.
+<Step title="Line 24: request the header">
+
+**Predict first:** will asking for the first chunk fetch an order?
+
+```python {6-9}
+import csv
+from collections.abc import Generator, Iterable, Iterator
+from io import StringIO
+
+def csv_chunks(rows: Iterable[tuple[str, str]]) -> Generator[bytes, None, None]:
+    with StringIO(newline="") as buffer:
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(["order_id", "customer"])
+        yield buffer.getvalue().encode("utf-8")
+        for row in rows:
+            buffer.seek(0)
+            buffer.truncate(0)
+            writer.writerow(row)
+            yield buffer.getvalue().encode("utf-8")
+
+fetched: list[int] = []
+def source() -> Iterator[tuple[str, str]]:
+    for number in range(1, 4):
+        fetched.append(number)
+        yield (f"{number:04d}", "ACME, Inc.")
+
+stream = csv_chunks(source())
+print("created:", fetched)
+print("header:", next(stream))
+print("after header:", fetched)
+print("row:", next(stream))
+print("after row:", fetched)
+stream.close()
+```
+
+| State | Value |
+|---|---|
+| `fetched` | `[]` |
+| buffer contents | **`order_id,customer\r\n`** |
+| chunks yielded | **1** |
+
+`next(stream)` runs lines 6 to 9 and pauses at the first `yield` inside the `with` block. The loop on line 10 has not started, so `source()` has not been asked for anything.
 </Step>
-<Step title="Request the first order">
-The source supplies one order. The generator encodes it and pauses again. Rows fetched: **1**. Chunks returned: **2**. No later order has been requested in this one-row example.
+<Step title="Line 26: request the first order">
+
+**Predict first:** how many numbers will `fetched` hold after one more `next`?
+
+```python {10-14,18-20}
+import csv
+from collections.abc import Generator, Iterable, Iterator
+from io import StringIO
+
+def csv_chunks(rows: Iterable[tuple[str, str]]) -> Generator[bytes, None, None]:
+    with StringIO(newline="") as buffer:
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(["order_id", "customer"])
+        yield buffer.getvalue().encode("utf-8")
+        for row in rows:
+            buffer.seek(0)
+            buffer.truncate(0)
+            writer.writerow(row)
+            yield buffer.getvalue().encode("utf-8")
+
+fetched: list[int] = []
+def source() -> Iterator[tuple[str, str]]:
+    for number in range(1, 4):
+        fetched.append(number)
+        yield (f"{number:04d}", "ACME, Inc.")
+
+stream = csv_chunks(source())
+print("created:", fetched)
+print("header:", next(stream))
+print("after header:", fetched)
+print("row:", next(stream))
+print("after row:", fetched)
+stream.close()
+```
+
+| State | Value |
+|---|---|
+| `fetched` | **`[1]`** |
+| buffer contents | **`0001,"ACME, Inc."\r\n`** (reset first by `seek(0)` and `truncate(0)`) |
+| chunks yielded | **2** |
+
+The `for` on line 10 asks `source()` for one row, which runs lines 18 to 20 once and records `1`. The generator then resets the buffer, writes the row, and pauses on line 14. Orders 2 and 3 have not been requested.
 </Step>
-<Step title="Stop consuming">
-No next call means no next row. Explicitly closing the generator runs its cleanup. Production response code must arrange cleanup on cancellation as well as normal completion.
+<Step title="Line 28: stop consuming">
+
+**Predict first:** does the source ever fetch order 2?
+
+```python {28}
+import csv
+from collections.abc import Generator, Iterable, Iterator
+from io import StringIO
+
+def csv_chunks(rows: Iterable[tuple[str, str]]) -> Generator[bytes, None, None]:
+    with StringIO(newline="") as buffer:
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(["order_id", "customer"])
+        yield buffer.getvalue().encode("utf-8")
+        for row in rows:
+            buffer.seek(0)
+            buffer.truncate(0)
+            writer.writerow(row)
+            yield buffer.getvalue().encode("utf-8")
+
+fetched: list[int] = []
+def source() -> Iterator[tuple[str, str]]:
+    for number in range(1, 4):
+        fetched.append(number)
+        yield (f"{number:04d}", "ACME, Inc.")
+
+stream = csv_chunks(source())
+print("created:", fetched)
+print("header:", next(stream))
+print("after header:", fetched)
+print("row:", next(stream))
+print("after row:", fetched)
+stream.close()
+```
+
+| State | Value |
+|---|---|
+| `fetched` | `[1]` |
+| buffer contents | closed with the `with` block |
+| chunks yielded | **2** |
+
+No further `next` call means no further row. `stream.close()` raises `GeneratorExit` at the paused `yield`, which runs the `with` block's cleanup. Production response code must arrange this cleanup on cancellation as well as normal completion.
 </Step>
 </Stepper>
 
 ## Code laboratory
 
-Outputs were produced with **CPython 3.13.1**. Standard-library cells run in the browser. The two terminal programs use **openpyxl 3.1.5**, **Starlette 1.3.1**, and **HTTPX 0.28.1**; HTTPX supplies the in-process test client. They are included beside this lesson as `excel_demo.py` and `export_app.py`.
+Outputs were produced with **CPython 3.13.1**. Standard-library cells run in the browser. The two terminal programs use **openpyxl 3.1.5**, **Starlette 1.3.1**, and **httpx2 2.16.2**; httpx2 supplies the in-process test client that Starlette 1.3.1 asks for. They are included beside this lesson as `excel_demo.py` and `export_app.py`.
 
 ### 1. Minimal: round-trip difficult fields
 
@@ -320,6 +540,51 @@ after row: [1]
 
 **Alternative implementations.** A fresh `StringIO` per row is simpler and has the same memory growth bound. For throughput, collect a bounded number of encoded bytes before yielding. A batch-size target can be exceeded by one large record, so enforce field-size limits too.
 
+**Async version.** Starlette also accepts an asynchronous generator. This one reads from a fake async source with `async for` and shows the same laziness. The `await asyncio.sleep(0)` stands in for a non-blocking database read; a blocking call in its place would freeze the event loop. A synchronous generator like `csv_chunks` is instead advanced in Starlette's thread pool.
+
+```python run title="async_csv.py"
+import asyncio
+import csv
+from collections.abc import AsyncIterator
+from io import StringIO
+
+fetched: list[int] = []
+
+async def async_source() -> AsyncIterator[tuple[str, str]]:
+    for number in range(1, 4):
+        await asyncio.sleep(0)
+        fetched.append(number)
+        yield (f"{number:04d}", "ACME, Inc.")
+
+async def csv_chunks(rows: AsyncIterator[tuple[str, str]]) -> AsyncIterator[bytes]:
+    with StringIO(newline="") as buffer:
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(["order_id", "customer"])
+        yield buffer.getvalue().encode("utf-8")
+        async for row in rows:
+            buffer.seek(0)
+            buffer.truncate(0)
+            writer.writerow(row)
+            yield buffer.getvalue().encode("utf-8")
+
+async def main() -> None:
+    stream = csv_chunks(async_source())
+    print("header:", await anext(stream))
+    print("after header:", fetched)
+    print("row:", await anext(stream))
+    print("after row:", fetched)
+    await stream.aclose()
+
+asyncio.run(main())
+```
+
+```output
+header: b'order_id,customer\r\n'
+after header: []
+row: b'0001,"ACME, Inc."\r\n'
+after row: [1]
+```
+
 ### 3. Advanced: build typed Excel cells
 
 Run the following program locally after installing the packages listed in “In practice.” It saves a complete workbook to a temporary file, reopens it, and inspects values and types. The temporary file is deleted when the program finishes.
@@ -381,6 +646,8 @@ if __name__ == "__main__":
 ```
 
 **Execution flow.** `s` means string and `n` means numeric. The `=1+1` customer remains literal text. `data_only=False` lets the check detect accidentally stored formulas rather than returning their cached results. Formatting changes appearance; `#,##0` does not change the underlying number of cents.
+
+**Common mistake.** Assigning `cell.value = "=1+1"` on a normal cell and trusting the result. openpyxl infers a formula from the leading `=` and stores it as one. The cell then evaluates in Excel. Force `data_type = "s"` for untrusted text, as the lab does.
 
 **Construction choice.** A normal `Workbook()` supports revisiting cells and editing an existing layout. Write-only mode reduces retained cell data, but requires `create_sheet`, appending rows in order, and saving once. Set layout options such as frozen panes before appending. Reuse styles instead of constructing a unique style for every cell. These restrictions are documented in [openpyxl's optimized modes](https://openpyxl.readthedocs.io/en/3.1/optimized.html#write-only-mode).
 
@@ -455,6 +722,14 @@ invalid: 422
 
 **Testing boundary.** `TestClient` collects this body before returning it. This verifies the bytes and headers, not incremental delivery through a real server or proxy. Test the iterator separately for laziness, then test deployment with a slow client before claiming end-to-end streaming. Starlette accepts ordinary or asynchronous iterators; see its [response documentation](https://starlette.dev/responses/#streamingresponse).
 
+**Common mistake.** Putting a user-supplied or non-ASCII name into `Content-Disposition`. Header values are not free text. A server-chosen ASCII name such as `orders.csv` is the safe default. If a download name must contain non-ASCII characters, add the RFC 6266 `filename*` parameter, which percent-encodes UTF-8, and keep an ASCII `filename` as the fallback:
+
+```text
+Content-Disposition: attachment; filename="orders.csv"; filename*=UTF-8''Zo%C3%AB%20orders.csv
+```
+
+Python's `urllib.parse.quote(name, safe="")` produces that percent-encoding. Never let a request choose the name without validating it, because path separators and quotes in a filename are an injection risk.
+
 ### 5. Debugging demonstration: why rows repeat
 
 A user reports “the header repeats, and older orders appear again.” Inspect consecutive chunks, not just the final spreadsheet. This deliberately buggy buffer never discards old contents.
@@ -489,9 +764,13 @@ The debugging procedure is: capture two adjacent chunks; check whether the secon
 
 ## Mental model
 
-**An export is a pipe with a format contract. Bound every reservoir in the pipe, and know when the first bytes become a promise.**
+> **Memory rule:** Memory is the largest thing any layer holds at once. A generator only helps if every layer before it also holds just one batch.
+>
+> **Status rule:** Once the status line and headers are sent, the status cannot change. Check everything you can before that point.
 
-This is a simplification: operating systems and servers add their own buffers. “One row at a time” describes your generator, not the whole machine. For XLSX, the pipe also contains a construction stage that must finish the workbook package.
+Use the two rules as a checklist: for each layer, ask what it holds at its peak, and ask what can still fail after the headers go out.
+
+These rules are a simplification: operating systems and servers add their own buffers. “One row at a time” describes your generator, not the whole machine. For XLSX, the pipe also contains a construction stage that must finish the workbook package.
 
 ## How it works underneath
 
@@ -505,13 +784,46 @@ For an illustrative estimate, one million rows averaging 200 encoded bytes produ
 
 XLSX packages worksheet XML and other metadata inside a ZIP archive. The finished archive includes directory information used to find its entries. With openpyxl's usual save workflow, build and finalize the file before offering it for download. Write-only worksheet construction does not make an unfinished workbook usable by Excel.
 
+Here are the real parts of the workbook that `excel_demo.py` saves. `unzip -l` lists the files inside the archive. The dates and byte counts vary by run.
+
+```text title="unzip -l orders.xlsx (openpyxl 3.1.5)"
+Archive:  orders.xlsx
+  Length      Date    Time    Name
+---------  ---------- -----   ----
+      205  11-17-2026 18:20   docProps/app.xml
+      459  11-17-2026 18:20   docProps/core.xml
+    10140  11-17-2026 18:20   xl/theme/theme1.xml
+     1035  11-17-2026 18:20   xl/worksheets/sheet1.xml
+     2847  11-17-2026 18:20   xl/styles.xml
+      534  11-17-2026 18:20   _rels/.rels
+      553  11-17-2026 18:20   xl/workbook.xml
+      507  11-17-2026 18:20   xl/_rels/workbook.xml.rels
+      983  11-17-2026 18:20   [Content_Types].xml
+---------                     -------
+    17263                     9 files
+```
+
+The listing is read from the ZIP **central directory**, a table of entries written at the very end of the archive. A reader looks there first. Until `book.save` finishes and writes it, the file is not a valid archive, which is why the workbook must be finalized before download.
+
+The worksheet XML shows how cell types are stored. This is the row for `=1+1` after `data_type = "s"`, contrasted with the same value when openpyxl is left to infer the type:
+
+```text title="xl/worksheets/sheet1.xml excerpt, openpyxl 3.1.5"
+Forced to text (data_type = "s"):
+<c r="B3" t="inlineStr"><is><t>=1+1</t></is></c>
+
+Left to inference (a formula):
+<c r="B2"><f>1+1</f><v /></c>
+```
+
+The first form is a string cell, so Excel shows the characters `=1+1`. The second has an `<f>` formula element, so Excel evaluates it. (The two excerpts come from two separate runs, so their cell references, `B3` and `B2`, differ.)
+
 Saving to `BytesIO`, a binary buffer in memory, still retains the complete resulting archive. Sending that buffer in chunks changes delivery, not construction memory. For a large workbook, save to a private temporary file and return a `FileResponse` after saving succeeds. Use the XLSX media type `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`. Keep the file until delivery finishes, clean it after failures, and remove abandoned files after a defined retention period.
 
 ### Headers establish the failure boundary
 
 ASGI, the interface between an asynchronous Python web application and its server, separates a response-start event from body events. In the tested Starlette version, `StreamingResponse` sends the start event before iterating its body. A later database failure therefore cannot be converted into a fresh JSON error with a different status. Abort the response, record the failure, and never append an error message as if it were another data row.
 
-The iterator waits between sends. A synchronous iterator is advanced through Starlette's thread pool; an asynchronous iterator should await asynchronous work. Blocking database calls inside an async generator still block its event loop. Thread-bound database connections also need care: do not assume successive synchronous pulls always execute on one thread.
+`StreamingResponse` awaits `send()` between chunks, and that wait is where backpressure appears. A synchronous iterator is advanced through Starlette's thread pool, so a blocking read there does not freeze the event loop. An asynchronous iterator (see the async version in example 2) runs on the event loop and should await asynchronous work. Blocking database calls inside an async generator still block its event loop. Thread-bound database connections also need care: do not assume successive synchronous pulls always execute on one thread.
 
 ## Misconceptions
 
@@ -541,20 +853,20 @@ Draw three columns: fetched rows, serialized bytes, and sent bytes. A fetch-all 
 
 ## In practice
 
-From this lesson's directory, create an isolated environment and install the tested versions. These commands work on macOS with zsh; no Linux-specific tools are needed. Package installation prints environment-dependent progress, while the two programs print the deterministic output shown above.
+From this lesson's directory, create an isolated environment and install the tested versions. These commands work on macOS with zsh; no Linux-specific tools are needed. Package installation prints environment-dependent progress, while the two programs print the deterministic output shown above and nothing on stderr when run with these pinned versions.
 
 ```bash title="Local setup and execution"
 python3 -m venv .venv
-.venv/bin/python -m pip install openpyxl==3.1.5 starlette==1.3.1 httpx==0.28.1
+.venv/bin/python -m pip install openpyxl==3.1.5 starlette==1.3.1 httpx2==2.16.2
 .venv/bin/python excel_demo.py
 .venv/bin/python export_app.py
 ```
 
-`venv` isolates dependencies. Pinning versions makes the exercise reproducible. The workbook test checks stored cell types; it does not launch Excel. Confirm presentation in the spreadsheet applications your users actually use, especially non-ASCII names, leading zeros, and formula-like text.
+`venv` isolates dependencies. Pinning versions makes the exercise reproducible. `httpx2` is the package Starlette 1.3.1 asks for; with the older `httpx` 0.28.1, `export_app.py` also prints a `StarletteDeprecationWarning` to stderr, because `starlette.testclient` now deprecates that pairing. The workbook test checks stored cell types; it does not launch Excel. Confirm presentation in the spreadsheet applications your users actually use, especially non-ASCII names, leading zeros, and formula-like text.
 
 For a real data source, choose the consistency promise. **Snapshot consistency** means every row reflects one logical database view. A stable ordering key alone does not provide that: updates during a multi-batch export can still change values. Long snapshots can occupy database resources; a finished report job may be a better boundary.
 
-Keep access checks and field selection beside query construction. Do not reuse a screen's pagination logic without checking whether it silently caps the export. Whitelist exported columns and use a server-chosen filename. Logs should record counts, duration, completion, and a request identifier without copying customer data.
+Keep access checks and field selection beside query construction. Do not reuse a screen's pagination logic without checking whether it silently caps the export. Whitelist exported columns and use a server-chosen ASCII filename. If a name must include non-ASCII or user-derived text, encode it with the RFC 6266 `filename*=UTF-8''...` form shown in example 4. Logs should record counts, duration, completion, and a request identifier without copying customer data.
 
 Test cancellation explicitly. A `finally` block runs when its generator unwinds or closes; simply writing one does not prove the framework closes every nested resource immediately. Scope cursors and files to an owner that handles normal completion, errors, and disconnects. A deferred cleanup callback alone cannot guarantee cleanup after a process crash.
 

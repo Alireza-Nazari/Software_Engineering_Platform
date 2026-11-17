@@ -1,9 +1,10 @@
-// Run from the repository root with Node.js 22.23.4+ and the installed Playwright dependency.
+// Run from the repository root with Node.js 22.18+ (native TypeScript type stripping) and the installed Playwright dependency.
+// Usage: node content/stages/5-backend/html/focus-keyboard-contrast/verify-browser.ts [save.html|skip.html|profile.html|broken-save.html|jumpy.html|inspect-focus|events]
 // All temporary browser files stay inside this lesson and are removed after the run.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium, type Browser, type Page } from '@playwright/test';
 
 const folder = dirname(fileURLToPath(import.meta.url));
@@ -13,7 +14,7 @@ const examples = new Map(
     .map((match): [string, string] => [match[1], match[2]]),
 );
 const selected = process.argv[2];
-const names = ['save.html', 'skip.html', 'profile.html', 'inspect-focus'];
+const names = ['save.html', 'skip.html', 'profile.html', 'broken-save.html', 'jumpy.html', 'inspect-focus', 'events'];
 if (selected && !names.includes(selected)) throw new Error(`Choose one of: ${names.join(', ')}`);
 
 async function focus(page: Page): Promise<string> {
@@ -43,15 +44,72 @@ async function assertRing(page: Page): Promise<void> {
   assert.equal(outline.visible, true);
 }
 
+// Load pages from real files: fragment links (the skip link) do not move focus on data: URLs.
+async function openPage(page: Page, html: string): Promise<void> {
+  const file = join(scratch, `page-${Math.random().toString(36).slice(2)}.html`);
+  writeFileSync(file, html);
+  await page.goto(pathToFileURL(file).href);
+}
+
 async function runExample(page: Page, name: string): Promise<void> {
-  const html = examples.get(name === 'inspect-focus' ? 'save.html' : name);
+  const html = examples.get(name === 'inspect-focus' || name === 'events' ? 'save.html' : name);
   assert.ok(html, `Missing complete HTML block for ${name}`);
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+  await openPage(page, html);
   await page.keyboard.press('Tab');
 
-  if (name === 'save.html' || name === 'inspect-focus') {
+  if (name === 'events') {
+    await assertFocus(page, 'save');
+    await page.evaluate(() => {
+      const log: string[] = [];
+      (window as unknown as { log: string[] }).log = log;
+      for (const type of ['keydown', 'keyup', 'click']) {
+        document.querySelector('#save')?.addEventListener(type, event => {
+          log.push(event instanceof KeyboardEvent ? `${type} ${event.key === ' ' ? 'Space' : event.key}` : type);
+        });
+      }
+    });
+    const read = () => page.evaluate(() => (window as unknown as { log: string[] }).log.splice(0));
+    await page.keyboard.press('Enter');
+    const enter = await read();
+    await page.keyboard.press('Space');
+    const space = await read();
+    assert.deepEqual(enter, ['keydown Enter', 'click', 'keyup Enter']);
+    assert.deepEqual(space, ['keydown Space', 'keyup Space', 'click']);
+    console.log(`Enter on a button: ${enter.join(' -> ')}`);
+    console.log(`Space on a button: ${space.join(' -> ')}`);
+    const nativeTree = await page.locator('#save').ariaSnapshot();
+    await openPage(page, examples.get('broken-save.html') ?? '');
+    const divTree = await page.locator('#save').ariaSnapshot();
+    assert.equal(divTree, nativeTree);
+    console.log(`Accessibility snapshot, native button: ${nativeTree}`);
+    console.log(`Accessibility snapshot, div role="button": ${divTree}`);
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+    assert.notEqual(await focus(page), 'save');
+    console.log('Tab x2 on the div page never focuses #save');
+  } else if (name === 'broken-save.html') {
+    await assertFocus(page, 'cancel');
+    const outline = await page.locator('#cancel').evaluate(e => getComputedStyle(e).outlineStyle);
+    assert.equal(outline, 'none');
+    await page.keyboard.press('Tab');
+    assert.notEqual(await focus(page), 'save');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+    assert.notEqual(await focus(page), 'save');
+    await page.locator('#save').click();
+    assert.equal(await page.locator('#message').textContent(), 'Saved locally.');
+    console.log('Tab: cancel (outline: none); Tab: leaves the page; #save never focused; mouse click: Saved locally.');
+  } else if (name === 'jumpy.html') {
+    const order: string[] = [await focus(page)];
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.press('Tab');
+      order.push(await focus(page));
+    }
+    assert.deepEqual(order, ['phone', 'name', 'email', 'send']);
+    console.log(`Tab order: ${order.join(' -> ')} (visual order: name, email, phone, send)`);
+  } else if (name === 'save.html' || name === 'inspect-focus') {
     await assertFocus(page, 'save');
     await assertRing(page);
     if (name === 'inspect-focus') {

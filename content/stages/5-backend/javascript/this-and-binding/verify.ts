@@ -26,7 +26,7 @@ function fences(source) {
 }
 
 async function checkOutput(code, expected, label) {
-  const direct = capture(code, label);
+  const direct = capture(transform(code, { transforms: ['typescript'], production: true }).code, label);
   assert.equal(direct.output.join('\n'), expected.trimEnd(), label + ': direct output');
   // Match the browser runner's strict async-function wrapper and type stripping.
   const transformed = transform(code, { transforms: ['typescript', 'imports'], production: true }).code;
@@ -65,14 +65,23 @@ if (args.length) {
 } else {
   const blocks = fences(read('index.mdx'));
   let cells = 0;
+  let traceCell = '';
+  const stepperCopies: string[] = [];
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     if (!['ts', 'js', 'javascript'].includes(block.lang)) continue;
+    if (block.lang === 'js' && !/\brun\b/.test(block.meta)) {
+      // Stepper display copies must match the trace cell exactly.
+      stepperCopies.push(block.code);
+      continue;
+    }
     assert(/\brun\b/.test(block.meta), 'An executable cell must be runnable');
+    if (block.meta.includes('trace-receiver.ts')) traceCell = block.code;
     assert.equal(blocks[i + 1]?.lang, 'output', 'Every executable cell needs its output');
     await checkOutput(block.code, blocks[i + 1].code, 'cell ' + (++cells));
   }
   assert(cells > 0, 'No lesson cells discovered');
+  assert(stepperCopies.length > 0 && stepperCopies.every((code) => code === traceCell), 'Stepper code must equal trace-receiver.ts');
 
   let quizPrograms = 0;
   for (const question of questions) {

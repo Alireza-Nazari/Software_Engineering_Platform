@@ -1,0 +1,633 @@
+---
+id: s3/ipc/shared-memory
+code: "3.12.04"
+title: "Shared memory between processes"
+description: "How two processes read and write the same bytes with no copying, what the kernel does to make that possible, and why you must add locks, layout rules and cleanup yourself."
+stage: 3
+module: ipc
+slug: shared-memory
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-17
+syllabusItems: [S3-M03-I055]
+prerequisites: [s3/ipc/unix-domain-sockets, s3/virtual-memory/memory-mapped-files]
+related: [s3/ipc/pipes, s3/ipc/message-queues]
+usedLater: []
+forwardRefs: [s3/ipc/message-queues]
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [ipc, shared-memory, mmap, posix, race-conditions, multiprocessing]
+objectives:
+  - "Explain how two processes can read the same bytes with no copy, in terms of page tables and physical pages."
+  - "Create, map, use and remove a POSIX shared memory object (`shm_open`, `ftruncate`, `mmap`, `shm_unlink`) and do the same with Python's `multiprocessing.shared_memory`."
+  - "Show a lost-update race on a shared counter and fix it with a lock."
+  - "Design a byte layout for shared data that uses offsets instead of pointers and that both sides can parse."
+  - "Choose between a pipe, a socket and shared memory for a given workload, and name the main risk of the choice."
+mastery:
+  recognize:
+    - "Spot a pointer, a missing lock or a missing `unlink` in code that uses shared memory."
+  explain:
+    - "Explain why shared memory is faster than a pipe, and what you give up in return."
+    - "Explain why the same shared block can sit at different virtual addresses in two processes."
+  implement:
+    - "Write a length-prefixed message and a simple ring buffer into a shared buffer."
+  debug:
+    - "Find a byte-order or layout disagreement between two programs that share a buffer."
+    - "Explain a lost update by writing out the interleaving of the two processes."
+  design:
+    - "Pick an IPC mechanism for a given workload and justify it with copy cost, coordination cost and failure behavior."
+  evaluate:
+    - "Judge whether a shared memory design handles creation, synchronization, layout and cleanup."
+references:
+  - title: "multiprocessing.shared_memory: Shared memory for direct access across processes"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/multiprocessing.shared_memory.html
+    section: "SharedMemory class: close(), unlink(), the size and track parameters"
+    version: "Python 3.13"
+    why: "The official description of the Python API used in this lesson, including the rule that unlink() is called once per block."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-17"
+  - title: "shm_open: open a shared memory object"
+    author: The Open Group (POSIX.1-2024, Issue 8)
+    type: spec
+    url: https://pubs.opengroup.org/onlinepubs/9799919799/functions/shm_open.html
+    section: "Description and example"
+    version: "POSIX.1-2024"
+    why: "The normative definition of shm_open: the leading slash rule, the zero initial size and the ftruncate then mmap example."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-17"
+  - title: "shm_overview(7): overview of POSIX shared memory"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man7/shm_overview.7.html
+    section: "Whole page"
+    version: "Linux man-pages (current online edition)"
+    why: "A short, readable list of the steps and a statement of how Linux stores these objects (tmpfs at /dev/shm) and how long they live."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-17"
+  - title: "mmap: map pages of memory"
+    author: The Open Group (POSIX.1-2024, Issue 8)
+    type: spec
+    url: https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html
+    section: "MAP_SHARED and MAP_PRIVATE"
+    version: "POSIX.1-2024"
+    why: "Defines exactly when a write through a mapping changes the underlying object and when it stays private."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-17"
+---
+
+## Why this matters
+
+Suppose a camera process produces 60 frames per second, each 8 MB, and a display process must show them. Sending them through a pipe copies 480 MB every second into the kernel and 480 MB back out. **Shared memory** removes both copies: the camera writes into a block of memory that the display process can already see. Databases, browsers, game engines and video pipelines use it for exactly this reason. The cost is that nothing protects you. Two processes can overwrite each other, read half-written data, or leave a block behind after they exit.
+
+## Where it fits
+
+In [Memory-mapped files and mmap](/learn/3-systems/virtual-memory/memory-mapped-files/) you saw that a process can connect part of its address space to a file. Shared memory uses the same machinery with one difference: the other end of the mapping is a block of RAM that several processes map at once. In [Unix domain sockets](/learn/3-systems/ipc/unix-domain-sockets/) the kernel carried your messages. Here you carry them yourself, and the kernel only provides the shared pages.
+
+```mermaid caption="Where shared memory sits among the IPC lessons" alt="Flowchart, left to right. Pipes, then named pipes, then Unix domain sockets all lead to shared memory, which leads to message queues and signals. Memory-mapped files also lead into shared memory."
+flowchart LR
+  P["Pipes<br/>3.12.01"] --> N["Named pipes<br/>3.12.02"] --> U["Unix domain sockets<br/>3.12.03"] --> THIS
+  M["Memory-mapped files<br/>3.11.05"] --> THIS
+  THIS["Shared memory<br/>3.12.04"] --> Q["Message queues<br/>3.12.05"] --> S["Signals<br/>3.12.06"]
+```
+
+## Intuitive explanation
+
+Picture two coworkers in different offices who need to share a table of numbers.
+
+- **Message channel (pipe, socket).** Each person writes the table on paper and sends it by courier. The courier is the kernel. Every delivery makes a new copy of the paper.
+- **Shared whiteboard.** Both offices have a window onto one whiteboard in a hallway. When Ana writes a number, Ben sees it a moment later. Nothing is copied.
+
+The whiteboard is much faster for big tables. But think about what is missing. Nobody tells Ben when Ana has finished writing. If both write the same cell at the same time, one number is lost. And the whiteboard stays in the hallway after both leave, until somebody cleans it.
+
+Those three missing things are this lesson's three problems: **coordination** (who writes when), **layout** (what goes where on the board) and **cleanup** (who erases it).
+
+Here is the smallest real example. A parent creates a block, writes `hello`, and starts a child process. The child opens the same block by name and changes the text:
+
+```python title="attach.py"
+from multiprocessing import Process, shared_memory
+
+
+def child(name):
+    shm = shared_memory.SharedMemory(name=name)   # attach to the existing block
+    print("child sees:", bytes(shm.buf[:5]))
+    shm.buf[:5] = b"HELLO"                       # write through the mapping
+    shm.close()
+
+
+if __name__ == "__main__":
+    shm = shared_memory.SharedMemory(create=True, size=16)
+    shm.buf[:5] = b"hello"
+    print("parent wrote:", bytes(shm.buf[:5]))
+    p = Process(target=child, args=(shm.name,))
+    p.start()
+    p.join()
+    print("parent now sees:", bytes(shm.buf[:5]))
+    shm.close()
+    shm.unlink()                                  # remove the name; memory freed
+```
+
+```text title="output (CPython 3.13.1, macOS)"
+parent wrote: b'hello'
+child sees: b'hello'
+parent now sees: b'HELLO'
+```
+
+The child never received the data in a message. It only received the block's name. The last line shows the child's write arriving in the parent with no copy and no call to send anything.
+
+## Core explanation
+
+### Definitions
+
+- **Shared memory** is memory that the kernel maps into the address spaces of two or more processes, so each can read and write the same bytes.
+- A **shared memory object** is a named kernel object that holds those bytes. A **name** such as `/sea_demo` lets unrelated processes find it.
+- **Mapping** (`mmap`) connects a range of a process's virtual addresses to the object. After that, an ordinary load or store on those addresses reaches the shared bytes.
+- A **race condition** is a bug whose outcome depends on the timing of the processes.
+
+### Four ways to get shared memory
+
+| Way | How processes find it | Typical use |
+|---|---|---|
+| POSIX shared memory: `shm_open` + `mmap` | A name like `/sea_demo` | Unrelated processes; the standard choice |
+| Anonymous shared mapping: `mmap(MAP_SHARED \| MAP_ANONYMOUS)` before `fork` | The child inherits the mapping | A parent and its children |
+| A mapped file with `MAP_SHARED` | The file path | Data that should also live on disk |
+| System V: `shmget` + `shmat` | A numeric key | Older code; same idea, different API |
+
+`MAP_ANONYMOUS` is a flag that most systems provide, but the POSIX standard does not require it. This lesson uses the first row, plus Python's wrapper around it.
+
+### The POSIX steps
+
+1. `shm_open(name, O_CREAT | O_RDWR, mode)` creates or opens the object and returns a file descriptor. A new object has size zero ([POSIX `shm_open`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/shm_open.html)).
+2. `ftruncate(fd, size)` gives it a size.
+3. `mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)` maps it. `MAP_SHARED` is what makes your writes reach the object. With `MAP_PRIVATE` your writes stay in your own copy ([POSIX `mmap`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html)).
+4. Use the memory like an array.
+5. `munmap` removes your mapping. `shm_unlink(name)` removes the name. Only after both are done for every process is the memory freed.
+
+Pass names that start with a slash and contain no other slash. That is the portable form; other forms are implementation-defined.
+
+### The wrong way and the right way
+
+| Goal | Wrong | Right |
+|---|---|---|
+| Update a shared counter | `v = read(); write(v + 1)` with no lock | Hold a lock (or use an atomic add) around the whole read-modify-write |
+| Point to a record inside the block | Store a pointer to it | Store its **offset** from the start of the block |
+| Free the block | Call only `close()` | Every process calls `close()`; one process calls `unlink()` once |
+| Pass a variable-size message | Write the bytes and hope the reader knows the length | Write a length first, then the bytes |
+
+### Coordination
+
+The kernel does not know what your bytes mean. It cannot tell that "read the counter, add one, write it back" is one logical step. Another process can run between your read and your write, and one of the two increments disappears.
+
+To make the step indivisible, use a **lock** or **semaphore** that both processes can reach, or an **atomic operation** such as an atomic add that the CPU executes as one step. Python's `multiprocessing.Lock` is an operating system lock that child processes can share. In C you can use a POSIX semaphore (`sem_open`) or a mutex configured as process-shared.
+
+<Callout type="deeper" title="Memory ordering">
+Locks do two jobs. They stop two processes from running a critical section at the same time, and they make writes before the unlock visible to the next process that takes the lock. Without a lock, a CPU or compiler may reorder stores, so a consumer can see a "ready" flag before the data it guards. Lock-free structures such as the ring buffer in the exercises need atomic operations with explicit ordering in C or Rust. Pure Python gives you no such guarantee.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="Two processes, two virtual addresses, one physical page" alt="Flowchart. Process A page table maps virtual address 0x1000 to physical frame 7. Process B page table maps virtual address 0x9000 to the same physical frame 7. Frame 7 is labeled shared page.">
+```mermaid alt="Flowchart: Process A virtual 0x1000 and Process B virtual 0x9000 each point through their own page table to physical frame 7, the shared page."
+flowchart LR
+  subgraph A["Process A"]
+    VA["virtual 0x1000"]
+  end
+  subgraph B["Process B"]
+    VB["virtual 0x9000"]
+  end
+  VA -->|"A's page table"| F["physical frame 7<br/>shared page"]
+  VB -->|"B's page table"| F
+```
+<Fragment slot="guide">
+**Components.** Two processes, each with its own page table, and one frame of physical RAM.
+
+**How information moves.** A store to 0x1000 in process A goes through A's page table to frame 7. A load from 0x9000 in process B goes through B's page table to the same frame. No system call and no copy happens.
+
+**Why it is drawn this way.** The two virtual addresses differ on purpose. The pages are shared, but the addresses are not, which is why a pointer written by A means nothing to B.
+
+**Simplification.** Real mappings cover many pages, and the frame number is chosen by the kernel.
+</Fragment>
+</Figure>
+
+The lifecycle of a POSIX shared memory object has a creator, a user and a cleaner. They are often three roles of two programs.
+
+```mermaid caption="Lifecycle of a POSIX shared memory object" alt="Sequence diagram with three participants: Writer, Kernel, Reader. Writer calls shm_open, ftruncate, mmap and writes bytes. Reader calls shm_open and mmap, then reads the same bytes and calls shm_unlink. The kernel frees the memory after the last unmap."
+sequenceDiagram
+  participant W as Writer
+  participant K as Kernel
+  participant R as Reader
+  W->>K: shm_open("/sea_demo", O_CREAT)
+  W->>K: ftruncate(fd, 4096)
+  W->>K: mmap(MAP_SHARED)
+  W->>W: store bytes (no system call)
+  R->>K: shm_open("/sea_demo")
+  R->>K: mmap(MAP_SHARED)
+  R->>R: load bytes (sees writer's data)
+  R->>K: shm_unlink("/sea_demo")
+  K-->>K: free memory after last munmap
+```
+
+Now the failure that shared memory invites. Two processes each add one to a counter that holds 5. Step through one bad schedule.
+
+<Stepper title="A lost update, one step at a time">
+<Step title="Start: the counter holds 5">
+
+```text
+shared counter: 5
+A: (idle)     B: (idle)
+```
+
+Both processes are about to run `v = counter; counter = v + 1`.
+</Step>
+<Step title="A reads">
+
+```text
+shared counter: 5
+A: v = 5      B: (idle)
+```
+
+A holds a private copy of 5 in its local variable `v`.
+</Step>
+<Step title="B reads before A writes">
+
+```text
+shared counter: 5
+A: v = 5      B: v = 5
+```
+
+The scheduler switched to B. B also reads 5. Both now hold a stale view.
+</Step>
+<Step title="A writes 6">
+
+```text
+shared counter: 6
+A: done       B: v = 5
+```
+
+A stores `5 + 1`. The counter is 6.
+</Step>
+<Step title="B writes 6">
+
+```text
+shared counter: 6
+A: done       B: done
+```
+
+B stores `5 + 1`, which overwrites A's result with the same value. Two increments ran and the counter moved by one. A lock around the read and the write would have forced B to wait and read 6.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All outputs below come from CPython 3.13.1 and Apple clang 16 on macOS (Darwin 25.6). None of these cells run in the browser, because they need real operating system processes. Run them in a terminal.
+
+### 1. Minimal: a child writes into the parent's block
+
+This is `attach.py` from the intuitive section. Run it with `python3 attach.py`. The output is shown there.
+
+### 2. Intermediate: the race and the fix
+
+Two processes each add one 200,000 times to a shared 8-byte counter. We run it twice: once with no lock, once with a `multiprocessing.Lock`.
+
+```python title="race.py"
+import struct
+from multiprocessing import Lock, Process, shared_memory
+
+N = 200_000
+
+
+def work(name, lock):
+    shm = shared_memory.SharedMemory(name=name)
+    for _ in range(N):
+        if lock is None:
+            (v,) = struct.unpack_from("q", shm.buf, 0)   # read
+            struct.pack_into("q", shm.buf, 0, v + 1)     # write: another process may have run in between
+        else:
+            with lock:
+                (v,) = struct.unpack_from("q", shm.buf, 0)
+                struct.pack_into("q", shm.buf, 0, v + 1)
+    shm.close()
+
+
+def run(use_lock):
+    shm = shared_memory.SharedMemory(create=True, size=8)
+    struct.pack_into("q", shm.buf, 0, 0)
+    lock = Lock() if use_lock else None
+    ps = [Process(target=work, args=(shm.name, lock)) for _ in range(2)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join()
+    (total,) = struct.unpack_from("q", shm.buf, 0)
+    shm.close()
+    shm.unlink()
+    return total
+
+
+if __name__ == "__main__":
+    print("expected:", 2 * N)
+    print("no lock: ", run(False))
+    print("lock:    ", run(True))
+```
+
+```text title="output (the no-lock number varies on every run)"
+expected: 400000
+no lock:  46367
+lock:     400000
+```
+
+**What happened.** `struct.pack_into` and `struct.unpack_from` use the shared buffer directly. Without the lock, most increments are lost, and the count changes from run to run (a second run printed 24253). With the lock, the result is exact every time. The lock costs speed, so a locked run is slower, but only the locked run is correct.
+
+### 3. Advanced: POSIX shared memory in C, between unrelated programs
+
+Two separate programs. The writer creates the object and exits. The reader opens it later.
+
+```c title="writer.c"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define NAME "/sea_demo"
+
+int main(void) {
+    int fd = shm_open(NAME, O_CREAT | O_RDWR, 0600);   /* create a named object */
+    if (fd < 0) { perror("shm_open"); return 1; }
+    if (ftruncate(fd, 4096) < 0) { perror("ftruncate"); return 1; }  /* give it a size */
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+    close(fd);                                          /* the mapping stays valid */
+    strcpy(p, "hello from the writer");
+    printf("writer: mapped at %p, wrote a message\n", (void *)p);
+    return 0;                                           /* exit: the object still exists */
+}
+```
+
+```c title="reader.c"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define NAME "/sea_demo"
+
+int main(void) {
+    int fd = shm_open(NAME, O_RDWR, 0);                 /* open the existing object */
+    if (fd < 0) { perror("shm_open"); return 1; }
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+    close(fd);
+    printf("reader: mapped at %p, read: %s\n", (void *)p, p);
+    munmap(p, 4096);
+    shm_unlink(NAME);                                   /* remove the name */
+    return 0;
+}
+```
+
+```bash title="build and run"
+cc -Wall -o writer writer.c && cc -Wall -o reader reader.c
+./writer && ./reader
+./reader
+```
+
+```text title="output (addresses vary on every run)"
+writer: mapped at 0x10226c000, wrote a message
+reader: mapped at 0x104394000, read: hello from the writer
+shm_open: No such file or directory
+```
+
+**Reading the output.** The writer had already exited when the reader ran, so the memory outlived the program that created it. The two programs mapped the block at different addresses (`0x10226c000` and `0x104394000`). The last line is the second `./reader`: the first reader unlinked the name, so the object no longer exists. On older Linux systems you may need to add `-lrt` when linking.
+
+### 4. Real-world: what a forgotten `unlink` looks like
+
+```python title="leak.py"
+from multiprocessing import shared_memory
+
+shm = shared_memory.SharedMemory(create=True, size=1024)
+print("created", shm.name, "size", shm.size)
+shm.close()
+# forgot shm.unlink()
+```
+
+```text title="output (the name varies; the warning text is shortened)"
+created psm_7bf3038c size 16384
+UserWarning: resource_tracker: There appear to be 1 leaked shared_memory objects to clean up at shutdown: {'/psm_7bf3038c'}
+```
+
+Two things appear here. Python's **resource tracker** notices the missing `unlink` and cleans up when the program exits, with a warning. That safety net is not something to rely on. Also, the requested size was 1024 bytes but `shm.size` is 16384: this Mac rounds up to a whole page (16 KiB on Apple silicon).
+
+### 5. Gotcha: a second `ftruncate` fails on macOS
+
+```c title="nm.c"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+int main(void) {
+    int fd = shm_open("/sea_demo2", O_CREAT | O_RDWR, 0600);
+    printf("first ftruncate:  %d\n", ftruncate(fd, 4096));
+    printf("second ftruncate: %d\n", ftruncate(fd, 8192));
+    perror("second");
+    shm_unlink("/sea_demo2");
+    return 0;
+}
+```
+
+```text title="output (macOS, Darwin 25.6)"
+first ftruncate:  0
+second ftruncate: -1
+second: Invalid argument
+```
+
+On macOS you can set the size of a shared memory object only once. Linux lets you resize it. Code that must run on both should choose the size once, in the creator, before anyone maps the object.
+
+## Mental model
+
+**A shared memory block is a hallway whiteboard, not a mailbox.** Nobody delivers messages and nobody guards the board. Everything you would get from a mailbox (order, ownership, "is it ready?") you build yourself, with locks and a layout.
+
+Two simplifications. First, a real board is a stretch of RAM pages, and the CPU cache keeps copies of it for speed; hardware keeps those caches in agreement, but your code still needs ordering rules. Second, the board is only shared between processes on one machine.
+
+## How it works underneath
+
+Each process has a **page table**: a map from virtual page numbers to physical frames. When `mmap(MAP_SHARED)` maps a shared memory object, the kernel makes the page-table entries in each process point at the same physical frames. The frames belong to the object, not to any process.
+
+Two consequences follow.
+
+1. **No system call per access.** After the mapping exists, a load or store is an ordinary memory instruction. The first touch of a page may cause a **page fault** while the kernel fills in the entry, as you saw in the page-faults lesson. After that, access runs at memory speed.
+2. **Addresses differ.** Each process chose its own free virtual range, so the same page can have different addresses in different processes. A pointer is just a virtual address and is meaningful in one address space only. Store an **offset** from the start of the block instead, and add each process's own base address when you read it.
+
+Where does the object live? On Linux, it is a file on a tmpfs mounted at `/dev/shm` ([`shm_overview(7)`](https://man7.org/linux/man-pages/man7/shm_overview.7.html)). The object stays until all processes have unmapped it and someone has removed it with `shm_unlink`, or until the machine reboots. That is the reason a forgotten `unlink` is a real leak.
+
+The synchronization tools also live in shared memory. A process-shared mutex or semaphore is itself a small structure in a shared page, and the kernel only steps in to put a process to sleep when the lock is taken.
+
+<Callout type="deeper" title="Python details worth knowing">
+`SharedMemory.size` may be larger than the size you ask for, because some platforms allocate whole pages ([Python docs](https://docs.python.org/3.13/library/multiprocessing.shared_memory.html)). Slice `buf` yourself if you need an exact length. Python 3.13 added a `track` parameter. By default the resource tracker watches each block and cleans up leaks. Pass `track=False` when another mechanism already owns the block's lifetime, to avoid duplicate cleanup. On Windows, `unlink()` does nothing, because the block is freed when the last handle closes.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="“Shared memory is shared between threads and processes the same way”">
+Threads in one process share all of the process's memory by default. Processes share nothing by default. You must ask the kernel for a shared block, and only that block is shared. Everything else in each process stays private.
+</Callout>
+
+<Callout type="misconception" title="“If I write to shared memory, the other process sees complete data”">
+The other process sees whatever bytes are there at the instant it reads. That can be half a message, or an old message with a new header. Shared memory has no message boundaries. Use a lock, or a protocol such as "write the data, then update a counter", to tell the reader when data is ready.
+</Callout>
+
+<Callout type="misconception" title="“Shared memory is always the fastest option”">
+It removes copying, but it adds locking, cache traffic and complexity. For small messages a socket is often fast enough and far simpler. Measure before choosing it.
+</Callout>
+
+<Callout type="misconception" title="“Closing the handle frees the block”">
+`close()` and `munmap` release your own view. The block and its name stay until `unlink` or `shm_unlink` removes the name and every process has unmapped it. A crash can leave the name behind.
+</Callout>
+
+<Callout type="still-confused" title="Still confused about different addresses?">
+Think of two people with their own phone books. Ana's book lists the shared whiteboard under "Room 12". Ben's book lists the same whiteboard under "Room 40". Both numbers lead to the same board. If Ana writes "meet at Room 12" on the board, Ben walks to the wrong room. A pointer is a number from one person's phone book. An **offset** is "the third line from the top of the board", which means the same thing to everyone.
+</Callout>
+
+## In practice
+
+**Where teams use it.** Video and audio pipelines, browsers (renderer processes and the GPU process exchange frame data), databases such as PostgreSQL (its buffer cache is shared memory, and backends coordinate with locks), and Python data tools that hand large arrays to worker processes without pickling them.
+
+**Habits that keep it safe.**
+
+- **Make one process the owner.** It creates the block, picks the size, and later unlinks it.
+- **Write the layout in one place.** A single C header, or one Python module with `struct` format strings, that both sides import. Include byte order and padding.
+- **Use offsets, never pointers.** Use fixed-size fields where you can.
+- **Put a version number at the start of the block.** A reader can then refuse data from a program that uses a different layout.
+- **Guard shared state.** A lock for general data. Atomics for counters. A single writer per field for ring buffers.
+- **Clean up on every exit path.** Use `try/finally`, or `SharedMemoryManager`, which unlinks blocks it manages when it shuts down.
+
+**Security.** A named block is visible to other users who can open that name. Create it with mode `0600` so that only your user can open it. Never trust the length or offsets that you read from a block that another process wrote. Check them against the block size before you use them.
+
+**Debugging.** On Linux, `ls -l /dev/shm` lists the objects. On macOS there is no such directory, so you cannot browse the objects as files. Use `lsof` to see which processes have a mapping open.
+
+## Design perspective
+
+The decision is about three costs: copying, coordination and failure handling.
+
+<Comparison
+  caption="Pipe, socket and shared memory for local communication"
+  columns={['Copies per message', 'Message boundaries', 'Who coordinates?', 'Works between unrelated processes?']}
+  rows={[
+    { label: 'Anonymous pipe', cells: ['2 (in and out of the kernel)', 'No: a byte stream', 'Kernel (blocks when full or empty)', 'No: needs a shared ancestor'] },
+    { label: 'Unix domain socket', cells: ['2', 'Yes, with datagram sockets; no with stream sockets', 'Kernel', 'Yes, by path'] },
+    { label: 'Shared memory', cells: ['0 between the processes', 'No: raw bytes', '**You**: locks, flags, layout', 'Yes, by name (or by inheritance)'] },
+  ]}
+/>
+
+Shared memory is also where one broken process hurts the most. A crash while holding a lock leaves the lock held. A buggy write can corrupt data that every other process then reads. A socket message that arrives garbled affects one request. Corrupt shared data affects everyone.
+
+<DecisionTree
+  title="Which local IPC mechanism fits?"
+  root={{
+    question: 'How large and how long-lived is the data you exchange?',
+    options: [
+      {
+        label: 'Small messages or commands',
+        next: { answer: 'Use a socket or a pipe', why: 'Two small copies cost little. You get ordering, blocking and boundaries for free, and a socket also tells you who the peer is.', lesson: 's3/ipc/unix-domain-sockets' },
+      },
+      {
+        label: 'Large blocks, or the same data read many times',
+        next: {
+          question: 'Can you afford to manage locks, layout and cleanup yourself?',
+          options: [
+            { label: 'Yes', next: { answer: 'Use shared memory plus a lock or atomics', why: 'No copies and memory-speed access. Define the layout once, use offsets, and give one process the job of unlinking.' } },
+            { label: 'Not really', next: { answer: 'Use a socket or a library that hides the sharing', why: 'Correctness beats speed until you have measured a copy cost that matters.' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+<Callout type="design" title="The design-review question">
+"If this process crashes right now, in the middle of a write, what does the other process see, and who cleans up the block?" If the answer is "garbage" or "nobody", the design needs a version field, a validity check, a recovery path or an owner.
+</Callout>
+
+## Exercises
+
+Work through them in order: they climb from recall to design. Hints appear one at a time, and the solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Shared memory**: physical pages mapped into several address spaces.
+- **Shared memory object**: the named kernel object that holds those pages.
+- **`MAP_SHARED`**: a mapping whose writes reach the underlying object, and therefore other mappers.
+- **Unlink**: remove the name; memory is freed after the last unmap.
+- **Race condition**: a result that depends on timing.
+- **Atomic**: an operation other processes see as one indivisible step.
+- **Offset**: a position measured from the start of the block; unlike a pointer, it is valid in every process.
+
+### Syntax reference
+
+| Task | C | Python |
+|---|---|---|
+| Create or open by name | `shm_open(name, O_CREAT \| O_RDWR, 0600)` | `SharedMemory(create=True, size=n)` / `SharedMemory(name=...)` |
+| Set the size | `ftruncate(fd, n)` | done by the constructor |
+| Map it | `mmap(NULL, n, PROT_READ \| PROT_WRITE, MAP_SHARED, fd, 0)` | `shm.buf` (a `memoryview`) |
+| Release my view | `munmap(p, n)` | `shm.close()` |
+| Remove the name | `shm_unlink(name)` | `shm.unlink()` |
+
+### Rules and pitfalls
+
+- Names start with one slash and have no other slash.
+- Set the size once, in the creator (macOS allows only one `ftruncate`).
+- Never store pointers in shared memory.
+- Guard every read-modify-write with a lock or an atomic.
+- Exactly one `unlink` per block.
+- Validate every length and offset read from a block a peer wrote.
+
+### Interview questions
+
+1. Why is shared memory the fastest IPC, and what do you give up? *(No copies; you must provide synchronization and layout.)*
+2. Two processes map the same object. Why can a pointer stored in it break? *(Different virtual addresses per process.)*
+3. What is a lost update, and how do you prevent it? *(Interleaved read-modify-write; a lock or an atomic add.)*
+4. A program exits without unlinking its shared memory. What happens? *(The object persists until unlinked or reboot; Python's resource tracker may clean up with a warning.)*
+5. What is the difference between `MAP_SHARED` and `MAP_PRIVATE`? *(Writes reach the object vs. stay in a private copy.)*
+
+### Connections
+
+Next you will meet [OS message queues](/learn/3-systems/ipc/message-queues/) (kernel-held queues of discrete messages), which give back the message boundaries that shared memory lacks. The page-table picture comes from [Pages, page tables and the TLB](/learn/3-systems/virtual-memory/pages-and-page-tables/), and the first-touch faults from [Page faults](/learn/3-systems/virtual-memory/page-faults/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw two page tables that point at one physical frame, and say why the virtual addresses differ.
+- Write the five POSIX calls to create, size, map, remove and unlink a shared memory object, in order.
+- Trace a lost update with two processes and fix it with a lock.
+- Choose between a pipe, a socket and shared memory for a given workload, and name its main risk.
+</Checkpoint>
+
+<MasteryChecklist />

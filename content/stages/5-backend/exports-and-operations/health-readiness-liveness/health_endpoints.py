@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from threading import Lock, Thread
 from time import monotonic
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,7 @@ class HealthState:
 def make_handler(state: HealthState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            status, message = state.response(self.path)
+            status, message = state.response(urlsplit(self.path).path)
             body = json.dumps({"status": message}).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -108,6 +109,8 @@ def main() -> None:
         assert live == (200, '{"status": "ok"}')
         assert ready == (expected_ready, expected_body)
         assert health == ready
+        # A query string such as ?verbose must not change which route matches.
+        assert fetch(server.server_port, "/readyz?verbose") == ready
         print(f"{label}: live={live[0]} ready={ready[0]} health={health[0]}")
 
     try:

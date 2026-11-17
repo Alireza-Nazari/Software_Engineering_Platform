@@ -3,11 +3,11 @@
 from html import escape
 from typing import NoReturn
 
-from weasyprint import HTML
-from weasyprint.urls import FatalURLFetchingError, URLFetcher
+from weasyprint import HTML  # type: ignore[import-untyped]
+from weasyprint.urls import FatalURLFetchingError, URLFetcher  # type: ignore[import-untyped]
 
 
-class NoResources(URLFetcher):
+class NoResources(URLFetcher):  # type: ignore[misc]
     def fetch(self, url: str, headers: dict[str, str] | None = None) -> NoReturn:
         raise FatalURLFetchingError("External resources are disabled")
 

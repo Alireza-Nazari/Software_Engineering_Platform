@@ -4,3 +4,4 @@ SELECT 'catalog'::varchar(3) AS explicit_truncation;
 CREATE TEMP TABLE label_sample (label varchar(3));
 INSERT INTO label_sample VALUES ('cat');
 SELECT label FROM label_sample;
+SELECT pg_column_size('00127'::text), pg_column_size('00127'::varchar(255));

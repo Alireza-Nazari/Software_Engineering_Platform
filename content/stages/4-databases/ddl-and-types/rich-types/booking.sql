@@ -1,14 +1,13 @@
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
-CREATE TEMP TABLE init_temp (n integer);
-CREATE TYPE pg_temp.booking_state AS ENUM ('requested', 'confirmed', 'cancelled');
-CREATE TEMP TABLE booking (
+CREATE TYPE booking_state AS ENUM ('requested', 'confirmed', 'cancelled');
+CREATE TABLE booking (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   room_id integer NOT NULL,
   options jsonb NOT NULL,
   receipt bytea NOT NULL,
   tags text[] NOT NULL,
-  status pg_temp.booking_state NOT NULL,
+  status booking_state NOT NULL,
   slot tstzrange NOT NULL
 );
 INSERT INTO booking VALUES (

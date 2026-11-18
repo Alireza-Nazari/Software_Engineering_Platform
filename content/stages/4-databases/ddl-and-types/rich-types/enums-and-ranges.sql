@@ -1,11 +1,10 @@
 BEGIN;
-CREATE TEMP TABLE init_temp (n integer);
-CREATE TYPE pg_temp.booking_state AS ENUM ('requested', 'confirmed', 'cancelled');
+CREATE TYPE booking_state AS ENUM ('requested', 'confirmed', 'cancelled');
 SELECT state
 FROM (VALUES
-  ('cancelled'::pg_temp.booking_state),
-  ('requested'::pg_temp.booking_state),
-  ('confirmed'::pg_temp.booking_state)
+  ('cancelled'::booking_state),
+  ('requested'::booking_state),
+  ('confirmed'::booking_state)
 ) AS sample(state)
 ORDER BY state;
 SELECT int4range(1, 3, '[]') AS canonical,

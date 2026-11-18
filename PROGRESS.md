@@ -330,3 +330,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-17 15:08 merged 1 lesson(s): 3-systems/threads-and-scheduling/green-threads-and-coroutines
 
 - 2026-11-18 11:36 merged 5 lesson(s): 3-systems/async-io/callbacks-promises-coroutines, 3-systems/ipc/pipes, 3-systems/ipc/unix-domain-sockets, 3-systems/ipc/shared-memory, 3-systems/ipc/message-queues
+
+- 2026-11-18 12:07 merged 12 lesson(s): 2-dsa/efficient-sorting/timsort, 2-dsa/efficient-sorting/radix-sort, 2-dsa/efficient-sorting/bucket-sort, 2-dsa/efficient-sorting/sorting-with-keys, 2-dsa/array-patterns/two-pointers, 2-dsa/array-patterns/sliding-window, 2-dsa/array-patterns/prefix-sums-and-difference-arrays, 2-dsa/array-patterns/fast-and-slow-pointers, 2-dsa/array-patterns/monotonic-stack-and-queue, 2-dsa/array-patterns/overlapping-and-merging-intervals, 2-dsa/efficient-sorting/cmp-to-key, 2-dsa/array-patterns/inserting-intervals

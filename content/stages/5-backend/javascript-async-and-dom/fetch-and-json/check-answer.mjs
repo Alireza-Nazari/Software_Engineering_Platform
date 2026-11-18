@@ -1,11 +1,11 @@
 // Run locally with the repository's installed dependencies and Node.js 26.8.1.
-// Example: node check-answer.ts load-title answer.mjs
+// Example: node check-answer.mjs load-title answer.mjs
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 
 const [exerciseId, answerPath] = process.argv.slice(2);
 if (!exerciseId || !answerPath) {
-  throw new Error("Usage: node check-answer.ts EXERCISE_ID ANSWER_FILE");
+  throw new Error("Usage: node check-answer.mjs EXERCISE_ID ANSWER_FILE");
 }
 const data = parse(readFileSync(new URL("./exercises.yaml", import.meta.url), "utf8"));
 const exercise = data.exercises.find((item) => item.id === exerciseId);

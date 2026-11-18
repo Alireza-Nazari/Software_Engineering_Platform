@@ -1,11 +1,58 @@
--- PostgreSQL examples from index.mdx, in reading order.
--- Each transaction rolls back its settings and temporary tables.
+-- PostgreSQL 16.14 examples from index.mdx, in reading order.
+-- Run: psql -X -v ON_ERROR_STOP=1 -d postgres -f examples.sql
+-- Transactions roll back their settings and temporary tables.
+-- The database-default command is opt-in: add -v configure_database=1.
+-- That command requires an owned database named mydb and changes its default.
 
--- intuition
+-- Same instant, different clock readings — PostgreSQL
 SELECT TIMESTAMPTZ '2024-01-15 09:00:00-05:00'
      = TIMESTAMPTZ '2024-01-15 14:00:00+00:00' AS same_instant;
 
--- calendar
+-- Conversion stepper view 1
+BEGIN;
+SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL TIME ZONE 'UTC';
+SELECT TIMESTAMP '2024-01-15 09:00:00' AS local_start; -- <== you are here
+SELECT (TIMESTAMP '2024-01-15 09:00:00' AT TIME ZONE 'America/New_York') AS resolved_instant;
+SET TIME ZONE 'UTC'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS utc_display;
+SET TIME ZONE 'America/New_York'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS ny_display;
+SELECT (TIMESTAMPTZ '2024-01-15 14:00:00+00' AT TIME ZONE 'America/New_York') AS back_to_local;
+ROLLBACK;
+
+-- Conversion stepper view 2
+BEGIN;
+SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL TIME ZONE 'UTC';
+SELECT TIMESTAMP '2024-01-15 09:00:00' AS local_start;
+SELECT (TIMESTAMP '2024-01-15 09:00:00' AT TIME ZONE 'America/New_York') AS resolved_instant; -- <== you are here
+SET TIME ZONE 'UTC'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS utc_display;
+SET TIME ZONE 'America/New_York'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS ny_display;
+SELECT (TIMESTAMPTZ '2024-01-15 14:00:00+00' AT TIME ZONE 'America/New_York') AS back_to_local;
+ROLLBACK;
+
+-- Conversion stepper view 3
+BEGIN;
+SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL TIME ZONE 'UTC';
+SELECT TIMESTAMP '2024-01-15 09:00:00' AS local_start;
+SELECT (TIMESTAMP '2024-01-15 09:00:00' AT TIME ZONE 'America/New_York') AS resolved_instant;
+SET TIME ZONE 'UTC'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS utc_display;
+SET TIME ZONE 'America/New_York'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS ny_display; -- <== you are here
+SELECT (TIMESTAMPTZ '2024-01-15 14:00:00+00' AT TIME ZONE 'America/New_York') AS back_to_local;
+ROLLBACK;
+
+-- Conversion stepper view 4
+BEGIN;
+SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL TIME ZONE 'UTC';
+SELECT TIMESTAMP '2024-01-15 09:00:00' AS local_start;
+SELECT (TIMESTAMP '2024-01-15 09:00:00' AT TIME ZONE 'America/New_York') AS resolved_instant;
+SET TIME ZONE 'UTC'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS utc_display;
+SET TIME ZONE 'America/New_York'; SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00' AS ny_display;
+SELECT (TIMESTAMPTZ '2024-01-15 14:00:00+00' AT TIME ZONE 'America/New_York') AS back_to_local; -- <== you are here
+ROLLBACK;
+
+-- 01-calendar.sql
 BEGIN;
 SET LOCAL DateStyle = 'ISO, YMD';
 SELECT (DATE '2024-02-28' + 1)::text AS next_date,
@@ -14,9 +61,12 @@ SELECT (DATE '2024-01-31' + INTERVAL '1 month')::text AS next_month,
        (DATE '2024-01-31' + INTERVAL '30 days')::text AS thirty_days;
 SELECT pg_typeof(DATE '2024-01-31' + 1)::text AS plus_integer,
        pg_typeof(DATE '2024-01-31' + INTERVAL '1 day')::text AS plus_interval;
+SELECT (TIMESTAMPTZ '2024-01-15 00:00+00'
+        AT TIME ZONE 'America/Los_Angeles')::date AS invented_midnight,
+       DATE '2024-01-15' AS birthday;
 ROLLBACK;
 
--- zones
+-- 02-zones.sql
 BEGIN;
 SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL TIME ZONE 'UTC';
@@ -28,13 +78,26 @@ SELECT (TIMESTAMP '2024-01-15 09:00:00'
         AT TIME ZONE 'America/New_York')::text AS local_reading;
 SET LOCAL TIME ZONE 'America/New_York';
 SELECT TIMESTAMPTZ '2024-01-15 14:00:00+00:00'::text AS new_display;
+SET LOCAL IntervalStyle = 'postgres';
+SELECT TIMESTAMPTZ '2024-07-15 09:00-05:00'::text AS fixed_offset,
+       (TIMESTAMP '2024-07-15 09:00'
+        AT TIME ZONE 'America/New_York')::text AS named_zone,
+       (TIMESTAMPTZ '2024-07-15 09:00-05:00'
+        - (TIMESTAMP '2024-07-15 09:00'
+           AT TIME ZONE 'America/New_York'))::text AS difference;
 ROLLBACK;
 
--- daylight
+-- 03-daylight-saving.sql
 BEGIN;
 SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL TIME ZONE 'America/New_York';
 SET LOCAL IntervalStyle = 'postgres';
+SELECT INTERVAL '1 month' = INTERVAL '30 days' AS month_eq_30d,
+       INTERVAL '1 day' = INTERVAL '24 hours' AS day_eq_24h;
+SELECT (TIMESTAMPTZ '2024-01-31 12:00-05'
+        + INTERVAL '1 month')::text AS plus_month,
+       (TIMESTAMPTZ '2024-01-31 12:00-05'
+        + INTERVAL '30 days')::text AS plus_30_days;
 SELECT (TIMESTAMPTZ '2024-03-09 12:00:00-05:00'
         + INTERVAL '1 day')::text AS same_clock_tomorrow,
        (TIMESTAMPTZ '2024-03-09 12:00:00-05:00'
@@ -43,7 +106,17 @@ SELECT (TIMESTAMPTZ '2024-11-03 01:30:00-05:00'
         - TIMESTAMPTZ '2024-11-03 01:30:00-04:00')::text AS repeated_hour_gap;
 ROLLBACK;
 
--- report
+-- 04-gaps-and-overlaps.sql
+BEGIN;
+SET LOCAL TIME ZONE 'America/New_York';
+SET LOCAL DateStyle = 'ISO, YMD';
+SELECT (TIMESTAMP '2024-03-10 02:30'
+        AT TIME ZONE 'America/New_York')::text AS gap;
+SELECT (TIMESTAMP '2024-11-03 01:30'
+        AT TIME ZONE 'America/New_York')::text AS overlap;
+ROLLBACK;
+
+-- 05-report.sql
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 CREATE TEMP TABLE report_events (
@@ -64,7 +137,7 @@ WHERE occurred_at >= (TIMESTAMP '2024-03-10 00:00:00'
 ORDER BY id;
 ROLLBACK;
 
--- debug
+-- 06-lost-offset.sql
 BEGIN;
 SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL TIME ZONE 'UTC';
@@ -75,7 +148,7 @@ SELECT (TIMESTAMP '2024-01-15 09:00:00'
         AT TIME ZONE 'America/New_York')::text AS known_local_source;
 ROLLBACK;
 
--- plan
+-- 08-query-plan.sql
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 CREATE TEMP TABLE plan_events (occurred_at timestamptz);
@@ -90,7 +163,15 @@ WHERE occurred_at >= TIMESTAMPTZ '2024-01-15 13:00:00+00:00'
 ORDER BY occurred_at;
 ROLLBACK;
 
--- settings
+-- 09-database-default.sql
+\if :{?configure_database}
+ALTER DATABASE mydb SET timezone = 'UTC';
+\endif
+
+-- 10-zone-names.sql
+SELECT name FROM pg_timezone_names WHERE name LIKE 'America/New%';
+
+-- 11-settings.sql
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL DateStyle = 'ISO, YMD';

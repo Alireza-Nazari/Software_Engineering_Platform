@@ -1,4 +1,4 @@
-"""A bounded, USD-only decimal-text API contract (Python 3.13)."""
+"""A bounded, USD-only decimal-text API contract (checked on CPython 3.13.1 and 3.14.6)."""
 
 import json
 import re

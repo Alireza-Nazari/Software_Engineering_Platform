@@ -1,0 +1,353 @@
+exercises:
+  - id: name-the-boundary
+    title: Name the boundary
+    kind: conceptual
+    bloom: remember
+    difficulty: beginner
+    prompt: |
+      For each observation, say what completed: reading the new bytes, handing Python's
+      buffered bytes to the operating system, a file-sync request, or only program exit.
+      Does that observation alone prove a newly created filename and its contents are durable?
+
+      1. Reopening a file shows the new text.
+      2. Python's `flush()` returns.
+      3. Linux `os.fsync(file_fd)` returns successfully.
+      4. The program exits without an exception.
+    hints:
+      - "Ask whether the observation reads current state or waits for a storage completion."
+      - "Even a successful file sync does not by itself cover a newly created directory entry."
+    answer: |
+      1. Evidence of visibility through that read; it can be served from a cache.
+      2. Python handed off buffered output to the operating system. This makes the bytes
+         available to subsequent reads of the file, but does not prove storage completion.
+      3. Evidence of the Linux file-sync boundary, under the storage stack's contract.
+         It does not alone establish persistence of a new filename mapping.
+      4. Only program exit is established. Normal exit does not automatically synchronize storage.
+
+      None of these observations alone proves that both the new contents and the new
+      filename are durable. For item 3, directory synchronization is still missing; buffered output must also have been flushed before the file sync.
+    explanation: "The useful evidence is the completed operation's contract, not how reassuring the output looks."
+
+  - id: read-the-model
+    title: Trace a second update
+    kind: code-reading
+    bloom: understand
+    difficulty: beginner
+    prompt: |
+      In this simplified model, only assignment to `durable` represents a completed sync.
+      Predict the output. Explain what changes if the second update is followed by a sync.
+
+      ```python
+      cache = "version 1"
+      durable = cache
+      cache = "version 2"
+      print("visible:", cache)
+      cache = durable
+      print("after crash:", cache)
+      ```
+    hints:
+      - "Keep the current cache and durable value in separate columns."
+      - "The second assignment to cache does not change durable."
+    answer: |
+      ```text
+      visible: version 2
+      after crash: version 1
+      ```
+
+      The first version crossed the modeled sync boundary. The second was visible but still
+      unsynchronized. Assigning `durable = cache` after the second update would make both
+      lines report version 2. This model does not prove what any real drive will do.
+
+  - id: repair-buffer-order
+    title: Repair a buffered save
+    kind: debugging
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      `finish_save(flush, sync, acknowledge)` receives three zero-argument functions.
+      The stream's write has already happened, and its filename is already durable.
+      Fix the operation order and error handling. Call flush, then sync, then acknowledge
+      exactly once each on success. Propagate any error; do not continue after a failure.
+      The tests model pending bytes instead of using your disk.
+    starter: |
+      from collections.abc import Callable
+
+      def finish_save(
+          flush: Callable[[], None],
+          sync: Callable[[], None],
+          acknowledge: Callable[[], None],
+      ) -> None:
+          try:
+              sync()
+              flush()
+          except OSError:
+              pass
+          acknowledge()
+    solution: |
+      from collections.abc import Callable
+
+      def finish_save(
+          flush: Callable[[], None],
+          sync: Callable[[], None],
+          acknowledge: Callable[[], None],
+      ) -> None:
+          flush()
+          sync()
+          acknowledge()
+    tests: |
+      def test_acknowledgment_covers_new_bytes() -> None:
+          state = {"pending": "new", "cache": "old", "durable": "old"}
+          events: list[str] = []
+
+          def flush() -> None:
+              events.append("flush")
+              state["cache"] = state["pending"]
+              state["pending"] = ""
+
+          def sync() -> None:
+              events.append("sync")
+              state["durable"] = state["cache"]
+
+          def acknowledge() -> None:
+              assert state["durable"] == "new", "Acknowledged stale storage"
+              events.append("ack")
+
+          finish_save(flush, sync, acknowledge)
+          assert events == ["flush", "sync", "ack"]
+
+      def test_each_failure_propagates_and_stops_later_calls() -> None:
+          names = ["flush", "sync", "ack"]
+          for failure_index in range(len(names)):
+              events: list[str] = []
+              failing = names[failure_index]
+              failure = OSError("injected " + failing)
+
+              def operation(name: str) -> Callable[[], None]:
+                  def run() -> None:
+                      events.append(name)
+                      if name == failing:
+                          raise failure
+                  return run
+
+              try:
+                  finish_save(operation("flush"), operation("sync"), operation("ack"))
+              except OSError as caught:
+                  assert caught is failure
+              else:
+                  raise AssertionError("Failure was swallowed")
+              assert events == names[:failure_index + 1]
+
+      def test_non_storage_error_also_propagates() -> None:
+          events: list[str] = []
+          failure = RuntimeError("injected flush error")
+
+          def failed_flush() -> None:
+              raise failure
+
+          def forbidden_call() -> None:
+              events.append("continued after failure")
+
+          try:
+              finish_save(failed_flush, forbidden_call, forbidden_call)
+          except RuntimeError as caught:
+              assert caught is failure
+          else:
+              raise AssertionError("Failure was swallowed")
+          assert events == []
+    hints:
+      - "Which operation moves the latest bytes into the state the sync can see?"
+      - "Inspect the path from the except clause to acknowledge. Does it still claim success?"
+      - "Use three ordered calls without catching and swallowing their exceptions."
+    explanation: "Flushing first ensures the sync sees the new bytes. Propagating errors prevents a caller from confusing a failed boundary with a successful save."
+
+  - id: commit-receipt-batch
+    title: Commit a batch of receipts
+    kind: coding
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      A service appends independent receipt records to one log whose name is already durable.
+      Implement `commit_batch(records, append, flush, sync, acknowledge)`. Records are bytes;
+      `append(record)` adds one record to the buffered stream. Write records in input order,
+      flush once, sync once, then call `acknowledge(index)` for each zero-based record index.
+      An empty batch must call nothing.
+
+      Propagate the first exception and stop. Before sync succeeds, no receipt may receive
+      a durable acknowledgment. If an acknowledgment fails, earlier acknowledgments may have
+      been delivered: stop without pretending to undo them. Assume one writer and that append
+      writes a complete record or raises. These tests cover sequencing, not log recovery;
+      real logs also need a way to detect an incomplete trailing record after a crash.
+    starter: |
+      from collections.abc import Callable
+
+      def commit_batch(
+          records: list[bytes],
+          append: Callable[[bytes], None],
+          flush: Callable[[], None],
+          sync: Callable[[], None],
+          acknowledge: Callable[[int], None],
+      ) -> None:
+          raise NotImplementedError
+    solution: |
+      from collections.abc import Callable
+
+      def commit_batch(
+          records: list[bytes],
+          append: Callable[[bytes], None],
+          flush: Callable[[], None],
+          sync: Callable[[], None],
+          acknowledge: Callable[[int], None],
+      ) -> None:
+          if not records:
+              return
+          for record in records:
+              append(record)
+          flush()
+          sync()
+          for index in range(len(records)):
+              acknowledge(index)
+    tests: |
+      def test_batch_shares_sync_before_acknowledgments() -> None:
+          pending: list[bytes] = []
+          cache: list[bytes] = []
+          durable: list[bytes] = []
+          events: list[str] = []
+
+          def append(record: bytes) -> None:
+              pending.append(record)
+              events.append("append")
+
+          def flush() -> None:
+              cache.extend(pending)
+              pending.clear()
+              events.append("flush")
+
+          def sync() -> None:
+              durable[:] = cache
+              events.append("sync")
+
+          def acknowledge(index: int) -> None:
+              assert durable == [b"receipt-A\n", b"receipt-B\n"]
+              events.append(f"ack {index}")
+
+          commit_batch([b"receipt-A\n", b"receipt-B\n"], append, flush, sync, acknowledge)
+          assert events == ["append", "append", "flush", "sync", "ack 0", "ack 1"]
+
+      def test_empty_batch_does_no_work() -> None:
+          def unexpected(*args: object) -> None:
+              raise AssertionError("Empty batch performed I/O or acknowledged")
+
+          commit_batch([], unexpected, unexpected, unexpected, unexpected)
+
+      def test_every_failure_stops_later_work() -> None:
+          expected = ["append A", "append B", "flush", "sync", "ack 0", "ack 1"]
+          for failing in expected:
+              events: list[str] = []
+              failure = OSError("injected " + failing)
+
+              def record_event(name: str) -> None:
+                  events.append(name)
+                  if name == failing:
+                      raise failure
+
+              def append(record: bytes) -> None:
+                  record_event("append " + record.decode("ascii"))
+
+              def flush() -> None:
+                  record_event("flush")
+
+              def sync() -> None:
+                  record_event("sync")
+
+              def acknowledge(index: int) -> None:
+                  record_event(f"ack {index}")
+
+              try:
+                  commit_batch([b"A", b"B"], append, flush, sync, acknowledge)
+              except OSError as caught:
+                  assert caught is failure
+              else:
+                  raise AssertionError("Failure was swallowed")
+              assert events == expected[:expected.index(failing) + 1]
+    hints:
+      - "Which completed operation covers every record in this batch?"
+      - "Finish writing all records before the one flush and sync; put acknowledgments in a later loop."
+      - "Return immediately for an empty batch, and let exceptions stop the remaining calls."
+    explanation: "The shared sync covers all buffered records only after flush. Delaying acknowledgments preserves the promise for acknowledged data while sharing the wait; it does not make the batch an all-or-nothing transaction."
+
+  - id: analyze-the-crash-window
+    title: Analyze an interrupted replacement
+    kind: conceptual
+    bloom: analyze
+    difficulty: intermediate
+    prompt: |
+      Assume a previously durable old target, a durably existing parent directory, one writer,
+      and a local Linux file system supporting the lesson's protocol. For each interruption
+      point, state whether the application may acknowledge the new snapshot as durable.
+      Distinguish that decision from what a live reader can observe.
+
+      1. After writing the temporary file but before its sync.
+      2. After successful temporary-file sync but before replacement.
+      3. After replacement but before directory sync.
+      4. After successful directory sync.
+
+      Why is it wrong to promise that every unsynchronized rename recovers to the old target?
+    hints:
+      - "File contents and the final target mapping have different completion points."
+      - "At point 3 a live reader can already open the new file, but that does not determine recovery."
+    answer: |
+      1. No acknowledgment. The target still selects the old file; preparation can be discarded.
+      2. No acknowledgment. New contents are synchronized but not published at the target.
+      3. No acknowledgment. New opens see the new file, but the final directory mapping has
+         not crossed its required boundary. Recovery depends on the file system and completed work.
+      4. Acknowledgment is allowed under the stated contract, assuming every required operation succeeded.
+
+      An unsynchronized operation is not guaranteed to disappear. Background work may already
+      have persisted it, and file systems can have different recovery behavior. Missing a required
+      boundary means there is no portable promised result, not that rollback is guaranteed.
+
+  - id: design-two-save-policies
+    title: Design receipts and thumbnail saves
+    kind: design
+    bloom: evaluate
+    difficulty: intermediate
+    prompt: |
+      A desktop application stores user-authored receipt snapshots and regenerable thumbnails.
+      Receipt saves must survive power loss after a durable-success acknowledgment; thumbnails
+      may disappear and be regenerated. Several receipt saves can arrive together.
+
+      Compare best-effort writes, per-save synchronization and group commit. Choose policies
+      for both data types. State the acknowledgment timing, how you handle an error after
+      replacement, and which tests and platform assumptions you need before making the promise.
+    hints:
+      - "Start with the recovery requirement of each data type, not one policy for every file."
+      - "A batch can preserve acknowledged-data durability if acknowledgments wait for its completion."
+      - "List both file and directory boundaries. Several file syncs do not automatically form a transaction."
+    answer: |
+      Use best-effort writes for thumbnails and rebuild missing or invalid entries. Report their
+      availability without claiming that every generated thumbnail is durably stored.
+
+      For independent receipt snapshots, use the supported platform's durable replacement protocol.
+      Per-save synchronization is simple and gives each save a clear completion point, but frequent
+      waits reduce throughput. Group commit can share some completion work or use a transactional
+      store's batching support. Acknowledge each receipt only after all boundaries covering that
+      receipt succeed. Do not claim that independent file replacements form an all-or-nothing batch.
+
+      After a directory-sync error, report an unconfirmed save even if new content is visible.
+      Retrying the same snapshot bytes may be appropriate after checking the error, but never report
+      guaranteed rollback. Serialize conflicting writers and keep an identifiable snapshot version.
+
+      Test operation ordering, injected failures at every boundary, and recovery on the deployment
+      storage stack. Distinguish process crashes from power failures. State the OS, file system,
+      device assumptions, existing-directory setup and required permission handling. For macOS,
+      investigate the documented stronger flush and full directory-persistence protocol rather
+      than assuming Linux's contract transfers unchanged.
+    rubric:
+      - "Assigns stronger guarantees to receipts and an explicit regeneration policy to thumbnails."
+      - "Compares all three policies with waiting time, throughput and implementation cost."
+      - "Places durable acknowledgments after every required boundary, including batched saves."
+      - "Handles post-replacement errors without claiming rollback or durable success."
+      - "Names platform assumptions and tests the appropriate failure model."
+      - "Avoids treating several independent file replacements as one transaction."

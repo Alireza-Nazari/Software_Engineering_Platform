@@ -1,0 +1,839 @@
+---
+id: s3/file-systems/fsync-and-durability
+code: "3.13.07"
+title: "fsync and durability: when is data really on disk?"
+description: "Choose the correct flush, file-sync, rename and directory-sync sequence before reporting that a save is durable."
+stage: 3
+module: file-systems
+slug: fsync-and-durability
+order: 7
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.2"
+updated: 2026-11-18
+syllabusItems: [S3-M03-I065]
+prerequisites: [s3/file-systems/buffering]
+related: [s3/file-systems/file-descriptors, s3/file-systems/inodes-and-directories]
+usedLater: [s3/file-systems/journaling]
+forwardRefs: [s4/storage-internals/wal-and-crash-recovery]
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [fsync, durability, storage, crash-consistency, file-systems]
+objectives:
+  - "Distinguish readable data from data synchronized for a stated failure model."
+  - "Order Python flush, file synchronization, replacement and directory synchronization correctly."
+  - "Find save paths that acknowledge success after a failed synchronization."
+  - "Explain the separate roles of atomic replacement and durability."
+  - "Choose a synchronization policy based on acceptable loss and waiting time."
+mastery:
+  recognize:
+    - "Identify why write, flush, close and a successful read do not each prove power-loss durability."
+  explain:
+    - "Draw the path from a Python buffer through the kernel and device caches to persistent storage."
+    - "Explain why synchronizing a file does not also guarantee its directory entry."
+  implement:
+    - "Implement a temporary-file replacement with file synchronization before replacement and directory synchronization afterward."
+  debug:
+    - "Use injected synchronization failures to prove that a save function withholds its success acknowledgment."
+  design:
+    - "Choose a per-save or batched synchronization policy and specify when callers receive success."
+  evaluate:
+    - "Assess a durability claim against its operating system, storage stack and tested failure model."
+references:
+  - title: "os — Miscellaneous operating system interfaces"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/os.html#os.fsync
+    section: "os.fsync; os.fdatasync; os.replace"
+    version: "Python 3.13"
+    why: "Connects Python file objects to operating-system synchronization and explicitly gives the flush-before-fsync order."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "fsync(2) — Linux manual page"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/fsync.2.html
+    section: "DESCRIPTION; RETURN VALUE; ERRORS"
+    version: "Linux man-pages 6.19"
+    why: "Defines file and directory synchronization, fdatasync, and errors that can arrive after a write succeeded."
+    free: true
+    offline: true
+    license: "Linux-man-pages-copyleft"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "rename(2) — Linux manual page"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/rename.2.html
+    section: "DESCRIPTION; ERRORS (EXDEV)"
+    version: "Linux man-pages 6.19"
+    why: "Explains atomic replacement, the behavior of existing open descriptors, and the same-filesystem restriction."
+    free: true
+    offline: true
+    license: "Linux-man-pages-copyleft"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Mac OS X Manual Page for fsync(2)"
+    author: Apple
+    type: docs
+    url: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html
+    section: "DESCRIPTION"
+    version: "Archived Darwin manual; API exercised on macOS 26.6.2"
+    why: "Explains why macOS fsync and a request to drain the drive cache are different operations."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Mac OS X Manual Page for fcntl(2)"
+    author: Apple
+    type: docs
+    url: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html
+    section: "DESCRIPTION: F_FULLFSYNC"
+    version: "Archived Darwin manual; API exercised on macOS 26.6.2"
+    why: "Documents the stronger macOS synchronization request and warns that hardware must honor it."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-18"
+---
+
+{/* Verification details and remaining limitations are recorded in review-notes.txt. */}
+
+## Why this matters
+
+A settings editor displays “Saved,” but after a power failure the previous settings return. Its test passed because reopening the file immediately showed the new text. A reliable save needs a clear point at which the program can promise that the change will survive the failures it supports.
+
+## Where it fits
+
+[Buffering](/learn/3-systems/file-systems/buffering/) explained why Python and the operating system hold writes in memory. A **buffer** holds bytes waiting to be passed on. A **cache** keeps data nearby so it can be used quickly. This lesson asks when you can report that a save will survive a failure. Its central operation is **`fsync`**, a request to finish synchronizing an open file with storage.
+
+Next, [journaling](/learn/3-systems/file-systems/journaling/) explains how a file system records changes so it can recover a consistent structure after a crash. That recovery mechanism does not automatically make every application save durable.
+
+<Figure caption="From buffering to a recoverable save" alt="Buffering leads to synchronization, then recovery with journaling.">
+
+```mermaid alt="Buffering leads to synchronization, then recovery with journaling."
+flowchart TB
+  B["Buffering"] -->|pending bytes| F["fsync and durability"]
+  F -->|crash recovery| J["Journaling"]
+```
+
+<Fragment slot="guide">
+
+**Components.** Three related lessons.
+
+**How information moves.** Arrows show the learning order.
+
+**What each step means.** Locate pending bytes; choose a completion boundary; reason about recovery.
+
+**Why it is drawn this way.** Recovery builds on the distinction between visibility and durability.
+
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a clerk copying a receipt from a loose note into a permanent ledger. The loose note is your Python buffer. The clerk's pending-work tray is the operating system's cache. Reading the receipt from that tray proves the clerk has it. It does not prove the receipt reached the ledger.
+
+Calling `flush()` hands over the loose note. **Synchronization** asks the storage system to finish pending work and report completion. If the clerk reports a problem, you cannot tell the customer that the receipt is safely recorded.
+
+Now give the ledger an index: “receipt.txt is on this page.” Saving the page and saving the index entry are separate jobs. This is why saving a newly named file involves both file contents and a directory.
+
+In this tiny model, assignment moves a receipt between layers. Predict whether handing it to the tray also changes the ledger:
+
+```python run title="Visible is not yet saved — a model"
+python_buffer = "paid"
+kernel_cache = "unpaid"
+persistent_copy = "unpaid"
+kernel_cache = python_buffer  # Model flush: hand over the pending bytes.
+print("Readable:", kernel_cache)
+print("Saved:", persistent_copy)
+persistent_copy = kernel_cache  # Model a successful storage sync.
+print("After sync:", persistent_copy)
+```
+
+```output
+Readable: paid
+Saved: unpaid
+After sync: paid
+```
+
+Reading asks what is available now; synchronization asks storage to finish recovery work. This model deliberately excludes background writes and errors. The laboratory repeats the distinction with a real file.
+
+<Callout type="deeper" title="Where the ledger analogy stops">
+Real drives can keep their own temporary copies. Operating systems also make different synchronization promises. The **storage stack** means all the layers carrying a write from the program to its final storage. The ledger stands for the end of that path, not merely the drive receiving a request.
+</Callout>
+
+## Core explanation
+
+### First define the promise
+
+Reopening `receipt.txt` shows `paid`. That is **visibility**: a reader can observe the change now. Reopening it after a power failure and finding the saved receipt tests **durability**: a completed change survives the promised kind of failure.
+
+A **failure model** names the failures that promise covers. For example, “saved receipts survive a power loss” promises more than “saved receipts survive the application stopping.” It does not promise recovery after the drive is destroyed.
+
+> Acknowledge a save only after every operation required by its failure model has succeeded, in dependency order.
+
+A process crash leaves the operating system running. An operating-system crash can lose its memory state. A power failure can also lose temporary data inside the drive. These are different experiments. Killing a program is not a power-loss test.
+
+**Volatile storage** loses its contents when power disappears. **Persistent storage** is intended to retain contents without power. Neither word means “indestructible”: a completed local save cannot protect you from a physically destroyed drive.
+
+Suppose `settings.json` contains `light`, and you prepare a separate file containing `dark`. Each file is a **snapshot**, a complete saved representation of the current state. Replacing the target name in one step lets a new open select either file, with no missing-name gap. This is **atomicity**: an operation appears indivisible to an observer. The rename itself does not finish writing the files' contents.
+
+### Which operation finishes which job?
+
+A **file descriptor** is the integer handle the operating system uses for an open file. Python's `stream.fileno()` returns it. The **kernel** is the part of the operating system that manages resources such as memory and files. A **system call** asks the kernel to do work. On Unix, `os.fsync()` makes the native `fsync` system call.
+
+A **directory entry** maps a filename to a file. Saving the bytes and saving that name are separate jobs:
+
+| Operation | What it accomplishes | What it does not establish alone |
+|---|---|---|
+| Buffered `stream.write(...)` | Accepts data into Python's I/O machinery | That all bytes reached the kernel |
+| `stream.flush()` | Pushes Python's pending output to the underlying stream | Completion on persistent storage |
+| `os.fsync(stream.fileno())` | Requests the platform's file synchronization and waits for its result | Flushing bytes still in Python, or persisting the parent directory entry |
+| `stream.close()` | Flushes Python output and releases its handle | An explicit durability boundary |
+| `os.replace(temp, target)` | Replaces the name atomically when the operation succeeds | A completed persistent save |
+
+The required order for a buffered file is **write → flush → file sync → check success**. Synchronizing before flushing can finish the kernel's old contents while the newest bytes still wait in Python. This ordering is explicit in the [Python 3.13 documentation](https://docs.python.org/3.13/library/os.html#os.fsync).
+
+On Linux, `fsync` includes the file's data and **metadata**, information such as size and timestamps, and requests completion through device caches. It waits for the device's completion report. It does not necessarily persist the containing directory entry; synchronize that directory separately after creating or replacing a name. See [Linux `fsync(2)`](https://man7.org/linux/man-pages/man2/fsync.2.html).
+
+### Save the contents, then the name
+
+Replacing `settings.json` changes which file that name selects. Save the new contents first, then save the updated name.
+
+For a local Linux file system that supports directory synchronization, use this sequence. Start with an existing, durably created parent directory, and allow only one writer:
+
+1. Create a uniquely named temporary file in the target's existing directory.
+2. Write the complete new contents there, leaving the target untouched.
+3. Flush the Python stream, synchronize the temporary file, and check for errors.
+4. Close that stream, then replace the target name with the temporary name.
+5. Synchronize the parent directory, check for errors, and only then acknowledge success.
+
+An **acknowledgment** tells the caller the save succeeded. It might be a return value or a “Saved” message. Send it only after step 5 succeeds. If that step fails, readers can already see the new file, but its durability is unconfirmed. The error does not undo the replacement; **rollback** would mean restoring the earlier state.
+
+Keep the temporary file in the same directory. This keeps replacement within one file system and gives us one parent to synchronize. [Linux `rename(2)`](https://man7.org/linux/man-pages/man2/rename.2.html) documents the atomic name replacement used here.
+
+<Callout type="deeper" title="Names and already-open files">
+A rename across mounted file systems fails with `EXDEV`. Copying and then deleting does not provide the same atomic swap. A reader that already opened the old target keeps its old file descriptor; replacement changes future opens of the name. Our complete-snapshot example assumes nobody modifies either file afterward.
+</Callout>
+
+| Goal | Common wrong way | Correct direction |
+|---|---|---|
+| Preserve the latest buffered bytes | Sync, then flush | Flush, then sync |
+| Avoid a partly rewritten target | Truncate the target and overwrite it | Prepare a separate file, then replace |
+| Persist a new target mapping | Sync only the temporary file | Also sync the parent after replacement |
+| Report a reliable outcome | Catch a sync error and print “Saved” | Propagate failure and withhold success |
+
+<Callout type="deeper" title="macOS has a stronger file-sync request">
+Apple documents that ordinary `fsync` can leave data in the drive's cache. The **device cache** is memory inside the storage device. **`F_FULLFSYNC`** is a command passed to `fcntl`, the file-control interface. It performs file synchronization and asks the drive to drain buffered data to permanent storage. It can fail and depends on hardware honoring the request. Filename persistence is still a separate job. The laboratory runs this call on macOS; the replacement protocol's durability discussion applies to Linux. See [Apple's description](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html).
+</Callout>
+
+## Diagrams and flows
+
+### The storage path
+
+<Figure caption="Where the pending bytes can live" alt="Python buffer, kernel page cache, device cache and persistent media form separate layers.">
+
+```mermaid alt="Python buffer, kernel page cache, device cache and persistent media form separate layers."
+flowchart TB
+  U["Python buffer"] -->|flush| C["Kernel page cache"]
+  C -->|writeback| V["Device cache"]
+  V -->|persist| M[("Persistent media")]
+```
+
+<Fragment slot="guide">
+
+**Components.** Four places bytes can wait.
+
+**How information moves.** Arrows carry bytes toward storage.
+
+**What each step means.** Flush completes the first handoff; storage synchronization covers later work under the platform contract.
+
+**Why it is drawn this way.** Separate boxes explain why completing one handoff is insufficient.
+
+**Simplification.** Background writeback can run at any time. Some device caches have power-loss protection.
+
+</Fragment>
+</Figure>
+
+The **page cache** is kernel memory holding file contents. **Writeback** transfers changed cached contents toward storage. The drive can accept bytes into its own cache before finishing the save.
+
+### State after each boundary
+
+Assume an already durable `light` snapshot, a durable parent directory and one writer. Solid arrows select files; the dashed arrow permits acknowledgment. Predict the next mapping and whether acknowledgment is allowed before pressing **Next**.
+
+<Stepper title="Replacing light settings with dark settings">
+<Step title="Prepare the temporary file">
+
+The target still selects `light`; only the temporary file is being filled. A crash can leave disposable preparation behind.
+
+<Figure caption="Preparation leaves the target unchanged" alt="The target name points to light; the temporary name points to unsynchronized dark.">
+
+```mermaid alt="The target name points to light; the temporary name points to unsynchronized dark."
+flowchart TB
+  T["settings.json"] --> O["light: synced"]
+  N["temporary name"] --> V["dark: pending"]
+```
+
+<Fragment slot="guide">
+
+**Components.** Two names and two files.
+
+**How information moves.** Each name selects its own file.
+
+**What each step means.** Writing the temporary file does not change the target.
+
+**Why it is drawn this way.** Separate files keep partial construction away from readers.
+
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="Synchronize the temporary file">
+
+After flush and file sync succeed, `dark` has crossed the contents boundary. The target still selects `light`, so do not acknowledge the new snapshot.
+
+<Figure caption="File sync saves the prepared contents" alt="The target still points to light; the temporary name points to synchronized dark.">
+
+```mermaid alt="The target still points to light; the temporary name points to synchronized dark."
+flowchart TB
+  T["settings.json"] --> O["light: synced"]
+  N["temporary name"] --> V["dark: synced"]
+```
+
+<Fragment slot="guide">
+
+**Components.** The same names and files.
+
+**How information moves.** The arrows stay fixed.
+
+**What each step means.** Only the new file’s synchronization state changes.
+
+**Why it is drawn this way.** Saving bytes and publishing them are different operations.
+
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="Replace the target name">
+
+Close the temporary stream, then replace. New opens see `dark`; an already-open reader keeps `light`. The temporary name is gone. Durability of the final mapping remains unconfirmed.
+
+<Figure caption="Publication changes the live mapping" alt="The target points to synchronized dark but its directory mapping is not yet synchronized.">
+
+```mermaid alt="The target points to synchronized dark but its directory mapping is not yet synchronized."
+flowchart TB
+  T["settings.json<br/>mapping pending"] --> V["dark: synced"]
+  R["Already-open<br/>reader"] --> O["light: synced"]
+```
+
+<Fragment slot="guide">
+
+**Components.** The target, two files and an existing reader.
+
+**How information moves.** Replacement redirects the name’s arrow.
+
+**What each step means.** The reader’s old descriptor is unchanged.
+
+**Why it is drawn this way.** Atomic publication does not imply a persisted directory update.
+
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="Synchronize the directory">
+
+After directory sync succeeds, acknowledge `dark` under the stated Linux contract. An error at any required operation withholds success; it does not undo preceding changes.
+
+<Figure caption="Directory sync permits acknowledgment" alt="The target points to dark with both file contents and final mapping synchronized.">
+
+```mermaid alt="The target points to dark with both file contents and final mapping synchronized."
+flowchart TB
+  T["settings.json<br/>mapping synced"] --> V["dark: synced"]
+  T -.-> A["Acknowledge"]
+```
+
+<Fragment slot="guide">
+
+**Components.** The final name, prepared file and acknowledgment.
+
+**How information moves.** The name still selects `dark`.
+
+**What each step means.** Directory sync finishes the second boundary.
+
+**Why it is drawn this way.** Success follows both completed boundaries.
+
+</Fragment>
+</Figure>
+
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Outputs were produced with **CPython 3.13.1 on macOS 26.6.2**. Native file examples run in a terminal. All three cells marked **Run**, including the introduction, also produced identical output in **Pyodide with CPython 3.14.2**, executed through Node. They model storage without using a real disk. Python examples pass **mypy 2.4.1 `--strict`**; the deliberately buggy acknowledgment path is a logic error that types cannot detect.
+
+Native scripts are included beside this lesson. Commands assume the repository root; each script creates and removes a temporary directory beside itself. All displayed commands were executed on the stated machine.
+
+On Linux, skip the macOS-only example 2. The replacement and tracing examples require a Unix file system supporting directory synchronization.
+
+<Callout type="deeper" title="What these runs verify">
+These runs check operation order, errors and visible results. They do not test recovery after actual power loss. The Linux protocol was checked against the Linux manuals, but no Linux runtime or physical power-loss test was used here. Browser models run in a simulated file system and cannot test your drive.
+</Callout>
+
+### 1. Minimal: readable before synchronization
+
+Save this complete example as `visible_before_sync.py`. Notice that the first read comes before the sync.
+
+```python title="visible_before_sync.py — native Python"
+"""Observe visibility without claiming that a read proves durability."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def main() -> None:
+    with TemporaryDirectory(dir=Path(__file__).parent) as scratch:
+        target = Path(scratch) / "receipt.txt"
+        with target.open("w", encoding="utf-8") as stream:
+            stream.write("paid\n")
+            stream.flush()
+            print("Before fsync:", target.read_text(encoding="utf-8").strip())
+            os.fsync(stream.fileno())
+            print("fsync returned successfully")
+        print("After close:", target.read_text(encoding="utf-8").strip())
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 content/stages/3-systems/file-systems/fsync-and-durability/visible_before_sync.py
+```
+
+```output
+Before fsync: paid
+fsync returned successfully
+After close: paid
+```
+
+**Execution flow.** Flush makes the new bytes available through the operating system. The second file handle reads them successfully. No read here bypasses every cache, and this example does not synchronize the new directory entry.
+
+### 2. Intermediate: request the macOS drive flush
+
+This complete **macOS-only** example uses the named constant from `fcntl`. Do not hard-code a numeric command or silently downgrade on failure.
+
+```python title="full_sync_macos.py — macOS only"
+"""Request the macOS drive-cache flush for an already-open regular file."""
+
+import fcntl
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def main() -> None:
+    if sys.platform != "darwin":
+        raise SystemExit("Run this example on macOS.")
+    with TemporaryDirectory(dir=Path(__file__).parent) as scratch:
+        target = Path(scratch) / "receipt.txt"
+        with target.open("w", encoding="utf-8") as stream:
+            stream.write("paid\n")
+            stream.flush()
+            fcntl.fcntl(stream.fileno(), fcntl.F_FULLFSYNC)
+            print("F_FULLFSYNC returned successfully")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 content/stages/3-systems/file-systems/fsync-and-durability/full_sync_macos.py
+```
+
+```output
+F_FULLFSYNC returned successfully
+```
+
+**Execution flow.** Flush sends the text out of Python. `F_FULLFSYNC` then requests file synchronization and a drive-cache flush. The success message prints only after that call returns.
+
+<Callout type="deeper" title="A file flush is only one part of creation">
+This example does not synchronize the new filename. Apple's linked manuals are archived documentation. The successful call shows that the operation is available on this machine. It does not verify power-loss recovery on every modern file system or device.
+</Callout>
+
+### 3. Advanced: make the lost-write window deterministic
+
+The next program starts with `old` saved and `new` waiting in Python. Predict what each save order recovers. The model tracks three values: a Python buffer, a kernel cache and the last synchronized value.
+
+<Callout type="deeper" title="The model chooses one possible crash outcome">
+Here a crash discards every unsynchronized change. Real unsynchronized data might survive because background work already saved it. The model omits that work, directory updates, device caches and sync failures. Its purpose is to show a possible lost update, not predict a particular drive.
+</Callout>
+
+```python run title="A model of three save orders"
+from dataclasses import dataclass
+
+@dataclass
+class Storage:
+    pending: str | None = None
+    cache: str = "old"
+    durable: str = "old"
+
+    def flush(self) -> None:
+        if self.pending is not None:
+            self.cache = self.pending
+            self.pending = None
+
+    def fsync(self) -> None:
+        self.durable = self.cache
+
+    def crash(self) -> str:
+        self.pending = None
+        self.cache = self.durable
+        return self.durable
+
+for order in ("flush only", "sync then flush", "flush then sync"):
+    disk = Storage(pending="new")
+    if order == "sync then flush":
+        disk.fsync()
+    disk.flush()
+    if order == "flush then sync":
+        disk.fsync()
+    print(f"{order}: visible={disk.cache}, recovered={disk.crash()}")
+```
+
+```output
+flush only: visible=new, recovered=old
+sync then flush: visible=new, recovered=old
+flush then sync: visible=new, recovered=new
+```
+
+**Execution flow.** All three runs make `new` visible. Only the third crosses the simulated durability boundary with the new value. Try adding a second write after the final sync and predict which version survives.
+
+### 4. Real world: replace a settings snapshot
+
+The settings start as `light` and change to `dark`. This function writes each new snapshot to a separate file, then replaces the target. It implements the Linux sequence described above. The displayed macOS run checks operation order and normal behavior only.
+
+Use one writer and a trusted, existing parent directory. “Trusted” means another user cannot replace parts of its path during the save. Preparing a separate snapshot prevents the production bug where a settings file becomes empty or half-written when the writer stops after truncating it. The included failure tests guard against reintroducing that bug.
+
+```python title="replace_snapshot.py — Linux protocol, native Python"
+"""Demonstrate the Linux file-fsync, replace, directory-fsync protocol.
+
+The calls also run on the author's macOS volume, but that run checks control
+flow only. It does not establish a macOS power-loss durability contract.
+Requires an existing, trusted parent directory and a single writer.
+"""
+
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+
+def replace_snapshot(target: Path, payload: bytes) -> None:
+    temporary: Path | None = None
+    directory_fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        with NamedTemporaryFile(
+            mode="wb", dir=target.parent, prefix=".snapshot-", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+        temporary = None  # The temporary name no longer exists.
+        os.fsync(directory_fd)
+    finally:
+        try:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        finally:
+            os.close(directory_fd)
+
+
+def main() -> None:
+    with TemporaryDirectory(dir=Path(__file__).parent) as scratch:
+        target = Path(scratch) / "settings.json"
+        replace_snapshot(target, b'{"theme":"light"}\n')
+        replace_snapshot(target, b'{"theme":"dark"}\n')
+        print("Sync calls completed")
+        print(target.read_text(encoding="utf-8").strip())
+        print("Temporary files:", len(list(target.parent.glob(".snapshot-*"))))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 content/stages/3-systems/file-systems/fsync-and-durability/replace_snapshot.py
+```
+
+```output
+Sync calls completed
+{"theme":"dark"}
+Temporary files: 0
+```
+
+**Execution flow.** The `with` block closes the prepared file before replacement. The outer `finally` removes a temporary file that was not renamed and closes the directory descriptor. An exception prevents the success print. If directory sync fails, the function leaves the new target visible and reports failure. Undoing it would require another directory update.
+
+<Callout type="deeper" title="Parent setup, permissions and cleanup">
+The demonstration creates a temporary parent directory without synchronizing its name in the directory above it. A real saved path needs that parent created durably first. This example also keeps the temporary file's private permissions. If you must preserve the old target's permissions or ownership, set them before file sync.
+
+A crash can leave temporary files behind; cleanup is best effort, not a durable deletion protocol. If cleanup also fails, Python chains the save error in the traceback: retain that full traceback. The function replaces one file, not several files as one transaction.
+</Callout>
+
+### 5. Debugging demonstration: success after a failed sync
+
+**Failure injection** deliberately substitutes a failing operation to test the error path. Here the argument is a function we call instead of a real storage sync.
+
+```python run title="Find an acknowledgment bug"
+from collections.abc import Callable
+
+def acknowledge(sync: Callable[[], None]) -> None:
+    try:
+        sync()
+    except OSError:
+        pass  # BUG: a failed sync is treated as success.
+    print("Saved")
+
+def acknowledge_fixed(sync: Callable[[], None]) -> None:
+    sync()
+    print("Saved")
+
+def failed_sync() -> None:
+    raise OSError("simulated storage failure")
+
+print("Buggy path:")
+acknowledge(failed_sync)
+print("Fixed path:")
+try:
+    acknowledge_fixed(failed_sync)
+except OSError:
+    print("Save not confirmed")
+```
+
+```output
+Buggy path:
+Saved
+Fixed path:
+Save not confirmed
+```
+
+Debug a real incident in four steps:
+
+1. Find the user-visible success message.
+2. Work backward to every sync needed before that message.
+3. Inject an error at each sync and check that success is withheld.
+4. Test directory-sync failure after replacement. The new contents stay visible, but the save must be reported as unconfirmed.
+
+**Alternative implementations.** Updating an existing file in place can need only file synchronization if its name is already durable, but a crash during the update can leave partial changes. Temporary-file replacement avoids exposing that partial construction. For several related files, prefer an established transactional store: a **transaction** groups changes into one recoverable unit instead of asking independent renames to act as one.
+
+## Mental model
+
+**Prepare the bytes, persist the bytes, publish the name, persist the name, then promise success.** Picture two checkmarks: one on the prepared file, one on its final name. A readable file alone supplies neither checkmark.
+
+This is a simplification for replacing one file in an existing directory. Updating an already named file, moving across directories, or saving multiple files requires different reasoning. Always write down the failure you promise to survive before choosing the operations.
+
+## How it works underneath
+
+Writing `paid` can return while the bytes are still in memory. The kernel holds file contents in chunks called **pages**. A changed cache page is **dirty** when its contents still need writeback. The kernel later sends those changes toward storage and records any errors.
+
+Calling `fsync` makes the application wait for storage completion. An **I/O error**, meaning an input/output failure, can surface here after an earlier write succeeded. In Python, a failed `os.fsync` raises `OSError`; a successful call returns `None`. Some writes may finish before the error occurs. An exception therefore does not mean that nothing changed.
+
+For example, appending a line changes both bytes and file size. Linux's **`fdatasync`** saves the bytes and the metadata needed to retrieve them, including that new size. It can skip unrelated metadata changes, such as timestamps. Start with `fsync` unless measurements justify the narrower operation. [Python 3.13 exposes `fdatasync` on supported Unix systems, excluding macOS](https://docs.python.org/3.13/library/os.html#os.fdatasync).
+
+Storage ordering matters as much as storage completion. Synchronize the prepared file before publishing it so the directory does not point to a file whose preparation has not completed. Synchronize the directory afterward so the final mapping is included. One final sync of the wrong object does not replace these dependencies.
+
+Inspect these boundaries with the included `trace_snapshot.py`. It wraps the actual sync and replacement calls, delegates to them, then prints their return. `os.fstat` reads the open file's kernel metadata; its size check shows that the three bytes left Python before file sync.
+
+```bash
+python3 -B content/stages/3-systems/file-systems/fsync-and-durability/trace_snapshot.py
+```
+
+```text title="Call-boundary trace — CPython 3.13.1, macOS 26.6.2"
+Before file sync: kernel sees 3 bytes
+file sync returned: target=old
+replace returned: target=new
+directory sync returned: target=new
+Caller may acknowledge under the supported storage contract
+```
+
+**Execution flow.** Publication changes the target between the syncs. This is Python instrumentation, not a kernel trace or proof of persistence. Other systems can reject directory sync or require different drive-flush operations; do not transfer this macOS run's success into a cross-platform guarantee.
+
+<Callout type="deeper" title="What the hardware must promise">
+Some file systems allocate space later than the initial write. Running out of space can therefore become visible during sync. See the error list in [Linux `fsync(2)`](https://man7.org/linux/man-pages/man2/fsync.2.html).
+
+The operating system learns about completion from lower layers. A **controller** is hardware that manages storage requests. It may sit between the kernel and drive. A virtual disk or remote server adds other layers. Each must honor synchronization requests. Some caches have power-loss protection; others lose their contents. Apple's [fsync manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html) explains the drive-cache problem. Test recovery on the storage stack you actually use.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="I read it back, so it must be safe">
+The read may use the same kernel cache that accepted the write. It proves visibility, not persistence after losing that cache. The first laboratory example reads successfully before asking for synchronization.
+</Callout>
+
+<Callout type="misconception" title="Closing the file saves it permanently">
+[Closing a Python file](https://docs.python.org/3.13/library/io.html#io.IOBase.close) normally flushes its output and releases the handle. It does not replace an explicit storage synchronization request. A `with` block manages lifetime; it does not choose your durability policy.
+</Callout>
+
+<Callout type="misconception" title="Atomic rename makes the whole save durable">
+Replacement controls what a reader sees at a name while the system runs. Preparing the file and persisting the directory are separate jobs. Atomicity is not a promise that an unsynchronized rename survives power loss.
+</Callout>
+
+<Callout type="misconception" title="A process crash tests power loss">
+The kernel and drive kept running after the process stopped. Their caches could retain or finish the write. Your test covered a different failure model.
+</Callout>
+
+<Callout type="misconception" title="If sync fails, the old file must still be there">
+A failure can arrive after publication or after some storage work completed. Report the save as unconfirmed and inspect or recover according to the application's policy. Do not claim either guaranteed rollback or guaranteed durability.
+</Callout>
+
+<Callout type="still-confused" title="Keep two separate checkboxes">
+Use two boxes: **new contents synchronized** and **target mapping synchronized**. After file sync and replacement, mark them **yes / unconfirmed**: readers see `dark`, but success is withheld. After successful directory sync, mark **yes / yes** and acknowledge. If that sync raises, the second box stays unconfirmed; do not turn the first box back to “old.” Flushing Python is required before checking the first box with the right bytes.
+</Callout>
+
+## In practice
+
+Show “Saving” while storage work is pending. Change it to “Saved” after the required syncs succeed. Apply the same distinction to an **API** (application programming interface), through which other code calls your save function. A return value meaning “queued” must not be mistaken for “saved durably.”
+
+**Performance.** A sync can make the caller wait for storage work. Twenty updates can share that wait when their data uses a common synchronization operation. **Group commit** batches updates and acknowledges them after the shared sync succeeds. This can improve **throughput**, the amount of work finished per second. The first update waits while the batch fills.
+
+Suppose one sync takes 4 milliseconds. There are 1,000 milliseconds in a second, so sequential syncs allow 1,000 / 4 = 250 waits per second. With 20 records per batch, that is 250 × 20 = 5,000 records per second.
+
+<Callout type="deeper" title="What the batching estimate leaves out">
+These numbers are arithmetic examples, not measurements. They ignore writing time and other work. Several separate files still need their own required syncs; syncing one does not synchronize them all. A shared log file can provide a shared completion point, as [PostgreSQL 18's logging documentation](https://www.postgresql.org/docs/18/wal-intro.html) explains. Actual throughput depends on that design and the hardware.
+</Callout>
+
+**Concurrency.** Two writers can both read the old settings, edit different fields, and replace each other's snapshots. Run the entire read-modify-save sequence one writer at a time when edits depend on the previous version. A sync does not coordinate competing writers.
+
+**Security.** Use [safely created temporary files](https://docs.python.org/3.13/library/tempfile.html#tempfile.mkstemp) and a trusted parent. Restrict access to unfinished files. Decide whether replacement must preserve the target's permissions, ownership and other metadata. A successful sync cannot correct an unsafe pathname or a permissions mistake.
+
+**Testing.** The native tests check replacement, empty contents, existing readers, premature truncation, cleanup diagnostics, and failures at both syncs and replacement. Run them from the repository root; `-B` prevents Python from writing bytecode cache files:
+
+```bash
+python3 -B content/stages/3-systems/file-systems/fsync-and-durability/test_replace_snapshot.py
+```
+
+Timing varies between runs. This run printed:
+
+```text title="Native test output — CPython 3.13.1; elapsed time varies"
+test_cleanup_failure_retains_save_error_context (__main__.SnapshotTests.test_cleanup_failure_retains_save_error_context) ... ok
+test_create_empty_snapshot (__main__.SnapshotTests.test_create_empty_snapshot) ... ok
+test_directory_sync_failure_leaves_new_target_visible (__main__.SnapshotTests.test_directory_sync_failure_leaves_new_target_visible) ... ok
+test_existing_reader_keeps_old_file (__main__.SnapshotTests.test_existing_reader_keeps_old_file) ... ok
+test_file_sync_failure_preserves_old_target (__main__.SnapshotTests.test_file_sync_failure_preserves_old_target) ... ok
+test_file_sync_precedes_replace_and_directory_sync (__main__.SnapshotTests.test_file_sync_precedes_replace_and_directory_sync) ... ok
+test_in_place_truncation_exposes_empty_target (__main__.SnapshotTests.test_in_place_truncation_exposes_empty_target) ... ok
+test_replace_failure_preserves_old_target (__main__.SnapshotTests.test_replace_failure_preserves_old_target) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.056s
+
+OK
+```
+
+On a disposable Linux test system, interrupt saves at each boundary and inspect recovery. Preserve test inputs and expected recovery states.
+
+<Callout type="deeper" title="Choose the failure you actually want to test">
+Stopping the writer tests process failure. A **virtual machine** is a computer simulated by another computer, called its host. Stopping that machine can leave host and drive caches running. A test intended to represent power loss must account for those surviving caches too.
+</Callout>
+
+**When not to bother.** A regenerable thumbnail cache may accept losing recent work. Document that policy and rebuild missing entries. Synchronizing every cache write would add cost without protecting irreplaceable information. User-authored documents and acknowledged business records usually need a stronger promise.
+
+## Design perspective
+
+| Policy | When success can be reported | Main cost or limitation |
+|---|---|---|
+| Best-effort buffered save | After accepting the write, with loss explicitly allowed | Recent updates can disappear |
+| Sync an existing file in place | After its required file sync | An interrupted update can leave partial state |
+| Sync and replace one snapshot | After file sync, replacement and directory sync | Rewrites the snapshot; needs a single-writer policy |
+| Group commit | After the shared sync covering the batch | Adds queueing delay and coordination |
+| Transactional storage | After the store's configured durable commit | More machinery; durability settings still matter |
+
+<Figure caption="Choose a save policy from the recovery requirement" alt="A decision tree distinguishes replaceable data, transactions, snapshots and file updates.">
+
+```mermaid alt="A decision tree distinguishes replaceable data, transactions, snapshots and file updates."
+flowchart TB
+  L{"Allow recent<br/>loss?"} -->|yes| C["Best effort"]
+  L -->|no| T{"Changes<br/>must agree?"}
+  T -->|yes| D["Transactional<br/>storage"]
+  T -->|no| S{"Replace one<br/>snapshot?"}
+  S -->|yes| R["Sync and<br/>replace"]
+  S -->|no| F["File-update<br/>protocol"]
+```
+
+<Fragment slot="guide">
+
+**Components.** Diamonds are requirements; rectangles are policies.
+
+**How information moves.** Follow one labeled branch per requirement.
+
+**What each step means.** Allow loss, require a transaction, or choose a single-file protocol.
+
+**Why it is drawn this way.** Recovery needs determine the operations and costs.
+
+</Fragment>
+</Figure>
+
+Follow the leaves: [best effort revisits buffering](/learn/3-systems/file-systems/buffering/); [sync and replace uses the laboratory](#code-laboratory). Transactional storage and recoverable file updates build on [write-ahead logging](/learn/4-data/storage-internals/wal-and-crash-recovery/): save a record of intended changes before applying them, so recovery can replay completed work.
+
+Suppose a save reports an error after replacement. Repeating “set theme to dark” writes the same value again. Repeating “increment balance” could apply the change twice. Callers need a way to recognize a request that already took effect before retrying it.
+
+The trade-off is not simply speed against safety. Batching can preserve the same acknowledged-data guarantee by delaying acknowledgments. It weakens that guarantee only if callers receive durable success before the batch completes.
+
+<Callout type="design" title="The design-review question">
+“After this success message, which failure can happen without losing the update, and which completed operations justify that promise?” Require an answer for both the contents and the name, plus a policy for errors after publication.
+</Callout>
+
+## Exercises
+
+Name the boundaries, debug a buffered save, then implement group commit for receipt records. Injected operations let the coding tests run in the browser; they verify application behavior, not a physical storage device.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** Durability concerns recovery after a named failure. Atomicity concerns indivisible observation. A directory entry names a file; file metadata describes it. Writeback moves dirty cached data toward storage. An acknowledgment communicates the application's success promise.
+
+| Python operation | Review check |
+|---|---|
+| `stream.flush()` | Runs before synchronizing buffered output |
+| `os.fsync(stream.fileno())` | Refers to the intended open file; failures propagate |
+| `fcntl.fcntl(fd, fcntl.F_FULLFSYNC)` | macOS request; no silent fallback on failure |
+| `os.replace(source, target)` | Uses a prepared file in the same file system |
+| `os.fsync(directory_fd)` | Follows the final directory change under the supported platform contract |
+
+Rules: never acknowledge through a caught sync error; never assume readable means durable; never assume a single-file protocol commits several files together. Treat cleanup and recovery as separate responsibilities from reporting success.
+
+Interview checks: Why flush before sync? *The kernel cannot synchronize bytes it has not received.* Why sync the directory? *The name-to-file mapping is separate state.* Why can a failed save still show new data? *Publication may precede the failing durability boundary.*
+
+Connect this to [inodes and directories](/learn/3-systems/file-systems/inodes-and-directories/), which separate the file from its names, and to [journaling](/learn/3-systems/file-systems/journaling/), which concerns recovery of file-system structure.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Trace a buffered save through visibility, file synchronization and directory synchronization, naming what each step proves.
+- Fix a save path that acknowledges after a sync failure, and demonstrate the fix with injected errors.
+- Choose a synchronization policy and state its failure model, performance cost and behavior after an unconfirmed save.
+
+</Checkpoint>
+
+<MasteryChecklist />

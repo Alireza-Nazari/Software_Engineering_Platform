@@ -1,0 +1,915 @@
+---
+id: s3/file-systems/open-read-write-close
+code: "3.13.05"
+title: "The file system calls: open, read, write and close"
+description: "Trace file offsets, handle partial transfers, and close owned descriptors on both success and failure."
+stage: 3
+module: file-systems
+slug: open-read-write-close
+order: 5
+origin: roadmap
+awareness: false
+status: draft
+version: "1.1.0"
+updated: 2026-11-18
+syllabusItems: [S3-M03-I063]
+prerequisites: [s3/file-systems/file-descriptors]
+related: [s1/context-managers/context-manager-protocol]
+usedLater: [s3/file-systems/buffering, s3/file-systems/fsync-and-durability]
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [files, system-calls, descriptors, offsets, partial-io, resource-ownership]
+objectives:
+  - "Predict a regular file's contents and offset after a sequence of reads and writes."
+  - "Choose access and creation flags that preserve or replace existing data intentionally."
+  - "Implement transfer loops that use actual byte counts and recognize end of file."
+  - "Distinguish C return values from Python exceptions and bytes objects."
+  - "Design a descriptor ownership rule that covers failure during opening, transfer, and closing."
+mastery:
+  recognize:
+    - "Identify a short transfer, end of file, and an error from their C and Python results."
+  explain:
+    - "Explain why a read immediately after a write can return no data on a nonempty file."
+  implement:
+    - "Write a loop that retries only the unwritten suffix and stops reading only on an empty positive-size read."
+  debug:
+    - "Reproduce a truncated transfer with a controlled short writer and identify the discarded bytes."
+  design:
+    - "Assign one cleanup owner to each descriptor in a two-file copy operation."
+  evaluate:
+    - "Review a file-writing function for unintended truncation, leaks, partial output, and an unjustified durability claim."
+references:
+  - title: "os — Miscellaneous operating system interfaces"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/os.html#file-descriptor-operations
+    section: "File descriptor operations: close, open, read, write, lseek"
+    version: "Python 3.13"
+    why: "Connects the Unix interfaces to Python's bytes results, exceptions, and interruption handling."
+    free: true
+    offline: true
+    license: "Python Software Foundation License"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "open(2) — open and possibly create a file"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/open.2.html
+    section: "DESCRIPTION; flags O_CREAT, O_EXCL, O_TRUNC, O_APPEND; RETURN VALUE"
+    version: "Linux man-pages 6.19"
+    license: "Linux-man-pages-copyleft"
+    why: "Documents open file descriptions, flag combinations, permissions, and Linux-specific limitations."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "read(2) — read from a file descriptor"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/read.2.html
+    section: "DESCRIPTION, RETURN VALUE, ERRORS"
+    version: "Linux man-pages 6.19"
+    license: "Linux-man-pages-copyleft"
+    why: "Specifies short reads, offset changes, zero-length requests, and the distinction between EOF and errors."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "write(2) — write to a file descriptor"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/write.2.html
+    section: "DESCRIPTION, RETURN VALUE, NOTES"
+    version: "Linux man-pages 6.19"
+    license: "Linux-man-pages-copyleft"
+    why: "Explains partial writes, append positioning, and why successful transfer does not prove persistence."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "close(2) — close a file descriptor"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/close.2.html
+    section: "RETURN VALUE, ERRORS, CAVEATS"
+    version: "Linux man-pages 6.19"
+    license: "Linux-man-pages-copyleft"
+    why: "Explains delayed errors and the danger of retrying close on a descriptor number that Linux may already have reused."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-11-18"
+---
+
+## Why this matters
+
+A log writer submits `ABCDE`, but its write accepts only `AB`. If the program ignores the returned count, it silently loses `CDE`. The four operations in this lesson let you open a file, account for every byte, and release access even when a later operation fails.
+
+## Where it fits
+
+The [previous lesson](/learn/3-systems/file-systems/file-descriptors/) introduced a **file descriptor**: a small nonnegative integer identifying an entry in a process's table of open resources. Here you use that entry to move bytes and then release it.
+
+<Figure caption="From a descriptor to a complete file operation" alt="Descriptors lead to transfers, buffering, and durability.">
+
+```mermaid alt="File descriptors lead to opening, transferring, and closing. These operations lead to buffering and durability."
+flowchart TB
+  FD["File descriptors"] -->|identify an open resource| IO["Open, read, write, close"]
+  IO -->|batch transfers| BUF["Buffering"]
+  IO -->|define persistence| DUR["Durability"]
+```
+
+<Fragment slot="guide">
+**Components:** prerequisite, current lesson, next topics. **How information moves:** follow arrows downward. **What each step means:** identify access, transfer bytes, then manage buffering or persistence. **Why it is drawn this way:** the branches distinguish two later concerns.
+</Fragment>
+</Figure>
+
+**Buffering** means holding data in memory before transferring it elsewhere; the [next lesson](/learn/3-systems/file-systems/buffering/) explains where those buffers live. **Durability** means surviving a failure such as power loss; [fsync and durability](/learn/3-systems/file-systems/fsync-and-durability/) explains when you can make that promise. We only establish their boundaries here.
+
+## Intuitive explanation
+
+Imagine checking out a notebook with a numbered claim ticket and a bookmark. The ticket identifies your checkout. The bookmark records where you will read or write next. Reading advances the bookmark; writing replaces bytes at the bookmark and advances it too. Returning the ticket ends your access but does not erase the notebook.
+
+A **regular file** stores a sequence of bytes, such as a saved image or text document. For this kind of file, the ticket is the descriptor. The bookmark is the **offset**: the next byte position, counting from zero. `close` returns the ticket.
+
+The **kernel** is the operating system's core, which manages files and devices. It keeps the actual bookmark in a record of this opening.
+
+Consider a file containing `ABCDE`. Open it for reading, request two bytes, and receive `AB`. Request two more and receive `CD`. Request two again and receive only `E`: there was one byte left. The next positive-size request returns no bytes. That is **end of file**, or **EOF**, at the current position.
+
+This runnable example sets up exactly that file. `TemporaryDirectory` makes a disposable directory and removes it when the `with` block ends. `Path.write_bytes` creates the sample file. `os.open` then opens it for the experiment.
+
+```python run title="A bookmark that moves"
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "letters.bin"
+    path.write_bytes(b"ABCDE")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        for _ in range(4):
+            print(os.read(fd, 2))
+    finally:
+        os.close(fd)
+```
+
+```output
+b'AB'
+b'CD'
+b'E'
+b''
+```
+
+**Execution flow:** each call starts where the previous call stopped. The `b` prefix marks a bytes object: a sequence of byte values. The `finally` block runs when Python leaves `try`, including by an exception. Here it calls `os.close` to release the descriptor.
+
+## Core explanation
+
+### Four operations, two interfaces
+
+The example passes `fd` and a count to `os.read`. Python asks the kernel to read from that open resource and returns the resulting bytes. A **system call** is a request for a kernel operation. Programs normally make it through a library function.
+
+**POSIX** is a family of standards for Unix operating system interfaces. It defines the C interfaces behind these operations on macOS and Linux. Python's `os` module provides Python functions for many of them.
+
+Open `letters.bin` twice. Reading through the first descriptor does not move the second opening's bookmark. Each opening creates an **open file description**: a kernel record holding its offset, access mode, and file status flags such as append. Creation flags act during opening; they are not all persistent status flags. The descriptor points to that record. The two openings still access the same file bytes.
+
+A **buffer** is a memory area holding bytes. In C you provide that area to `read`; in Python, `os.read` creates the returned bytes object.
+
+| Operation | C interface result | Python 3.13 result |
+|---|---|---|
+| `open` | Nonnegative descriptor; `-1` on error | `os.open` returns an integer; failure raises `OSError` or a subclass |
+| `read` | Count copied into your buffer; `0` for EOF on a positive-size regular-file read; `-1` on error | `os.read` returns bytes; their length is the count; failure raises |
+| `write` | Count accepted from your buffer; `-1` on error | `os.write` returns the accepted byte count; failure raises |
+| `close` | `0` on success; `-1` on error | `os.close` returns `None` on success; failure raises |
+
+Descriptor `0` is valid: C checks `fd == -1`, not `!fd`. Python detects opening failure by an exception, not by testing whether the returned integer is truthy.
+
+C's `errno` identifies the reason for an error after a call reports failure. Do not inspect an old `errno` value after a successful call.
+
+Python's built-in `open()` returns a **file object**, an object with methods such as `.read()` and `.close()`. It also provides buffering by default. `os.open()` returns an integer descriptor. Calling `fd.read()` on that integer cannot work. The [Python descriptor documentation](https://docs.python.org/3.13/library/os.html#file-descriptor-operations) describes this distinction.
+
+### Choose what opening is allowed to do
+
+Suppose `report.bin` already contains yesterday's report. Opening it to inspect its bytes should preserve that data. Opening it to replace the report should deliberately empty it. **Flags** are named options that express these choices.
+
+Choose one **access mode**, which says whether you can read, write, or do both. Use `O_RDONLY`, `O_WRONLY`, or `O_RDWR`, respectively. Add behavior flags with bitwise OR, `|`, which combines their option bits. Use `O_RDWR` for read/write access; combining the other two access modes does not mean “both.”
+
+| Intent | Python flags | Effect on an existing regular file |
+|---|---|---|
+| Inspect bytes | `os.O_RDONLY` | Keeps contents |
+| Modify at the current position | `os.O_RDWR` | Keeps contents initially |
+| Replace all contents | `os.O_WRONLY \| os.O_CREAT \| os.O_TRUNC` | Empties it as part of successful opening |
+| Add bytes at the end | `os.O_WRONLY \| os.O_CREAT \| os.O_APPEND` | Keeps old bytes; positions each write at the end |
+| Create only a new name | `os.O_WRONLY \| os.O_CREAT \| os.O_EXCL` | Fails if the path already exists |
+
+**Truncation** means shortening a file. `O_TRUNC` with write access empties an existing regular file during opening, before your first write. `O_CREAT` alone leaves existing contents in place. **Exclusive creation**, `O_CREAT | O_EXCL`, creates only a new name. These rules decide whether yesterday's report survives. See [`open(2)`](https://man7.org/linux/man-pages/man2/open.2.html) for the flag contracts.
+
+When creating, supply permissions too. `0o600` requests owner read/write and no group or other permission bits. The `0o` prefix means **octal**, or base eight; C spells this number `0600`. Without an inherited **access-control list** (permission rules for named users and groups), the **umask**, a process setting, removes permission bits from the requested mode. Creation mode does not change an existing file's permissions.
+
+### Move by the amount actually transferred
+
+If a read requests eight bytes at offset 10 and returns three, the next offset is 13. The same addition applies to a write without append mode. For a regular file:
+
+1. Read or write begins at the current offset; append mode first moves a write to the end.
+2. The call transfers some number of bytes, possibly fewer than requested.
+3. A successful transfer advances the offset by the actual count.
+4. Your program decides whether it has finished or must call again.
+
+A **short transfer** succeeds with fewer bytes than requested. To read a whole file, keep requesting a positive number of bytes until a read returns empty. To write `ABCDE` after a result of two, submit `CDE` next. This remaining end of the data is the **suffix**. The contracts for [reading](https://man7.org/linux/man-pages/man2/read.2.html) and [writing](https://man7.org/linux/man-pages/man2/write.2.html) both permit partial progress.
+
+The request `os.read(fd, 0)` can return `b''` without proving EOF: you asked for nothing. A short nonempty result also does not prove EOF. Process those bytes, then ask again.
+
+Write all five bytes of `hello` into an empty file starting at zero. The offset becomes five, and a read there returns empty. **Seeking** means changing the offset explicitly: `os.lseek(fd, 0, os.SEEK_SET)` moves it to byte zero. You can then read back `hello`. Seeking changes the position without erasing bytes or opening the file again.
+
+| Goal | Common wrong way | Correct rule |
+|---|---|---|
+| Read everything | Treat one short result as completion | Continue until a positive-size request returns empty |
+| Write everything | Ignore the returned count | Resubmit only the unwritten suffix |
+| Read back a write | Assume reading starts from zero | Reposition explicitly or open a separate reader |
+| Release resources | Close only after the last successful statement | Put cleanup around all work that owns the descriptor |
+| Report success | Treat every error as EOF | Preserve errors and distinguish them from normal completion |
+
+### Errors are a separate outcome
+
+Try to open a missing input file. C returns `-1` and sets `errno` to `ENOENT`; Python raises `FileNotFoundError`. Neither result means EOF. Other error codes include `EACCES` for denied access, `EBADF` for a bad descriptor or wrong access mode, and `ENOSPC` for full storage. Python exposes the code as `OSError.errno`.
+
+A **signal** is a notification delivered to a process. In C, it can interrupt a read or write before any bytes move. The call then returns `-1` with `EINTR`. The C example below retries that read; it distinguishes interrupted calls from successful partial progress. After a positive count, account for those bytes before making another call.
+
+Since Python 3.5, `os.read` and `os.write` retry interrupted calls if the **signal handler**, the function responding to the signal, does not raise an exception.
+
+<Callout type="deeper" title="Deeper dive: files and waiting">
+These loops use regular files and **blocking I/O**: input or output that may wait for its operation. **Nonblocking I/O** reports when it would have to wait, for example with `EAGAIN`. That error is not EOF. Repeating the call immediately can waste CPU time; wait for readiness instead. Regular files generally do not gain this behavior from the nonblocking flag on Linux.
+
+EOF describes the current position at the time of a read. Another writer can later extend the file. A read-until-EOF loop finishes the current scan; it does not monitor future additions.
+</Callout>
+
+### Give cleanup one owner
+
+If opening a source succeeds but opening the destination fails, the source is still open. The copy function must release it. **Descriptor ownership** means responsibility for closing a descriptor after successful opening, including when later work fails. Start its `try` block immediately after the open succeeds.
+
+A **borrowed descriptor** is one a helper may use while its caller remains responsible for closing it. A helper that only copies bytes can borrow descriptors. A function that opens its own files usually owns them. Write that choice into the function's description so callers know who closes what.
+
+## Diagrams and flows
+
+<Figure caption="The program holds a number; the kernel holds the opening" alt="An application descriptor identifies a process table slot, which refers to an open file description containing an offset and flags, which accesses file bytes.">
+
+```mermaid alt="Top-to-bottom structure: application fd, descriptor table slot, open file description, and file bytes."
+flowchart TB
+  APP["Application: fd = 7"] -->|indexes| SLOT["Process descriptor table: slot 7"]
+  SLOT -->|refers to| OFD["Open file description<br/>offset 2; read only"]
+  OFD -->|accesses| FILE[("File bytes: ABCDE")]
+```
+
+<Fragment slot="guide">
+**Components:** program number, table slot, opening, bytes. **How information moves:** the number selects a slot; the slot refers to the opening. **What each step means:** a read uses that opening's offset, here 2. **Why it is drawn this way:** it separates the handle from its state. **Simplification:** 7 is illustrative; filesystem metadata is omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="A short read is still a successful reply" alt="Open at offset zero, receive four bytes, then one, then EOF, and finally close.">
+
+```mermaid alt="A vertical read sequence for ABCDE: offsets zero, four, five, five, then closed."
+flowchart TB
+  O["open succeeds<br/>offset 0"] --> A["read up to 4: ABCD<br/>count 4; offset 4"]
+  A --> B["read up to 4: E<br/>count 1; offset 5"]
+  B --> E["read up to 4: empty<br/>count 0; offset 5"]
+  E --> C["close succeeds<br/>slot released"]
+```
+
+<Fragment slot="guide">
+**Components:** requests, results, offsets. **How information moves:** time flows downward. **What each step means:** counts advance the offset; empty ends reading; close releases access. **Why it is drawn this way:** EOF and cleanup are separate events. **Simplification:** one reader, unchanged file; reads can use cached data.
+</Fragment>
+</Figure>
+
+Predict the next suffix before pressing **Next**. This accounting model supplies successful write counts of 2, 2, and 1; it does not perform I/O. Each picture shows Python values after the highlighted line. The advanced laboratory supplies these counts through a test writer.
+
+<Figure caption="Account for a short write without duplicating bytes" alt="The sent counter moves from zero to two, four, and five while the submitted suffix shrinks.">
+<Stepper title="One payload, three write results">
+<Step title="Start with no bytes accepted">
+
+```python {2}
+payload = b"ABCDE"
+sent = 0
+for n in (2, 2, 1):
+    remaining = payload[sent:]
+    print("submit:", remaining)
+    sent += n
+print("total:", sent)
+```
+
+<MemoryDiagram
+  alt="Accepted count 0; payload ABCDE; last submitted suffix not yet selected."
+  frames={[{ label: 'Program', names: [{ name: 'payload', ref: 'P' }, { name: 'sent', ref: 'S0', state: 'changed' }] }]}
+  objects={[{ id: 'P', type: 'bytes', value: "b'ABCDE'" }, { id: 'S0', type: 'int', value: '0', state: 'new' }]}
+/>
+
+Initialization creates the payload and sets the accepted count to zero.
+</Step>
+<Step title="First result: two accepted">
+
+```python {6}
+payload = b"ABCDE"
+sent = 0
+for n in (2, 2, 1):
+    remaining = payload[sent:]
+    print("submit:", remaining)
+    sent += n
+print("total:", sent)
+```
+
+<MemoryDiagram
+  alt="Accepted count 2; payload ABCDE; last submitted suffix ABCDE."
+  frames={[{ label: 'Program', names: [{ name: 'payload', ref: 'P' }, { name: 'sent', ref: 'S2', state: 'changed' }, { name: 'remaining', ref: 'P' }] }]}
+  objects={[{ id: 'P', type: 'bytes', value: "b'ABCDE'" }, { id: 'S2', type: 'int', value: '2', state: 'new' }]}
+/>
+
+The first request submitted ABCDE. Two accepted bytes leave CDE for the next iteration.
+</Step>
+<Step title="Second result: two more accepted">
+
+```python {6}
+payload = b"ABCDE"
+sent = 0
+for n in (2, 2, 1):
+    remaining = payload[sent:]
+    print("submit:", remaining)
+    sent += n
+print("total:", sent)
+```
+
+<MemoryDiagram
+  alt="Accepted count 4; payload ABCDE; last submitted suffix CDE."
+  frames={[{ label: 'Program', names: [{ name: 'payload', ref: 'P' }, { name: 'sent', ref: 'S4', state: 'changed' }, { name: 'remaining', ref: 'R4' }] }]}
+  objects={[{ id: 'P', type: 'bytes', value: "b'ABCDE'" }, { id: 'S4', type: 'int', value: '4', state: 'new' }, { id: 'R4', type: 'bytes', value: "b'CDE'" }]}
+/>
+
+The second request submitted CDE. Add two to sent; do not reset it to two. E remains.
+</Step>
+<Step title="Third result: the final byte accepted">
+
+```python {6}
+payload = b"ABCDE"
+sent = 0
+for n in (2, 2, 1):
+    remaining = payload[sent:]
+    print("submit:", remaining)
+    sent += n
+print("total:", sent)
+```
+
+<MemoryDiagram
+  alt="Accepted count 5; payload ABCDE; last submitted suffix E."
+  frames={[{ label: 'Program', names: [{ name: 'payload', ref: 'P' }, { name: 'sent', ref: 'S5', state: 'changed' }, { name: 'remaining', ref: 'R5' }] }]}
+  objects={[{ id: 'P', type: 'bytes', value: "b'ABCDE'" }, { id: 'S5', type: 'int', value: '5', state: 'new' }, { id: 'R5', type: 'bytes', value: "b'E'" }]}
+/>
+
+The final request submitted E. The accepted total now equals the payload length, so the transfer is complete.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components:** names, bytes, accepted count. **How information moves:** arrows associate names with values. **What each step means:** assignment rebinds `sent` to the increased integer value; it does not mutate an integer. **Why it is drawn this way:** it separates the full payload from the last submitted suffix. **Simplification:** loop variable `n` is omitted. The first full slice reuses the immutable bytes object on the tested interpreters; the algorithm does not depend on that identity.
+</Fragment>
+</Figure>
+
+Run the same model and step through its loop. PyViz shows Python values, not kernel memory; actual transfer counts need the descriptor interface.
+
+<PyViz title="Trace the suffix accounting" code={`payload = b"ABCDE"
+sent = 0
+for n in (2, 2, 1):
+    remaining = payload[sent:]
+    print("submit:", remaining)
+    sent += n
+print("total:", sent)
+`} />
+
+<Figure caption="Ownership outlives transfer success or failure" alt="After successful opening, an owner may transfer repeatedly or encounter a transfer error. Both paths require closing; failed opening creates no descriptor to close.">
+
+```mermaid alt="Lifecycle with unowned, owned, cleanup, and finished states, with labeled success and failure transitions."
+stateDiagram-v2
+  state "No owned descriptor" as N
+  state "Own descriptor" as O
+  state "Attempt cleanup" as C
+  state "Report outcome" as D
+  N --> O: open succeeds
+  N --> D: open fails
+  O --> O: transfer makes progress
+  O --> C: done or transfer error
+  C --> D: close result recorded
+```
+
+<Fragment slot="guide">
+**Components:** acquisition, ownership, cleanup, outcome. **How information moves:** follow labeled transitions. **What each step means:** failed acquisition owns nothing; successful acquisition requires cleanup even after a transfer error. **Why it is drawn this way:** the final state reports close errors as well as transfer errors.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were checked with **CPython 3.13.1 on macOS 26.6.2** and matched **Pyodide's Python 3.14.2**. The C example uses **C17 and Apple Clang 16.0.0**; Python cells pass **mypy 2.4.1 `--strict`**. Run the C example and shell commands in a disposable working directory; the Python examples create and remove their own sample directories.
+
+<Callout type="deeper" title="Deeper dive: browser storage">
+Pyodide runs Python in the browser with an emulated filesystem: software provides file operations without using your computer's files directly. The cells demonstrate counts and offsets. They do not test the native kernel or survival after power loss.
+</Callout>
+
+### Minimal: the C interface
+
+Save this complete program as `read-counts.c`. It opens the path supplied on the command line and reports each read's actual count. `ssize_t` is a signed size type, able to hold both a count and `-1`. `sizeof buffer` gives the buffer's capacity in bytes. The `%zd` format prints the signed count.
+
+```c title="read-counts.c"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: read-counts PATH\n");
+        return 1;
+    }
+    int fd = open(argv[1], O_RDONLY);
+    if (fd == -1) {
+        perror("open");
+        return 1;
+    }
+    int status = 0;
+    char buffer[4];
+    for (;;) {
+        ssize_t n = read(fd, buffer, sizeof buffer);
+        if (n == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("read");
+            status = 1;
+            break;
+        }
+        printf("read: %zd\n", n);
+        if (n == 0) {
+            break;
+        }
+    }
+    if (close(fd) == -1) {
+        perror("close");
+        status = 1;
+    }
+    return status;
+}
+```
+
+The shell's `printf` writes five sample bytes; `>` saves them in `sample.bin`. `cc` compiles the program as C17. `-Wall` and `-Wextra` enable groups of warnings, and `-Werror` treats warnings as errors. `-o` names the executable. The last command runs it on the sample file.
+
+```sh
+printf 'ABCDE' > sample.bin
+cc -std=c17 -Wall -Wextra -Werror read-counts.c -o read-counts
+./read-counts sample.bin
+```
+
+```text title="Observed output, Apple Clang 16.0.0 / macOS 26.6.2"
+read: 4
+read: 1
+read: 0
+```
+
+**Execution flow:** opening creates ownership, each successful read reports progress, and both EOF and an unrecoverable read error reach cleanup. `perror` prints the operation name with the current error description. The program does not print `buffer` as a C string: `read` supplies bytes without appending a string terminator.
+
+### Minimal Python: creation is not truncation
+
+Predict the contents before each print. This file already exists, so `O_CREAT` preserves it while `O_TRUNC` empties it before any write.
+
+```python run title="Creation and truncation are separate"
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "report.bin"
+    path.write_bytes(b"old report")
+    for label, extra in [("create", os.O_CREAT), ("truncate", os.O_TRUNC)]:
+        fd = os.open(path, os.O_WRONLY | extra, 0o600)
+        try:
+            print(label, path.read_bytes())
+        finally:
+            os.close(fd)
+```
+
+```output
+create b'old report'
+truncate b''
+```
+
+**Common mistake:** choosing write access and creation does not express replacement. The real-world example separately demonstrates refusing an existing destination.
+
+### Intermediate: write, inspect the offset, read back
+
+This example creates a new private file. It loops even though this tiny write usually completes at once. `SEEK_CUR` with a zero displacement asks for the current position without moving it.
+
+```python run title="Write counts and offsets"
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "message.bin"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        payload = b"hello"
+        sent = 0
+        while sent < len(payload):
+            n = os.write(fd, payload[sent:])
+            if n <= 0:
+                raise OSError("write made no progress")
+            sent += n
+        print("written:", sent)
+        print("offset:", os.lseek(fd, 0, os.SEEK_CUR))
+        print("read here:", os.read(fd, 5))
+        os.lseek(fd, 0, os.SEEK_SET)
+        print("read from start:", os.read(fd, 5))
+    finally:
+        os.close(fd)
+```
+
+```output
+written: 5
+offset: 5
+read here: b''
+read from start: b'hello'
+```
+
+**Common mistake:** EOF after writing does not mean the write failed. The first read starts at offset 5. Seeking changes that starting point; reopening would instead create a separate opening.
+
+### Advanced and debugging: force the short-write path
+
+A local five-byte write rarely exposes a missing loop. A **test double** is a controlled replacement for a real dependency. This one accepts at most two bytes per call, making the failure reproducible without filling a disk.
+
+`Callable[[bytes], int]` describes a function that takes bytes and returns an integer. `bytearray` is a byte sequence you can change. The test writer adds only the accepted bytes to it. `data[sent:]` selects the suffix starting at index `sent`.
+
+```python run title="Debug a discarded suffix"
+from collections.abc import Callable
+
+def write_all(write: Callable[[bytes], int], data: bytes) -> int:
+    sent = 0
+    while sent < len(data):
+        n = write(data[sent:])
+        if n <= 0:
+            raise OSError("write made no progress")
+        sent += n
+    return sent
+
+received = bytearray()
+
+def accept_two(data: bytes) -> int:
+    n = min(2, len(data))
+    received.extend(data[:n])
+    return n
+
+accept_two(b"ABCDE")  # BUG: ignores the returned count.
+print("buggy:", bytes(received))
+received.clear()
+print("total:", write_all(accept_two, b"ABCDE"))
+print("fixed:", bytes(received))
+```
+
+```output
+buggy: b'AB'
+total: 5
+fixed: b'ABCDE'
+```
+
+Debug it in four steps: compare the requested length with the return value; inspect the accepted prefix; find the call that discarded the count; then test the fix with several small counts. Retrying the whole original data would duplicate the prefix. Keep this **invariant**, a rule that stays true after every loop iteration: bytes before `sent` have been accepted exactly once; the rest remain.
+
+The zero-progress guard prevents an infinite loop if a writer returns zero for nonempty input. This helper expects a valid count from its writer and propagates exceptions. An exception after earlier successful calls does not undo those earlier bytes.
+
+### Real world: copy bytes into a new file
+
+Copy a file containing `red` and `blue` into a new file. This function owns both descriptors and refuses an existing destination. A **block** is one chunk of bytes requested by the loop. Four-byte blocks keep the example easy to trace.
+
+```python run title="A copy with explicit ownership"
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+def copy_new(source: Path, destination: Path, block_size: int = 4) -> int:
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
+    source_fd = os.open(source, os.O_RDONLY)
+    try:
+        destination_fd = os.open(
+            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        try:
+            total = 0
+            while True:
+                chunk = os.read(source_fd, block_size)
+                if not chunk:
+                    return total
+                sent = 0
+                while sent < len(chunk):
+                    n = os.write(destination_fd, chunk[sent:])
+                    if n <= 0:
+                        raise OSError("write made no progress")
+                    sent += n
+                total += sent
+        finally:
+            os.close(destination_fd)
+    finally:
+        os.close(source_fd)
+
+with TemporaryDirectory(dir=".") as folder:
+    source = Path(folder) / "source.bin"
+    destination = Path(folder) / "copy.bin"
+    source.write_bytes(b"red\nblue\n")
+    print("copied:", copy_new(source, destination))
+    print("contents:", destination.read_bytes())
+    try:
+        copy_new(source, destination)
+    except FileExistsError:
+        print("existing destination preserved")
+```
+
+```output
+copied: 9
+contents: b'red\nblue\n'
+existing destination preserved
+```
+
+**Execution flow:** the outer `finally` covers failure to open the destination. The inner one covers all work after that opening succeeds. Returning the count still executes both cleanup blocks; a close exception prevents the return from reporting success.
+
+If the copy fails halfway, a partial destination can remain. The caller must decide whether to keep it for inspection or remove it. A destination's existence does not prove that the copy completed.
+
+<Callout type="deeper" title="Deeper dive: copy failures and limits">
+Suppose a read raises, then closing the destination also raises. The close exception becomes the main exception. Python keeps the read exception in its `__context__` attribute, which records an exception already being handled. The outer `finally` still attempts to close the source. Preserve this exception chain in error reports; otherwise the original cause can be missed. See [Python's finally rules](https://docs.python.org/3.13/reference/compound_stmts.html#finally-clause).
+
+This function copies bytes from a source assumed to stay unchanged during the copy. It does not preserve metadata such as timestamps. It does not promise a consistent view if another program edits the source, or persistence after power loss.
+</Callout>
+
+### Real world: observe cleanup after a read error
+
+A missing path fails during opening; the descriptor below opens successfully but denies reading. Catching that error as EOF would falsely report an empty input. `EBADF` identifies this wrong-access-mode failure.
+
+```python run title="Failure is not EOF"
+import errno
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "output.bin"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.read(fd, 1)
+        finally:
+            os.close(fd)
+            print("cleanup attempted")
+    except OSError as error:
+        print("wrong access mode:", error.errno == errno.EBADF)
+```
+
+```output
+cleanup attempted
+wrong access mode: True
+```
+
+**Execution flow:** read raises, `finally` closes, then the outer handler observes the error. The cleanup exercise checks opening failure and simultaneous read/close failures too.
+
+### Alternative implementation: let file objects own cleanup
+
+Mode `"rb"` reads bytes; `"xb"` creates a new file and refuses an existing name. [`shutil.copyfileobj`](https://docs.python.org/3.13/library/shutil.html#shutil.copyfileobj) handles copying between these ordinary buffered file objects. Exiting `with` flushes and closes them before we read the destination.
+
+```python run title="A buffered copy with the same creation policy"
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as folder:
+    source = Path(folder) / "source.bin"
+    destination = Path(folder) / "copy.bin"
+    source.write_bytes(b"red\nblue\n")
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        copyfileobj(reader, writer)
+    print(destination.read_bytes())
+```
+
+```output
+b'red\nblue\n'
+```
+
+**Alternative trade-off:** file objects supply buffering and scoped cleanup. Keep raw descriptors when you need their flags or direct transfer accounting. Both versions can leave partial output on failure and neither promises durability.
+
+## Mental model
+
+> Opening gives you a ticket and a bookmark. Each transfer moves by its receipt, not its request. Closing returns the ticket.
+
+This picture assumes a regular file and a single user of its opening.
+
+<Callout type="deeper" title="Deeper dive: other kinds of tickets">
+A **pipe** carries bytes between processes. A **socket** is a communication endpoint, often used over a network. Both can have descriptors without a file offset you can seek. Also, duplicated descriptors share one open file description. Reading through either one moves the shared bookmark.
+</Callout>
+
+## How it works underneath
+
+### The path is resolved once per opening
+
+On opening, the kernel resolves the path, checks access, and creates the bookkeeping that connects a descriptor to the file. A later `read(fd, ...)` uses that connection rather than looking up the filename again. Renaming a path does not make an existing descriptor switch to another file.
+
+For example, open `letters.bin` twice and read two bytes through the first descriptor. The second opening still starts at zero. Duplicate the first descriptor with `os.dup` instead, and the duplicate shares its offset of two. A helper receiving that duplicate can move the original caller's bookmark.
+
+Use `os.lseek` as a probe of the kernel-maintained offset. `os.dup` creates a second descriptor referring to the same opening.
+
+```python run title="Observe independent and shared offsets"
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "letters.bin"
+    path.write_bytes(b"ABCDE")
+    first = os.open(path, os.O_RDONLY)
+    try:
+        second = os.open(path, os.O_RDONLY)
+        try:
+            duplicate = os.dup(first)
+            try:
+                print("read:", os.read(first, 2))
+                print("independent:", os.lseek(second, 0, os.SEEK_CUR))
+                print("shared:", os.lseek(duplicate, 0, os.SEEK_CUR))
+            finally:
+                os.close(duplicate)
+        finally:
+            os.close(second)
+    finally:
+        os.close(first)
+```
+
+```output
+read: b'AB'
+independent: 0
+shared: 2
+```
+
+**Execution flow:** the independent opening remains at zero; the duplicate observes the first opening's progress. These counts are portable, but the underlying kernel records differ across operating systems. No descriptor numbers are printed because they vary between runs.
+
+### Bytes cross a protection boundary
+
+Application code runs in **user space**, with limited privileges. A system call enters the kernel, which validates the descriptor and access mode. For an ordinary read, it obtains file data and copies bytes into the application's buffer. For a write, it accepts bytes from that buffer and updates the file's state.
+
+The **page cache** is kernel memory holding file data. A read can use cached data; a write can return while modified bytes still wait in memory for storage. Therefore, counting successful calls tells you about accepted transfers, not physical disk operations. The [Linux page-cache documentation](https://docs.kernel.org/mm/page_cache.html) describes this path. The upcoming buffering lesson separates application buffers from this kernel cache.
+
+### Releasing access is a distinct operation
+
+Closing releases the descriptor slot. Other descriptors may still keep the same opening alive. A later open may reuse the integer, so storing an old number is not a lifetime guarantee.
+
+Report close errors. A write problem can be reported at close, after the write itself appeared to succeed. The examples therefore do not report success when a close raises or returns an error.
+
+<Callout type="deeper" title="Deeper dive: why close is not a retry loop">
+On Linux, a failed close can already have released its descriptor. Another opening can reuse the number. Retrying close could then close that other resource. The examples attempt each close once under the tested macOS and documented Linux behavior.
+
+Interrupted-close behavior differs across platforms and POSIX versions. Native code must follow its target's documented policy; a universal retry rule is unsafe. The [Linux close caveats](https://man7.org/linux/man-pages/man2/close.2.html) explain the difference, including POSIX.1-2024's rule for `EINTR`.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A read of 4096 gives me 4096 bytes">
+4096 is the maximum requested. A shorter nonempty result is successful progress. Process what arrived and continue when your goal needs more data.
+</Callout>
+
+<Callout type="misconception" title="Opening for writing erases the file">
+Write access alone does not truncate. The truncation flag makes that decision. Without it, overwriting a short prefix can leave an old suffix behind.
+</Callout>
+
+<Callout type="misconception" title="A successful write accepted my whole message">
+Success gives a count. Compare it with the remaining payload length and loop over any unwritten suffix. A logical message can span several successful calls.
+</Callout>
+
+<Callout type="misconception" title="Closing proves the file is safe after power loss">
+Close releases access. It does not supply a general durability guarantee. A program that promises recovery after a crash needs the separate persistence protocol covered later.
+</Callout>
+
+<Callout type="misconception" title="My finally block can close anything called fd">
+Cleanup must belong to a successful acquisition. Do not close an unassigned descriptor after open failed, close a caller's borrowed descriptor without agreement, or close an old number a second time.
+</Callout>
+
+<Callout type="still-confused" title="Still confused? Keep two counters">
+Ignore the notebook analogy. Write down “file offset” and “payload bytes sent.” If a five-byte write starts at file offset 10 and returns 2, the file offset becomes 12 and bytes sent becomes 2. The next write receives payload bytes 2 through 4. Both counters advance by the returned count; neither advances by the requested five. For reads, keep the offset counter and use the returned length.
+</Callout>
+
+## In practice
+
+**Ownership:** document whether a helper borrows a descriptor or owns it. A borrowing helper may move the offset but leaves closing to its caller. An owning helper closes on every exit path. This same discipline makes [context managers](/learn/1-python/context-managers/context-manager-protocol/) useful at the Python object level.
+
+**Performance:** a **mebibyte (MiB)** is 1,048,576 bytes; a **kibibyte (KiB)** is 1,024 bytes. Reading one MiB with one-byte requests takes 1,048,576 data reads. With full 64-KiB results, it takes 16. Each read-until-EOF loop needs one more read to observe EOF. Larger blocks reduce calls but use more memory. Both loops must still handle short results.
+
+**Security:** request only the access you need and use restrictive creation permissions. To preserve an existing report, use `O_CREAT | O_EXCL`. A separate “does it exist?” check leaves a gap: another process could create the report before your open. Exclusive creation combines the check and creation.
+
+**Concurrency:** two writers may run at the same time. With `O_APPEND`, each write positions itself at the end as part of that operation. But one log message may need several writes. Another writer can write between them. Use a single writer or coordinate access when a complete message must stay together.
+
+<Callout type="deeper" title="Deeper dive: path and filesystem assumptions">
+Exclusive creation does not establish that every directory in an untrusted path is safe. Creation permissions can also involve inherited access-control lists. The [Linux umask manual](https://man7.org/linux/man-pages/man2/umask.2.html) explains when an inherited list replaces the simple umask rule.
+
+The append positioning rule assumes a filesystem that implements it. Network filesystems can differ: Linux's open manual specifically warns that concurrent appends on NFS, a network filesystem, can corrupt data. Check the target filesystem before relying on concurrent append.
+</Callout>
+
+**Tooling:** the C laboratory's flags were checked against the [Clang manual](https://releases.llvm.org/16.0.0/tools/clang/docs/UsersManual.html#options-to-control-error-and-warning-messages) and run with Apple Clang 16.0.0. Its printed counts are a portable first diagnostic: observe the returned values before adding more complex inspection. These commands exercise empty input and repeated progress using the compiled laboratory program:
+
+```sh
+printf '' > empty.bin
+printf 'ABCDEFGHI' > longer.bin
+./read-counts empty.bin
+./read-counts longer.bin
+```
+
+```text title="Observed output, Apple Clang 16.0.0 / macOS 26.6.2"
+read: 0
+read: 4
+read: 4
+read: 1
+read: 0
+```
+
+**When not to use this level:** reading a text configuration file usually needs a file object, `with`, and an explicit **text encoding**, a rule mapping characters to bytes. UTF-8 is one encoding. One character can occupy several bytes, so a raw read can split it. A text file object handles decoding across such boundaries for you.
+
+## Design perspective
+
+A customer's existing report must survive a failed export. Opening it with `O_TRUNC` violates that requirement immediately: the old contents disappear before the first new byte is written. Creating a new name with `O_EXCL` preserves the old report, but a failed export can leave a partial new file. Choose the promised behavior before choosing the flags.
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| Buffered file object with `with` | Convenient text/binary methods and scoped cleanup | Less direct control over descriptor operations |
+| Owned raw descriptor | Exact flags and explicit transfer accounting | You implement loops, cleanup, and error policy |
+| Borrowed raw descriptor | Integrates with a resource the caller already opened | Offset changes affect the caller; ownership must be clear |
+| Create new with `O_EXCL` | Refuses to replace an existing path | Failure after creation may leave partial output |
+| Truncate existing output | Simple intentional replacement | Old contents disappear before new output is complete |
+
+<Figure caption="Choose the interface and the creation promise" alt="Choose a file object or descriptor, then creation policy and ownership.">
+
+```mermaid alt="A decision flow selects a file object when descriptor control is unnecessary, otherwise chooses exclusive creation or a documented update mode."
+flowchart TB
+  NEED{"Descriptor control<br/>needed?"} -->|no| OBJ["File object<br/>with cleanup"]
+  NEED -->|yes| NEW{"New name<br/>required?"}
+  NEW -->|yes| EXCL["O_CREAT<br/>and O_EXCL"]
+  NEW -->|no| POLICY["Append, overwrite,<br/>or truncate"]
+  EXCL -->|assign cleanup| OWN["One owner<br/>Count transfers"]
+  POLICY -->|assign cleanup| OWN
+```
+
+<Fragment slot="guide">
+**Components:** interface and creation decisions. **How information moves:** follow the answer labels. **What each step means:** choose an interface, then assign cleanup. **Why it is drawn this way:** flags and ownership are separate choices. Follow the file-object leaf to [context managers](/learn/1-python/context-managers/context-manager-protocol/); follow the ownership leaf to [durability](/learn/3-systems/file-systems/fsync-and-durability/) when persistence is required.
+</Fragment>
+</Figure>
+
+Suppose the export worker marks a job “saved.” Does that mean all bytes were accepted, or that they will survive power loss? State the promise in the job's contract. Our copy returns only after transfer and both closes succeed. Another caller can use its errors to mark a failed job and keep consumers from treating partial output as complete.
+
+<Callout type="design" title="The review question">
+Who owns each descriptor, which bytes can already have changed when this operation fails, and what evidence justifies reporting success?
+</Callout>
+
+## Exercises
+
+Start with the result classifications, then trace an overwrite. Repair the short-write loop before writing a read loop and a cleanup boundary. Finish by designing the output contract.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+The glossary distinguishes a descriptor (a process-local handle), an open file description (the kernel's opening state), and an offset (the next byte position). Keep these separate when explaining a bug.
+
+| Expression | Remember |
+|---|---|
+| `os.open(path, flags, 0o600)` | An integer descriptor, not a Python file object |
+| `os.read(fd, count)` | Bytes result; request a positive count when checking EOF |
+| `os.write(fd, payload)` | Actual byte count; supply bytes rather than text |
+| `os.lseek(fd, 0, os.SEEK_SET)` | Rewinds a seekable opening |
+| `os.close(fd)` | Releases owned access; no general persistence promise |
+
+### Review rules and interview questions
+
+Keep the read request positive, check write progress, preserve exceptions, and put each cleanup boundary immediately after acquisition. Avoid mixing buffered file methods with raw descriptor operations on the same opening: the two layers can disagree about where unread or unwritten data lives.
+
+1. Why does reading immediately after writing `hello` return empty in our example? The opening's offset is already at the end. An overwrite in the middle of a longer file would leave bytes to read.
+2. Why can a function fail after changing a file? Earlier transfers and truncation are not undone by later errors.
+3. Why is a second close dangerous? The old number may now identify a different resource.
+4. Why test with a short writer? Small local-file writes often conceal a missing retry loop.
+
+These rules connect file handling to every API that reports partial progress: success must be measured against the promised unit of work.
+
+<KeyPoints />
+
+## Go deeper
+
+The Python reference defines the wrappers used here. The four Linux manuals specify their native interfaces and mark Linux details; consult your local operating system's manual for platform-specific error handling.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace file bytes and offsets through an open, a read, an overwrite, and a close.
+- Implement and test transfer loops with short results, EOF, zero write progress, and raised errors.
+- Explain who closes each descriptor and what partial output can remain after failure.
+</Checkpoint>
+
+<MasteryChecklist />

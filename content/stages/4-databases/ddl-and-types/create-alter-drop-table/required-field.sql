@@ -1,0 +1,12 @@
+BEGIN;
+CREATE SCHEMA ddl_release;
+CREATE TABLE ddl_release.task (id integer PRIMARY KEY, title text NOT NULL);
+INSERT INTO ddl_release.task VALUES (1, 'Existing task');
+SET LOCAL lock_timeout = '2s';
+ALTER TABLE ddl_release.task ADD COLUMN status text;
+UPDATE ddl_release.task SET status = 'open' WHERE status IS NULL;
+ALTER TABLE ddl_release.task ALTER COLUMN status SET DEFAULT 'open';
+ALTER TABLE ddl_release.task ALTER COLUMN status SET NOT NULL;
+INSERT INTO ddl_release.task (id, title) VALUES (2, 'New task');
+SELECT id, title, status FROM ddl_release.task ORDER BY id;
+ROLLBACK;

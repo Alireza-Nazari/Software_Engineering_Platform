@@ -1,0 +1,18 @@
+BEGIN;
+CREATE SCHEMA ddl_work;
+CREATE SCHEMA ddl_archive;
+CREATE SCHEMA ddl_done;
+CREATE TABLE ddl_work.task (id integer PRIMARY KEY, title text);
+CREATE TABLE ddl_archive.task (id integer PRIMARY KEY, title text);
+INSERT INTO ddl_work.task VALUES (1, 'Current');
+INSERT INTO ddl_archive.task VALUES (1, 'Historical');
+SET LOCAL search_path = ddl_work, ddl_archive;
+SHOW search_path;
+SELECT title FROM task;
+SET LOCAL search_path = ddl_archive, ddl_work;
+SELECT title FROM task;
+SELECT title FROM ddl_work.task;
+ALTER TABLE ddl_work.task RENAME TO work_item;
+ALTER TABLE ddl_work.work_item SET SCHEMA ddl_done;
+SELECT title FROM ddl_done.work_item;
+ROLLBACK;

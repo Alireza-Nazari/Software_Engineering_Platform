@@ -77,8 +77,16 @@ def needs_draft(l):
     folder = f"content/stages/{l['stageDir']}/{l['module']}/{l['slug']}"
     if git('cat-file', '-e', f'master:{folder}/index.mdx').returncode == 0:
         return False
-    if git('rev-parse', '--verify', '--quiet', f"refs/heads/{branch_of(l['id'])}").returncode == 0:
-        return False  # already in progress (drafted, WIP, or being worked on by a Claude agent)
+    br = branch_of(l['id'])
+    if git('rev-parse', '--verify', '--quiet', f"refs/heads/{br}").returncode == 0:
+        # Drafted, verified or in progress: leave it. Only a branch holding nothing but a paused,
+        # half-written draft (WIP commits) is picked up, so Codex finishes it instead of Claude.
+        subjects = git('log', '--format=%s', f'master..{br}').stdout.splitlines()
+        if not subjects or not all(s.startswith('WIP:') for s in subjects):
+            return False
+        if br in git('worktree', 'list', '--porcelain').stdout.replace('refs/heads/', ' ').split():
+            return False  # checked out somewhere (an agent may be working on it)
+        l['_wip'] = True
     return True
 
 
@@ -101,12 +109,19 @@ def draft(l):
     wt = os.path.join(REPO, '.claude', 'worktrees', 'draft-' + br[len('team/l-'):])
     if os.path.exists(wt):
         git('worktree', 'remove', '--force', wt)
-    git('worktree', 'add', '-q', '-b', br, wt, 'master', check=True)
+    wip = l.get('_wip')
+    if wip:
+        git('worktree', 'add', '-q', wt, br, check=True)
+    else:
+        git('worktree', 'add', '-q', '-b', br, wt, 'master', check=True)
     try:
         os.symlink(os.path.join(REPO, 'node_modules'), os.path.join(wt, 'node_modules'))
         subprocess.run(['npm', 'run', '-s', 'syllabus:quiet'], cwd=wt, capture_output=True)
         env = {k: v for k, v in os.environ.items() if k not in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY')}
         prompt = f"Follow docs/codex-brief.md exactly. Your lesson is {lid}. Write only inside {folder}/."
+        if wip:
+            prompt += (f" A partial draft of this lesson already exists in {folder}/ (an earlier writer was interrupted). "
+                       "Read it, keep what is correct and good, and complete the lesson to the full standard of the brief.")
         t0 = time.time()
         with open(os.path.join(wt, 'codex.log'), 'w') as out:
             try:
@@ -143,9 +158,29 @@ def draft(l):
                         cwd=wt, stdout=out, stderr=subprocess.STDOUT, env=env, timeout=60 * 60)
                 except subprocess.TimeoutExpired:
                     log(f'VERIFY TIMEOUT {lid}: keeping the first draft')
+            # Third Codex pass: a strict review against the same rubric Opus uses, then fix everything found.
+            # Raises first-pass quality, so fewer lessons need a Claude revision after the Opus review.
+            review = (f"You are a strict senior reviewer. Read docs/review-rubric.md (the golden standard and checklist) and review the lesson in {folder}/ against EVERY item, "
+                      "as if scoring it 0-10 on accuracy, depth, pedagogy (beginner clarity), exercises and quiz, diagrams and references. "
+                      "Then FIX every problem you find, editing only that folder, until it would score at least 9 on each: wrong or imprecise facts, "
+                      "outputs that do not match real runs (re-run the code), missing or shallow sections, unclear prose for a beginner, weak or unrealistic exercises, "
+                      "quiz questions without a clear single answer or with weak explanations, diagrams that do not explain, unverified references. "
+                      "Do not pad: keep prose near 70-110 words per planned minute. Run node scripts/lint-content.mjs until zero errors for this lesson. "
+                      "At the end print a short list of what you fixed and anything you could not verify.")
+            with open(os.path.join(wt, 'codex-review.log'), 'w') as out:
+                try:
+                    subprocess.run(
+                        ['codex', 'exec', '-m', 'gpt-6-astra', '-c', 'model_reasoning_effort="xhigh"',
+                         '-c', 'sandbox_workspace_write.network_access=true', '-s', 'workspace-write',
+                         '-C', wt, '-o', os.path.join(wt, 'codex-review-last.txt'), review],
+                        cwd=wt, stdout=out, stderr=subprocess.STDOUT, env=env, timeout=60 * 60)
+                except subprocess.TimeoutExpired:
+                    log(f'REVIEW TIMEOUT {lid}: keeping the verified draft')
             notes = ''
             try:
                 notes = open(os.path.join(wt, 'codex-verify-last.txt'), errors='replace').read()[-1500:]
+                if os.path.exists(os.path.join(wt, 'codex-review-last.txt')):
+                    notes += '\n--- rubric self-review ---\n' + open(os.path.join(wt, 'codex-review-last.txt'), errors='replace').read()[-1500:]
             except OSError:
                 pass
             if notes:
@@ -156,7 +191,7 @@ def draft(l):
         files = git('ls-files', '--others', '--modified', '--exclude-standard', '--', folder, cwd=wt).stdout.split()
         keep = [f for f in files if not SCRATCH.search(f)]
         git('add', '--', *keep, cwd=wt, check=True)
-        git('commit', '-q', '-m', f"Codex draft {lid}: {l['title']}\n\nDrafted by Codex gpt-6-astra (xhigh) per docs/codex-brief.md, then self-verified and simplified by a second Codex pass; awaiting Claude check and Opus review.", cwd=wt, check=True)
+        git('commit', '-q', '-m', f"Codex draft {lid}: {l['title']}\n\nDrafted by Codex gpt-6-astra (xhigh) per docs/codex-brief.md, then self-verified and simplified by a second Codex pass and strictly self-reviewed against docs/review-rubric.md by a third; awaiting Claude check and Opus review.", cwd=wt, check=True)
         log(f'DONE {lid} ({len(keep)} files, {round((time.time() - t0) / 60)} min)')
         ok = True
     except Exception as e:
@@ -166,7 +201,8 @@ def draft(l):
     git('worktree', 'remove', '--force', wt)
     if not ok:
         # Leave nothing behind, so the Claude workflow drafts this lesson itself.
-        git('branch', '-D', br)
+        if not wip:
+            git('branch', '-D', br)
         release(l)
 
 

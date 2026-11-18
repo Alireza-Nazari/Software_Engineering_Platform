@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
-const stages = new Set(process.argv.slice(2).map(Number));
+const draftedOnly = process.argv.includes('--drafted'); // only lessons Codex (or a Claude agent) has already drafted
+const stages = new Set(process.argv.slice(2).filter((a) => !a.startsWith('--')).map(Number));
 spawnSync('npm', ['run', '-s', 'syllabus:quiet'], { cwd: REPO });
 const plan = JSON.parse(readFileSync(`${REPO}/coverage/plan.json`, 'utf8'));
 const git = (...a) => spawnSync('git', a, { cwd: REPO, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout;
@@ -22,9 +23,11 @@ const rank = (l) => {
   if (/^Codex draft /m.test(subjects)) return 1;
   return 2;
 };
-const out = plan.lessons
+const todo = plan.lessons
   .filter((l) => stages.has(l.stage) && !onMaster.has(`content/stages/${l.stageDir}/${l.module}/${l.slug}/index.mdx`))
-  .map((l, i) => ({ l, i, r: rank(l) }))
+  .map((l, i) => ({ l, i, r: rank(l) }));
+const out = todo
+  .filter((x) => !draftedOnly || x.r < 2)
   .sort((a, b) => a.r - b.r || a.i - b.i)
   .map(({ l }) => ({ id: l.id, stage: l.stage, stageDir: l.stageDir, module: l.module, slug: l.slug, title: l.title, minutes: l.minutes }));
-console.log(JSON.stringify({ lessons: out }));
+console.log(JSON.stringify({ remaining: todo.length, lessons: out }));

@@ -16,6 +16,10 @@ const BATCH = (args && args.batch) || 12
 const NO_CODEX = !!(args && args.noCodex)  // Codex out of usage: Sonnet drafts and applies fixes itself
 const NOCODEX_NOTE = NO_CODEX ? 'CODEX IS UNAVAILABLE (usage limit): never launch or wait for Codex. Wherever these instructions say to draft or edit with Codex, do that work yourself, following docs/codex-brief.md exactly and to the same standard (set codexFallback: true when you write the draft). Do not wait for the background drafter or its claim directories.\n' : ''   // merge into master after every BATCH lessons
 const RUN = (args && args.run) || 'x'
+// codexOnly: the background Codex drafter (scripts/codex-drafter.py) writes every draft (draft, self-verify, rubric self-review).
+// This workflow only picks up finished drafts: Claude never drafts and never sits polling a Codex job (saves Claude usage).
+const CODEX_ONLY = !!(args && args.codexOnly) && !NO_CODEX
+const CODEXONLY_NOTE = CODEX_ONLY ? 'DRAFTS COME FROM THE BACKGROUND CODEX DRAFTER: this lesson already has a finished draft on its branch (a "Codex draft", "Lesson" or "Revise" commit). Never launch a Codex draft yourself and never write the lesson from scratch; go straight to step 0/00 on the existing branch.\n' : ''
 const SIGN = 'Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>'
 
 const DRAFT_SCHEMA = { type: 'object', properties: {
@@ -56,7 +60,7 @@ const STAGE_FNS = [
     const br = `team/l-${L.id.replace(/\//g, '-')}`
     const folder = `content/stages/${L.stageDir}/${L.module}/${L.slug}`
     return tryAgent(`draft:${L.id}`, `You are a Sonnet engineer on SE Academy (${REPO}). You are in an isolated git worktree (your cwd). Lesson: ${L.id} "${L.title}".
-${NOCODEX_NOTE}SETUP: \`ln -s ${REPO}/node_modules node_modules\`; \`npm run syllabus:quiet\` (plan.json is generated, never commit it); branch \`${br}\` (create; if it exists and is free check it out and continue; if checked out elsewhere, cd to that worktree path from \`git worktree list\` and continue there).
+${NOCODEX_NOTE}${CODEXONLY_NOTE}SETUP: \`ln -s ${REPO}/node_modules node_modules\`; \`npm run syllabus:quiet\` (plan.json is generated, never commit it); branch \`${br}\` (create; if it exists and is free check it out and continue; if checked out elsewhere, cd to that worktree path from \`git worktree list\` and continue there).
 00. BACKGROUND DRAFTER (do this BEFORE the SETUP branch step): a separate Codex drafter (scripts/codex-drafter.py) drafts lessons ahead of you. Claim dir: ${REPO}/.git/sea-drafting/${L.id.replace(/\//g, '-')}.
    - If branch ${br} has a commit whose message starts with "Codex draft ${L.id}": Codex already wrote the draft. Check out the branch (wait until no other worktree has it checked out: poll \`git worktree list\` every 60s, up to 30 min), SKIP step 1, and do steps 2-5 on it (record codexFinished: true). If that commit message says "self-verified" (a second Codex pass already ran the code, fixed outputs and did the beginner pass; its notes may be in ${REPO}/.git/sea-verify-notes/${L.id.replace(/\//g, '-')}.txt), do a LIGHTER step 3: spot-check a few code blocks and the exercise tests, check every RUN-OUTSIDE marker and anything the notes say could not be verified, and fix only what is wrong; still do steps 2, 4 and 5. Save Claude usage: do not re-run what Codex already verified unless a spot-check fails.
    - Else if the claim dir exists: the drafter is writing it now. Wait: poll every 60s (python3 sleep loop, at most 9 minutes per call, repeat) for that commit to appear, up to 90 minutes. When it appears, continue as above. If the claim dir disappears without a commit, or 90 minutes pass, claim it yourself and do step 1.
@@ -157,23 +161,40 @@ async function processChunk(chunk) {
 
 const all = []
 const merges = []
-for (const stage of STAGES) {
+const SEL_SCHEMA = { type: 'object', properties: { remaining: { type: 'number' }, lessons: { type: 'array', items: { type: 'object', properties: {
+  id: { type: 'string' }, stage: { type: 'number' }, stageDir: { type: 'string' }, module: { type: 'string' }, slug: { type: 'string' }, title: { type: 'string' }, minutes: { type: 'number' } },
+  required: ['id', 'stageDir', 'module', 'slug', 'title'] } } }, required: ['lessons'] }
+const select = (stage, n) => agent(`Run \`cd ${REPO} && node scripts/select-lessons.mjs ${CODEX_ONLY ? '--drafted ' : ''}${stage}\` and return its JSON output exactly (remaining, and the lessons array unchanged and in the same order).`, {
+  phase: 'Select', model: 'haiku', effort: 'low', label: `select:s${stage}${n ? '#' + n : ''}`, schema: SEL_SCHEMA })
+async function runStage(stage, pass) {
   phase('Select')
-  const sel = await agent(`Run \`cd ${REPO} && node scripts/select-lessons.mjs ${stage}\` and return its JSON output exactly (the lessons array, unchanged and in the same order).`, {
-    phase: 'Select', model: 'haiku', effort: 'low', label: `select:s${stage}`,
-    schema: { type: 'object', properties: { lessons: { type: 'array', items: { type: 'object', properties: {
-      id: { type: 'string' }, stage: { type: 'number' }, stageDir: { type: 'string' }, module: { type: 'string' }, slug: { type: 'string' }, title: { type: 'string' }, minutes: { type: 'number' } },
-      required: ['id', 'stageDir', 'module', 'slug', 'title'] } } }, required: ['lessons'] },
-  })
+  const sel = await select(stage, pass)
   const lessons = (sel && sel.lessons) || []
-  log(`Run ${RUN}: stage ${stage}: ${lessons.length} lessons to finish`)
+  log(`Run ${RUN}: stage ${stage}: ${lessons.length} lessons ready${CODEX_ONLY ? ` (of ${sel && sel.remaining} remaining)` : ''}`)
   for (let i = 0; i < lessons.length; i += BATCH) {
     const chunk = lessons.slice(i, i + BATCH)
     const res = await processChunk(chunk)
     all.push(...res)
     const ok = res.filter((r) => r && r.d && r.d.lintPassed)
-    merges.push(await mergeBranches(ok.map((r) => r.d.branch), `s${stage}-${i / BATCH + 1}`))
+    merges.push(await mergeBranches(ok.map((r) => r.d.branch), `s${stage}-${pass || 0}-${i / BATCH + 1}`))
     log(`stage ${stage}: ${Math.min(i + BATCH, lessons.length)}/${lessons.length} processed`)
+  }
+  return { ready: lessons.length, remaining: sel ? (sel.remaining ?? lessons.length) : 0 }
+}
+if (!CODEX_ONLY) {
+  for (const stage of STAGES) await runStage(stage, 0)
+} else {
+  // Keep cycling over the stages, picking up drafts as Codex finishes them; wait cheaply when none are ready.
+  let pass = 0, idle = 0
+  const MAX_IDLE = (args && args.maxIdle) || 18   // ~3 hours of nothing ready (e.g. Codex usage limit) ends the run
+  for (;;) {
+    pass++
+    let ready = 0, remaining = 0
+    for (const stage of STAGES) { const r = await runStage(stage, pass); ready += r.ready; remaining += r.remaining }
+    if (remaining === 0) { log(`Run ${RUN}: all lessons of stages ${STAGES.join(',')} are done`); break }
+    if (ready > 0) { idle = 0; continue }
+    if (++idle > MAX_IDLE) { log(`Run ${RUN}: no Codex drafts became ready for ~${MAX_IDLE * 10} min; stopping (${remaining} lessons still remaining)`); break }
+    await agent('Run exactly this one command with a 600000 ms timeout, then reply "ok": python3 -c "import time; time.sleep(540)"', { phase: 'Select', model: 'haiku', effort: 'low', label: `wait-for-codex#${pass}` })
   }
 }
 const results = all

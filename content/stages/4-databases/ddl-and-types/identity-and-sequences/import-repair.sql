@@ -7,9 +7,16 @@ INSERT INTO imported_ticket VALUES
 INSERT INTO imported_ticket (subject) VALUES ('New request')
     ON CONFLICT DO NOTHING RETURNING id;
 SELECT id, subject FROM imported_ticket ORDER BY id;
-SELECT currval(pg_get_serial_sequence('imported_ticket', 'id'));
+-- Works from any session, even one that never called nextval.
+SELECT last_value, is_called FROM imported_ticket_id_seq;
 
--- This isolated table has no other writers or reserved numbers.
-ALTER TABLE imported_ticket ALTER COLUMN id RESTART WITH 4;
+-- Never move the generator backward: take the larger of the two.
+SELECT setval(
+    pg_get_serial_sequence('imported_ticket', 'id'),
+    GREATEST(
+        (SELECT max(id) FROM imported_ticket),
+        (SELECT last_value FROM imported_ticket_id_seq)
+    )
+);
 INSERT INTO imported_ticket (subject)
 VALUES ('New request') RETURNING id, subject;

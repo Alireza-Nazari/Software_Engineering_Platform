@@ -82,11 +82,11 @@ def needs_draft(l):
         # Drafted, verified or in progress: leave it. Only a branch holding nothing but a paused,
         # half-written draft (WIP commits) is picked up, so Codex finishes it instead of Claude.
         subjects = git('log', '--format=%s', f'master..{br}').stdout.splitlines()
-        if not subjects or not all(s.startswith('WIP:') for s in subjects):
+        if subjects and not all(s.startswith('WIP:') for s in subjects):
             return False
         if br in git('worktree', 'list', '--porcelain').stdout.replace('refs/heads/', ' ').split():
             return False  # checked out somewhere (an agent may be working on it)
-        l['_wip'] = True
+        l['_wip'] = True  # paused half-draft, or an empty branch left by an aborted start: draft on it
     return True
 
 
@@ -107,13 +107,22 @@ def draft(l):
     lid, br = l['id'], branch_of(l['id'])
     folder = f"content/stages/{l['stageDir']}/{l['module']}/{l['slug']}"
     wt = os.path.join(REPO, '.claude', 'worktrees', 'draft-' + br[len('team/l-'):])
-    if os.path.exists(wt):
-        git('worktree', 'remove', '--force', wt)
     wip = l.get('_wip')
-    if wip:
-        git('worktree', 'add', '-q', wt, br, check=True)
-    else:
-        git('worktree', 'add', '-q', '-b', br, wt, 'master', check=True)
+    try:
+        if os.path.exists(wt):
+            git('worktree', 'remove', '--force', wt)
+            shutil.rmtree(wt, ignore_errors=True)  # a stale folder that is no longer a registered worktree
+        git('worktree', 'prune')
+        if wip:
+            git('worktree', 'add', '-q', wt, br, check=True)
+        else:
+            git('worktree', 'add', '-q', '-b', br, wt, 'master', check=True)
+    except Exception as e:
+        log(f'ERROR {lid}: could not create worktree: {e}')
+        if not wip:
+            git('branch', '-D', br)
+        release(l)
+        return
     try:
         os.symlink(os.path.join(REPO, 'node_modules'), os.path.join(wt, 'node_modules'))
         subprocess.run(['npm', 'run', '-s', 'syllabus:quiet'], cwd=wt, capture_output=True)
@@ -212,6 +221,8 @@ def main():
     ap.add_argument('--queues', nargs='+', default=['0,1,2,3,4', '5,6,7,8,9'])
     ap.add_argument('--max-mem', type=float, default=0.40,
                     help='do not start a new draft while project processes use more than this share of RAM')
+    ap.add_argument('--min-disk-gb', type=float, default=9,
+                    help='do not start a new draft while free disk space is below this (GB)')
     a = ap.parse_args()
     if os.path.exists(STOP):
         os.remove(STOP)
@@ -228,7 +239,8 @@ def main():
                 return
             time.sleep(10)
             continue
-        if len(running) >= a.workers or time.time() < pause_until[0] or over_memory_budget(a.max_mem):
+        if len(running) >= a.workers or time.time() < pause_until[0] or over_memory_budget(a.max_mem) \
+                or shutil.disk_usage(REPO).free < a.min_disk_gb * 2**30:
             time.sleep(10)
             continue
         picked = None

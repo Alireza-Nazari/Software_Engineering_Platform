@@ -37,11 +37,19 @@ def main() -> None:
             report = Report.objects.get(pk=report_id)
             print("after commit:", report.ready, report.total_cents)
 
+            # Simulate a stale snapshot: the stored amounts now sum to 1, so an
+            # unguarded rewrite would visibly change the total.
+            Report.objects.filter(pk=report_id).update(amounts=[1])
             duplicate = build_report.delay(report_id)
             assert duplicate.get(timeout=10) == report_id
             duplicate.forget()
             report.refresh_from_db()
-            print("after duplicate:", Report.objects.count(), report.total_cents)
+            print("after guarded duplicate:", Report.objects.count(), report.total_cents)
+
+            # The same write without the ready=False guard changes the stored total.
+            Report.objects.filter(pk=report_id).update(total_cents=sum(report.amounts), ready=True)
+            report.refresh_from_db()
+            print("after unguarded duplicate:", report.total_cents)
 
             try:
                 with transaction.atomic():

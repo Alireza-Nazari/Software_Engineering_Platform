@@ -4,5 +4,5 @@ CREATE TEMP TABLE delivery (
     note TEXT,
     quantity INTEGER NOT NULL CHECK (quantity > 0)
 );
-\copy delivery (sku, label, note, quantity) FROM 'content/stages/4-databases/reading-and-writing-rows/insert-and-copy/delivery.csv' WITH (FORMAT csv, HEADER true)
+\copy delivery (sku, label, note, quantity) FROM 'content/stages/4-databases/reading-and-writing-rows/insert-and-copy/delivery.csv' WITH (FORMAT csv, HEADER MATCH, DELIMITER ',', NULL '')
 SELECT sku, label, note, quantity FROM delivery ORDER BY sku;

@@ -32,6 +32,7 @@ class ValidationTests(unittest.TestCase):
         return jwt.api_jws.encode(payload, self.key, algorithm="HS256")
 
     def decode_at(self, token: str, now: int = NOW) -> Principal:
+        # Private clock patch: specific to PyJWT 2.15.1; other versions may break it.
         with patch("jwt.api_jwt.datetime") as clock:
             clock.now.return_value = datetime.fromtimestamp(now, timezone.utc)
             return decode_access(token, self.key)
@@ -114,6 +115,57 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(read_order(token, self.key, (ISSUER, "user-42")), 200)
             self.assertEqual(read_order(token, self.key, (ISSUER, "user-99")), 403)
             self.assertEqual(read_order("broken", self.key, (ISSUER, "user-42")), 401)
+
+    def decode_with_options(self, claims: dict[str, object], **kwargs) -> dict:
+        # The same version-specific private clock patch keeps boundaries exact.
+        with patch("jwt.api_jwt.datetime") as clock:
+            clock.now.return_value = datetime.fromtimestamp(NOW, timezone.utc)
+            return jwt.decode(
+                self.issue(claims), self.key, algorithms=["HS256"],
+                issuer=ISSUER, audience=AUDIENCE,
+                options={"strict_aud": True, "require": list(self.claims)},
+                **kwargs,
+            )
+
+    def test_strict_audience_options(self) -> None:
+        self.decode_with_options(self.claims)
+        for audience in ([AUDIENCE], ["reports-api", AUDIENCE], "photos-api"):
+            with self.subTest(audience=audience):
+                with self.assertRaises(jwt.InvalidAudienceError):
+                    self.decode_with_options({**self.claims, "aud": audience})
+        missing = {k: v for k, v in self.claims.items() if k != "exp"}
+        with self.assertRaises(jwt.MissingRequiredClaimError):
+            self.decode_with_options(missing)
+
+    def test_options_do_not_replace_profile(self) -> None:
+        for field, value in (
+            ("iat", str(NOW - 100)), ("exp", str(NOW + 100)),
+            ("nbf", str(NOW)), ("sub", ""), ("jti", ""),
+            ("exp", NOW + 201),
+        ):
+            with self.subTest(field=field, value=value):
+                claims = {**self.claims, field: value}
+                self.assertEqual(self.decode_with_options(claims)[field], value)
+                with self.assertRaises(jwt.InvalidTokenError):
+                    self.decode_at(self.issue(claims))
+
+    def test_leeway_boundaries(self) -> None:
+        for now, accepted in ((94, False), (95, True), (100, True),
+                              (200, True), (204, True), (205, False)):
+            with self.subTest(now=now):
+                # Shift the illustrated nbf=100, exp=200 window to the frozen clock.
+                claims = {**self.claims, "iat": NOW - now,
+                          "nbf": NOW + 100 - now, "exp": NOW + 200 - now}
+                if accepted:
+                    self.decode_with_options(claims, leeway=5)
+                else:
+                    with self.assertRaises(jwt.InvalidTokenError):
+                        self.decode_with_options(claims, leeway=5)
+
+    def test_any_shared_key_holder_can_mint(self) -> None:
+        # An API holding the HMAC key can claim the configured issuer too.
+        token_minted_by_api = jwt.encode(self.claims, self.key, algorithm="HS256")
+        self.assertEqual(self.decode_at(token_minted_by_api).issuer, ISSUER)
 
 
 if __name__ == "__main__":

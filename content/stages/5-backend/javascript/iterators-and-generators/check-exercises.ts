@@ -1,5 +1,5 @@
 /**
- * Lesson-local JavaScript checks. Run with Node.js 22.23.4+ from this repository.
+ * Lesson-local JavaScript checks. Run with Node.js 26.8.1 (the version the lesson outputs were checked with).
  * No arguments: verify lesson outputs, quiz snippets, solutions, and starter failures.
  * With arguments: check-exercises.ts <exercise-id> <answer.js>
  * The answer file contains plain JavaScript function declarations, without imports.
@@ -50,7 +50,7 @@ function checkTests(code: string, exercise: Exercise): { count: number; failures
   const tests = exercise.tests ?? '';
   const names = [...tests.matchAll(/^function (test_\w+)\(/gm)].map((match) => match[1]);
   if (!names.length) throw new Error(`${exercise.id}: no test functions`);
-  const context = createContext({ console: { log() {} } });
+  const context = createContext({ console: { log() {} }, __SKIP_TEST_RUN__: true });
   // Load errors are distinct from a starter failing the behavioral assertions.
   new Script(`${code}\n${tests}`, { filename: exercise.id }).runInContext(context, { timeout: 2000 });
   const failures: string[] = [];
@@ -100,7 +100,11 @@ function verifyLesson(): void {
     starterCount += 1;
   }
   if (starterCount !== 2) throw new Error('Expected two checked exercise starters.');
-  console.log(`Verified ${cells.length} cells, ${quizCount} quiz snippets, ${readingCount} reading exercise, and ${solutionCount} exercise solutions; both starters fail.`);
+  const summary = `Verified ${cells.length} cells, ${quizCount} quiz snippets, ${readingCount} reading exercise, and ${solutionCount} exercise solutions; both starters fail.`;
+  const documentedSummary = mdx.match(/^Verified \d+ cells, .+$/m)?.[0];
+  if (!documentedSummary) throw new Error('Missing checker summary in the lesson.');
+  compare(summary, documentedSummary, 'checker summary');
+  console.log(summary);
 }
 
 try {

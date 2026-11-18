@@ -1,7 +1,7 @@
--- Companion verification for PostgreSQL 18 semantics.
+-- Companion verification for PostgreSQL 16 semantics.
 -- Requires a local PostgreSQL database; all example data is temporary.
 -- Run from the repository root with the command in the lesson.
--- Verified on PostgreSQL 16.14; the rules checked also hold in PostgreSQL 18.
+-- Verified on PostgreSQL 16.14. PostgreSQL 18 was not tested.
 \pset format unaligned
 \pset footer off
 

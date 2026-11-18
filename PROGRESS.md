@@ -328,3 +328,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-17 15:03 merged 13 lesson(s): 3-systems/threads-and-scheduling/threads-vs-processes, 3-systems/processes/daemons, 3-systems/processes/nice-and-priorities, 3-systems/threads-and-scheduling/thread-stacks, 3-systems/threads-and-scheduling/user-vs-kernel-threads, 3-systems/threads-and-scheduling/thread-pools, 3-systems/synchronization/condition-variables, 3-systems/synchronization/reentrant-locks, 3-systems/synchronization/semaphores, 3-systems/synchronization/spinlocks, 3-systems/synchronization/atomics-and-compare-and-swap, 3-systems/synchronization/livelock-and-starvation, 3-systems/async-io/io-bound-vs-cpu-bound
 
 - 2026-11-17 15:08 merged 1 lesson(s): 3-systems/threads-and-scheduling/green-threads-and-coroutines
+
+- 2026-11-18 11:36 merged 5 lesson(s): 3-systems/async-io/callbacks-promises-coroutines, 3-systems/ipc/pipes, 3-systems/ipc/unix-domain-sockets, 3-systems/ipc/shared-memory, 3-systems/ipc/message-queues

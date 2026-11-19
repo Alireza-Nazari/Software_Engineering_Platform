@@ -1,7 +1,7 @@
 -- Companion verification for PostgreSQL 16 semantics of WHERE.
 -- Requires a local PostgreSQL database; all example data is temporary.
 -- Run from the repository root with the command in the lesson.
--- Verified on PostgreSQL 16.14. PostgreSQL 18 was not tested.
+-- Checked on PostgreSQL 16.14.
 \pset format unaligned
 \pset footer off
 

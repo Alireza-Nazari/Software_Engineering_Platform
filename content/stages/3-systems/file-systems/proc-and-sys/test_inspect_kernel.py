@@ -2,12 +2,15 @@
 
 import contextlib
 import io
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 
-from inspect_kernel import parse_fields, read_demo, read_live, report
+from inspect_kernel import observe, parse_fields, read_demo, read_live, report
 
 
 STATUS = "/proc/self/status"
@@ -22,6 +25,12 @@ def capture_report(reader: Callable[[str], str]) -> list[str]:
 
 
 class CollectorTests(unittest.TestCase):
+    def test_success_does_not_establish_liveness(self) -> None:
+        text = "State:\tZ (zombie)\n"
+        outcome, value = observe("/proc/4242/status", lambda path: text)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(parse_fields(value)["State"], "Z (zombie)")
+
     def test_non_utf8_name_does_not_hide_numeric_fields(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "status"
@@ -107,6 +116,46 @@ class CollectorTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "broken reader"):
             capture_report(broken_reader)
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires live Linux procfs and sysfs")
+class LinuxInterfaceTests(unittest.TestCase):
+    def test_generated_sizes_do_not_describe_contents(self) -> None:
+        status = Path("/proc/self/status")
+        mtu = Path("/sys/class/net/lo/mtu")
+        self.assertEqual(status.stat().st_size, 0)
+        self.assertIn("Threads", parse_fields(read_live(str(status))))
+        self.assertEqual(mtu.stat().st_size, os.sysconf("SC_PAGE_SIZE"))
+        self.assertLess(len(mtu.read_bytes()), mtu.stat().st_size)
+
+    def test_zombie_read_succeeds_until_reaping(self) -> None:
+        child = subprocess.Popen(["sleep", "60"])
+        path = f"/proc/{child.pid}/status"
+        try:
+            child.terminate()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            outcome, text = observe(path, read_live)
+            self.assertEqual(outcome, "ok")
+            self.assertEqual(parse_fields(text)["State"], "Z (zombie)")
+        finally:
+            child.wait()
+        self.assertEqual(observe(path, read_live), ("missing", None))
+
+    def test_comm_is_truncated_but_cmdline_keeps_the_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "worker-with-a-long-name"
+            # A renamed BusyBox applet rejects argv[0]; use a regular executable.
+            executable.symlink_to(sys.executable)
+            script = "import time; time.sleep(600)"
+            child = subprocess.Popen([str(executable), "-c", script])
+            try:
+                comm = Path(f"/proc/{child.pid}/comm").read_bytes().rstrip(b"\n")
+                self.assertEqual(comm, b"worker-with-a-l")
+                cmdline = Path(f"/proc/{child.pid}/cmdline").read_bytes().split(b"\0")
+                self.assertEqual(cmdline[:3], [os.fsencode(executable), b"-c", script.encode()])
+            finally:
+                child.terminate()
+                child.wait()
 
 
 if __name__ == "__main__":

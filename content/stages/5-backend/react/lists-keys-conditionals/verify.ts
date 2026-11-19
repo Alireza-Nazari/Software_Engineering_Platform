@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { format } from "node:util";
+import { spawnSync } from "node:child_process";
 import { transform } from "sucrase";
 import YAML from "yaml";
 import matter from "gray-matter";
@@ -60,6 +61,100 @@ function execute(code: string, tests?: string, onlyTest?: string): { output: str
   return { output: lines.join("\n").trimEnd(), tests: names.length };
 }
 
+// A fresh process guarantees development mode and captures React's own warning,
+// including its blank line, without depending on module caches or warning deduplication.
+function developmentOutput(code: string): string {
+  assert.equal(require("react/package.json").version, "19.3.1");
+  const result = spawnSync(process.execPath, ["--input-type=module", "--eval", code], {
+    cwd: fileURLToPath(local(".")),
+    env: { ...process.env, NODE_ENV: "development" },
+    encoding: "utf8",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return (result.stdout + result.stderr).trimEnd();
+}
+
+// Teaching fragments use the same concrete task data as the full examples.
+// Execute their actual source, then check the resulting React elements and HTML.
+function snippetProgram(block: Fence): string {
+  const imports = `import assert from "node:assert/strict";
+    import { renderToStaticMarkup } from "react-dom/server";`;
+  const tasks = `type Task = { id: string; title: string; done: boolean };
+    const tasks: Task[] = [
+      { id: "a", title: "Write tests", done: false },
+      { id: "b", title: "Review patch", done: true },
+    ];`;
+  if (block.meta.includes("optional-count-snippet")) return `${imports}
+    for (const count of [0, 2]) {
+      const view = (${block.code});
+      assert.equal(renderToStaticMarkup(view), count === 0
+        ? "<div></div>" : "<div><span>2 open tasks</span></div>");
+    }`;
+  if (block.meta.includes("list-snippet")) return `${imports}\n${tasks}
+    const visible = tasks.filter(task => !task.done);
+    const view = (${block.code});
+    assert.equal(renderToStaticMarkup(view), "<ul><li>Write tests</li></ul>");
+    assert.equal(view.props.children[0].key, "a");`;
+  if (block.meta.includes("mapping-boundary-snippet")) return `${imports}\n${tasks}\n${block.code}
+    assert.deepEqual(wrong.map(row => row.key), [null, null]);
+    assert.deepEqual(right.map(row => row.key), ["a", "b"]);
+    assert.equal(TaskRow({ task: tasks[0] }).key, "a");
+    assert.equal(renderToStaticMarkup(right[0]), "<li>Write tests</li>");`;
+  if (block.meta.includes("filter-map-trace")) return `${imports}\n${block.code}
+    assert.notEqual(visible, tasks);
+    assert.deepEqual(visible, [tasks[0]]);
+    assert.equal(visible[0], tasks[0]);
+    assert.equal(rows[0].key, "a");
+    assert.equal(renderToStaticMarkup(rows[0]), "<li>Write tests</li>");`;
+  assert.ok(block.meta.includes("key-policy-trace"), "Unknown teaching snippet");
+  return `${imports}\n${tasks}
+    const TaskRow = ({ task }: { task: Task }) => <li>{task.title}</li>;
+    function describe(tasks: Task[]) {
+      ${block.code}
+      return { idRows, indexRows };
+    }
+    for (const next of [tasks, tasks.slice().reverse(),
+      [{ id: "c", title: "Ship", done: false }, ...tasks],
+      [tasks[1]], [{ ...tasks[0], title: "Renamed" }, tasks[1]]]) {
+      const { idRows, indexRows } = describe(next);
+      assert.deepEqual(idRows.map(row => row.key), next.map(task => task.id));
+      assert.deepEqual(indexRows.map(row => row.key), next.map((_, i) => String(i)));
+      assert.deepEqual(idRows.map(row => row.props.task), next);
+    }`;
+}
+
+function checkTeachingStructure(): void {
+  const guides = Array.from(source.matchAll(/<Fragment slot="guide">([\s\S]*?)<\/Fragment>/g));
+  assert.equal(guides.length, 9, "Every step and the reorder figure need a guide");
+  const headings = ["Components.", "How information moves.", "What each step means.",
+    "Why it is drawn this way.", "Simplification."];
+  for (const [, guide] of guides) {
+    const paragraphs = guide.trim().split(/\n\s*\n/);
+    assert.equal(paragraphs.length, headings.length);
+    headings.forEach((heading, i) => {
+      const prefix = `**${heading}** `;
+      assert.ok(paragraphs[i].startsWith(prefix) && paragraphs[i].slice(prefix.length).trim(),
+        `Guide needs a populated ${heading} paragraph`);
+    });
+  }
+  const steppers = Array.from(source.matchAll(/<Stepper\b[^>]*>([\s\S]*?)<\/Stepper>/g));
+  assert.equal(steppers.length, 2);
+  for (const [, stepper] of steppers) {
+    const steps = Array.from(stepper.matchAll(/<Step\b[^>]*>([\s\S]*?)<\/Step>/g));
+    assert.equal(steps.length, 4);
+    const code = steps.map(([, step]) => {
+      const block = fences(step)[0];
+      assert.ok(block && ["ts", "tsx"].includes(block.lang));
+      const line = Number(block.meta.match(/\{(\d+)\}/)?.[1]);
+      assert.ok(line >= 1 && line <= block.code.split("\n").length, "Highlight a real code line");
+      assert.match(step, /Predict before pressing Next\.\s*<Figure/);
+      return block.code;
+    });
+    assert.ok(code.every(block => block === code[0]), "Repeat the complete trace in every step");
+  }
+}
+
 // Virtual source files let the real TypeScript compiler check examples without
 // creating output or scratch files anywhere in the repository.
 function checkTypes(units: string[], expectedCodes: number[] = []): void {
@@ -97,7 +192,8 @@ const args = process.argv.slice(2);
 if (args[0] === "--example") {
   const block = blocks.find(block => block.meta.includes(`title="${args[1]}"`));
   assert.ok(block, "Unknown example title");
-  console.log(execute(block.code).output);
+  console.log(block.meta.includes('title="inspect-keys.ts"')
+    ? developmentOutput(block.code) : execute(block.code).output);
 } else if (args.length) {
   assert.equal(args.length, 2, "Usage: verify.ts EXERCISE ATTEMPT.ts");
   const exercise = exercises.find(exercise => exercise.id === args[0]);
@@ -107,16 +203,27 @@ if (args[0] === "--example") {
   const result = execute(attempt, exercise.tests);
   console.log(`${exercise.id}: ${result.tests} tests passed`);
 } else {
+  checkTeachingStructure();
   let programs = 0;
   let tests = 0;
   let rejected = 0;
+  let snippets = 0;
   const typedUnits: string[] = [];
   const starterFailures: string[] = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     if (!["ts", "tsx"].includes(block.lang)) continue;
-    assert.equal(blocks[i + 1]?.lang, "output", "Every example needs recorded output");
-    assert.equal(execute(block.code).output, blocks[i + 1].code, block.meta);
+    if (/-snippet\.|-trace\./.test(block.meta)) {
+      const program = snippetProgram(block);
+      execute(program);
+      typedUnits.push(program);
+      snippets++;
+      continue;
+    }
+    const diagnostic = block.meta.includes('title="inspect-keys.ts"');
+    assert.equal(blocks[i + 1]?.lang, diagnostic ? "text" : "output", "Every example needs recorded output");
+    assert.equal(diagnostic ? developmentOutput(block.code) : execute(block.code).output,
+      blocks[i + 1].code, block.meta);
     typedUnits.push(block.code);
     programs++;
   }
@@ -171,6 +278,7 @@ if (args[0] === "--example") {
   assert.ok(String(compiled).includes("Objectives"), "Template section 2 must be inserted automatically");
   const report = [
     `${programs} program outputs match`,
+    `${snippets} teaching snippets and trace blocks pass`,
     `${tests} exercise tests pass; ${rejected} starters fail`,
     ...starterFailures,
     "TypeScript strict check and MDX compilation pass",

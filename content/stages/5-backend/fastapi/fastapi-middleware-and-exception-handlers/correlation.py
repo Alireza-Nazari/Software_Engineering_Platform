@@ -1,3 +1,4 @@
+import logging
 from time import perf_counter
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 from starlette.middleware.base import RequestResponseEndpoint
 
 app = FastAPI(debug=False)
+logger = logging.getLogger(__name__)
 
 
 @app.middleware("http")
@@ -21,7 +23,8 @@ async def observe(request: Request, call_next: RequestResponseEndpoint) -> Respo
 
 @app.exception_handler(Exception)
 async def unexpected(request: Request, exc: Exception) -> JSONResponse:
-    request_id: str = request.state.request_id
+    request_id: str = getattr(request.state, "request_id", None) or uuid4().hex
+    logger.error("Request failed: %s", request_id, exc_info=exc)
     # The outer error layer creates this response after observe has unwound.
     return JSONResponse(
         status_code=500,

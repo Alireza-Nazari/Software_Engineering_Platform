@@ -1,0 +1,623 @@
+---
+id: s8/time-and-order/last-write-wins-and-lost-updates
+code: "8.02.05"
+title: "Last-write-wins and how it silently loses updates"
+description: "Trace which write survives last-write-wins, diagnose lost updates, and choose a safeguard that preserves the user's intent."
+stage: 8
+module: time-and-order
+slug: last-write-wins-and-lost-updates
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I050]
+prerequisites: [s8/time-and-order/logical-clocks]
+related:
+  - s8/time-and-order/physical-clocks-and-skew
+  - s8/time-and-order/causality-and-order
+usedLater:
+  - s8/time-and-order/version-vectors
+  - s8/time-and-order/idempotency-and-deduplication
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [last-write-wins, lost-updates, clock-skew, concurrency, conflict-resolution]
+objectives:
+  - "Predict the winning write from timestamps and a deterministic tie-breaker."
+  - "Explain why convergence does not prove that every edit survived."
+  - "Reproduce a lost increment with a deterministic read-modify-write schedule."
+  - "Implement a version-checked update and handle a rejected stale edit."
+  - "Choose between replacement, atomic operations, and explicit conflict handling."
+mastery:
+  recognize:
+    - "Identify a blind replacement built from an old read as a lost-update risk."
+  explain:
+    - "Distinguish timestamp order, delivery order, and real-time order using two writes."
+  implement:
+    - "Write a merge function whose winner is independent of arrival order."
+  debug:
+    - "Reconstruct both reads and both writes to locate a missing increment."
+  design:
+    - "Specify a conflict policy for a preference, a shared document, and a counter."
+  evaluate:
+    - "Explain why clock synchronization alone cannot preserve two concurrent edits."
+references:
+  - title: "Apache Cassandra Documentation: Dynamo"
+    author: Apache Software Foundation
+    type: docs
+    url: https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html#data-versioning
+    section: "Data Versioning"
+    version: "Apache Cassandra 5.0"
+    why: "Shows how Cassandra timestamps each column mutation and applies LWW per column (cell) of each row, not per whole row; makes the mental model's replacement unit concrete."
+    free: true
+    offline: true
+    license: "Apache License 2.0"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "PostgreSQL 18 Documentation: Transaction Isolation"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/transaction-iso.html
+    section: "13.2.1 Read Committed Isolation Level; 13.2.3 Serializable Isolation Level"
+    version: "PostgreSQL 18"
+    why: "Explains how updates handle concurrent row changes and why the isolation level matters."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "RFC 9110: HTTP Semantics"
+    author: "Roy Fielding, Mark Nottingham, and Julian Reschke (editors); IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match
+    section: "13.1.1 If-Match"
+    version: "RFC 9110, June 2022"
+    why: "Defines conditional HTTP writes that prevent a client from silently replacing an edit it has not seen."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions Relating to IETF Documents"
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+Two people add an item to the same shopping list, both see “Saved,” and one item disappears after synchronization. Every server may now return the same list, so a consistency check finds no disagreement. The missing edit comes from the rule that chose one complete list and discarded the other.
+
+## Where it fits
+
+[Logical clocks](/learn/8-distributed/time-and-order/logical-clocks/) explained how to assign ordering labels to events. This lesson asks what happens when a storage system uses those labels to keep just one value. It builds on [clock skew](/learn/8-distributed/time-and-order/physical-clocks-and-skew/), the difference between machines' clock readings.
+
+Next, [version vectors](/learn/8-distributed/time-and-order/version-vectors/) track version history per writer so a system can detect concurrent writes instead of immediately choosing one.
+
+```mermaid caption="Ordering labels become a data-retention decision" alt="Logical clocks lead to selecting one write with last-write-wins; lost edits motivate detecting concurrency with version vectors."
+flowchart TB
+  C["Logical clocks"] -->|label events| L["Last-write-wins"]
+  L -->|expose discarded edits| V["Version vectors"]
+```
+
+Read downward: the boxes are lesson concepts, and the arrows show why selecting a winner leads to questions about discarded versions.
+
+## Intuitive explanation
+
+Imagine two reception desks keeping copies of a room's welcome message. Each desk stamps a replacement card with a time. When they exchange cards, both keep whichever has the larger stamp. The desks are **replicas**: separate copies of the same logical data.
+
+This works if the goal is to keep one greeting. It does something surprising if the card is a guest list. Starting from “Ada,” one desk writes “Ada, Bo” and the other writes “Ada, Cy.” Keeping one card does not produce “Ada, Bo, Cy.” The stamps say which card to keep; they do not explain how to combine the names.
+
+Here is that selection rule in miniature. Each tuple contains a stamp followed by a value. This example has no tied stamps.
+
+```python run title="one_winner.py"
+cards = [(100, "Ada, Bo"), (101, "Ada, Cy")]
+winner = max(cards, key=lambda card: card[0])
+print(winner[1])
+```
+
+```output
+Ada, Cy
+```
+
+The code succeeds. Bo's absence is a consequence of its policy, not an exception.
+
+## Core explanation
+
+### What “last” means
+
+**Last-write-wins (LWW)** is a conflict-resolution policy that retains the write with the greatest ordering tag. A **conflict** occurs when competing writes target the same stored value. A **register** is a storage abstraction holding one replaceable value; we use an LWW register throughout the examples.
+
+A **timestamp** is an ordering label attached to a write. It can come from physical time or a logical clock. “Last” means greatest under the configured comparison. It does not automatically mean the last request received or the last edit a human made.
+
+For our model, a tag is `(timestamp, writer_id)`. Compare timestamps first; on equality, compare writer IDs alphabetically. This **tie-breaker** gives every replica the same answer. It expresses no preference about the contents.
+
+Two rules keep this safe. Each writer's timestamp goes up with every new write. Writer IDs are unique, even after a restart. So one tag names exactly one write, and a repeated tag always carries the same value. Real databases have their own tie rules. This pair is our teaching model.
+
+### The merge procedure
+
+**Merging** means reconciling stored versions when replicas exchange data:
+
+1. Receive a value together with its original tag.
+2. Compare that tag with the stored tag.
+3. Replace the stored pair only if the received tag is greater.
+4. Keep the stored pair for a smaller tag or an identical duplicate.
+
+Keep the original tag during replication. Restamping a delayed message would turn delivery order into a new write order.
+
+**Convergence** means replicas eventually reach the same state. With a common comparison rule and valid tags, replicas converge once writes stop and every replica learns the greatest write. They may disagree while messages are delayed. Convergence says nothing about whether the winning value contains all user changes.
+
+### How an update gets lost
+
+A **read-modify-write** operation reads a value, computes a replacement, and writes it back. A **lost update** occurs when one such replacement overwrites another change without incorporating its effect or reporting a conflict.
+
+Both clients read a counter of `10`. Each computes `11`. Both replacements are accepted, but only one `11` survives. Two intended increments should give `12`. Perfect clocks would still select just one replacement: this failure requires no clock skew.
+
+Distinguish intentional replacement from lost intent. Choosing one of two favorite colors may be the product's contract. Choosing one of two increments violates the counter's contract.
+
+| Goal | Common wrong approach | Appropriate approach |
+|---|---|---|
+| Pick one independent preference | Assume “last” means human time | Define and accept the actual ordering policy |
+| Count both events | Read `10`, then blindly store `11` | Use an atomic increment at the owning store |
+| Save a shared document | Replace it using an old read | Atomically check its version before replacing |
+| Preserve both offline edits | Keep only the greatest tag | Retain alternatives for an explicit merge |
+
+**Atomic** means indivisible with respect to competing operations. A **conditional write** changes data only if a condition still holds at that same atomic step. For example, compare a saved version number with the current one before writing. This is **optimistic concurrency control**: allow concurrent work, then detect an outdated basis when saving.
+
+## Diagrams and flows
+
+<Figure caption="Both additions are accepted, but only one appears in the final list" alt="Bo and Cy each read Ada from separate replicas, add their own name, receive acknowledgments, then replicas exchange writes and both choose Cy's higher tag.">
+
+```mermaid alt="A sequence showing two independent reads, two acknowledged replacements, and replica exchange selecting tag 101 over tag 100."
+sequenceDiagram
+  participant B as Bo
+  participant R1 as Replica 1
+  participant R2 as Replica 2
+  participant C as Cy
+  B->>R1: Read list
+  R1-->>B: Ada
+  C->>R2: Read list
+  R2-->>C: Ada
+  B->>R1: Write Ada, Bo (tag 100)
+  R1-->>B: Accepted
+  C->>R2: Write Ada, Cy (tag 101)
+  R2-->>C: Accepted
+  R1-->>R2: Replicate tag 100
+  Note over R2: Keep tag 101
+  R2-->>R1: Replicate tag 101
+  Note over R1: Replace tag 100
+```
+
+<Fragment slot="guide">
+
+**Components.** Bo and Cy are clients; Replica 1 and Replica 2 each hold a copy of the list.
+
+**How information moves.** Read downward. Solid arrows carry client requests; dashed arrows carry responses or tagged writes between replicas.
+
+**What each step means.** Both clients read `Ada`, then each receives an acknowledgment for its own replacement. Replica 2 rejects tag 100; Replica 1 adopts tag 101.
+
+**Why it is drawn this way.** Separate client and replica lanes distinguish accepting an edit locally from choosing the value that survives replication.
+
+**Simplification.** Only two replicas and two writes are shown. Acknowledgments are immediate, and the diagram omits failures, retries, and any quorum protocol.
+
+</Fragment>
+</Figure>
+
+Predict each state before advancing. Distinct timestamps make the writer tie-breaker irrelevant here.
+
+<Figure caption="The stored state after each stage of the exchange" alt="Four steps show the replicas starting equal, diverging, then agreeing after only the higher-tagged list replaces a value." download={false}>
+<Stepper title="Follow the values, not just the acknowledgments">
+<Step title="1. Before either write">
+
+| Replica 1 | Replica 2 |
+|---|---|
+| `Ada` at tag 0 | `Ada` at tag 0 |
+
+Both clients read the same starting list.
+</Step>
+<Step title="2. After both local writes">
+
+| Replica 1 | Replica 2 |
+|---|---|
+| `Ada, Bo` at tag 100 | `Ada, Cy` at tag 101 |
+
+Each replica has accepted one replacement. Neither replacement includes the other addition.
+</Step>
+<Step title="3. After Replica 2 receives tag 100">
+
+| Replica 1 | Replica 2 |
+|---|---|
+| `Ada, Bo` at tag 100 | `Ada, Cy` at tag 101 |
+
+Replica 2 keeps its greater tag. Receiving a message need not change state.
+</Step>
+<Step title="4. After Replica 1 receives tag 101">
+
+| Replica 1 | Replica 2 |
+|---|---|
+| `Ada, Cy` at tag 101 | `Ada, Cy` at tag 101 |
+
+Convergence is complete. Bo's addition is missing from both visible values.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+
+**Components.** Each step contains two columns showing the replicas' stored values and tags.
+
+**How information moves.** Advance through the four steps in order: both clients read, each writes locally, then the replicas exchange their tagged writes.
+
+**What each step means.** Step 1 starts equal. Step 2 shows divergence. Step 3 delivers a smaller tag without changing state. Step 4 installs the larger tag and completes convergence.
+
+**Why it is drawn this way.** Snapshots make the unchanged third step visible and show that agreement can leave Bo's addition absent from both copies.
+
+**Simplification.** Only two replicas and one delivery order are shown; distinct timestamps avoid ties, and writes stop before replication begins.
+
+</Fragment>
+</Figure>
+
+<Figure caption="A conditional save turns an outdated edit into an explicit conflict" alt="An editor reads a version, attempts an atomic conditional save, and either finishes or returns to editing after a conflict.">
+
+```mermaid alt="State machine: reading leads to editing, saving leads to an atomic check, a matching version succeeds, and a mismatch returns for review."
+stateDiagram-v2
+  [*] --> Editing: read value and version
+  Editing --> Checking: submit edit and version
+  Checking --> Saved: version matches, replace atomically
+  Checking --> Conflict: version differs, keep stored value
+  Conflict --> Editing: reload and review
+  Saved --> [*]: return new version
+```
+
+<Fragment slot="guide">
+
+**Components.** Editing, Checking, Saved, and Conflict are states of one editor's save workflow; the filled markers indicate its start and finish.
+
+**How information moves.** Follow the labeled arrows: a read supplies a value and version, a save submits the edit and expected version, and the store returns success or a conflict.
+
+**What each step means.** A matching version allows an atomic replacement. A mismatch preserves the stored value and sends the editor back to reload and review before another attempt.
+
+**Why it is drawn this way.** The two branches separate success from rejection; the loop makes reconciliation an explicit part of saving.
+
+**Simplification.** One authoritative store performs the check and replacement atomically. Network errors, offline replicas, and retry limits are omitted.
+
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+All six outputs were produced by running the code on **CPython 3.13.1**. The examples schedule reads and deliveries explicitly, so no sleeps, threads, network, or clock changes are needed. Each cell is independent; press **Run**, then change a value and predict the new output.
+
+### Minimal: a fast clock wins over a later edit
+
+The tuples hold `(reported_time, value)`. The list order records actual creation order: the second write happened later.
+
+```python run title="clock_skew.py"
+writes = [(5000, "earlier edit, fast clock"),
+          (1100, "later edit, accurate clock")]
+print("Created later:", writes[-1][1])
+print("LWW keeps:", max(writes, key=lambda w: w[0])[1])
+```
+
+```output
+Created later: later edit, accurate clock
+LWW keeps: earlier edit, fast clock
+```
+
+**Execution flow.** Selection examines reported time, not list position. Every later write stamped below `5000` will also lose until the accurate clock passes `5000`.
+
+### Intermediate: two increments become one
+
+Here even a single store loses an update. The bug is the gap between reading and replacing.
+
+```python run title="lost_increment.py"
+stored = 10
+read_a = stored
+read_b = stored
+stored = read_a + 1
+stored = read_b + 1
+print("Blind replacements:", stored)
+
+stored = 10
+# Model two indivisible store-side increments in sequence.
+stored += 1
+stored += 1
+print("Store-side increments:", stored)
+```
+
+```output
+Blind replacements: 11
+Store-side increments: 12
+```
+
+**Common mistake.** Treating Python `+=` as a distributed atomic operation. Here the script merely models the required store behavior. The real store must supply that guarantee, and retries need their own policy.
+
+### Advanced: merge independent of delivery order
+
+This implements the register from scratch. The frozen data class prevents accidental mutation of a write's tag or value. The assertions check every delivery permutation, including a duplicate.
+
+```python run title="lww_register.py"
+from dataclasses import dataclass
+from itertools import permutations
+
+@dataclass(frozen=True)
+class Write:
+    timestamp: int
+    writer: str
+    value: str
+
+def merge(left: Write, right: Write) -> Write:
+    left_tag = (left.timestamp, left.writer)
+    right_tag = (right.timestamp, right.writer)
+    if left_tag == right_tag and left.value != right.value:
+        raise ValueError("one tag must identify one write")
+    return right if right_tag > left_tag else left
+
+base = Write(0, "origin", "Ada")
+bo = Write(100, "B", "Ada, Bo")
+cy = Write(100, "C", "Ada, Cy")
+deliveries = [bo, cy, bo]
+for order in permutations(deliveries):
+    state = base
+    for incoming in order:
+        state = merge(state, incoming)
+    assert state == cy
+print("All delivery orders keep:", cy.value)
+print("Duplicate changes state:", merge(cy, cy) != cy)
+```
+
+```output
+All delivery orders keep: Ada, Cy
+Duplicate changes state: False
+```
+
+**Alternative implementation.** Under the valid-tag contract, Python's `max` with a tag key performs the selection. The explicit function also rejects inconsistent reuse of a tag. Neither implementation combines names.
+
+### Real world: reject a stale document save
+
+This in-memory SQLite example uses a real conditional `UPDATE`, checked locally with **SQLite 3.45.3**. The two editors read version 0 before either saves. `rowcount` tells the application whether the condition matched. The lab deliberately executes one statement at a time; it demonstrates the condition, not a distributed deployment.
+
+```python run title="conditional_save.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, version INTEGER)")
+db.execute("INSERT INTO notes VALUES (1, 'Ada', 0)")
+version_a = db.execute("SELECT version FROM notes WHERE id = 1").fetchone()[0]
+version_b = db.execute("SELECT version FROM notes WHERE id = 1").fetchone()[0]
+
+def save(body: str, expected_version: int) -> bool:
+    result = db.execute(
+        "UPDATE notes SET body = ?, version = version + 1 "
+        "WHERE id = 1 AND version = ?",
+        (body, expected_version),
+    )
+    db.commit()
+    return result.rowcount == 1
+
+print("Bo saved:", save("Ada, Bo", version_a))
+print("Cy saved:", save("Ada, Cy", version_b))
+print("Stored:", db.execute("SELECT body, version FROM notes").fetchone())
+db.close()
+```
+
+```output
+Bo saved: True
+Cy saved: False
+Stored: ('Ada, Bo', 1)
+```
+
+**Execution flow.** Bo advances the version to 1. Cy's predicate still asks for 0, so no row changes. The application must preserve Cy's draft and offer review. Simply attaching version 1 to Cy's old replacement would silently remove Bo again.
+
+### Debugging demonstration: replicas disagree on a tie
+
+This deliberately buggy function compares only timestamps and keeps its first argument on a tie.
+
+```python run title="debug_tie.py"
+def broken_merge(left: tuple[int, str], right: tuple[int, str]) -> tuple[int, str]:
+    return right if right[0] > left[0] else left
+
+left = (7, "red")
+right = (7, "blue")
+print("Replica A:", broken_merge(left, right)[1])
+print("Replica B:", broken_merge(right, left)[1])
+```
+
+```output
+Replica A: red
+Replica B: blue
+```
+
+Diagnose it in four steps: record both full writes, compare their tags, reverse delivery order, then inspect the equality branch. Add a stable tie-breaker as in `Write` above and rerun both orders. For a missing increment, also record the value each writer read; a correct tie-breaker cannot repair a stale calculation.
+
+## Mental model
+
+> **LWW is a contest for one slot. Winning the contest does not combine the contestants' work.**
+
+The contest uses the tag, not the meaning of the value. This is a simplification: a database may run separate contests for individual fields rather than a whole document. Always identify the unit being replaced before predicting what survives.
+
+## How it works underneath
+
+For valid writes, merge is `max` over a common total order: every pair has a defined winner. It has three useful properties:
+
+| Property | Meaning for delivered messages |
+|---|---|
+| Commutative | Swapping two messages leaves the same winner |
+| Associative | Grouping merges differently leaves the same winner |
+| Idempotent | Delivering the same tagged write again leaves the state unchanged |
+
+These properties explain the permutation test. They do not require a network to deliver in order. Comparing fixed-size tags and selecting a stored value takes constant time; copying a large value still costs time proportional to its size.
+
+A winner alone does not reveal what was lost. Seeing `11` cannot tell a reader whether one client incremented once or two clients both wrote `11`. Keeping an audit history can help recovery, but the visible register still holds only one winner.
+
+A logical clock helps when one write was made after seeing another. **Causality** means one event could influence another because the writer saw it. But when two writes are concurrent, neither saw the other. Any total order still throws one away. Better clocks cannot invent a merge rule for your data.
+
+Deletes have the same problem. Suppose replica 1 deletes a key by erasing it, and replica 2 still holds the old value. Replica 2 would send the old value back, and the delete would be undone. So systems store a **tombstone**: a deletion marker with its own tag. The tombstone then competes with values under the same rule. Discarding old tombstones is safe only when no replica can still hold the old value.
+
+A conditional write needs one more thing: the check and the replacement must happen as one atomic step in one place. If your code checks the version and then sends a separate unconditional write, another writer can slip in between. Two disconnected replicas that each check only their own copy can both accept the same expected version.
+
+The following is actual output from two `/usr/bin/sqlite3` CLI sessions using **SQLite 3.51.0** and the same temporary database. The `-echo` option includes the submitted SQL and session comments. Each statement commits separately; neither session keeps a read transaction open. Session B remembers its earlier read of `10` and later submits `11`. This demonstrates a lost update at one store, rather than timestamp-based replica reconciliation.
+
+```text title="SQLite 3.51.0 CLI: blind replacements versus atomic increments"
+-- Session A: initialize and read.
+SELECT sqlite_version();
+3.51.0
+CREATE TABLE t (n INTEGER NOT NULL);
+INSERT INTO t VALUES (10);
+SELECT n FROM t;
+10
+-- Session B: read before A writes; remember 10.
+SELECT n FROM t;
+10
+-- Session A: replace with 10 + 1.
+UPDATE t SET n = 11;
+-- Session B: replace with 11 from its stale read of 10.
+UPDATE t SET n = 11;
+SELECT n FROM t;
+11
+-- Session A: reset, then increment at the store.
+UPDATE t SET n = 10;
+UPDATE t SET n = n + 1;
+-- Session B: increment the current value at the store.
+UPDATE t SET n = n + 1;
+SELECT n FROM t;
+12
+```
+
+The blind replacements leave `11`; after resetting to `10`, two `UPDATE t SET n = n + 1` statements leave `12` because each operates on the stored value. Other stores, versions, and isolation levels can behave differently: [PostgreSQL 18 at READ COMMITTED](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-READ-COMMITTED) waits for a competing updater, rechecks the row's predicate, and applies the operation to the updated row; [Cassandra 5.0](https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html#data-versioning) resolves competing cell values by mutation timestamps, so its winner can differ from SQL write order. Rechecking a row still cannot turn a literal stale replacement of `11` into an increment.
+
+## Misconceptions
+
+<Callout type="misconception" title="The last packet to arrive wins">
+A delayed packet keeps its original tag. It loses if that tag is smaller, even when it arrives last.
+</Callout>
+
+<Callout type="misconception" title="All replicas agree, so no data was lost">
+They can agree precisely because they all discarded the same losing edit. Agreement and preservation of intent are different requirements.
+</Callout>
+
+<Callout type="misconception" title="Synchronized clocks fix lost updates">
+Clock synchronization reduces mistaken physical-time ordering. Two replacements computed from the same old counter still collapse into one replacement.
+</Callout>
+
+<Callout type="misconception" title="A successful save means my edit survives every merge">
+Success describes the acknowledgment contract. A later conflicting write may supersede an accepted value under LWW without an error reaching its author.
+</Callout>
+
+<Callout type="misconception" title="I can retry the old document with a newer timestamp">
+That helps the old replacement win, but it can erase the other edit. Reload and reconcile the user's intended change before making a new write.
+</Callout>
+
+<Callout type="still-confused" title="Count intentions and stored replacements separately">
+Write two columns on paper. Under “intentions,” put `+1` twice. Under “replacements,” put `11` twice, because both readers started at `10`. LWW selects one entry from the replacement column. It never sees the two intentions, so it cannot reconstruct `12` from its rule alone.
+</Callout>
+
+## In practice
+
+Log the key, write tag, expected version, and outcome when diagnosing conflicts. Record which version an editor originally read. Prefer identifiers or redacted summaries over full document bodies when logs could expose private data. Measure rejected saves and overwritten versions, not only successful requests.
+
+Treat client timestamps as untrusted ordering input. A far-future stamp can dominate later legitimate writes. Timestamp validation and synchronized clocks reduce that risk; they do not replace authorization or a conflict policy.
+
+At an HTTP boundary, an **ETag** identifies a representation's version. A client can send a specific strong ETag in `If-Match` when saving. A failed precondition prevents the replacement; the usual conflict response is `412 Precondition Failed`. `If-Match: *` checks existence, not whether the client's read is current. The handler must preserve the atomic check through to storage. See [RFC 9110 §13.1.1](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match).
+
+For counters owned by one database, use its atomic update facility. PostgreSQL 18 documents how a concurrent updater waits and then applies its operation to an updated row, rechecking the predicate. This differs from sending a stale precomputed replacement. See [Transaction Isolation §13.2.1](https://www.postgresql.org/docs/18/transaction-iso.html).
+
+These commands were checked with **curl 8.7.1**, a tiny local HTTP test server on **CPython 3.13.1**, and `/usr/bin/sqlite3` **SQLite 3.51.0**. The test server already held `Ada, Bo` at strong ETag `"note-1"`. To repeat the HTTP request, first provide a local endpoint with that state and atomic `If-Match` handling; the SQL example runs independently in a fresh in-memory database.
+
+```bash title="Reject a stale HTTP save; increment at the SQL store"
+# Requires the local test endpoint described above.
+curl --silent --show-error --include \
+  --request PUT http://127.0.0.1:8765/notes/1 \
+  --header 'Content-Type: application/json' \
+  --header 'If-Match: "note-0"' \
+  --data '{"body":"Ada, Cy"}'
+# Observed status: HTTP/1.1 412 Precondition Failed
+
+/usr/bin/sqlite3 :memory: <<'SQL'
+CREATE TABLE t (n INTEGER NOT NULL);
+INSERT INTO t VALUES (10);
+UPDATE t SET n = n + 1;
+UPDATE t SET n = n + 1;
+SELECT n FROM t;
+SQL
+# Observed output: 12
+```
+
+The `curl` command sends Cy's replacement with the strong ETag from the old read; `--include` displays the response headers. Because `"note-0"` no longer matches, the server returns `412 Precondition Failed` and keeps `Ada, Bo`. Preserve Cy's draft for reconciliation. The SQLite command creates a counter at `10`, applies two atomic increments, and prints `12`; each `UPDATE` computes from current storage rather than a client-cached number.
+
+**Concurrency and performance.** Under contention, version checks can trigger retry storms: many clients repeatedly read, lose the race, and add more load and latency. Use jittered backoff and cap retries; when the intent fits a supported atomic operation, use that instead of a read/check/write loop. Reconcile stale drafts before retrying, and handle duplicate increment requests separately.
+
+**When not to bother with conflict interfaces:** an independent display preference may allow any deterministic winner. Document that trade-off. Shared prose and quantities that must count every event need stronger treatment. LWW's cheap selection avoids that coordination cost by accepting discarded alternatives.
+
+## Design perspective
+
+Start with what must survive, then select a mechanism.
+
+| Mechanism | Preserves | Cost or limitation |
+|---|---|---|
+| Whole-value LWW | One deterministic replacement | Discards losing edits |
+| Per-field LWW | Independent changes to different fields | Same-field edits still compete; combined fields may violate a rule |
+| Atomic store operation | A supported change such as increment | Requires store support; repeated requests may repeat the effect |
+| Version-checked save | Current value when the editor is stale | Requires an atomic authority and explicit retry or review |
+| Retain concurrent versions | Alternative edits for later reconciliation | More storage and an application merge interface |
+
+```mermaid caption="Choose a policy from the application's promise" alt="If losing an edit is allowed, use LWW. Otherwise use an atomic operation when intent fits one, or choose between conditional save and retaining offline conflicts."
+flowchart TB
+  A{"May an edit disappear?"} -->|yes| L["Document an LWW policy"]
+  A -->|no| B{"Intent fits an atomic operation?"}
+  B -->|yes| O["Use the store operation"]
+  B -->|no| C{"Must disconnected edits be accepted?"}
+  C -->|no| V["Version check and review"]
+  C -->|yes| R["Retain alternatives and reconcile"]
+```
+
+Read each question as a product requirement: following its labeled answer leads to a mechanism whose cost the application must handle.
+
+**Production example.** Apache Cassandra 5.0 timestamps each column mutation and applies LWW per column (cell) of each row, not per whole row. Deletes carry timestamps too, and timestamp ordering depends on synchronized clocks. See its [Dynamo architecture description](https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html#data-versioning). This makes the Mental model's “identify the unit being replaced” caveat concrete: edits to different cells can survive together, while competing replacements of the same cell still select one winner. Our whole-list register models a list stored as one replaceable value; it does not reproduce Cassandra's full storage model or collection operations. Whether discarding an edit is acceptable remains a product requirement.
+
+**Architectural consequence.** A conditional-save design needs a place that can decide the condition atomically. An offline editor that must accept work while disconnected needs a later reconciliation path. A local version check alone cannot provide both behaviors.
+
+<Callout type="design" title="The review question">
+“If two users both see success, which of their intentions can disappear, and how will either user find out?” Name the replacement unit, ordering rule, and recovery path in the answer.
+</Callout>
+
+## Exercises
+
+Work from tracing the winner to designing a save policy. Predict before running code; use hints only after an attempt.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology to retain:** LWW selects one tagged value; convergence is replica agreement; a lost update is missing intent; a conditional write checks its precondition atomically with the change.
+
+| Notation or operation | Meaning |
+|---|---|
+| `(timestamp, writer_id)` | Our deterministic ordering tag |
+| `incoming_tag > stored_tag` | Replace only with the greater tagged write |
+| `WHERE version = ?` | Require the version the editor actually read |
+| `rowcount == 1` | One row passed the condition and was updated |
+
+**Rules:** never restamp replication messages; never reuse a tag for different data; never turn a rejected stale save into a blind overwrite.
+
+**Interview check:** can perfect clocks prevent two `10 → 11` replacements from losing an increment? No. Can you distinguish two increments from one by reading only the winning `11`? No.
+
+**Connection:** [idempotency and deduplication](/learn/8-distributed/time-and-order/idempotency-and-deduplication/) make repeated delivery safe by preventing repeated effects. Merging the same tagged value is idempotent; executing an increment twice is a separate problem.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Predict the winner despite clock skew, ties, reversed delivery, and duplicates.
+- Reproduce a lost increment and explain why clock synchronization cannot fix it.
+- Reject a stale save and specify how the user's draft survives the rejection.
+
+</Checkpoint>
+
+<MasteryChecklist />

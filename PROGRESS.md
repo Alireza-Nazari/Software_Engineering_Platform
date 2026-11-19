@@ -340,3 +340,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-19 11:04 merged 11 lesson(s): 2-dsa/elementary-sorting/selection-sort, 2-dsa/elementary-sorting/insertion-sort, 2-dsa/array-patterns/cyclic-sort, 2-dsa/array-patterns/kadanes-algorithm, 2-dsa/array-patterns/boyer-moore-majority-vote, 2-dsa/array-patterns/dutch-national-flag, 2-dsa/array-patterns/reservoir-sampling, 2-dsa/hashing-techniques/frequency-maps, 2-dsa/hashing-techniques/rolling-hash, 2-dsa/hashing-techniques/two-sum-pattern, 2-dsa/hashing-techniques/anagram-grouping
 
 - 2026-11-19 11:06 merged 1 lesson(s): 2-dsa/elementary-sorting/stability
+
+- 2026-11-19 11:17 merged 8 lesson(s): 3-systems/file-systems/file-descriptors, 3-systems/file-systems/open-read-write-close, 3-systems/file-systems/fsync-and-durability, 3-systems/file-systems/permissions-and-ownership, 3-systems/file-systems/buffering, 3-systems/file-systems/journaling, 3-systems/file-systems/mount-points, 3-systems/file-systems/proc-and-sys

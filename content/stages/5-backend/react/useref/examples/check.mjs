@@ -32,8 +32,13 @@ const quiz = parse(readFileSync(resolve(lesson, 'quiz.yaml'), 'utf8')).questions
     assert.equal(correct.length, 1, 'Output questions must have exactly one correct option');
     return { title: `quiz ${question.id}`, source: question.code, expected: correct[0].text };
   });
-const exercises = parse(readFileSync(resolve(lesson, 'exercises.yaml'), 'utf8')).exercises
-  .filter(ex => ex.lang === 'ts' && ex.tests);
+const allExercises = parse(readFileSync(resolve(lesson, 'exercises.yaml'), 'utf8')).exercises;
+const exercises = allExercises.filter(ex => ex.lang === 'ts' && ex.tests);
+const analysisExercise = allExercises.find(ex => ex.id === 'incidental-render');
+const analysisSource = analysisExercise?.prompt.match(/```tsx\n([\s\S]*?)\n```/)?.[1];
+assert(analysisSource, 'The analysis exercise must include its complete component');
+const identityExpected = mdx.match(/```output title="Ref identity"\n([\s\S]*?)\n```/)?.[1];
+assert(identityExpected, 'The ref identity probe must have a published transcript');
 const chosenId = option('--exercise');
 if (chosenId) {
   assert(option('--file'), '--exercise requires --file PATH');
@@ -48,6 +53,7 @@ for (const [index, cell] of [...cells, ...quiz].entries()) {
   virtual.set(resolve(here, `__cell-${index}.ts`), cell.source + '\nexport {};');
 }
 for (const lab of labs) virtual.set(resolve(here, `__${lab.title}.tsx`), lab.source);
+virtual.set(resolve(here, '__incidental-render.tsx'), analysisSource);
 for (const ex of exercises) {
   virtual.set(resolve(here, `__${ex.id}-solution.ts`), ex.solution);
   virtual.set(resolve(here, `__${ex.id}-starter.ts`), ex.starter);
@@ -74,6 +80,8 @@ const compile = source => transform(source, {
   transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'automatic', production: false,
 }).code;
 const payload = {
+  identityExpected,
+  analysis: chosenId ? null : { id: analysisExercise.id, code: compile(analysisSource) },
   cells: chosenId ? [] : [...cells, ...quiz].map(cell => ({ ...cell, code: compile(cell.source) })),
   labs: chosenId ? [] : labs.map(lab => ({ ...lab, code: compile(lab.source) })),
   exercises: exercises.filter(ex => !chosenId || ex.id === chosenId).map(ex => ({
@@ -86,7 +94,7 @@ const payload = {
 
 // This same function runs in JSDOM and Chrome. Time is controlled explicitly.
 async function runChecks(payload, require) {
-  const { act, createElement, StrictMode, useRef, useLayoutEffect } = require('react');
+  const { act, createElement, StrictMode, useRef, useLayoutEffect, useEffect, version } = require('react');
   const { createRoot } = require('react-dom/client');
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const reports = [];
@@ -114,12 +122,13 @@ async function runChecks(payload, require) {
     root = null;
     document.body.replaceChildren();
   }
-  async function mount(Component) {
+  async function mount(Component, { strict = true } = {}) {
     await unmount();
     const container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
-    await act(async () => root.render(createElement(StrictMode, null, createElement(Component))));
+    const element = createElement(Component);
+    await act(async () => root.render(strict ? createElement(StrictMode, null, element) : element));
   }
   async function click(text, index = 0) {
     const buttons = [...document.querySelectorAll('button')].filter(button => button.textContent === text);
@@ -243,29 +252,61 @@ async function runChecks(payload, require) {
         }
       }
     }
+    if (payload.analysis) {
+      const { Component } = evaluate(payload.analysis.code);
+      await mount(Component);
+      assert(read('output') === 'Total: 0' && read('p') === 'Revision: 0', 'The analysis component must start at zero');
+      const trace = [];
+      for (const [button, total, revision] of [
+        ['Add', 0, 0], ['Add', 0, 0], ['Refresh', 2, 1], ['Add', 2, 1], ['Refresh', 3, 2],
+      ]) {
+        await click(button);
+        assert(read('output') === `Total: ${total}`, `${button}: the displayed total must be ${total}`);
+        assert(read('p') === `Revision: ${revision}`, `${button}: the revision must be ${revision}`);
+        trace.push(`${button}: ${read('output')}; ${read('p')}`);
+      }
+      reports.push(`${payload.analysis.id}: unrelated state reveals ref writes\n${trace.join('\n')}`);
+      await unmount();
+    }
     if (payload.labs.length) {
       // Observe refs after commit; the probe never reads or writes current during render.
       let latest;
+      const effectOrder = [];
       function Probe({ start }) {
         const valueRef = useRef(start);
         const nodeRef = useRef(null);
-        useLayoutEffect(() => { latest = { valueRef, nodeRef }; });
+        useLayoutEffect(() => {
+          assert(nodeRef.current === document.querySelector('input'), 'The DOM ref must be attached before layout Effects');
+          latest = { valueRef, nodeRef };
+          effectOrder.push('layout');
+        });
+        useEffect(() => {
+          assert(nodeRef.current === document.querySelector('input'), 'The DOM ref must be attached before Effects');
+          effectOrder.push('effect');
+        });
         return createElement('input', { ref: nodeRef });
       }
       let start = 3;
       function Parent() { return createElement(Probe, { start }); }
-      await mount(Parent);
+      // Exactly two component calls: mount and update, without Strict Mode's extra calls.
+      await mount(Parent, { strict: false });
       const before = latest;
+      const firstRef = before.valueRef;
       assert(before.valueRef.current === 3, 'The initial argument must initialize current');
       assert(before.nodeRef.current === document.querySelector('input'), 'Commit must attach the input');
       start = 8;
       // Keep the same root component type so this is an update, not a new mount.
-      await act(async () => root.render(createElement(StrictMode, null, createElement(Parent))));
-      assert(latest.valueRef === before.valueRef, 'A later render must return the same ref');
+      await act(async () => root.render(createElement(Parent)));
+      const secondRef = latest.valueRef;
+      assert(Object.is(firstRef, secondRef), 'A later render must return the same ref');
       assert(latest.valueRef.current === 3, 'A changed initial argument must not reset current');
+      assert(effectOrder.join(',') === 'layout,effect,layout,effect', 'Each commit must run layout Effects before Effects');
+      const identityOutput = `React ${version}\nObject.is(firstRef, secondRef) === ${Object.is(firstRef, secondRef)}`;
+      assert(identityOutput === payload.identityExpected, `Ref identity transcript mismatch:\n${identityOutput}`);
+      reports.push(identityOutput);
       await unmount();
       assert(before.nodeRef.current === null, 'Unmount must clear a DOM ref');
-      reports.push('Ref lifecycle: identity, changed initial argument, attachment, and removal passed');
+      reports.push('Ref lifecycle: identity, changed initial argument, attachment before Effects, and removal passed');
     }
   } finally {
     await unmount();

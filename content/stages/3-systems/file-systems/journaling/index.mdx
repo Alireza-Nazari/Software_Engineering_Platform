@@ -1,0 +1,822 @@
+---
+id: s3/file-systems/journaling
+code: "3.13.08"
+title: "Journaling file systems and crash consistency"
+description: "Predict what survives a crash, trace journal recovery, and distinguish file-system consistency from application durability."
+stage: 3
+module: file-systems
+slug: journaling
+order: 8
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.1"
+updated: 2026-11-19
+syllabusItems: [S3-M03-I066]
+prerequisites: [s3/file-systems/fsync-and-durability]
+related: [s3/file-systems/buffering]
+usedLater: [s3/file-systems/mount-points]
+forwardRefs: [s4/transactions/acid, s7/linux-ops/backups-and-restore-drills]
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [journaling, crash-consistency, recovery, file-systems, durability]
+objectives:
+  - "Identify inconsistent metadata after a crash between two writes."
+  - "Trace journal preparation, commit, replay, checkpointing, and reclamation."
+  - "Implement a small recovery model and test every modeled crash boundary."
+  - "Compare metadata and data journaling without assuming application-level atomicity."
+  - "Explain why journaling does not replace synchronization or backups."
+mastery:
+  recognize:
+    - "Identify a block marked free while a file still owns it as inconsistent metadata."
+  explain:
+    - "Predict old or new recovered state at each of the model's seven crash boundaries."
+  implement:
+    - "Write replay that applies only complete, committed transactions."
+  debug:
+    - "Find and fix recovery that applies uncommitted changes or repeats an increment."
+  design:
+    - "Choose a recovery strategy for a two-file update and state its acknowledgment boundary."
+  evaluate:
+    - "Reject a durability claim supported only by closing and reopening a file."
+references:
+  - title: "Operating Systems: Three Easy Pieces — Crash Consistency: FSCK and Journaling"
+    author: "Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau"
+    type: book
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/file-journaling.pdf
+    section: "Chapter 42, sections 42.1–42.4"
+    version: "Version 1.10, 2023"
+    why: "Works through partial disk updates, consistency checking, and the ordering needed by a journal."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "ext4 General Information"
+    author: "The Linux kernel developers"
+    type: docs
+    url: https://docs.kernel.org/6.12/admin-guide/ext4.html#options
+    section: "Options: data=journal, data=ordered, data=writeback, and barrier"
+    version: "Linux 6.12"
+    why: "Defines the ext4 journaling modes and the storage-ordering assumptions behind them."
+    free: true
+    offline: true
+    license: "GPL-2.0 (Linux kernel documentation)"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "ext4 Data Structures and Algorithms — Journal (jbd2)"
+    author: "The Linux kernel developers"
+    type: docs
+    url: https://docs.kernel.org/6.12/filesystems/ext4/journal.html#layout
+    section: "Introduction; Layout; Block Header; Descriptor Block; Revocation Block"
+    version: "Linux 6.12"
+    why: "Connects the teaching model to actual descriptor blocks, transaction IDs, checksums, and commit records."
+    free: true
+    offline: true
+    license: "GPL-2.0 (Linux kernel documentation)"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Python Standard Library — os.fsync"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/os.html#os.fsync
+    section: "File descriptor operations: os.fsync(fd)"
+    version: "Python 3.13"
+    why: "Explains the flush-then-fsync sequence used by the local laboratory example."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "macOS Manual Page — fsync(2)"
+    author: "Apple"
+    type: docs
+    url: https://keith.github.io/xcode-man-pages/fsync.2.html
+    section: "DESCRIPTION: drive buffering and fcntl(2) F_FULLFSYNC"
+    version: "macOS 26 man pages, accessed 2026-11-19"
+    why: "Explains why the macOS probe does not establish survival of a drive power failure. Generated from Apple man pages; use man 2 fsync locally."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-19"
+---
+
+## Why this matters
+
+A machine loses power while saving a file. The file's records claim a block, a fixed-size piece of storage, but the free-space map still lists it as available. Another file might receive that same space. Journaling keeps a recovery log: a stored record of changes that lets the system repair an interrupted update.
+
+## Where it fits
+
+[fsync and durability](/learn/3-systems/file-systems/fsync-and-durability/) explained how an application requests that writes survive a crash. Here we ask how two storage records can stay in agreement when updating them takes separate writes. A **file system** organizes storage into files and directories. **Persistent** storage retains bytes across power loss.
+
+<Figure caption="Three layers of a save" alt="An application requests persistence, the file system coordinates writes, and the device persists them.">
+```mermaid alt="Application above file system above device: each layer depends on the next layer's persistence contract."
+flowchart TB
+  A["Application"] -->|save request| F["File system"]
+  F -->|ordered writes| S[("Storage device")]
+```
+<Fragment slot="guide">
+**Components:** application, file system, device. **How information moves:** requests flow downward. **What each step means:** request persistence, coordinate updates, preserve bytes. **Why this layout:** a save depends on all three layers. **Simplification:** caches inside each layer are omitted.
+</Fragment>
+</Figure>
+
+Next, [mount points](/learn/3-systems/file-systems/mount-points/) explains where a file system attaches to the directory tree and introduces particular file-system families.
+
+## Intuitive explanation
+
+Imagine a library with two paper records. One lists available shelf spaces. The other lists each book's assigned space. Assigning space 7 requires crossing it off the first record and adding it to the second. An interruption between those edits leaves the records disagreeing.
+
+Before touching either record, the librarian writes both intended results on a recovery slip. After checking that the whole slip is readable, the librarian stamps it **committed**. Only then do they edit the records. After an interruption, a stamped slip tells the next librarian exactly what to finish; an unstamped slip is ignored.
+
+The shelf records correspond to ordinary storage locations. The slip corresponds to a **journal**, the persistent recovery log. The two edits form a **transaction**: a group of changes that recovery must treat together. The stamp corresponds to a **commit record**, which marks the complete transaction as ready for recovery to apply.
+
+Here is the failure without a slip. We track one block and one file. `used=1` means the free-space map reserves the block; `owned=1` means the file claims it. Zero means the opposite. These are bookkeeping values, not the file's contents.
+
+```python run title="Two records can disagree"
+used = 0
+owned = 0
+owned = 1  # Power fails before the free-space record changes.
+print("used:", used, "owned:", owned)
+print("consistent:", used == owned)
+```
+
+```output
+used: 0 owned: 1
+consistent: False
+```
+
+The journal contains enough information to restore agreement. It is not a history of every version forever: once the ordinary records are safely updated, the slip's space can be reused.
+
+## Core explanation
+
+### What must agree?
+
+Suppose `notes.txt` contains “draft v2.” Those characters are **file data**. The file's size and the location of its blocks are **metadata**, the bookkeeping used to find and manage that data. Names and ownership information are metadata too.
+
+An **inode** is a file record containing metadata and references to the file's storage. A **bitmap** stores one-bit flags, such as allocated or free for each block. Our `owned` value stands for an inode's claim; `used` stands for the bitmap flag.
+
+Names live in directory entries that refer to inodes, rather than in the inode itself. Here we model allocation of one ordinary data block; reserved and shared blocks need different invariants.
+
+In our example, `used` and `owned` must agree after recovery. This is an **invariant**: a rule every acceptable recovered state must satisfy. A `0 / 1` state risks allocating one block twice. A `1 / 0` state wastes a block that no file can use.
+
+Recovering `0 / 0` restores agreement, but loses the new allocation. This shows the difference between **crash consistency**, restoring valid storage structures, and **durability**, preserving a promised change through the specified failure.
+
+Recovery should return either `0 / 0` or `1 / 1`, never a mixture. That all-or-nothing result is **atomicity**. Here it covers one journal transaction. Two separate application saves do not automatically belong to that transaction.
+
+### The conservative redo protocol
+
+The recovery slip says “set both values to one.” This is a **redo journal**: it stores the new values to install. Each replacement value is an **after-image**. A block's **home location** is its ordinary location outside the journal. To **persist** a write means to make it survive the modeled power loss.
+
+1. **Prepare.** Write the transaction's destination addresses and after-images to the journal. Make the complete record durable.
+2. **Commit.** Write and persist its commit record. This is the recovery decision point.
+3. **Checkpoint.** Copy the after-images to their home locations and make those writes durable. Here, checkpointing means installing a committed journal update into ordinary storage.
+4. **Reclaim.** Make the journal space reusable only after checkpointing is durable.
+
+Before commit, the old home values remain intact. Recovery ignores the uncommitted transaction. After commit, recovery copies the after-images home to finish the update. This copying is called **replay**.
+
+<Callout type="deeper" title="Deeper dive: the model's limits">
+Each completed event in this model survives the crash in full. A crash discards all later events. Real devices can preserve only part of a write or change the order in which writes reach storage. We address those complications below. The model also has just one file and one transaction; real file systems need more rules for directories, shared blocks, and reused journal space.
+</Callout>
+
+| Crash boundary | Journal evidence | Recovery action |
+|---|---|---|
+| During preparation | No valid complete commit | Ignore transaction; retain old home state |
+| After commit, before checkpoint finishes | Complete committed transaction | Replay all its after-images |
+| After checkpoint, before reclaim | Committed transaction still present | Replay is harmless |
+| After reclaim | Transaction no longer needed | Home state already contains the update |
+
+### The mistakes that break the protocol
+
+| Wrong approach | Correct approach | Reason |
+|---|---|---|
+| Change home metadata before commit | Keep these changes in the journal until commit | Ignoring an incomplete transaction must leave a valid old state |
+| Treat any commit-shaped bytes as proof | Validate the whole transaction and its identity | Missing or damaged contents cannot be replayed safely |
+| Erase the journal immediately after commit | Retain it until home writes are durable | A crash during checkpoint still needs the after-images |
+| Replay “add one block” repeatedly | Replay “set the block count to two” | Repeated recovery must not apply an effect twice |
+
+Setting a count to two twice still leaves two. Adding one twice changes the count twice. An operation is **idempotent** when repeating it has the same effect as doing it once. Replaying the same after-image has this property; replaying an older image after a newer transaction can still overwrite newer data.
+
+## Diagrams and flows
+
+Journal and home regions can live on one device. Each arrow below requires durable completion before advancing.
+
+<Figure caption="Persistence order for one redo transaction" alt="A file-system worker persists journal records, then commit, then home writes, then journal reclamation.">
+```mermaid alt="Four vertically ordered persistence boundaries: journal records, commit, home copies, journal reuse."
+flowchart TB
+  J["1. Persist journal records"] --> C["2. Persist commit"]
+  C --> H["3. Persist home copies"]
+  H --> R["4. Reuse journal space"]
+```
+<Fragment slot="guide">
+**Components:** four persistence boundaries. **How information moves:** after-images go through the journal to home. **What each step means:** prepare evidence, authorize replay, finish installation, release evidence. **Why this layout:** swapping adjacent boundaries can destroy recovery's guarantee. **Simplification:** writes within a boundary may be parallel in real systems.
+</Fragment>
+</Figure>
+
+Predict the recovered values before advancing each step. Every row below represents persistent state, with `used` and `owned` describing the same block.
+
+<Figure caption="Journal and home regions during checkpointing" alt="The journal retains used=1 and owned=1 after-images and a commit mark while home progresses from 0 / 0 to 1 / 0 to 1 / 1. Only durable 1 / 1 permits reclaiming the journal.">
+```mermaid alt="Journal and Home regions side by side, with checkpoint copies crossing between them and reclamation following durable home writes."
+flowchart LR
+  subgraph Journal["Journal region"]
+    J["Prepare: used=1, owned=1<br/>Commit absent"]
+    C["Commit: used=1, owned=1<br/>Commit mark durable<br/>Retain through replay"]
+    R["Reclaim: after-images<br/>and commit mark released"]
+    J -->|persist commit| C
+  end
+  subgraph Home["Home region"]
+    H0["Prepare / commit<br/>used=0, owned=0"]
+    H1["First home write / crash<br/>used=1, owned=0"]
+    H2["Replay and persist<br/>used=1, owned=1"]
+    H3["After reclaim<br/>used=1, owned=1"]
+    H0 --> H1 --> H2 --> H3
+  end
+  J -.->|home unchanged| H0
+  C -->|checkpoint copy: used| H1
+  C -->|replay both after-images| H2
+  H2 -->|reclaim after home persistence| R
+  R -.->|home unchanged| H3
+```
+<Fragment slot="guide">
+**Components:** journal after-images, commit mark, and home records for the stepper's five states. **How information moves:** checkpointing or replay copies the journal values across to home. **What each step means:** prepare evidence, commit it, repair the partial home state, persist both values, then reclaim. **Why this layout:** the two regions make the retained repair source visible beside the changing home values. **Simplification:** these are successive snapshots of the same regions on one device, not separate copies for each step.
+</Fragment>
+</Figure>
+
+<Stepper title="A crash during checkpointing">
+<Step title="Prepare without committing">
+
+| Journal after-images | Commit | Home used / owned |
+|---|---|---|
+| used=1, owned=1 | absent | 0 / 0 |
+
+Recovery ignores the unstamped transaction. The ordinary records still agree at zero.
+</Step>
+<Step title="Commit">
+
+| Journal after-images | Commit | Home used / owned |
+|---|---|---|
+| used=1, owned=1 | durable | 0 / 0 |
+
+The journal now supplies both new values. Recovery must produce one / one even though neither home write has happened.
+</Step>
+<Step title="Crash after the first home write">
+
+| Journal after-images | Commit | Home used / owned |
+|---|---|---|
+| used=1, owned=1 | durable | 1 / 0 |
+
+The raw home records temporarily disagree. Recovery uses the retained journal to install both after-images before ordinary use resumes.
+</Step>
+<Step title="Replay and persist home writes">
+
+| Journal after-images | Commit | Home used / owned |
+|---|---|---|
+| used=1, owned=1 | durable | 1 / 1 |
+
+Replay sets `used` again, then `owned`. If recovery crashes between them, the retained journal lets it restart. Persist both home writes before proceeding.
+</Step>
+<Step title="Reclaim">
+
+| Journal after-images | Commit | Home used / owned |
+|---|---|---|
+| reclaimed after durable home writes | reclaimed | 1 / 1 |
+
+The home records now preserve the complete result without the journal. Reusing its space cannot remove the only repair source.
+</Step>
+</Stepper>
+
+<Figure caption="Recovery chooses from surviving evidence" alt="Without a valid commit retain old home state; with a valid commit replay all images, restarting if recovery crashes, then reclaim after home persistence.">
+```mermaid alt="A valid-commit decision branches to retain old state or replay and persist the new state."
+flowchart TB
+  C{"Valid commit?"} -->|No| O["Keep old home state"]
+  C -->|Yes| R["Replay all after-images"]
+  R -->|crash again| R
+  R --> H["Persist all home writes"]
+  H --> F["Reclaim journal space"]
+```
+<Fragment slot="guide">
+**Components:** commit decision and recovery actions. **How information moves:** durable evidence selects a branch. **What each step means:** ignore uncommitted work or finish committed work before reuse. **Why this layout:** the loop makes interrupted recovery explicit. **Simplification:** this shows one unreclaimed transaction obeying the protocol; no commit after reclamation is safe because home is already updated.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These examples were run with **CPython 3.13.1** on macOS 26.6.2. The six runnable cells also produced identical output in **Pyodide, Python 3.14.2**, the browser's Python runtime. Dictionaries represent surviving storage, not real disks. The final example requests synchronization of a real temporary file. Annotated examples and exercise solutions pass **mypy 2.4.1 `--strict`**; the marked bugs are logical, not type errors.
+
+### 1. Minimal: try each direct-write boundary
+
+Stop before any write, after the first, and after both. This exposes the unsafe intermediate state without depending on timing.
+
+```python run title="Direct writes have an unsafe boundary"
+writes = [("used", 1), ("owned", 1)]
+for cut in range(3):
+    home = {"used": 0, "owned": 0}
+    for key, value in writes[:cut]:
+        home[key] = value
+    print(cut, home["used"], home["owned"], home["used"] == home["owned"])
+```
+
+```output
+0 0 0 True
+1 1 0 False
+2 1 1 True
+```
+
+**Execution flow.** Each iteration starts from the same old state. The slice selects the writes that survived; nothing repairs the middle case.
+
+### 2. Intermediate: obey the commit decision
+
+Try recovery twice: once with the stamp missing and once with it present. Here `committed=True` means the whole transaction has been checked and its commit survived. The code assumes that check has already happened.
+
+```python run title="Replay only committed after-images"
+def recover(home: dict[str, int], log: dict[str, int],
+            committed: bool) -> dict[str, int]:
+    result = home.copy()
+    if committed:
+        result.update(log)
+    return result
+
+old = {"used": 0, "owned": 0}
+log = {"used": 1, "owned": 1}
+print("uncommitted:", recover(old, log, False))
+print("committed:", recover(old, log, True))
+once = recover(old, log, True)
+print("repeat unchanged:", recover(once, log, True) == once)
+```
+
+```output
+uncommitted: {'used': 0, 'owned': 0}
+committed: {'used': 1, 'owned': 1}
+repeat unchanged: True
+```
+
+**Common mistake.** Seeing complete-looking records and applying them without a valid commit. Completeness alone does not authorize recovery.
+
+### 3. Advanced: test every protocol boundary
+
+There are six events and seven places to stop: before event 1, or after any event. `cut` counts completed events in the supplied list. Each home-write event carries the intended after-image, `1`; an already prepared write can still finish even if the journal was mistakenly cleared. `recovery_cut` stops the first recovery attempt after zero, one, or two home writes. A second attempt starts from those surviving values and replays the retained journal from the beginning.
+
+```python run title="Seven crash boundaries"
+def replay_prefix(home: dict[str, int], log: dict[str, int],
+                  committed: bool, limit: int) -> dict[str, int]:
+    result = home.copy()
+    if committed:
+        for key, value in list(log.items())[:limit]:
+            result[key] = value
+    return result
+
+def crash_and_recover(events: list[str], cut: int,
+                      recovery_cut: int) -> tuple[int, int]:
+    home = {"used": 0, "owned": 0}
+    log: dict[str, int] = {}
+    committed = False
+    for event in events[:cut]:
+        if event == "log used":
+            log["used"] = 1
+        elif event == "log owned":
+            log["owned"] = 1
+        elif event == "commit":
+            committed = True
+        elif event == "home used":
+            home["used"] = 1
+        elif event == "home owned":
+            home["owned"] = 1
+        elif event == "reclaim":
+            log.clear()
+            committed = False
+        else:
+            raise ValueError(event)
+
+    # Only the selected events survived the first crash.
+    home = replay_prefix(home, log, committed, recovery_cut)
+    # Recovery crashes too. Retain storage, discard progress, and restart.
+    home = replay_prefix(home, log, committed, len(log))
+    return home["used"], home["owned"]
+
+events = ["log used", "log owned", "commit",
+          "home used", "home owned", "reclaim"]
+for cut in range(len(events) + 1):
+    expected = (0, 0) if cut < 3 else (1, 1)
+    for recovery_cut in range(3):
+        result = crash_and_recover(events, cut, recovery_cut)
+        assert result == expected, (cut, recovery_cut, result)
+    print("cut", cut, "->", result)
+print("recovery restart cases:", 7 * 3)
+```
+
+```output
+cut 0 -> (0, 0)
+cut 1 -> (0, 0)
+cut 2 -> (0, 0)
+cut 3 -> (1, 1)
+cut 4 -> (1, 1)
+cut 5 -> (1, 1)
+cut 6 -> (1, 1)
+recovery restart cases: 21
+```
+
+**Execution flow.** Cut 2 retains two records but no commit. Cut 3 makes the new state recoverable. Cut 4 leaves a partial checkpoint to repair. Cut 6 needs no log because home writes finished. The assertions check all 21 combinations of the original crash and an interruption during recovery.
+
+Now reorder the same events. The helpers are repeated so this cell runs independently, with the same crash and recovery rules as above. Test every cut, then report the first inconsistent result for each ordering. Writing home before commit leaves `1 / 0` at cut 3: the log exists but has no commit authorizing replay. Reclaiming before checkpoint leaves `1 / 0` at cut 5: the log and commit are already gone. A commit with missing or mismatched records must also be rejected.
+
+```python run title="Counterexamples to unsafe ordering and validation"
+def replay_prefix(home: dict[str, int], log: dict[str, int],
+                  committed: bool, limit: int) -> dict[str, int]:
+    result = home.copy()
+    if committed:
+        for key, value in list(log.items())[:limit]:
+            result[key] = value
+    return result
+
+def crash_and_recover(events: list[str], cut: int,
+                      recovery_cut: int) -> tuple[int, int]:
+    home = {"used": 0, "owned": 0}
+    log: dict[str, int] = {}
+    committed = False
+    for event in events[:cut]:
+        if event == "log used":
+            log["used"] = 1
+        elif event == "log owned":
+            log["owned"] = 1
+        elif event == "commit":
+            committed = True
+        elif event == "home used":
+            home["used"] = 1
+        elif event == "home owned":
+            home["owned"] = 1
+        elif event == "reclaim":
+            log.clear()
+            committed = False
+        else:
+            raise ValueError(event)
+
+    # Only the selected events survived the first crash.
+    home = replay_prefix(home, log, committed, recovery_cut)
+    # Recovery crashes too. Retain storage, discard progress, and restart.
+    home = replay_prefix(home, log, committed, len(log))
+    return home["used"], home["owned"]
+
+mistakes = {
+    "home before commit": ["log used", "log owned", "home used",
+                           "commit", "home owned", "reclaim"],
+    "reclaim before checkpoint": ["log used", "log owned", "commit",
+                                  "reclaim", "home used", "home owned"],
+}
+for mistake, events in mistakes.items():
+    failures = []
+    for cut in range(len(events) + 1):
+        used, owned = crash_and_recover(events, cut, 2)
+        if used != owned:
+            failures.append((cut, used, owned))
+    assert failures, mistake
+    cut, used, owned = failures[0]
+    print(mistake, "first inconsistent cut:", cut,
+          "used:", used, "owned:", owned)
+
+def valid(record_ids: list[int], commit_id: int | None,
+          checksums_ok: bool) -> bool:
+    return (len(record_ids) == 2
+            and all(item == 12 for item in record_ids)
+            and commit_id == 12 and checksums_ok)
+
+print("incomplete:", valid([12], 12, True))
+print("stale:", valid([11, 12], 12, True))
+print("damaged:", valid([12, 12], 12, False))
+print("complete:", valid([12, 12], 12, True))
+safe = replay_prefix({"used": 0, "owned": 0}, {"used": 1, "owned": 1},
+                     valid([12, 12], 12, True), 2)
+print("safe recovery:", safe["used"], safe["owned"])
+```
+
+```output
+home before commit first inconsistent cut: 3 used: 1 owned: 0
+reclaim before checkpoint first inconsistent cut: 5 used: 1 owned: 0
+incomplete: False
+stale: False
+damaged: False
+complete: True
+safe recovery: 1 1
+```
+
+**Common mistake.** Repairing recovery to guess lost information. Fix the ordering that created an unrecoverable snapshot. This two-record validator illustrates the decision, not ext4's complete format.
+
+### 4. Debugging: replay applies an increment twice
+
+A recovery routine reports three blocks after restarting, although the intended final count was two. Its log records an increment, so replay changes the count each time. Reproduce the failure with the same record twice, then change the record to store the intended after-image.
+
+```python run title="An intentionally buggy replay and its repair"
+from typing import TypedDict
+
+class Record(TypedDict):
+    op: str
+    value: int
+
+def buggy_replay(count: int, record: Record) -> int:
+    if record["op"] != "increment":
+        raise ValueError("expected increment record")
+    return count + record["value"]
+
+def replay_after_image(count: int, record: Record) -> int:
+    if record["op"] != "set_count":
+        raise ValueError("expected set_count record")
+    return record["value"]
+
+increment: Record = {"op": "increment", "value": 1}
+once = buggy_replay(1, increment)
+twice = buggy_replay(once, increment)
+print("buggy once:", once, "twice:", twice)
+try:
+    assert twice == once == 2, f"replay changed count from {once} to {twice}"
+except AssertionError as error:
+    print("AssertionError:", error)
+
+record: Record = {"op": "set_count", "value": 2}
+once = replay_after_image(1, record)
+twice = replay_after_image(once, record)
+assert twice == once == record["value"]
+print("fixed once:", once, "twice:", twice)
+print("fixed repeat assertion: passed")
+```
+
+```output
+buggy once: 2 twice: 3
+AssertionError: replay changed count from 2 to 3
+fixed once: 2 twice: 2
+fixed repeat assertion: passed
+```
+
+**Debugging procedure.** Identify the promised final value, two, and inspect the log's `op` and `value`. Replay the same increment record twice; the assertion fails because the count changes from two to three. The `try` / `except` prints that failure and lets the cell continue. Repair both the stored record and its interpreter: `set_count` assigns the record's saved value. Run the same assertion again; both recoveries now return two. For operations that cannot store an after-image, use an explicit mechanism that tracks applied operations.
+
+**Alternative implementations.** An undo log saves old values so recovery can reverse changes. Copy-on-write writes replacements elsewhere before publishing a new reference to them. Both require their own persistence protocol; switching representations does not remove crash boundaries.
+
+### 5. Real world: exercise the application boundary
+
+The included `sync_probe.py` contains this complete program. An editor that acknowledges a save while bytes remain buffered can lose acknowledged edits. This probe demonstrates the flush-then-sync sequence and lets synchronization errors stop execution. It does not implement the editor's complete replacement protocol. Save it under that name if working outside the repository; it creates and removes a temporary file beside the script.
+
+```python title="sync_probe.py — local macOS or Linux"
+"""Exercise flush and fsync without claiming to simulate power loss."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryFile
+
+
+def main() -> None:
+    with TemporaryFile(mode="w+b", dir=Path(__file__).resolve().parent) as file:
+        file.write(b"draft v2\n")
+        file.flush()
+        os.fsync(file.fileno())
+        file.seek(0)
+        print("read back:", file.read().decode("utf-8").strip())
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```text title="Output, CPython 3.13.1"
+read back: draft v2
+```
+
+**Execution flow.** A **buffer** holds bytes in memory before they are written onward. `flush()` sends Python's buffered bytes to the operating system. `file.fileno()` supplies the open file's numeric handle to `os.fsync()`, which requests synchronization. If either call fails, the program stops with an error. The Python 3.13 [fsync documentation](https://docs.python.org/3.13/library/os.html#os.fsync) specifies this order.
+
+<Callout type="deeper" title="Deeper dive: what the probe establishes">
+Reading “draft v2” back shows that the calls completed and the bytes are readable now. No power failure occurred. The temporary file is removed on close, so this also does not test a lasting filename.
+
+On macOS, the [macOS Manual Page — fsync(2)](https://keith.github.io/xcode-man-pages/fsync.2.html), generated from Apple's man pages, distinguishes `fsync` from `fcntl(2)`'s `F_FULLFSYNC`, a request that also asks the drive to flush its buffered writes. Read `man 2 fsync` and `man 2 fcntl` locally. This probe uses only `fsync`. A real save needs the platform's file and directory synchronization procedure from the prerequisite. The Python call alone is not a portable power-loss guarantee.
+</Callout>
+
+## Mental model
+
+> Keep a durable repair recipe until the repaired home state is durable.
+
+Picture the journal beside the home records: before commit, keep the old state; after commit, finish installing the new one.
+
+The repair-recipe analogy covers one transaction. It leaves out scheduling and the work needed to recognize which stored records belong together.
+
+## How it works underneath
+
+### A commit needs evidence
+
+Suppose journal space still contains a commit from transaction 11. Finding those bytes does not prove transaction 12 finished. Recovery needs to check that the records belong to the same transaction and that their contents are intact.
+
+Linux's ext4 file system uses **JBD2**, its journaling subsystem. An **identifier** labels a transaction. A **descriptor** identifies the home blocks for the journal contents that follow it. A **checksum** is computed from bytes to help detect damage. The Linux 6.12 [JBD2 layout documentation](https://docs.kernel.org/6.12/filesystems/ext4/journal.html) describes the checks for a commit and matching checksums. Our `committed` flag stands for successful validation of all required evidence.
+
+Inspect the documented 12-byte JBD2 control-block header. This is a constructed example for transaction 12, **not a captured journal or proof of commit**. Hexadecimal writes byte values compactly; big-endian stores the most significant byte first. Save as `journal_header.py`:
+
+<Figure caption="On-disk layout of one JBD2 redo transaction" alt="A descriptor block has a 12-byte header with magic 0xc03b3998, type 1, and transaction ID 12, followed by home-block tags and checksum information. After-image blocks follow, then a commit block with type 2, the same transaction ID, checksum information, and a timestamp.">
+```mermaid alt="Descriptor, after-image data blocks, and commit in journal order; the descriptor and commit begin with the 12-byte JBD2 header."
+flowchart LR
+  D["Descriptor block<br/>12-byte header:<br/>magic 0xc03b3998 | type 1 | transaction 12<br/>Tags: home block numbers<br/>Checksum information"]
+  A["After-image data blocks<br/>Replacement bytes for tagged home blocks"]
+  C["Commit block<br/>12-byte header:<br/>magic 0xc03b3998 | type 2 | transaction 12<br/>Checksum / timestamp"]
+  D --> A --> C
+```
+<Fragment slot="guide">
+**Components:** descriptor, after-images, and commit block. **How information moves:** tags associate each after-image with its home block; recovery checks the matching transaction ID and integrity evidence before copying. **What each step means:** describe destinations, store replacement bytes, then commit. **Why this layout:** the header decoded below belongs at the start of the commit block. **Simplification:** one descriptor is shown; tag formats and checksum fields depend on enabled journal features, and revocations and fast commits are omitted.
+</Fragment>
+</Figure>
+
+```python title="journal_header.py — decode a constructed JBD2 header"
+header = bytes.fromhex("c0 3b 39 98 00 00 00 02 00 00 00 0c")
+print("header bytes:", len(header))
+print("magic:", hex(int.from_bytes(header[0:4], "big")))
+print("block type:", int.from_bytes(header[4:8], "big"))
+print("transaction:", int.from_bytes(header[8:12], "big"))
+```
+
+```sh title="Inspect the header beside journal_header.py"
+python3 journal_header.py
+```
+
+```text title="Inspection output, CPython 3.13.1; Linux 6.12 JBD2 format"
+header bytes: 12
+magic: 0xc03b3998
+block type: 2
+transaction: 12
+```
+
+The **magic number** identifies the format; type `2` identifies a commit block. JBD2 control-block types are `1` descriptor, `2` commit, `3` superblock v1, `4` superblock v2, and `5` revoke. A superblock describes the journal as a whole. A full commit block requires more fields and transaction validation. Other journal formats and enabled checksum features differ; these twelve bytes alone never authorize replay.
+
+<Callout type="deeper" title="Deeper dive: partial writes and device buffers">
+A **torn write** survives only in part. A checksum can help detect it but cannot recreate missing bytes. A device's **volatile cache** holds writes in memory that loses its contents without power. A storage **flush** asks the device to persist those buffered writes. This differs from flushing Python's buffer.
+
+Real implementations can overlap requests while enforcing ordering and integrity. Recovery must respect transaction order. If a former metadata block becomes file data, an old metadata after-image must not overwrite that content. JBD2 **revocation records** suppress such obsolete replay. Our model omits block reuse and subsequent transactions.
+</Callout>
+
+### Which bytes go through the journal?
+
+For `notes.txt`, logging its size and block locations is **metadata journaling**. Logging “draft v2” too is **data journaling**. The Linux 6.12 [ext4 options](https://docs.kernel.org/6.12/admin-guide/ext4.html) distinguish these modes:
+
+| ext4 mode | Journal contents | Data relationship |
+|---|---|---|
+| `data=ordered` (documented default) | Metadata | Associated file data reaches home storage before its metadata commit |
+| `data=writeback` | Metadata | Does not impose that data-before-metadata-commit ordering |
+| `data=journal` | Metadata and file data | Both pass through the journal before home installation |
+
+Ordered mode makes the associated data reach storage before committing metadata that exposes it. It does not make a sequence of application writes atomic. Even full data journaling does not put a transaction around an application's whole “Save” operation.
+
+### Recovery work and steady-state cost
+
+A **file-system checker**, often called `fsck`, examines stored structures for inconsistencies and attempts repairs. Journal recovery usually works from the outstanding log instead of reconstructing intent by scanning the whole file system. It does not eliminate checkers for other kinds of corruption.
+
+Journaling adds writes: logged bytes go to the journal and later to their home locations. **Group commit** shares one commit among several updates, reducing synchronization overhead. It can increase waiting time for an individual update. If checkpointing falls behind, the journal fills and new work must wait for space.
+
+## Misconceptions
+
+<Callout type="misconception" title="My journal makes every successful write durable">
+A write can return while its bytes remain in memory. Journal commit scheduling and application acknowledgment are different events. Use the documented synchronization contract when your application promises survival.
+</Callout>
+
+<Callout type="misconception" title="Committed means everything is already home">
+Commit establishes a durable recovery source. Home locations may still be old or partially updated. Checkpointing installs the committed result there.
+</Callout>
+
+<Callout type="misconception" title="Metadata journaling protects all my file contents">
+Metadata describes content; it is not the content itself. A consistent allocation map can coexist with stale or partially updated application data.
+</Callout>
+
+<Callout type="misconception" title="Two file saves belong to one journal transaction">
+The file system chooses its internal transaction boundaries. It does not know that your two files represent one business operation. They need an application recovery protocol if they must agree after a crash.
+</Callout>
+
+<Callout type="misconception" title="A journal can undo yesterday's deletion">
+Reclaimed journal space is reused. Journaling supports crash recovery, not long-term version history or backup recovery after a device failure.
+</Callout>
+
+<Callout type="still-confused" title="Ask what evidence survived">
+Draw two columns: home values and journal evidence. Start with home `0 / 0`. If the journal has two new values but no valid commit, cross out its evidence and keep `0 / 0`. If it has both values and a valid commit, overwrite both home entries with `1`, even if one already equals `1`. Recovery chooses from durable evidence, not from guesses about how far the application got.
+</Callout>
+
+## In practice
+
+An editor reports “saved” after writing a document. Its test should ask whether recovery can still return that document after a crash. The **acknowledgment boundary** is the point where the app tells the user the save succeeded. Identify the writes that must survive before that point, then test crashes before and after them.
+
+The code laboratory includes `sync_probe.py` for the application synchronization boundary. To inspect the file system beneath that boundary, start with its mount information.
+
+**macOS, checked on 26.6.2.** This command selects the root mount. The output below was captured on this machine:
+
+```sh title="Inspect the macOS root mount"
+mount | grep ' / '
+```
+
+```text title="Captured output, macOS 26.6.2"
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+```
+
+The fields identify the device, mount point, file-system type, and mount flags. APFS uses copy-on-write metadata and has no JBD2-style journal. The word `journaled` here is a mount flag; it does not identify an ext4-style redo log. Apple's [APFS overview](https://support.apple.com/en-asia/guide/security/seca6147599e/web) describes its copy-on-write design.
+
+**Linux, documentation checked against Linux 6.12 and e2fsprogs 1.47.2.** The following commands were **not run on this macOS machine**; their fields are described below without presenting captured output. `findmnt` comes from util-linux, while `dumpe2fs`, `mkfs.ext4`, and `debugfs` come from e2fsprogs. Check installed versions with `findmnt --version` and `dumpe2fs -V`.
+
+```sh title="Linux: inspect root mount options"
+findmnt -no OPTIONS /
+# Alternative when findmnt is unavailable:
+grep ' / ' /proc/mounts
+```
+
+`findmnt` prints the root mount's option list; `/proc/mounts` also lists its device and file-system type. On ext4, look for `data=ordered`, `data=writeback`, or `data=journal`. Linux 6.12 documents `data=ordered` as the default. A default option may be omitted from a listing, and a different file-system type will not have an ext4 data mode.
+
+```sh title="Linux: inspect an ext4 device's journal metadata"
+sudo dumpe2fs -h /dev/sdXN | grep -i journal
+```
+
+Replace `/dev/sdXN` with the ext4 device you identified. `-h` prints superblock information; the filter selects journal-related lines. Look for `has_journal` in the file-system features, the journal inode or external journal device, journal features, total journal size, and journal sequence/start fields when available. Features describe the enabled journal format; size describes its capacity; sequence and start locate recovery work rather than proving a particular application save survived. Field availability depends on the format and tool version. The [e2fsprogs 1.47.2 dumpe2fs manual](https://github.com/tytso/e2fsprogs/blob/v1.47.2/misc/dumpe2fs.8.in) also notes that information read from a mounted file system can be stale or inconsistent.
+
+```sh title="Linux: inspect a disposable ext4 image without root"
+# Run in a disposable directory where img does not already exist.
+truncate -s 64M img && mkfs.ext4 -F img && debugfs -R 'logdump' img
+```
+
+`truncate` creates the image file and normally prints nothing. `mkfs.ext4` formats it and reports the geometry and journal creation; actual sizes and identifiers depend on the tools and configuration. `debugfs` opens the image read-only by default and `logdump` reports the journal's starting block and expected transaction sequence, then scans any transactions present. A freshly formatted, never-mounted image normally has an empty log: its start is zero and no committed transactions follow. That empty image cannot demonstrate recovery of a saved file. The [e2fsprogs 1.47.2 debugfs manual](https://github.com/tytso/e2fsprogs/blob/v1.47.2/debugfs/debugfs.8.in) documents `-R` and `logdump`. This file-only experiment needs no root privileges or mounted loop device.
+
+For storage testing, use an environment whose data you can discard. **Failure injection** means deliberately stopping work at chosen points to test recovery. Killing the editor leaves the **kernel**, the operating system's core, and the device running. Their buffered writes can still reach storage. Test power loss separately, and test interruption during recovery too.
+
+**Performance and scale.** Measure how long synchronization takes, how much data enters the journal, and how often writers wait for free journal space. Grouping writes may increase the number of saves completed per second. It can also make one save wait longer before becoming durable.
+
+**Concurrency.** A journal orders recovery work; it does not prevent two application writers from overwriting each other's logical changes. Coordinate writers at the application boundary.
+
+**Security.** Journaling does not encrypt data; encryption scrambles bytes so they require a key to read. A journal can hold metadata or content copies. The ext4 documentation also warns that writeback mode can expose old data after an unclean shutdown. Choose storage protection and recovery policy together.
+
+**When not to add your own journal.** For a single document, use the operating system's documented save procedure. For related records, consider a storage library that already provides transactions. Writing your own recovery log also means handling partial records, ordering, log reuse, and interrupted recovery.
+
+For a disposable cache, rebuilding after restart may be cheaper than synchronizing every entry. State that data-loss policy explicitly.
+
+## Design perspective
+
+Suppose an editor stores a document and a search index in separate files. The **index** is a lookup table built from the document to speed up searches. After a crash, the editor can rebuild it. The document itself cannot be reconstructed from the index.
+
+This gives the design a smaller promise: preserve the document, then rebuild the index before using it. Choose which values must survive together before choosing a storage mechanism.
+
+| Approach | Benefit | Cost or boundary |
+|---|---|---|
+| Scan and repair structures | Can identify inconsistencies without a usable journal | Potentially broad scans; cannot infer every intended application value |
+| Metadata journaling | Recover bookkeeping from a bounded log | Extra metadata writes; file contents need separate guarantees |
+| Data journaling | Recovery also has logged content after-images | More journal traffic; application transaction boundaries still separate |
+| Copy-on-write | Preserve old blocks while constructing replacements | Extra space and reference updates; publishing the new state needs ordering |
+
+<Figure caption="Choose the guarantee before the mechanism" alt="Related authoritative records require an application transaction; otherwise use the single-file save protocol. Add backups for history and device loss.">
+```mermaid alt="A decision about related authoritative records chooses a transaction or a single-file save, with backups added to either."
+flowchart TB
+  F["File-system recovery"] --> Q{"Related records<br/>must agree?"}
+  Q -->|No| S["Single-file save"]
+  Q -->|Yes| T["App transaction"]
+  S --> B["Backups for history<br/>and device loss"]
+  T --> B
+```
+<Fragment slot="guide">
+**Components:** structural recovery plus application promises. **How information moves:** follow the requirement downward. **What each step means:** choose a save boundary, then protection beyond crashes. **Why this layout:** the guarantees accumulate. **Simplification:** derived records can be rebuilt, so only authoritative records need a joint commit.
+</Fragment>
+</Figure>
+
+The leaves lead to [single-file durability](/learn/3-systems/file-systems/fsync-and-durability/), [ACID transactions](/learn/4-databases/transactions/acid/) (database guarantees for grouping application changes), and [backups and restore drills](/learn/7-infrastructure/linux-ops/backups-and-restore-drills/) (retained copies and rehearsed recovery).
+
+If both files instead hold irreplaceable information, enabling data journaling still does not create a joint application commit. Use a protocol that selects a complete version of both, or put the records in one system that supports transactions.
+
+<Callout type="deeper" title="Deeper dive: saved before the reply">
+The editor has already acknowledged version 1. It then makes version 2 durable and crashes before reporting success. Recovery may return version 2: the missing reply does not undo the completed save. Tests must allow a later complete version to replace the last acknowledged one. They must reject a partial document or loss of an acknowledged save when no later replacement reached storage.
+</Callout>
+
+<Callout type="design" title="The design-review question">
+“After each possible crash, what durable evidence tells recovery which state to keep, and which user-visible promise does that state satisfy?” Require an answer for a crash during recovery as well as normal operation.
+</Callout>
+
+## Exercises
+
+Predict first, then run the coding exercises. Use the hints one at a time.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** A transaction groups recovery work; commit authorizes its replay; checkpointing makes home copies durable; reclamation permits log reuse. Keep those four events separate in explanations and incident reports.
+
+| Operation in the examples | Meaning | Does not prove |
+|---|---|---|
+| `home.update(log)` | Install replacement values in the model | Physical storage durability |
+| `file.flush()` | Pass Python-buffered bytes to the operating system | Survival of power loss |
+| `os.fsync(file.fileno())` | Request synchronization through the operating system | Atomicity across separate files |
+| Reopen and read | Observe currently available bytes | Successful recovery from a power cut |
+
+**Rules.** Validate before replay. Keep evidence until the repair is durable. Test repeated recovery. Keep backups outside the journal's reclamation cycle.
+
+**Interview checks.** Explain why replay can set the same value twice safely. Give a case where metadata agrees but a recent document edit is missing. Then explain which buffers remain alive when only the application is killed.
+
+**Connections.** Buffering explains why acknowledged writes can remain volatile. Durability supplies the application's persistence request. Journaling supplies a recoverable path between consistent storage states.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace the seven crash boundaries and justify whether recovery must keep the old state or install the new one.
+- Repair replay that applies uncommitted records or changes the result when run twice.
+- Explain which guarantees a two-file save still needs on a journaling file system.
+</Checkpoint>
+
+<MasteryChecklist />

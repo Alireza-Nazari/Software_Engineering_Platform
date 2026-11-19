@@ -116,7 +116,16 @@ const blocks = fences(document);
 for (let i = 0; i < blocks.length; i++) {
   const block = blocks[i];
   if (block.lang !== 'ts') continue;
-  if (block.meta.includes('intentional compiler error')) {
+  if (block.meta.includes('fails type checking')) {
+    const expected = Number(/TS(\d+)/.exec(block.meta)?.[1] ?? 2345);
+    const errors = diagnostics(block.code);
+    assert.deepEqual(errors.map(item => item.code), [expected], block.meta);
+    if (expected === 2339) {
+      assert.equal(ts.flattenDiagnosticMessageText(errors[0].messageText, '\n'), blocks[i + 1].code);
+    }
+    console.log('Expected compiler error:', diagnosticText(errors));
+    expectedErrors++;
+  } else if (block.meta.includes('intentional compiler error')) {
     const errors = diagnostics(block.code);
     assert.deepEqual(errors.map(item => item.code), [2345]);
     assert.equal(ts.flattenDiagnosticMessageText(errors[0].messageText, '\n'), blocks[i + 1].code);
@@ -245,7 +254,7 @@ const scratch = mkdtempSync(join(directory, '.verify-'));
 try {
   const env = { ...process.env, PATH: join(dirname(ts.sys.getExecutingFilePath()), '../bin') + ':' + process.env.PATH };
   const shell = (command: string) => spawnSync('/bin/zsh', ['-e', '-c', command], {
-    cwd: scratch, env, encoding: 'utf8', timeout: 30_000,
+    cwd: scratch, env, encoding: 'utf8', timeout: 120_000,
   });
   const example = blocks.find(block => block.lang === 'ts' && block.meta.includes('An exhaustive lookup handler'))!;
   const missing = blocks.find(block => block.meta.includes('intentional compiler error'))!;

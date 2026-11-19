@@ -3,20 +3,22 @@
  *   node content/stages/5-backend/react/state-and-usestate/verify-examples.ts
  * Run type, output, initial HTML, and exercise checks without launching Chrome:
  *   node content/stages/5-backend/react/state-and-usestate/verify-examples.ts --no-browser
- * Print one browser transcript (requires permission to launch Chrome):
+ * Print one browser transcript (requires installed Chrome):
  *   node content/stages/5-backend/react/state-and-usestate/verify-examples.ts --browser-example Snapshot.tsx
  * Check your own answer (the answer file contains only your implementation):
  *   node content/stages/5-backend/react/state-and-usestate/verify-examples.ts --exercise repair-double-increment --answer content/stages/5-backend/react/state-and-usestate/answer.ts
  *
- * All temporary browser files stay inside this lesson and are removed after the run.
+ * Temporary browser files stay in the system temp directory and are removed after the run.
  * React is loaded from installed packages into an offline browser document.
  * The queue experiment tests ordering only; browser checks use the real React DOM.
  */
 import assert from 'node:assert/strict';
-import { readFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { format } from 'node:util';
 import vm from 'node:vm';
 import { parse } from 'yaml';
 import { transform } from 'sucrase';
@@ -41,7 +43,32 @@ const browserExample = process.argv.includes('--browser-example')
 if (process.argv.includes('--browser-example')) {
   assert.ok(fences.some(fence => fence.lang === 'tsx' && fence.title === browserExample), 'Unknown browser example');
 }
-const report = (message: string): void => { if (!browserExample) console.log(message); };
+const reports: string[] = [];
+const report = (message: string): void => {
+  if (!browserExample) {
+    reports.push(message);
+    console.log(message);
+  }
+};
+assert.ok(!(browserExample && process.argv.includes('--no-browser')), 'Choose one verification mode');
+
+// Deliberately invalid: the browser must report a changed Hook order on the click.
+const conditionalHookSource = `import { useState } from "react";
+
+export default function App() {
+  const [extra, setExtra] = useState(false);
+  if (extra) useState(0); // Deliberate bug: a conditional Hook.
+  return <button onClick={() => setExtra(true)}>Add Hook</button>;
+}`;
+
+function checkShellTranscripts(output: string): void {
+  for (let i = 0; i < fences.length; i++) {
+    if (fences[i].lang !== 'bash' || fences[i + 1]?.lang !== 'output') continue;
+    assert.equal(fences[i].title, 'Verify without a browser', 'Add a runner for this shell transcript');
+    assert.equal(fences[i].code, 'node content/stages/5-backend/react/state-and-usestate/verify-examples.ts --no-browser');
+    assert.equal(output, fences[i + 1].code, `${fences[i].title}: command output differs`);
+  }
+}
 
 function runTS(code: string): string {
   const lines: string[] = [];
@@ -110,11 +137,14 @@ if (process.argv.includes('--exercise')) {
 
 await compile(body, { jsx: true });
 report('MDX: compiles');
+assert.ok(fences.some(fence => fence.lang === 'tsx' && !fence.title && fence.code === conditionalHookSource),
+  'The conditional-Hook excerpt must match the browser probe');
+typecheck(conditionalHookSource, 'conditional-hook.tsx');
 
 for (let i = 0; i < fences.length; i++) {
   const fence = fences[i];
   if (fence.lang !== 'ts' && fence.lang !== 'tsx') continue;
-  assert.ok(fence.title, 'Each executable example must have a title');
+  if (!fence.title) continue; // Untitled fences are excerpts used in explanations and steppers.
   typecheck(fence.code, fence.title ?? `example-${i}.${fence.lang}`);
   if (fence.lang === 'ts') {
     assert.equal(fences[i + 1]?.lang, 'output');
@@ -145,8 +175,10 @@ for (const question of questions) {
 
 if (process.argv.includes('--no-browser')) {
   report('All non-browser checks pass; browser checks were not run.');
+  checkShellTranscripts(reports.join('\n'));
   process.exit(0);
 }
+if (!browserExample) checkShellTranscripts([...reports, 'All non-browser checks pass; browser checks were not run.'].join('\n'));
 
 // Bundle the installed CommonJS modules in memory, without a development server.
 const modules: string[] = [];
@@ -182,9 +214,7 @@ const bundle = `(() => {
   };
 })();`;
 
-const scratch = join(here, '.verification-tmp');
-assert.ok(!existsSync(scratch), 'Temporary directory already exists; inspect it before removing it.');
-mkdirSync(scratch);
+const scratch = mkdtempSync(join(tmpdir(), 'state-usestate-browser-'));
 const originalTmp = process.env.TMPDIR;
 process.env.TMPDIR = scratch;
 let browser;
@@ -194,11 +224,18 @@ try {
   await page.route('**/*', route => route.abort());
   const logs: string[] = [];
   const errors: string[] = [];
+  const pendingConsoleErrors: Promise<void>[] = [];
+  const pageErrors: string[] = [];
   page.on('console', message => {
     if (message.type() === 'log') logs.push(message.text());
-    if (message.type() === 'error') errors.push(message.text());
+    // React uses console.error(formatString, ...values). Reconstruct the text
+    // a console displays instead of relying on Playwright's argument previews.
+    if (message.type() === 'error') pendingConsoleErrors.push(
+      Promise.all(message.args().map(argument => argument.jsonValue()))
+        .then(values => { errors.push(format(...values)); }),
+    );
   });
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('pageerror', error => pageErrors.push(error.message));
   await page.setContent('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>State examples</title></head><body><div id="root"></div></body></html>');
   await page.addScriptTag({ content: bundle });
 
@@ -233,7 +270,7 @@ try {
   for (const strict of browserExample ? [false] : [false, true]) {
     for (let i = 0; i < fences.length; i++) {
       const fence = fences[i];
-      if (fence.lang !== 'tsx') continue;
+      if (fence.lang !== 'tsx' || !fence.title) continue;
       if (browserExample && fence.title !== browserExample) continue;
       await mount(fence.code, strict);
       const transcript: string[] = [];
@@ -273,9 +310,10 @@ try {
         default:
           throw new Error(`No browser scenario for ${fence.title}`);
       }
-      if (fences[i + 1]?.lang === 'output') {
-        assert.equal(transcript.join('\n'), fences[i + 1].code, `${fence.title}, strict=${strict}`);
-      }
+      assert.ok(['text', 'output'].includes(fences[i + 1]?.lang), `Missing transcript for ${fence.title}`);
+      assert.equal(transcript.join('\n'), fences[i + 1].code, `${fence.title}, strict=${strict}`);
+      assert.ok(body.includes(`node content/stages/5-backend/react/state-and-usestate/verify-examples.ts --browser-example ${fence.title}`),
+        `Missing repo-root command for ${fence.title}`);
       if (browserExample) console.log(transcript.join('\n'));
       else report(`${fence.title}: behavior passes${strict ? ' in Strict Mode' : ''}`);
     }
@@ -286,8 +324,29 @@ try {
   await expect(page.getByRole('button')).toHaveText(['Seats: 2', 'Seats: 1']);
   await mount(counter.code, false);
   await expect(page.getByRole('button')).toHaveText('Seats: 1');
-  assert.deepEqual(errors, [], 'Browser errors');
+  await Promise.all(pendingConsoleErrors);
+  assert.equal(errors.length, 0, `Browser errors: ${errors.join('\n')}`);
+  assert.equal(pageErrors.length, 0, `Browser exceptions: ${pageErrors.join('\n')}`);
   report('Component independence and remount reset: pass');
+
+  await mount(conditionalHookSource, false);
+  await clickButton('Add Hook');
+  await expect.poll(() => errors.length).toBeGreaterThan(0);
+  await Promise.all(pendingConsoleErrors);
+  const warning = errors.find(message => message.startsWith('React has detected a change in the order of Hooks called by App.'));
+  assert.ok(warning, `Expected a Hook-order warning, got: ${errors.join('\n')}`);
+  const normalizeWarning = (message: string): string => message.replace(/\r\n/g, '\n')
+    .split('\n').filter(line => !/^\s+at\s/.test(line)).map(line => line.trimEnd()).join('\n').trim();
+  const warningTitle = `React ${require('react/package.json').version} development warning`;
+  const warningFence = fences.find(fence => fence.lang === 'text' && fence.title === warningTitle);
+  assert.ok(warningFence, `Missing ${warningTitle}`);
+  assert.equal(normalizeWarning(warning), warningFence.code, warningTitle);
+  assert.ok(errors.every(message => message === warning || message.includes('Rendered more hooks than during the previous render.')),
+    `Unexpected conditional-Hook console errors: ${errors.join('\n')}`);
+  await expect.poll(() => pageErrors.length).toBeGreaterThan(0);
+  assert.ok(pageErrors.every(message => message.includes('Rendered more hooks than during the previous render.')),
+    `Unexpected conditional-Hook exceptions: ${pageErrors.join('\n')}`);
+  report('Conditional Hook: development warning matches');
   report('All lesson checks pass.');
 } finally {
   await browser?.close();

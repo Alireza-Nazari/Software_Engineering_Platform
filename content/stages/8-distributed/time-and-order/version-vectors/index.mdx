@@ -1,0 +1,733 @@
+---
+id: s8/time-and-order/version-vectors
+code: "8.02.06"
+title: "Version vectors: detecting concurrent writes"
+description: "Compare version histories, preserve concurrent writes, and create a resolution that records every version it replaces."
+stage: 8
+module: time-and-order
+slug: version-vectors
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-10
+syllabusItems: [S8-M01-I051]
+prerequisites: [s8/time-and-order/last-write-wins-and-lost-updates]
+related: [s8/time-and-order/causality-and-order, s8/time-and-order/logical-clocks]
+usedLater: [s8/time-and-order/idempotency-and-deduplication]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [version-vectors, causality, concurrency, replication, conflict-resolution]
+objectives:
+  - "Classify two version vectors as equal, before, after, or concurrent."
+  - "Implement comparison, componentwise maximum, and a local write increment."
+  - "Preserve concurrent values while discarding versions superseded by an observed update."
+  - "Diagnose false ordering caused by scalar comparisons or missing causal context."
+  - "Choose a conflict policy and explain its metadata and writer-identity costs."
+mastery:
+  recognize:
+    - "Identify crossed counters as evidence that neither version includes the other's history."
+  explain:
+    - "Explain why taking componentwise maxima does not decide a document's contents."
+  implement:
+    - "Write a comparator that handles equality, concurrency, and absent entries as zero."
+  debug:
+    - "Give a counterexample to ordering versions by their counter sums."
+  design:
+    - "Specify how an offline editor returns values and context, then submits a resolution."
+  evaluate:
+    - "Assess whether actor reuse, forgotten context, or pruning makes a proposed comparison unsafe."
+references:
+  - title: "Dynamo: Amazon's Highly Available Key-value Store"
+    author: "Giuseppe DeCandia, Deniz Hastorun, Madan Jampani, Gunavardhan Kakulapati, Avinash Lakshman, Alex Pilchin, Swaminathan Sivasubramanian, Peter Vosshall, and Werner Vogels"
+    type: paper
+    url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    section: "4.4 Data Versioning"
+    version: "SOSP 2007"
+    why: "Shows how a deployed store preserves competing versions and asks applications to reconcile them."
+    free: true
+    offline: false
+    license: "ACM copyright; personal/classroom copying permission with conditions, no general redistribution permission."
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Conflict Resolution"
+    author: "Basho Technologies / Riak documentation"
+    type: docs
+    url: https://docs.riak.com/riak/kv/2.2.0/developing/usage/conflict-resolution.1.html
+    section: "Causal Context; Siblings; Using Causal Context"
+    version: "Riak KV 2.2.0 documentation (historical)"
+    why: "Connects version metadata to the read-modify-write API and explains why omitted context creates siblings."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Dotted Version Vectors: Logical Clocks for Optimistic Replication"
+    author: "Nuno Preguiça, Carlos Baquero, Paulo Sérgio Almeida, Victor Fonte, and Ricardo Gonçalves"
+    type: paper
+    url: https://arxiv.org/abs/1011.5808
+    section: "Abstract and the proposed dotted version vector mechanism"
+    version: "arXiv:1011.5808v1, November 2010"
+    why: "Explains how more precise metadata separates individual writes from their causal history when servers act for many clients."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-11-10"
+---
+
+## Why this matters
+
+Two people edit the same delivery note while their devices cannot communicate. When both edits arrive, keeping whichever arrived last can silently erase an instruction. A version vector helps the application distinguish an update that replaces an observed version from two updates that need a conflict decision.
+
+## Where it fits
+
+[Last-write-wins](/learn/8-distributed/time-and-order/last-write-wins-and-lost-updates/) chooses one value using an ordering rule. Here the question changes: did this write include the other write in its history? Recall that **causal order** means one event can influence another through local execution or messages, as introduced in [causality and order](/learn/8-distributed/time-and-order/causality-and-order/).
+
+```mermaid caption="From choosing a winner to preserving independent writes" alt="Last-write-wins leads to version vectors, which lead to conflict handling and a separate concern, retry deduplication."
+flowchart TB
+  L["Last-write-wins"] -->|exposes lost edits| V["Version vectors"]
+  V -->|identify competing versions| C["Conflict handling"]
+  V -->|separate delivery from creation| D["Retry deduplication"]
+```
+
+Read downward: the boxes name related problems, and the arrows show why detecting competing edits leads to both a resolution policy and careful retry handling.
+
+The next lesson covers [idempotency and deduplication](/learn/8-distributed/time-and-order/idempotency-and-deduplication/): making retries have one intended effect and recognizing repeated requests. A version vector alone does not identify every repeated business operation.
+
+## Intuitive explanation
+
+Imagine two editors, A and B, exchanging paper drafts. Each editor numbers their own revisions. Every draft carries a small checklist: the highest revision number incorporated from A and from B. The checklist travels with the draft, so the next editor knows its history without comparing wall clocks.
+
+Both start with an empty note and checklist `(A:0, B:0)`. A writes “Use side door” and attaches `(A:1, B:0)`. Independently, B writes “Call on arrival” and attaches `(A:0, B:1)`.
+
+A's checklist lacks B's revision. B's checklist lacks A's revision. Neither draft can honestly claim to replace the other. The application must retain both until someone chooses or combines their contents.
+
+```python run title="two_editors.py"
+a = {"A": 1, "B": 0}
+b = {"A": 0, "B": 1}
+print("A includes B's revision:", a["B"] >= b["B"])
+print("B includes A's revision:", b["A"] >= a["A"])
+```
+
+```output
+A includes B's revision: False
+B includes A's revision: False
+```
+
+The editors correspond to **actors**, identities that issue numbered writes. The draft is a stored value; the checklist is its version vector. This analogy assumes each editor's next revision incorporates their own earlier revisions, which is essential to the mechanism.
+
+## Core explanation
+
+### What the numbers mean
+
+Take editor A's drafts. After three edits, A's counter is 3. Written `A:3`, it means "this version includes A's first three edits." If a name is missing from the checklist, its counter is zero.
+
+A **version vector** is that checklist: one counter per actor, for one object. A **replica** is a stored copy of the object. Different actors can write to the same replica.
+
+The rules are simple. Each writer has a unique name. Each new write includes that writer's earlier writes. A writer never reuses a counter. Under these rules `A:4` always means "A's writes 1 through 4."
+
+**Causal context** is the history a writer had seen when it wrote. A **descendant** is a version written after seeing an earlier one. Two versions are **concurrent** when neither includes the other's history. Concurrent does not mean simultaneous. Two disconnected phones can write hours apart and still be concurrent.
+
+### Compare every actor
+
+Compare two vectors one actor at a time. If an actor is missing, use zero.
+
+Write `x ≤ y` when every counter in `x` is at most the matching counter in `y`. Write `x < y` when `x ≤ y` and at least one counter is smaller. Then `y` **strictly dominates** `x`.
+
+| Relation of x to y | Condition | Example in `(A, B)` order |
+|---|---|---|
+| Equal | Every counter matches | `(1, 1)` and `(1, 1)` |
+| Before | `x < y` | `(1, 0)` and `(2, 1)` |
+| After | `y < x` | `(2, 1)` and `(1, 0)` |
+| Concurrent | Neither is at most the other | `(2, 0)` and `(1, 1)` |
+
+This is a **partial order**: some pairs cannot be ordered. One smaller counter is not enough to say "before". Equal vectors are not concurrent, even though neither dominates the other.
+
+### Create, transmit, and resolve
+
+1. Read the value or competing values and keep their causal context.
+2. For a write based on several observed versions, combine their contexts by taking the **componentwise maximum**: the largest counter for each actor. This operation is called a **join**.
+3. Increment the writing actor's counter once. Store the new value with that new vector.
+4. On replication, transmit that value and vector unchanged. Copying an existing version does not create another write.
+
+For the paper drafts, joining `(1, 0)` and `(0, 1)` gives `(1, 1)`. If A writes a combined note, its new vector is `(2, 1)`. Both old vectors precede it, so the current-value store can replace both. An audit log may still retain them.
+
+The join combines **history**, not text. **Siblings** are concurrent values kept side by side for one object. **Reconciliation** means choosing or combining the siblings by the application's rules. A replica must not pick one sibling at random, attach the joined history, and call it resolved. That silently deletes the other edit.
+
+| Goal | Wrong way | Right way |
+|---|---|---|
+| Find a descendant | Compare counter sums or the first differing counter | Compare every actor and require one strict increase |
+| Copy a version | Increment on every received packet | Keep its original vector |
+| Resolve siblings | Take maxima and discard a value silently | Decide contents, join observed histories, then record a new write |
+| Resume an actor | Restart its old counter at zero | Restore its history, or use a new unique identity |
+
+## Diagrams and flows
+
+<Figure caption="Two independent edits meet during a read" alt="Actors A and B send independent versions to a store. A reads both siblings and writes a combined note with vector A2 B1.">
+
+```mermaid alt="Actors A and B send independent versions to a store. A reads both siblings and writes a combined note with vector A2 B1."
+sequenceDiagram
+  participant A as Editor A
+  participant S as Store
+  participant B as Editor B
+  Note over A,B: Both start from A0 B0
+  A->>A: Write side door, A1 B0
+  B->>B: Write call ahead, A0 B1
+  A-->>S: Deliver side door, A1 B0
+  B-->>S: Deliver call ahead, A0 B1
+  A->>S: Read note and context
+  S-->>A: Return both siblings and histories
+  A->>A: Combine text; join; increment A
+  A->>S: Write combined note, A2 B1
+```
+
+<Fragment slot="guide">
+**Components.** Editor A and editor B issue writes; the store is the replica receiving their values and vectors. Each column follows one participant.
+
+**How information moves.** Read each column downward and follow the labeled messages. The independent edits reach the store without seeing each other; the read returns both siblings and their histories to A.
+
+**What each step means.** The first writes carry `(1, 0)` and `(0, 1)`. After reading both, A chooses combined text, joins the histories, and increments A to create `(2, 1)`.
+
+**Why it is drawn this way.** Separate columns expose the missing causal path between the first edits and the read that makes the final write a descendant of both.
+
+**Simplification.** Only one receiving replica is shown. Other copies and acknowledgments are omitted to keep the causal paths visible.
+</Fragment>
+</Figure>
+
+<Figure caption="The complete current set after each delivery" alt="Four tables show A's first value, two concurrent siblings, one resolution covering both, and the unchanged resolution after a delayed duplicate.">
+
+<Stepper title="Predict the store after each delivery">
+<Step title="1. A's first version arrives">
+
+| Current value | Vector `(A, B)` |
+|---|---|
+| Use side door | `(1, 0)` |
+
+The empty store now holds one version. No comparison is needed yet.
+</Step>
+<Step title="2. B's independent version arrives">
+
+| Current value | Vector `(A, B)` |
+|---|---|
+| Use side door | `(1, 0)` |
+| Call on arrival | `(0, 1)` |
+
+Neither vector dominates the other. Keep two siblings, regardless of delivery order.
+</Step>
+<Step title="3. A resolves both after reading them">
+
+| Current value | Vector `(A, B)` |
+|---|---|
+| Use side door; call on arrival | `(2, 1)` |
+
+The resolution includes both histories and a new write by A. Both earlier values can leave the current set.
+</Step>
+<Step title="4. B's original packet arrives again">
+
+| Current value | Vector `(A, B)` |
+|---|---|
+| Use side door; call on arrival | `(2, 1)` |
+
+The incoming `(0, 1)` is already covered. A delayed copy does not resurrect an old value.
+</Step>
+</Stepper>
+
+<Fragment slot="guide">
+**Components.** Each table lists the complete current set: one row per retained value, with its vector in `(A, B)` order.
+
+**How information moves.** Advance one delivery at a time. Predict whether the next delivery adds a sibling or is covered by the stored history before advancing.
+
+**What each step means.** A's first value fills the empty store. B's independent value adds a sibling. A's resolution covers both histories and replaces both values. B's repeated original packet is covered and leaves the set unchanged.
+
+**Why it is drawn this way.** Showing the whole set after every event makes both retention and removal visible; a delayed copy cannot resurrect a predecessor.
+
+**Simplification.** The tables show current values for one object at one replica, omitting any separate audit log of replaced versions.
+</Fragment>
+</Figure>
+
+<Figure caption="Lifecycle of a versioned current-value set" alt="A single version becomes siblings on a concurrent arrival. A resolution covering all siblings restores one version. Covered arrivals leave either state unchanged.">
+
+```mermaid alt="A single version becomes siblings on a concurrent arrival. A resolution covering all siblings restores one version. Covered arrivals leave either state unchanged."
+stateDiagram-v2
+  state "One current version" as One
+  state "Concurrent siblings" as Many
+  One --> Many: Receive concurrent version
+  One --> One: Receive equal or older version
+  One --> One: Replace with descendant
+  Many --> Many: Receive covered version or another sibling
+  Many --> One: Receive write covering all siblings
+```
+
+<Fragment slot="guide">
+**Components.** The two states distinguish one current version from multiple concurrent siblings. Each labeled arrow represents a delivery event.
+
+**How information moves.** Follow the arrow matching the incoming vector's relation to the current set. Self-loops keep the store in the same category, even when the retained values change.
+
+**What each step means.** A concurrent arrival creates siblings; an equal or older arrival adds nothing. A descendant replaces its predecessors. Only a write covering every sibling returns the store to one value; a write covering only some siblings replaces those while leaving the others.
+
+**Why it is drawn this way.** Grouping all sibling counts into one state emphasizes the condition for resolving the whole conflict rather than the delivery order.
+
+**Simplification.** The empty initial store and the exact number and contents of siblings are omitted. The Stepper shows the first arrival explicitly.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+These examples use Python 3.13 or newer and only the standard library. The outputs below come from running them with CPython 3.13.1. They model one object with trusted vectors and one writer at a time. They are not a database.
+
+### Minimal: all four comparison results
+
+Two directional checks are enough. `all` returns true only if every component comparison succeeds.
+
+```python run title="compare_vectors.py"
+type Vector = dict[str, int]
+
+def compare(left: Vector, right: Vector) -> str:
+    actors = left.keys() | right.keys()
+    left_le = all(left.get(a, 0) <= right.get(a, 0) for a in actors)
+    right_le = all(right.get(a, 0) <= left.get(a, 0) for a in actors)
+    if left_le and right_le:
+        return "equal"
+    if left_le:
+        return "before"
+    if right_le:
+        return "after"
+    return "concurrent"
+
+print(compare({"A": 1}, {"A": 1, "B": 0}))
+print(compare({"A": 1}, {"A": 2, "B": 1}))
+print(compare({"A": 2, "B": 1}, {"A": 1}))
+print(compare({"A": 2}, {"A": 1, "B": 1}))
+```
+
+```output
+equal
+before
+after
+concurrent
+```
+
+**Execution flow.** Equality needs both directions. One successful direction establishes order; two failed directions establish concurrency. Empty vectors also compare equal because neither contains a positive counter.
+
+### Intermediate: join context, then create a write
+
+The helper returns new dictionaries so callers cannot accidentally rewrite an old version's history. Its precondition is that `context` already includes this actor's preceding writes to the object.
+
+```python run title="join_and_write.py"
+type Vector = dict[str, int]
+
+def join(left: Vector, right: Vector) -> Vector:
+    return {
+        actor: max(left.get(actor, 0), right.get(actor, 0))
+        for actor in sorted(left.keys() | right.keys())
+    }
+
+def write(context: Vector, actor: str) -> Vector:
+    result = dict(context)
+    result[actor] = result.get(actor, 0) + 1
+    return result
+
+left = {"A": 1, "B": 0}
+right = {"A": 0, "B": 1}
+context = join(left, right)
+resolved = write(context, "A")
+print("joined:", context)
+print("new write:", resolved)
+print("original:", left)
+```
+
+```output
+joined: {'A': 1, 'B': 1}
+new write: {'A': 2, 'B': 1}
+original: {'A': 1, 'B': 0}
+```
+
+**Common mistake.** Calling `write({}, "A")` repeatedly creates repeated `(A, 1)` identifiers. This helper cannot supply durable actor state; the surrounding system must enforce its precondition.
+
+### Advanced: retain exactly the uncovered values
+
+The current set contains versions that no other stored version strictly dominates. This simulation drops covered arrivals, removes covered stored values, and retains concurrent ones. Equal vectors must identify the same value in this model; different payloads with an equal vector are rejected as an integrity failure.
+
+```python run title="retain_siblings.py"
+from dataclasses import dataclass
+
+type Vector = dict[str, int]
+
+@dataclass
+class Version:
+    value: str
+    vector: Vector
+
+def leq(left: Vector, right: Vector) -> bool:
+    return all(left.get(a, 0) <= right.get(a, 0)
+               for a in left.keys() | right.keys())
+
+def receive(current: list[Version], incoming: Version) -> list[Version]:
+    for old in current:
+        if leq(incoming.vector, old.vector):
+            equal = leq(old.vector, incoming.vector)
+            if equal and old.value != incoming.value:
+                raise ValueError("equal vector with different payload")
+            return list(current)
+    survivors = [old for old in current
+                 if not leq(old.vector, incoming.vector)]
+    return survivors + [incoming]
+
+left = Version("Use side door", {"A": 1})
+right = Version("Call on arrival", {"B": 1})
+current: list[Version] = []
+for packet in [left, right, left]:
+    current = receive(current, packet)
+print("siblings:", sorted(v.value for v in current))
+
+# This payload was chosen after inspecting both siblings.
+resolved = Version("Use side door; call on arrival", {"A": 2, "B": 1})
+current = receive(current, resolved)
+current = receive(current, right)
+print("resolved:", [v.value for v in current])
+```
+
+```output
+siblings: ['Call on arrival', 'Use side door']
+resolved: ['Use side door; call on arrival']
+```
+
+**Execution flow.** A duplicate of `left` adds nothing. The resolution removes both predecessors. The delayed `right` is older than the resolution and adds nothing. Starting from an empty set and using `receive` preserves the “no dominated stored version” rule; do not pass it an arbitrary unfiltered set.
+
+### Real world: keep context through an editing session
+
+An editor must preserve the history associated with the text it loaded. This wire-format example lets B load `A:1`, advances A to `A:2` while B is offline, and submits B's edit with its original context. The server compares the resulting version against its current set. It assumes B has made no earlier writes to this object.
+
+```python run title="editor_context.py"
+import json
+from dataclasses import dataclass
+from typing import TypedDict
+
+type Vector = dict[str, int]
+
+@dataclass
+class Version:
+    value: str
+    vector: Vector
+
+class Edit(TypedDict):
+    value: str
+    context: Vector
+
+def leq(left: Vector, right: Vector) -> bool:
+    return all(left.get(a, 0) <= right.get(a, 0)
+               for a in left.keys() | right.keys())
+
+def receive(current: list[Version], incoming: Version) -> list[Version]:
+    for old in current:
+        if leq(incoming.vector, old.vector):
+            equal = leq(old.vector, incoming.vector)
+            if equal and old.value != incoming.value:
+                raise ValueError("equal vector with different payload")
+            return list(current)
+    survivors = [old for old in current
+                 if not leq(old.vector, incoming.vector)]
+    return survivors + [incoming]
+
+first = Version("Use side door", {"A": 1})
+current = receive([], first)
+loaded: Edit = {"value": first.value, "context": dict(first.vector)}
+reply = json.dumps(loaded, sort_keys=True)
+session: Edit = json.loads(reply)  # Trusted local fixture, not input validation.
+print("B loaded context:", session["context"])
+
+newer_a = Version("Use back door", {"A": 2})
+current = receive(current, newer_a)
+print("server after A writes:", [(v.value, v.vector) for v in current])
+
+session["value"] += "; call on arrival"
+request = json.dumps(session, sort_keys=True)
+print("edit request:", request)
+
+submitted: Edit = json.loads(request)
+stored_vector = dict(submitted["context"])
+stored_vector["B"] = stored_vector.get("B", 0) + 1
+print("version after B writes:", stored_vector)
+current = receive(current, Version(submitted["value"], stored_vector))
+print("siblings:", sorted((v.value, v.vector) for v in current))
+```
+
+```output
+B loaded context: {'A': 1}
+server after A writes: [('Use back door', {'A': 2})]
+edit request: {"context": {"A": 1}, "value": "Use side door; call on arrival"}
+version after B writes: {'A': 1, 'B': 1}
+siblings: [('Use back door', {'A': 2}), ('Use side door; call on arrival', {'A': 1, 'B': 1})]
+```
+
+**Execution flow.** B loads the first value and retains `A:1`. A's next write replaces it at the server with `A:2`, but B's session stays unchanged. The server builds B's version from the submitted context, producing `(1, 1)`, then `receive` compares it with `(2, 0)`. Neither covers the other, so both survive as siblings. Joining in the server's newer context before this comparison would falsely claim B observed A's second edit.
+
+**Alternative implementations.** A fixed array is compact when actors are a small fixed set, but all replicas must agree on the position-to-identity mapping. A dictionary handles changing identities explicitly. Python's standard library supplies dictionaries and `max`, but no version-vector conflict policy.
+
+### Debugging demonstration: a bigger sum hides a missing write
+
+The intentionally wrong first check treats total write count as history inclusion. Inspect components to expose the missing information.
+
+```python run title="debug_scalar_order.py"
+left = {"A": 3, "B": 0}
+right = {"A": 1, "B": 1}
+print("sum says left wins:", sum(left.values()) > sum(right.values()))
+for actor in sorted(left.keys() | right.keys()):
+    print(actor, left.get(actor, 0), right.get(actor, 0))
+print("left misses B:", left["B"] < right["B"])
+print("right misses A:", right["A"] < left["A"])
+```
+
+```output
+sum says left wins: True
+A 3 1
+B 0 1
+left misses B: True
+right misses A: True
+```
+
+To debug a lost sibling: capture both vectors, normalize absent entries to zero, and find an actor where each side is behind. Those two witnesses prove concurrency. Replace scalar ordering with the comparator, then replay both delivery orders and a duplicate delivery. If the vectors already claim a false dependency, inspect context creation and actor reuse instead.
+
+## Mental model
+
+> **A vector is a receipt for history: discard a current version only when another valid version covers its entire receipt.** A larger total cannot pay for a missing entry.
+
+This is a simplification. The receipt records causal inclusion, not whether an edit preserved every word or fulfilled the user's intent. A deliberate deletion can follow a read just as an addition can.
+
+## How it works underneath
+
+A counter stands for a whole prefix. `A:4` means A's writes 1, 2, 3 and 4, not only write 4. Taking a maximum merges two prefixes without listing each write. This is why a writer must never skip or reuse numbers. A counter cannot say "A1 and A3, but not A2".
+
+Join gives the same answer in any order. Joining the inputs in a different order, in different groups, or twice makes no difference. So late or repeated metadata is harmless. Text merging does not have this property.
+
+Here is a real run expanding those prefixes and passing the stale-context versions from `editor_context.py` through `receive`. A's `(2, 0)` includes A2 but lacks B1; B's `(1, 1)` includes B1 but lacks A2. Their join includes all three writes, but computing that join alone does not resolve their values.
+
+```text title="Expanded histories and stale-context reception (CPython 3.13.1)"
+(2, 0) -> {A1, A2}
+(1, 1) -> {A1, B1}
+join (2, 1) -> {A1, A2, B1}
+stale-context siblings: ['Use back door', 'Use side door; call on arrival']
+```
+
+| Operation | Cost with k distinct actors and s stored siblings |
+|---|---|
+| Compare a pair | O(k) time; our union of keys uses O(k) temporary space |
+| Join two maps | O(k) comparisons and output entries; our sorted display order adds O(k log k) time |
+| Check an incoming version against siblings | O(s × k) time in the worst case |
+| Store vectors for all siblings | O(s × k) entries in the worst case, plus payloads |
+
+Here `k` is the number of actor names involved, not the number of writes. With three fixed actors, one million writes still need three counters, though the integers need more bits. If every new device gets an identity, the number of entries can grow with device history.
+
+A version vector tracks object versions. A general **vector clock** can track arbitrary process events using related comparison rules; the [logical clocks lesson](/learn/8-distributed/time-and-order/logical-clocks/) introduces that broader problem. Object versioning does not require incrementing on every read or network receive.
+
+<Callout type="deeper" title="When servers act for many clients">
+One server can receive two edits made from the same old read. Processing them sequentially does not prove the second client observed the first edit. Our sequential-writer model must not be applied blindly to that server's request counter.
+
+A **dot** identifies one write by its actor and sequence number. A **dotted version vector** separates that write from its prior causal context, supporting more precise tracking when servers act for many clients. See the original [dotted version vectors paper](https://arxiv.org/abs/1011.5808); implementing it is beyond this lesson's model.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="The largest counter wins">
+Counters belonging to different actors are different history entries. `(3, 0)` and `(1, 1)` are concurrent because each lacks something the other includes.
+</Callout>
+
+<Callout type="misconception" title="Concurrent means simultaneous">
+Concurrency here means no recorded causal path orders the versions. Physical timestamps can differ greatly while neither editor has seen the other edit.
+</Callout>
+
+<Callout type="misconception" title="Joining vectors merges my document">
+Joining produces a history summary. Choosing text, preserving removals, or asking a user to decide is a separate application operation.
+</Callout>
+
+<Callout type="misconception" title="Every received copy needs a new counter">
+A replicated copy is the same version. Incrementing on delivery invents writes and can make duplicate messages look like new work.
+</Callout>
+
+<Callout type="misconception" title="I can forget an actor once it goes offline">
+Offline does not mean permanently gone. Removing its positive counter discards causal evidence; delayed versions may then appear concurrent or incorrectly covered. Retirement needs a protocol that establishes what history can safely be forgotten.
+</Callout>
+
+<Callout type="still-confused" title="Expand the counters into sets">
+Write `(2, 0)` as the set containing A1 and A2. Write `(1, 1)` as the set containing A1 and B1. Neither set contains the other: the first lacks B1, and the second lacks A2.
+
+Their join `(2, 1)` represents A1, A2, and B1. A new write by B after observing both would produce `(2, 2)`, adding B2. The set view gives the same answers as comparing counters, but makes the missing writes visible.
+</Callout>
+
+## In practice
+
+Store a value and its vector together in one atomic commit. Either both are saved or neither is. Keep each writer's counter across restarts. Let one actor run one write at a time so two writes never take the same number. If a writer loses its saved state, give it a new name. Do not restart its old counter.
+
+Reads that expose siblings must return the context needed for a later resolution. The historical [Riak KV 2.2.0 conflict-resolution guide](https://docs.riak.com/riak/kv/2.2.0/developing/usage/conflict-resolution.1.html) demonstrates this read-modify-write contract and explains how missing context creates siblings. Treat a database's context token as opaque when its API says to; these Python dictionaries are a teaching format.
+
+During testing, disconnect writers, reorder delivery, repeat a packet, and deliver an old packet after resolution. Check that every arrival order retains the same uncovered versions. Track sibling counts, encoded context sizes, and unresolved-conflict age; a high conflict count may indicate clients dropping context rather than unusually busy users.
+
+Run this copyable block in a scratch directory. It creates a standalone standard-library script using the same receiver as the lab, reports the interpreter version, and runs the checks. This run used CPython 3.13.1. It simulates a partition by withholding deliveries; it does not create a real network partition.
+
+```bash title="Check delivery permutations and retries"
+cat > partition_check.py <<'PY'
+from itertools import permutations
+from dataclasses import dataclass
+
+type Vector = dict[str, int]
+
+@dataclass
+class Version:
+    value: str
+    vector: Vector
+
+def leq(left: Vector, right: Vector) -> bool:
+    return all(left.get(a, 0) <= right.get(a, 0)
+               for a in left.keys() | right.keys())
+
+def receive(current: list[Version], incoming: Version) -> list[Version]:
+    for old in current:
+        if leq(incoming.vector, old.vector):
+            equal = leq(old.vector, incoming.vector)
+            if equal and old.value != incoming.value:
+                raise ValueError("equal vector with different payload")
+            return list(current)
+    survivors = [old for old in current
+                 if not leq(old.vector, incoming.vector)]
+    return survivors + [incoming]
+
+
+type Snapshot = set[tuple[str, tuple[tuple[str, int], ...]]]
+
+def snapshot(versions: list[Version]) -> Snapshot:
+    return {(v.value, tuple(sorted(v.vector.items()))) for v in versions}
+
+first = Version("Use side door", {"A": 1})
+newer_a = Version("Use back door", {"A": 2})
+stale_b = Version("Use side door; call on arrival", {"A": 1, "B": 1})
+resolved = Version("Use back door; call on arrival", {"A": 3, "B": 1})
+
+scenarios = [
+    ("unresolved", (first, newer_a, stale_b), [newer_a, stale_b]),
+    ("resolved", (first, newer_a, stale_b, resolved), [resolved]),
+]
+for label, packets, expected in scenarios:
+    checked = 0
+    for order in permutations(packets):
+        deliveries = (
+            order,
+            tuple(packet for packet in order for _ in range(2)),
+            order + order[::-1],
+        )
+        for delivery in deliveries:
+            current: list[Version] = []
+            for packet in delivery:
+                current = receive(current, packet)
+            assert snapshot(current) == snapshot(expected), (label, delivery)
+            checked += 1
+    print(f"{label}: {checked} delivery schedules passed")
+print("PASS: order, duplicate delivery, and delayed replay preserve the current set")
+PY
+python3 --version
+python3 partition_check.py
+```
+
+```text title="Partition check output (CPython 3.13.1)"
+Python 3.13.1
+unresolved: 18 delivery schedules passed
+resolved: 72 delivery schedules passed
+PASS: order, duplicate delivery, and delayed replay preserve the current set
+```
+
+The first scenario delivers A's first write, A's second write, and B's stale-context edit in all six orders. For each order it also duplicates every delivery and replays the whole sequence in reverse, giving 18 schedules. Every final set must contain exactly `newer_a` and `stale_b`, including their vectors. The second scenario adds a resolution that observes both histories and increments A to `(3, 1)`. Its 24 orders and the same retry variants give 72 schedules, all retaining only that resolution. Comparing sets ignores list order while checking both payloads and vectors; a failed assertion stops the script.
+
+Validate network input before comparing it. Reject negative counters and bound both counter size and actor count. Authenticate who can assert causal context: a forged huge counter can falsely claim to cover legitimate history. A vector is metadata, not proof of authorization.
+
+Use vectors when independent writes must remain available and conflicts must be detected. When one authoritative writer already rejects stale updates, a single revision number may be sufficient. Vectors add metadata, conflict handling, and recovery obligations; they do not enforce cross-object rules such as preventing two independent reservations of the last seat.
+
+## Design perspective
+
+| Choice | What it provides | Main cost or limitation |
+|---|---|---|
+| One authority with conditional revision checks | Rejects edits based on an obsolete revision | Disconnected writers cannot commit there |
+| Last-write-wins | Selects a deterministic winner with suitable tie-breaking | Can erase an independent edit |
+| Version vectors plus siblings | Exposes concurrent versions for a decision | Metadata and unresolved values accumulate |
+| Version vectors plus application merge | Detects concurrency and applies domain rules | Correct merge semantics must be designed and tested |
+
+<Figure caption="Choose the write policy before choosing the metadata" alt="If writes can wait for one authority, consider conditional revisions. Otherwise decide whether losing an edit is acceptable; use last-write-wins if it is, or preserve siblings and choose application or user resolution.">
+
+```mermaid alt="If writes can wait for one authority, consider conditional revisions. Otherwise decide whether losing an edit is acceptable; use last-write-wins if it is, or preserve siblings and choose application or user resolution."
+flowchart TB
+  W{"Can writes wait for<br/>one authority?"} -->|yes| R["Conditional revisions"]
+  W -->|no| L{"May independent edits<br/>be discarded?"}
+  L -->|yes| T["Consider last-write-wins"]
+  L -->|no| V["Preserve concurrent versions"]
+  V -->|choose resolution owner| M{"Safe automatic<br/>merge rule?"}
+  M -->|yes| A["Application merge"]
+  M -->|no| U["Ask a user to resolve"]
+```
+
+<Fragment slot="guide">
+**Components.** Question diamonds express product requirements; boxes name candidate write policies or the owner of conflict resolution.
+
+**How information moves.** Read top to bottom, following the labeled branches for whether writes can wait, whether edits may be discarded, and whether a safe automatic merge exists.
+
+**What each step means.** An available authority can reject stale revisions. If disconnected writes must proceed, accepting lost edits permits last-write-wins; otherwise preserve concurrent versions and assign reconciliation to application code or a user.
+
+**Why it is drawn this way.** Requirements come before metadata. Making the decision explicit prevents the storage layer from silently choosing a business policy.
+
+**Simplification.** This tree considers one object's write and conflict policy. It omits deployment choices and cross-object constraints such as reserving the last seat.
+</Fragment>
+</Figure>
+
+**Public-system case study.** The 2007 Dynamo design returns competing object versions for application reconciliation. Its vector entries are keyed by the coordinator nodes handling writes, rather than by clients or editors. This lesson's sequential editor actors simplify that production model; they do not map directly onto Dynamo's clients. Its shopping-cart merge can preserve additions while resurrecting deleted items: history metadata does not define correct application semantics. See [Dynamo §4.4](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf).
+
+Dynamo also bounds clock size by truncating the oldest entry, using a timestamp stored with each node-counter pair, when the clock reaches a size threshold (the paper suggests about 10 pairs). This trades metadata size for less precise ancestry detection. As in “I can forget an actor once it goes offline,” losing a component can make a descendant appear concurrent with its predecessor, creating false concurrency and extra reconciliation. Truncation is an explicit production trade-off, not proof that forgotten history cannot return. These details describe historical Dynamo, not today's DynamoDB. See [Dynamo §4.4](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf).
+
+For the delivery-note app, preserve both instructions and show a resolution editor. Return both histories with the conflict. If another write arrives while the user resolves, retain any version the resolution does not cover. The API therefore needs to represent a set of values, and the interface needs to handle a conflict that can recur.
+
+<Callout type="design" title="The design-review question">
+Which exact versions does this write claim to replace, how did the writer observe them, and who decides what happens to concurrent values?
+</Callout>
+
+## Exercises
+
+Predict the results before running code. The exercises progress from classifying histories to implementing a comparator, debugging lost siblings, evaluating identity and pruning policies, and designing an offline editing contract.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep distinct.** An actor issues numbered writes; a replica stores copies. A version vector summarizes history; a sibling is a retained value. Dominance permits replacing a predecessor; reconciliation decides the contents of a new version.
+
+| Notation or Python operation | Meaning |
+|---|---|
+| `vector.get(actor, 0)` | Read an absent actor as zero |
+| `left.keys() \| right.keys()` | Inspect every actor in either map |
+| `x ≤ y` | Every history prefix in x is included in y |
+| `x < y` | Inclusion plus at least one larger counter in y |
+| `max(x[a], y[a])` | Join the prefixes for actor a |
+
+**Review rules.** Keep payload and context together. Separate equality from concurrency. Never substitute arrival order for causal inclusion. Require a recovery story before promising stable actor identities. Keep enough history to recognize delayed copies.
+
+**Interview checks.** Why is `(4, 0)` concurrent with `(1, 1)`? Name the missing writes on both sides. Why can `(2, 1)` replace `(1, 0)` and `(0, 1)` but not `(0, 2)`? The last version contains B2, which the candidate resolution does not cover.
+
+The connection to retry handling is precise: receiving the same version twice should leave the current set unchanged, but creating a fresh version for every retry can still repeat a business action.
+
+<KeyPoints />
+
+## Go deeper
+
+The first reference gives a production case study; the second shows an API contract; the third explores the limits of the simple writer model. These sources are linked rather than bundled for offline redistribution.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Classify two vectors and identify the components that prove your answer.
+- Implement comparison and demonstrate that delayed predecessors cannot overwrite a resolution.
+- Design an editing flow that preserves context and assigns responsibility for concurrent values.
+</Checkpoint>
+
+<MasteryChecklist />

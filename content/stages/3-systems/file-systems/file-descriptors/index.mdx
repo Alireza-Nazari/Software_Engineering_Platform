@@ -1,0 +1,926 @@
+---
+id: s3/file-systems/file-descriptors
+code: "3.13.04"
+title: "File descriptors and the per-process descriptor table"
+description: "Trace descriptor ownership and shared file positions to prevent accidental closes, stale handles, and resource leaks."
+stage: 3
+module: file-systems
+slug: file-descriptors
+order: 4
+origin: roadmap
+awareness: false
+status: draft
+version: "1.1.0"
+updated: 2026-11-19
+syllabusItems: [S3-M03-I062]
+prerequisites: [s3/file-systems/permissions-and-ownership]
+related: [s3/file-systems/inodes-and-directories, s3/file-systems/hard-and-soft-links]
+usedLater: [s3/file-systems/open-read-write-close, s3/file-systems/buffering, s3/file-systems/fsync-and-durability, s3/file-systems/proc-and-sys]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [file-descriptors, operating-systems, unix, ownership, resource-management]
+objectives:
+  - "Distinguish a pathname, a descriptor number, an open file description, and a Python file object."
+  - "Draw the table entries and shared offsets produced by opening and duplicating descriptors."
+  - "Predict which references survive closing a descriptor and replacing a process's program."
+  - "Repair a helper that closes its caller's descriptor."
+  - "Choose an ownership policy and a descriptor budget for a service."
+mastery:
+  recognize:
+    - "Identify descriptors 0, 1, and 2 and explain why their destinations can change."
+  explain:
+    - "Explain why dup shares an offset while a second open creates an independent offset."
+  implement:
+    - "Read through an owned duplicate and close it on both success and failure."
+  debug:
+    - "Trace EBADF or a stale number back to the operation that closed or reused its table entry."
+  design:
+    - "Specify who closes a descriptor passed across a function boundary."
+  evaluate:
+    - "Calculate a concurrency bound from a descriptor limit and assess whether raising the limit fixes a leak."
+references:
+  - title: "os — Miscellaneous operating system interfaces"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/os.html#file-descriptor-operations
+    section: "File Descriptor Operations; Inheritance of File Descriptors"
+    version: "Python 3.13"
+    why: "Documents Python's descriptor functions and its non-inheritable defaults."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for documentation code examples"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "open(2) — open and possibly create a file"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/open.2.html
+    section: "DESCRIPTION; NOTES: Open file descriptions; ERRORS"
+    version: "Linux man-pages 6.19"
+    why: "Separates the descriptor number, open file description, and underlying file."
+    free: true
+    offline: true
+    license: "Linux-man-pages-copyleft"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "dup(2) — duplicate a file descriptor"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/dup.2.html
+    section: "DESCRIPTION: dup and dup2"
+    version: "Linux man-pages 6.19"
+    why: "Explains shared offsets, separate descriptor flags, and atomic replacement with dup2."
+    free: true
+    offline: true
+    license: "Linux-man-pages-copyleft"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "close(2) — close a file descriptor"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man2/close.2.html
+    section: "DESCRIPTION; ERRORS; CAVEATS"
+    version: "Linux man-pages 6.19"
+    why: "Explains descriptor reuse and why closing, flushing, and durable storage are different promises."
+    free: true
+    offline: true
+    license: "Linux-man-pages-copyleft"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "io — Core tools for working with streams"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/io.html#io.FileIO
+    section: "Raw File I/O: FileIO; IOBase.fileno"
+    version: "Python 3.13"
+    why: "Clarifies the ownership of an existing descriptor wrapped in a Python file object."
+    free: true
+    offline: true
+    license: "PSF License Agreement; Zero-Clause BSD for documentation code examples"
+    verified: true
+    verifiedAt: "2026-11-18"
+---
+
+{/* Review evidence and execution limitations are recorded in verification.txt.
+The stepper depicts kernel state; PyViz traces Python objects and cannot show
+the actual descriptor table, so it is not used for this operating-system mechanism. */}
+
+## Why this matters
+
+A helper reads one byte, then its caller gets “Bad file descriptor” on the next read: the helper closed the caller's handle, the number used to reach the open file. A service that leaks one descriptor per request fails after N requests with `OSError: [Errno 24] Too many open files` (`EMFILE`). N depends on its available descriptor capacity. Both failures start with unclear cleanup responsibility.
+
+## Where it fits
+
+[Permissions and ownership](/learn/3-systems/file-systems/permissions-and-ownership/) covered access checks. Here you track opened handles. Next, [open, read, write, and close](/learn/3-systems/file-systems/open-read-write-close/) covers the requests that acquire them and move bytes, including errors.
+
+<Figure caption="From permission to an active handle" alt="Permissions lead to descriptor ownership, file system calls, and buffered wrappers.">
+
+```mermaid alt="Permissions lead to descriptor ownership, which leads to file system calls and buffering."
+flowchart TB
+  P["Permissions and ownership"] -->|opening is permitted| D["Descriptor table"]
+  D -->|selects the open resource| C["File system calls"]
+  C -->|wrapped by| B["Buffered file objects"]
+```
+
+<Fragment slot="guide">
+**Components:** permissions, handles, operations, wrappers. **How information moves:** downward from access checks to use. **What each step means:** opening produces a handle; reads and writes use it. **Why it is drawn this way:** each layer builds on the preceding one. **Simplification:** other resource types are omitted.
+</Fragment>
+</Figure>
+
+[Buffering](/learn/3-systems/file-systems/buffering/) means keeping bytes in memory to combine or anticipate operations; it has its own lesson.
+
+## Intuitive explanation
+
+Imagine a library. A book holds the bytes; its title helps you find it. A ticket stub at the counter points to a loan slip with a bookmark. Asking for the next page moves that slip's bookmark.
+
+| Library | Operating system |
+|---|---|
+| Book | File |
+| Title on its cover | Pathname |
+| Ticket stub number | File descriptor |
+| Loan slip | Open file description |
+| Bookmark on the slip | Offset |
+
+A **handle** is a value a program uses to access a resource. A Unix **file descriptor** is an integer handle, zero or greater. This lesson uses macOS and Linux behavior.
+
+Run this temporary-file example in the browser's virtual filesystem, separate from your computer's files, or save it as `ticket.py` and run `python3 ticket.py`. `fileno()` returns the existing descriptor; `os.read()` reads through it.
+
+```python run title="ticket.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as book:
+    book.write(b"ABC")
+    book.seek(0)
+    ticket = book.fileno()
+    print(isinstance(ticket, int))
+    print(os.read(ticket, 1))
+```
+
+```output
+True
+b'A'
+```
+
+A **regular file** stores bytes, such as `b"ABC"`. Its **offset** is a position in bytes from the beginning. `seek(0)` resets it; reading `A` advances it to 1. The mode `"w+b"` permits writing and reading: that permission is the opening's **access mode**. `buffering=0` avoids extra bytes held in a Python buffer. `with` closes the file even if an exception escapes.
+
+Now imagine a second ticket stub at the counter pointing to the *same loan slip with a bookmark*. Either ticket moves the same bookmark. Opening separately creates another slip with its own bookmark.
+
+## Core explanation
+
+### Four things that look like “the file”
+
+In `ticket.py`, `book` is a Python object and `ticket` is an integer. The **descriptor table** maps that integer to an open resource. An **open file description** records one opening, including its position. Multiple table entries can select it.
+
+| Thing | What it represents | Example |
+|---|---|---|
+| Pathname | A name used to locate a file | `"report.txt"` |
+| File descriptor | A number selecting this process's table entry | `ticket` |
+| Open file description | State of one opening | Access mode and offset |
+| Python file object | Methods and cleanup around file access | `book` |
+
+> Copy a number: no new entry. Duplicate a descriptor: new entry, same opening. Open again: new entry and new opening.
+
+<Callout type="deeper" title="Opening versus storage">
+The **kernel** manages operating-system resources; a **system call** requests an operation from it. It also provides descriptors for **pipes**, byte channels between programs, and **sockets**, communication endpoints. Neither has a seekable-file bookmark. For regular files, an [inode](/learn/3-systems/file-systems/inodes-and-directories/) records metadata and locates stored data. The open file description holds opening state separately; two openings have separate offsets.
+</Callout>
+
+### Numbers belong to a process
+
+A **process** is a running program, and each process has its own descriptor table. Process A's descriptor `3` might refer to a report. Process B's `3` might refer to a network connection. Sending the integer `3` to B does not give B access to A's report.
+
+Three numbers have conventional roles:
+
+| Number | Name | Usual purpose |
+|---|---|---|
+| 0 | Standard input, or stdin | Input supplied to the program |
+| 1 | Standard output, or stdout | Normal program output |
+| 2 | Standard error, or stderr | Diagnostics |
+
+These three channels are called the **standard streams**. A shell, the program that runs your terminal commands, can connect stdout to a file. The program still writes using descriptor `1`; those bytes now go into the file.
+
+`open` and `dup` choose the lowest unused number: `3` if only `0`–`2` are occupied. Always use the returned number; see [open(2)](https://man7.org/linux/man-pages/man2/open.2.html).
+
+<Callout type="deeper" title="`0` is a valid descriptor">
+Closed standard streams make `0` a possible successful result. C signals failure with `-1`; Python's `os.open()` raises `OSError`. Libraries may already hold other descriptors.
+</Callout>
+
+### Assignment, duplication, and a second opening
+
+After `fd` reads `AB` from `ABCDE`, assignment or duplication continues at `C`. Opening again starts at `A`.
+
+| Operation | New table entry? | Independent offset? | Cleanup responsibility |
+|---|---|---|---|
+| `alias = fd` | No | No | There is still only one descriptor to close |
+| `alias = os.dup(fd)` | Yes | No | Close each acquired descriptor |
+| Open the pathname again | Yes | Yes | Close each separate opening |
+
+`dup` means **duplicate a descriptor**: add an entry for the same opening, without copying bytes. Either entry advances the shared offset; see [dup(2)](https://man7.org/linux/man-pages/man2/dup.2.html).
+
+For an ordinary file read, reason in this order:
+
+1. Look up the descriptor in the calling process's table.
+2. Follow its reference to the open file description.
+3. Read from that description's offset, subject to its access mode.
+4. Advance that offset by the number of bytes actually returned.
+
+### Closing is a lifetime operation
+
+If `3` and `4` share an opening, closing `3` removes only that entry; `4` still works. Closing ends an entry's **lifetime**, its period of availability. The last close lets the kernel release the opening.
+
+The number becomes reusable; Python variables holding it do not change. This **stale descriptor** can fail with `EBADF` (“Bad file descriptor”) or later reach an unrelated resource.
+
+An **owner** arranges cleanup; a **borrower** uses the descriptor while its owner keeps it open. Document that role in the function's **contract**, its promises and requirements.
+
+| Goal | Common wrong way | Appropriate approach |
+|---|---|---|
+| Keep a separately closable handle | Copy the integer | Duplicate the descriptor |
+| Start an independent reader | Duplicate the descriptor | Open the pathname separately |
+| Inspect a caller's descriptor | Close it after inspection | Borrow it and leave it open |
+| Release a Python file object's resource | Call `os.close(file.fileno())` behind its back | Close the owning file object |
+
+## Diagrams and flows
+
+Predict each change before pressing **Next**. Six panels highlight operations and show the resulting kernel state. Run the complete program below the stepper. Numbers 3 and 4 are illustrative; use returned numbers in code.
+
+<Stepper title="One opening, two descriptors, one offset">
+<Step title="Open and rewind">
+
+```python {4-6} title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+<Figure caption="After opening and rewinding ABCDE" alt="Descriptor 3 points to opening A at offset zero.">
+<MemoryDiagram
+  alt="Descriptor 3 points to opening A at offset zero."
+  frames={[{ label: 'FD table', names: [{ name: '3', ref: 'A', state: 'new' }] }]}
+  objects={[{ id: 'A', type: 'Opening A', value: 'offset: 0', state: 'new' }]}
+/>
+<Fragment slot="guide">
+**Components:** entry 3 and opening A. **How information moves:** the arrow selects A. **What each step means:** setup writes five bytes and resets the offset. **Why it is drawn this way:** the number and position occupy different records. **Simplification:** standard streams, file storage and access flags are omitted.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Duplicate: add an arrow">
+
+```python {7} title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+<Figure caption="After duplicating descriptor 3" alt="Descriptors 3 and 4 both point to opening A at offset zero.">
+<MemoryDiagram
+  alt="Descriptors 3 and 4 both point to opening A at offset zero."
+  frames={[{ label: 'FD table', names: [{ name: '3', ref: 'A' }, { name: '4', ref: 'A', state: 'new' }] }]}
+  objects={[{ id: 'A', type: 'Opening A', value: 'offset: 0' }]}
+/>
+<Fragment slot="guide">
+**Components:** two entries, one opening. **How information moves:** either arrow reaches A. **What each step means:** dup adds entry 4, leaving the offset unchanged. **Why it is drawn this way:** two arrows to one box reveal sharing. **Simplification:** standard streams, file storage and access flags are omitted.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Read: advance the shared offset">
+
+```python {9} title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+<Figure caption="After reading AB through descriptor 4" alt="Both entries still point to opening A, whose offset has changed to two.">
+<MemoryDiagram
+  alt="Both entries still point to opening A, whose offset has changed to two."
+  frames={[{ label: 'FD table', names: [{ name: '3', ref: 'A' }, { name: '4', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'Opening A', value: 'offset: 2', state: 'changed' }]}
+/>
+<Fragment slot="guide">
+**Components:** unchanged entries and changed A. **How information moves:** reading through 4 updates A. **What each step means:** returning AB moves the offset to 2. **Why it is drawn this way:** a changed box, not an arrow, predicts that both descriptors next read C. **Simplification:** standard streams, file storage and access flags are omitted.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Close the owner: remove one arrow">
+
+```python {10} title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+<Figure caption="After closing the owning file object" alt="Entry 3 is gone; descriptor 4 keeps opening A alive at offset two.">
+<MemoryDiagram
+  alt="Entry 3 is gone; descriptor 4 keeps opening A alive at offset two."
+  frames={[{ label: 'FD table', names: [{ name: '4', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'Opening A', value: 'offset: 2' }]}
+/>
+<Fragment slot="guide">
+**Components:** surviving entry 4 and A. **How information moves:** 4 still reaches A. **What each step means:** file.close removes entry 3; the next read returns C. **Why it is drawn this way:** removing one arrow does not destroy a still-referenced opening. **Simplification:** standard streams, file storage and access flags are omitted.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Read C through the survivor">
+
+```python {11} title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+<Figure caption="After reading C through descriptor 4" alt="Only descriptor 4 points to opening A, whose offset has changed to three.">
+<MemoryDiagram
+  alt="Only descriptor 4 points to opening A, whose offset has changed to three."
+  frames={[{ label: 'FD table', names: [{ name: '4', ref: 'A' }] }]}
+  objects={[{ id: 'A', type: 'Opening A', value: 'offset: 3', state: 'changed' }]}
+/>
+<Fragment slot="guide">
+**Components:** entry 4 and opening A. **How information moves:** 4 selects A. **What each step means:** reading C advances A to 3. **Why it is drawn this way:** the survivor retains the shared position. **Simplification:** storage and flags are omitted.
+</Fragment>
+</Figure>
+</Step>
+<Step title="Close the last reference">
+
+```python {13} title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+<Figure caption="After closing the last descriptor" alt="The illustrated FD table is empty; opening A is released with no references left.">
+<MemoryDiagram
+  alt="The illustrated FD table is empty; opening A is released with no references left."
+  frames={[{ label: 'FD table', names: [] }]}
+  objects={[{ id: 'A', type: 'Opening A', value: 'released', state: 'garbage' }]}
+/>
+<Fragment slot="guide">
+**Components:** an empty table and released A. **How information moves:** no arrows remain. **What each step means:** finally closes entry 4, releasing A. **Why it is drawn this way:** the dashed box marks the former opening. **Simplification:** standard streams remain open but are omitted.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+```python run title="trace_lifetime.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"ABCDE")
+    file.seek(0)
+    duplicate = os.dup(file.fileno())
+    try:
+        print(os.read(duplicate, 2))
+        file.close()
+        print(os.read(duplicate, 1))
+    finally:
+        os.close(duplicate)
+```
+
+```output
+b'AB'
+b'C'
+```
+
+`finally` closes the duplicate. Exiting `with` closes the file object again harmlessly: its `close()` is idempotent, meaning repetition has no additional effect. Raw `os.close(fd)` offers no such protection against number reuse. These diagrams depict kernel records, beyond a Python object visualizer.
+
+<Figure caption="Separate openings still reach the same stored bytes" alt="Descriptors 3 and 4 share opening A at offset two; descriptor 5 selects opening B at offset zero. Both openings access file ABCDE.">
+
+```mermaid alt="Table entries 3 and 4 select A, entry 5 selects B, and both openings access one file."
+flowchart TB
+  T["Table: 3, 4, 5"] -->|3 and 4| A["A: offset 2"]
+  T -->|5| B["B: offset 0"]
+  A --> F["File: ABCDE"]
+  B --> F
+```
+
+<Fragment slot="guide">
+**Components:** one table, two openings, one file. **How information moves:** follow an entry through its opening to the bytes. **What each step means:** reading through 4 changes A; reading through 5 changes B. **Why it is drawn this way:** converging arrows distinguish shared contents from shared position. **Simplification:** wrappers and flags are omitted.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs match **CPython 3.13.1 on macOS 26.6.2**. `ticket.py`, `trace_lifetime.py`, `shared_offset.py`, `descriptor_reuse.py`, `borrowed_handle.py`, and `redirect_stdout.py` also match **Pyodide 314.0.7 / CPython 3.14.2** under Node.js and have browser Run cells. `inspect_descriptor.py` stays local: Pyodide reports `inheritable: True`, unlike native Unix. The other cells need native Unix: `fcntl` and `subprocess`. Save local blocks by filename and run `python3 filename.py`; browser files are separate from host files.
+
+### 1. Minimal: a file object exposes a descriptor
+
+`os.fstat()` retrieves metadata through an open descriptor. Its `st_size` field reports the size of this regular file in bytes.
+
+```python title="inspect_descriptor.py"
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    file.write(b"hello")
+    fd = file.fileno()
+    alias = fd
+    print("same number:", alias == fd)
+    print("size:", os.fstat(fd).st_size)
+    print("inheritable:", os.get_inheritable(fd))
+```
+
+```output
+same number: True
+size: 5
+inheritable: False
+```
+
+**Execution flow.** Assignment copies the number, allocating no entry. `fstat` inspects the opened resource without reopening its pathname. “Inheritable” concerns survival across program replacement, explained below.
+
+### 2. Intermediate: duplicate versus reopen
+
+Predict each two-byte result before running. A temporary directory holds the named file so the program can open it twice.
+
+```python run title="shared_offset.py"
+import os
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "letters.bin"
+    path.write_bytes(b"ABCDE")
+    with open(path, "rb", buffering=0) as first:
+        with open(path, "rb", buffering=0) as independent:
+            duplicate = os.dup(first.fileno())
+            try:
+                print("first:", os.read(first.fileno(), 2))
+                print("duplicate:", os.read(duplicate, 2))
+                print("independent:", os.read(independent.fileno(), 2))
+            finally:
+                os.close(duplicate)
+            print("first still open:", os.read(first.fileno(), 1))
+```
+
+```output
+first: b'AB'
+duplicate: b'CD'
+independent: b'AB'
+first still open: b'E'
+```
+
+**Execution flow.** Two openings create two offsets. The duplicate adds a third descriptor but shares the first offset. `finally` closes the duplicate even if a read fails. The enclosing `with` blocks own the other descriptors.
+
+**Alternative implementations.** Use one file object when reading from beginning to end. Open the file separately when two readers need independent positions.
+
+<Callout type="deeper" title="Separate positions, shared bytes">
+Separate openings share stored bytes; neither is a snapshot, a saved copy at one moment. Reopening looks up the pathname again and can reach a replacement file.
+</Callout>
+
+### 3. Advanced: a stale number can become valid again
+
+This controlled example closes, checks, and reallocates a duplicate. No other thread or signal handler allocates descriptors between these operations.
+
+```python run title="descriptor_reuse.py"
+import errno
+import os
+import tempfile
+
+with (
+    tempfile.TemporaryFile(mode="w+b", buffering=0) as original,
+    tempfile.TemporaryFile(mode="w+b", buffering=0) as unrelated,
+):
+    original.write(b"A")
+    unrelated.write(b"B")
+    unrelated.seek(0)
+    stale = os.dup(original.fileno())
+    os.close(stale)
+    try:
+        os.fstat(stale)
+    except OSError as error:
+        assert error.errno is not None
+        print("closed entry:", errno.errorcode[error.errno])
+
+    replacement = os.dup(unrelated.fileno())
+    try:
+        print("number reused:", replacement == stale)
+        print("read using stale number:", os.read(stale, 1))
+    finally:
+        os.close(replacement)
+```
+
+```output
+closed entry: EBADF
+number reused: True
+read using stale number: b'B'
+```
+
+**Common mistake.** `fstat` success means the entry was open during that call; it neither proves ownership nor keeps it open afterward. Here the stale number silently reads the unrelated file's `B`. Stop using a number after closing it.
+
+### 4. Debugging: the helper closes its caller's descriptor
+
+Wrapping an existing descriptor does not duplicate it. By default, closing the wrapper closes that descriptor. These helpers read regular files; the buggy one appears reasonable because it uses `with`.
+
+```python run title="borrowed_handle.py"
+import errno
+import os
+import tempfile
+
+def first_byte_bad(fd: int) -> bytes:
+    with open(fd, "rb", buffering=0) as file:
+        return file.read(1)
+
+def first_byte_borrowed(fd: int) -> bytes:
+    with open(fd, "rb", buffering=0, closefd=False) as file:
+        return file.read(1)
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as owner:
+    owner.write(b"XYZ")
+    owner.seek(0)
+    victim = os.dup(owner.fileno())
+    print("buggy helper:", first_byte_bad(victim))
+    try:
+        os.fstat(victim)
+    except OSError as error:
+        assert error.errno is not None
+        print("caller sees:", errno.errorcode[error.errno])
+
+    owner.seek(0)
+    print("borrowed helper:", first_byte_borrowed(owner.fileno()))
+    print("caller continues:", os.read(owner.fileno(), 1))
+```
+
+```output
+buggy helper: b'X'
+caller sees: EBADF
+borrowed helper: b'X'
+caller continues: b'Y'
+```
+
+Debug it in four steps:
+
+1. Reproduce the failure immediately after the helper returns.
+2. In this isolated reproduction, use `fstat` to distinguish a closed entry from a read-mode error: both can produce `EBADF` during reading.
+3. Trace acquisitions, wrappers, and closes. Here `open(fd, ...)` took ownership.
+4. Set `closefd=False`; rerun success, end-of-file, and read-error cases, checking that the caller can still use its descriptor.
+
+This option leaves the descriptor open when the wrapper closes, as documented for [FileIO](https://docs.python.org/3.13/library/io.html#io.FileIO). At **end-of-file**, when no bytes remain to read, this helper returns `b""` rather than an error.
+
+The buggy helper already closed `victim`; do not close it twice. The repaired helper still advances the shared offset.
+
+### 5. Real world: capture a child program's output
+
+A **child process** is launched by another process. Swapping the parent's stdout globally while two threads run can put “job A finished” in job B's log. Ask `subprocess.run()` to connect only the child's output.
+
+```python title="capture_child.py"
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "child.log"
+    with open(path, "wb") as log:
+        log_inode = os.fstat(log.fileno()).st_ino
+        subprocess.run(
+            [sys.executable, "-c",
+             "import os; print(os.fstat(1).st_ino); print('job finished')"],
+            stdout=log,
+            check=True,
+        )
+    child_inode, message = path.read_text(encoding="utf-8").splitlines()
+    print("child stdout is the log:", int(child_inode) == log_inode)
+    print(message)
+```
+
+```output
+child stdout is the log: True
+job finished
+```
+
+**Execution flow.** The parent owns the log; `subprocess.run()` connects the child's stdout and waits. `sys.executable` selects this interpreter; `-c` runs the string. `check=True` raises on child failure, while `with` still closes the parent's log.
+
+Matching `fstat` inode values confirms the child's descriptor 1 selects the parent's log file, without changing the parent's own stdout. The temporary directory removes the log afterward. For small output, `capture_output=True` keeps bytes in memory; see [subprocess.run](https://docs.python.org/3.13/library/subprocess.html#subprocess.run).
+
+## Mental model
+
+> Track three layers: the slot, the shared opening, and the file.
+
+A ticket stub at the counter selects a loan slip with a bookmark. Each process has its own counter; ticket numbers can be reused, and some resources have no bookmark. Ask who closes the handle and who shares its position.
+
+## How it works underneath
+
+### State lives at different levels
+
+Open `report.txt`, then rename it to `archive.txt`. Your existing descriptor still reaches the opened file. An ordinary read follows the descriptor entry to its opening; it does not look up `report.txt` again.
+
+A **flag** is a setting attached to a record. **File status flags** control an opening's behavior. For example, **append mode** places writes at the end of the file. Duplicates share that setting and the offset.
+
+**Descriptor flags** belong to individual table entries. **Close-on-exec** requests that an entry close when the process successfully replaces its program. Duplicates can have different values for this flag.
+
+| State | Belongs to | Shared by duplicates? |
+|---|---|---|
+| Descriptor number and close-on-exec flag | Descriptor table entry | No |
+| Offset, access mode, file status flags | Open file description | Yes |
+| Stored bytes and file metadata | Underlying file | Yes, also across separate openings |
+
+Inspect flags with Unix's `fcntl` interface. Here the duplicate sets append mode, then the original reveals it. `F_GETFL` retrieves status flags; `F_SETFL` updates changeable flags. Bitwise `|` adds and `&` tests a flag; see [fcntl](https://docs.python.org/3.13/library/fcntl.html#fcntl.fcntl).
+
+```python title="inspect_flags.py"
+import fcntl
+import os
+import tempfile
+
+with tempfile.TemporaryFile(mode="w+b", buffering=0) as file:
+    fd = file.fileno()
+    other = os.dup(fd)
+    try:
+        os.set_inheritable(other, True)
+        flags = fcntl.fcntl(other, fcntl.F_GETFL)
+        fcntl.fcntl(other, fcntl.F_SETFL, flags | os.O_APPEND)
+        print("original append:", bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND))
+        print("inheritable:", os.get_inheritable(fd), os.get_inheritable(other))
+    finally:
+        os.close(other)
+```
+
+```text title="inspect_flags.py output, CPython 3.13.1 / macOS 26.6.2"
+original append: True
+inheritable: False True
+```
+
+**Execution flow.** Append changes the shared opening; inheritance changes only `other`'s entry. Use named constants: flag values vary by OS. This cell needs native Unix.
+
+On Linux, inspect the descriptor links with:
+
+```bash title="Linux: inspect this process's descriptor links"
+ls -l /proc/self/fd
+```
+
+```text title="Illustrative output derived from the proc(5) man page; native Linux was not available to run it"
+total 0
+lrwx------ 1 learner learner 64 Nov 19 12:00 0 -> /dev/pts/0
+lrwx------ 1 learner learner 64 Nov 19 12:00 1 -> /dev/pts/0
+lrwx------ 1 learner learner 64 Nov 19 12:00 2 -> /dev/pts/0
+lr-x------ 1 learner learner 64 Nov 19 12:00 3 -> /proc/NNNN/fd
+```
+
+Here `self` is the running `ls` process; descriptor 3 holds the directory being read. `NNNN` stands for its PID. These illustrative links follow [proc's descriptor documentation](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html).
+
+### Fork, exec, and intentional inheritance
+
+**Fork** creates a child with its own descriptor entries referencing the parent's openings. If their shared offset starts at zero and the child reads two bytes, the parent next reads at two. Closing the child's entry leaves the parent's open; see [fork(2)](https://man7.org/linux/man-pages/man2/fork.2.html).
+
+**Exec** replaces the program within the same process. Successful exec closes marked entries and preserves others. A launcher can also close entries beforehand.
+
+Since Python 3.4 (PEP 446), and still in 3.13, Python creates new descriptors as **non-inheritable** by default. On Unix, this means close-on-exec. It does **not** prevent the child from receiving the entry during fork alone. See Python's [inheritance documentation](https://docs.python.org/3.13/library/os.html#inheritance-of-file-descriptors).
+
+<Callout type="deeper" title="Duplication defaults">
+Python's `os.dup()` returns a non-inheritable duplicate. C's `dup()` and `dup2()` clear close-on-exec on the new descriptor. Python's `os.dup2(fd, fd2)` makes `fd2` inheritable by default; pass `inheritable=False` when you do not want that. Check the particular function rather than assuming every duplication uses the same default.
+</Callout>
+
+### Redirection replaces an entry
+
+Suppose descriptor `5` refers to a log. `dup2(5, 1)` makes stdout refer to that log's opening. This is **redirection**: connecting a stream to a chosen destination. The general form, `dup2(source, destination)`, replaces the destination entry with a reference to the source's opening.
+
+Closing `1` before calling `dup` leaves a gap in which another operation could allocate `1`. `dup2` replaces the entry **atomically**, without that gap. The Real world lab asks `subprocess` to arrange the equivalent `dup2` connection in the child.
+
+Run this demonstration in the browser or locally. It temporarily redirects its own stdout.
+
+```python run title="redirect_stdout.py"
+import os
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "job.log"
+    log_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    saved = os.dup(1)
+    try:
+        os.dup2(log_fd, 1)
+        os.write(1, b"job finished\n")
+        os.dup2(saved, 1)
+        print("stdout restored")
+    finally:
+        os.close(saved)
+        os.close(log_fd)
+    print("log holds:", path.read_text(encoding="utf-8"), end="")
+```
+
+```output
+stdout restored
+log holds: job finished
+```
+
+**Execution flow.** `dup(1)` saves the terminal destination. `dup2(log_fd, 1)` replaces entry 1, so `os.write(1, ...)` sends “job finished” to the log; that write never appears on screen. The second `dup2` restores stdout; `finally` closes both extra descriptors. Only the final print displays the saved text.
+
+<Callout type="deeper" title="Close versus durability">
+Closing alone does not guarantee [durability](/learn/3-systems/file-systems/fsync-and-durability/), survival of written data through failures. That requires additional synchronization. Close-error handling depends on the OS: blindly retrying a reused number can close another resource. See the [Linux close caveats](https://man7.org/linux/man-pages/man2/close.2.html).
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Descriptor `3` identifies the same file everywhere">
+The number has meaning inside a particular process's current table. Another process can use the same number for something entirely different, and the original process can reuse it after closing.
+</Callout>
+
+<Callout type="misconception" title="Copying the number gives me another handle">
+Assignment creates another Python name for the number. It does not ask the kernel for another table entry. Closing either name's number invalidates the one descriptor they both designate.
+</Callout>
+
+<Callout type="misconception" title="A duplicate has its own position">
+Duplication gives you a separately closable descriptor with a shared offset. Independent reading positions require another opening or an API that reads at an explicit position without changing the shared offset.
+</Callout>
+
+<Callout type="misconception" title="Closing a descriptor deletes the file">
+Closing releases an entry. Removing a pathname is a different operation, covered in [links](/learn/3-systems/file-systems/hard-and-soft-links/). An already-open file can remain accessible after its last pathname is removed until the remaining open references are released.
+</Callout>
+
+<Callout type="misconception" title="Using `with` always makes ownership correct">
+`with` reliably performs the wrapper's cleanup. It cannot decide whether the wrapper was entitled to own the caller's descriptor. A wrapper with the wrong ownership policy reliably closes the wrong handle.
+</Callout>
+
+<Callout type="still-confused" title="Count entries and bookmarks separately">
+Draw ticket stubs at the counter on the left and loan slips with bookmarks on the right. Opening adds one of each; duplication adds only a stub pointing to an existing slip. Reading moves that slip's bookmark; closing removes a stub.
+
+Start with `3 → A, offset 0`. Duplicate to `4 → A`, read two bytes through 4, then close 3. Stub 4 still selects slip A at offset 2. Opening again adds slip B at offset 0.
+</Callout>
+
+## In practice
+
+For ordinary files, use `with`: the object's **context manager** supplies cleanup. Use raw descriptors for system interfaces or ownership diagnosis.
+
+Leaving one entry open after each of 100 jobs retains 100 unnecessary entries: a **descriptor leak**.
+
+The **soft limit** is the process's active resource limit. The **hard limit** bounds how far a process without special privileges can raise its soft limit. This read-only command prints `(soft, hard)` using Python's [resource module](https://docs.python.org/3.13/library/resource.html#resource.getrlimit):
+
+```bash title="macOS or Linux: inspect descriptor limits"
+python3 -c 'import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE))'
+```
+
+```text title="Example limit output, CPython 3.13.1 / macOS 26.6.2"
+(1048576, 9223372036854775807)
+```
+
+Limits vary by launcher. Here `9223372036854775807` is `resource.RLIM_INFINITY`, an unlimited hard limit.
+
+`EMFILE` means the process cannot allocate another descriptor under its limit. `ENFILE` indicates system-wide open-file resource exhaustion. Raising a limit can support legitimate concurrency, but it only delays a continuing leak. Measure the number of live resources before and after a repeated job, including its failure path.
+
+Reserve 20 entries for the service and 4 per active job. With a budget of 256, `(256 - 20) // 4 = 59` jobs fit. Choose fewer to leave **headroom**, spare capacity for temporary needs. This assumes compact allocation: Linux's [`RLIMIT_NOFILE`](https://man7.org/linux/man-pages/man2/getrlimit.2.html) is one greater than the largest permitted descriptor number. Other OS limits still apply.
+
+Log each acquisition, ownership transfer, and close with a job identifier and descriptor number. The later [/proc and /sys lesson](/learn/3-systems/file-systems/proc-and-sys/) covers Linux process and kernel device information.
+
+Inspect your shell's standard streams with `lsof` (list open files):
+
+```bash title="Inspect the shell's standard descriptors"
+lsof -a -p "$$" -d 0,1,2
+```
+
+```text title="Sample output, macOS 26.6.2, lsof 4.91, shell attached to a terminal"
+COMMAND   PID    USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+zsh      4242 learner   0u   CHR    16,3      0t0  749 /dev/ttys003
+zsh      4242 learner   1u   CHR    16,3      0t0  749 /dev/ttys003
+zsh      4242 learner   2u   CHR    16,3      0t0  749 /dev/ttys003
+```
+
+PID and user name replaced. `FD` gives the number and access mode (`u` read/write, `r` read, `w` write); `TYPE` = `CHR` denotes a character device, here a terminal. `NAME` gives the destination: all three streams share this terminal.
+
+`$$` is the shell's process ID; `-p` selects it, `-d` selects descriptors, and `-a` combines the filters. For a service, substitute its PID and omit `-d`. Destinations vary; not every row is a numbered descriptor. See the [lsof manual](https://lsof.readthedocs.io/en/stable/manpage/).
+
+**Threads** are execution paths sharing one process's table. Coordinate with the owner before borrowing or duplicating: either can race with close. Concurrent readers need separate openings or coordinated reads; checking validity cannot secure lifetime.
+
+Also check which descriptors a child retains when launched. An unintended inherited descriptor can let the child access an already-open resource or keep that resource alive.
+
+## Design perspective
+
+Choose the contract before choosing the helper function. A library should say both whether it closes a handle and whether using that handle advances a shared position.
+
+| Boundary choice | Cost | Lifetime contract | Position contract |
+|---|---|---|---|
+| Borrow the descriptor | No new entry | Caller keeps it alive and closes it | Shared |
+| Transfer ownership | No new entry | Receiver closes it; caller stops using it | Same opening |
+| Duplicate it | One additional entry | Each side closes its own entry | Shared |
+| Open the pathname again | Entry plus a new opening and path lookup | Each side closes its opening | Independent offset, shared file contents |
+
+<Figure caption="Choose the boundary contract" alt="Choose a separate opening for independent positions; otherwise borrow, transfer, or duplicate according to lifetime requirements.">
+
+```mermaid alt="Independent positions require a separate opening; otherwise decide whether to borrow, transfer ownership, or duplicate."
+flowchart TB
+  Q{"Own position?"} -->|yes| O["Open again"]
+  Q -->|no| L{"Outlive call?"}
+  L -->|no| B["Borrow"]
+  L -->|yes| T{"Caller lets go?"}
+  T -->|yes| X["Transfer"]
+  T -->|no| D["Duplicate"]
+```
+
+<Fragment slot="guide">
+**Components:** three questions and four contracts. **How information moves:** follow yes/no edges. **What each step means:** decide position independence before lifetime. **Why it is drawn this way:** duplication solves lifetime without isolating position. **Simplification:** reopening assumes the pathname still identifies the intended file. Explicit-position reads are another option beyond this tree.
+</Fragment>
+</Figure>
+
+For **borrow** and **transfer**, revisit [context-manager cleanup](/learn/1-python/context-managers/context-manager-protocol/) and the ownership rules above. For **open again** and **duplicate**, the next [file system calls lesson](/learn/3-systems/file-systems/open-read-write-close/) develops acquisition and cleanup error handling.
+
+For a background reader, pass a pathname for independent opening and cleanup, or an owned descriptor to preserve access despite renaming. Borrow only within the caller's guaranteed lifetime.
+
+<Callout type="design" title="The review question">
+Who closes this descriptor, how long may the receiver use it, and who else can advance its offset? Require three explicit answers at every boundary that retains a handle.
+</Callout>
+
+## Exercises
+
+Trace before running. Copy each implementation and its tests into `exercise.py`, call every `test_` function, and run `python3 exercise.py` locally. Assertions raise on failure; success is silent.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** A descriptor selects an entry; its opening holds state; the underlying file holds bytes. Ownership determines cleanup.
+
+| Python operation | Meaning |
+|---|---|
+| `file.fileno()` | Borrow the number of the existing descriptor |
+| `os.fstat(fd)` | Inspect metadata through the handle |
+| `os.dup(fd)` | Allocate a new entry for the same opening |
+| `os.read(fd, count)` | Read up to `count` bytes |
+| `os.close(fd)` | Release an owned raw descriptor |
+| `open(fd, "rb", closefd=False)` | Wrap a descriptor while leaving cleanup to its owner |
+
+Keep cleanup adjacent to acquisition. Never hard-code the next available number. Do not mix buffered file-object reads with raw descriptor reads unless you explicitly manage the buffering layer.
+
+Two interview checks: why do two descriptors sometimes share a cursor? They refer to one open file description. Why can a double close harm an unrelated file? The first close frees a slot, which can be reused before the second close.
+
+Python assignment aliases an integer; `dup` changes kernel state. Draw entries separately from variables.
+
+<KeyPoints />
+
+## Go deeper
+
+Python references cover 3.13 wrappers; Linux man-pages 6.19 covers Linux interfaces. Keep their scopes distinct.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the descriptors and offsets after a separate open, a duplicate, a read, and a close.
+- Repair a helper that closes its caller's handle, and explain which state it still shares.
+- Choose an ownership contract and calculate a descriptor budget with room for failure handling.
+</Checkpoint>
+
+<MasteryChecklist />

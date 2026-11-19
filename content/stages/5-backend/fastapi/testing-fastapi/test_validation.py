@@ -15,16 +15,17 @@ def create_batch(batch: Batch) -> dict[str, int]:
     return {"accepted": batch.count}
 
 
-def test_valid_batch() -> None:
+@pytest.mark.parametrize("count", [1, 2])
+def test_valid_batch(count: int) -> None:
     with TestClient(app) as client:
-        response = client.post("/batches", json={"count": 2})
+        response = client.post("/batches", json={"count": count})
     assert response.status_code == 201
-    assert response.json() == {"accepted": 2}
+    assert response.json() == {"accepted": count}
     print("valid:", response.status_code, response.json())
 
 
-@pytest.mark.parametrize("payload", [{"count": 0}, {}])
-def test_invalid_batch(payload: dict[str, int]) -> None:
+@pytest.mark.parametrize("payload", [{"count": -1}, {"count": 0}, {}, {"count": "many"}])
+def test_invalid_batch(payload: dict[str, int | str]) -> None:
     with TestClient(app) as client:
         response = client.post("/batches", json=payload)
     assert response.status_code == 422

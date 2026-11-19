@@ -34,14 +34,20 @@ async def board_socket(
 
 if __name__ == "__main__":
     with TestClient(app) as client:
-        client.cookies.set("session", "demo-session")
-        for origin, board in (("https://wrong.example", "draft"),
-                              ("https://board.example", "private"),
-                              ("https://board.example", "draft")):
+        cases = (
+            ("missing session", "https://board.example", "draft", None),
+            ("wrong origin", "https://wrong.example", "draft", "demo-session"),
+            ("wrong board", "https://board.example", "private", "demo-session"),
+            ("allowed", "https://board.example", "draft", "demo-session"),
+        )
+        for label, origin, board, session in cases:
+            client.cookies.clear()
+            if session is not None:
+                client.cookies.set("session", session)
             try:
                 with client.websocket_connect(
                     f"/boards/{board}/ws", headers={"origin": origin}
                 ) as socket:
-                    print(socket.receive_json())
+                    print(label + ":", socket.receive_json())
             except WebSocketDisconnect as exc:
-                print("denied in TestClient:", exc.code)
+                print(label + ": denied in TestClient:", exc.code)

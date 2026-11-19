@@ -50,3 +50,9 @@ if __name__ == "__main__":
                 socket.receive_text()
             except WebSocketDisconnect as exc:
                 print("closed:", exc.code)
+        with client.websocket_connect("/ws") as socket:
+            socket.send_text(" " * 1025)
+            try:
+                socket.receive_text()
+            except WebSocketDisconnect as exc:
+                print("oversized message closed:", exc.code)

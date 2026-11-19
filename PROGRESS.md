@@ -342,3 +342,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-19 11:06 merged 1 lesson(s): 2-dsa/elementary-sorting/stability
 
 - 2026-11-19 11:17 merged 8 lesson(s): 3-systems/file-systems/file-descriptors, 3-systems/file-systems/open-read-write-close, 3-systems/file-systems/fsync-and-durability, 3-systems/file-systems/permissions-and-ownership, 3-systems/file-systems/buffering, 3-systems/file-systems/journaling, 3-systems/file-systems/mount-points, 3-systems/file-systems/proc-and-sys
+
+- 2026-11-19 11:27 merged 11 lesson(s): 5-backend/search-time-money-locale/gettext-and-locale-formatting, 5-backend/javascript-async-and-dom/promises, 5-backend/search-time-money-locale/unicode-pitfalls-and-rtl, 5-backend/javascript/es-modules, 5-backend/javascript-async-and-dom/fetch-and-json, 5-backend/node-and-packages/node-basics, 5-backend/node-and-packages/semver-and-lockfiles, 5-backend/node-and-packages/package-json-and-managers, 5-backend/node-and-packages/express-as-a-reference, 5-backend/typescript/annotations-and-inference, 5-backend/typescript/interfaces-vs-type-aliases

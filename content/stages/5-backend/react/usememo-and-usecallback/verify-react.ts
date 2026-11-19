@@ -7,9 +7,22 @@ import { Window } from "happy-dom";
 import { transform } from "sucrase";
 
 export async function verifyReact(lesson: string, check: (actual: string, expected: string, label: string) => void) {
-  const examples = [...lesson.matchAll(/```tsx[^\n]*\n([\s\S]*?)\n```/g)].map(match => match[1]);
-  assert.equal(examples.length, 3, "Every TSX block needs an interaction scenario");
-  const outputs = [...lesson.matchAll(/```output\n([\s\S]*?)\n```/g)].map(match => match[1]);
+  // Only complete app fences are runnable; Stepper display fences are excluded.
+  const appPattern = /```tsx title="src\/main\.tsx — ([^"\n]+)"\n([\s\S]*?)\n```\s*```output\n([\s\S]*?)\n```/g;
+  const apps = new Map([...lesson.matchAll(appPattern)].map(match => [match[1], { source: match[2], output: match[3] }]));
+  assert.equal(apps.size, 4, "Every full app needs a unique interaction scenario");
+  assert.equal([...lesson.matchAll(/```tsx title="src\/main\.tsx/g)].length, apps.size, "Each full app needs its own following output");
+  const example = (title: string) => {
+    const app = apps.get(title);
+    assert.ok(app, `Missing app: ${title}`);
+    return app;
+  };
+  const filtered = example("filtered names");
+  const stale = example("stale callback");
+  const picker = example("guest picker");
+  const localHelp = example("help panel owns its state");
+  const repairedOutput = lesson.match(/The repaired program produces:\s*```output\n([\s\S]*?)\n```/)?.[1];
+  assert.ok(repairedOutput, "The repaired callback needs its own transcript");
   const window = new Window();
   const globals = { window, document: window.document, navigator: window.navigator, IS_REACT_ACT_ENVIRONMENT: true };
   const saved = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -51,10 +64,17 @@ export async function verifyReact(lesson: string, check: (actual: string, expect
     values.length = 0;
     callbacks.length = 0;
     childRenders = 0;
+    // Instrument the plain GuestList in place, without memoizing it or changing its props.
+    if (source.includes("function GuestList(") && !source.includes("memo(function GuestList(")) {
+      const observed = source.replace(/(function GuestList\([^\n]+\) \{)/, "$1\n  observeGuestListRender();");
+      assert.notEqual(observed, source, "Plain GuestList must be instrumented");
+      source = observed;
+    }
     const code = transform(source, { transforms: ["typescript", "jsx", "imports"], production: true }).code;
     await React.act(() => {
       vm.runInNewContext(code, {
         document: window.document,
+        observeGuestListRender() { childRenders++; },
         exports: {},
         require(name: string) {
           if (name === "react") return observedReact;
@@ -98,7 +118,7 @@ export async function verifyReact(lesson: string, check: (actual: string, expect
     return trace.join("\n");
   };
   try {
-    await mount(examples[0]);
+    await mount(filtered.source);
     const filterTrace = [`initial: ${displayed()}`];
     const firstResult = values.at(-1);
     await click("Toggle help");
@@ -107,21 +127,21 @@ export async function verifyReact(lesson: string, check: (actual: string, expect
     await search("lin");
     filterTrace.push(`search lin: ${displayed()}`);
     assert.notEqual(values.at(-1), firstResult, "A changed query needs a fresh calculation");
-    check(filterTrace.join("\n"), outputs[2], "filtered names");
+    check(filterTrace.join("\n"), filtered.output, "filtered names");
     await search("missing");
     assert.equal(displayed(), "Help open | No matches");
     await search("ADA");
     assert.equal(displayed(), "Help open | Ada", "Search must ignore case");
 
-    check(await roomTrace(examples[1]), outputs[3], "stale callback");
-    const repaired = examples[1].replace("}, []); // BUG: the function reads room.", "}, [room]);");
-    assert.notEqual(repaired, examples[1], "The repair must change the dependency list");
-    check(await roomTrace(repaired), outputs[4], "repaired callback");
-    const inline = examples[1].replace("const select = useCallback(() => {", "const select = () => {")
+    check(await roomTrace(stale.source), stale.output, "stale callback");
+    const repaired = stale.source.replace("}, []); // BUG: the function reads room.", "}, [room]);");
+    assert.notEqual(repaired, stale.source, "The repair must change the dependency list");
+    check(await roomTrace(repaired), repairedOutput, "repaired callback");
+    const inline = stale.source.replace("const select = useCallback(() => {", "const select = () => {")
       .replace("}, []); // BUG: the function reads room.", "};");
-    assert.equal(await roomTrace(inline), outputs[4], "The documented inline-function alternative must also work");
+    assert.equal(await roomTrace(inline), repairedOutput, "The documented inline-function alternative must also work");
 
-    await mount(examples[2]);
+    await mount(picker.source);
     const pickerTrace = [`initial: ${displayed()}`];
     const firstNames = values.at(-1);
     const firstCallback = callbacks.at(-1);
@@ -142,7 +162,7 @@ export async function verifyReact(lesson: string, check: (actual: string, expect
     assert.equal(childRenders, 2);
     await click("Maya");
     pickerTrace.push(`switch room, pick Maya: ${displayed()}`);
-    check(pickerTrace.join("\n"), outputs[5], "guest picker");
+    check(pickerTrace.join("\n"), picker.output, "guest picker");
     await click("Maya");
     assert.equal(displayed(), "Help open | Ada in music; Maya in art; Maya in art");
     await search("lin");
@@ -150,16 +170,50 @@ export async function verifyReact(lesson: string, check: (actual: string, expect
     await click("Lin");
     assert.equal(displayed(), "Help open | Ada in music; Maya in art; Maya in art; Lin in art");
 
+    await mount(localHelp.source);
+    assert.deepEqual(values, [], "The local-state alternative needs no useMemo");
+    assert.deepEqual(callbacks, [], "The local-state alternative needs no useCallback");
+    assert.deepEqual(rows(), ["Ada", "Maya"]);
+    assert.equal(childRenders, 1, "The ordinary GuestList initially renders once");
+    const helpTrace = [`initial: ${displayed()}`];
+    await click("Toggle help");
+    helpTrace.push(`toggle help: ${displayed()}`);
+    assert.equal(childRenders, 1, "Local help state must not rerender the ordinary GuestList");
+    await click("Toggle help");
+    assert.equal(displayed(), "Help closed | No picks");
+    assert.equal(childRenders, 1, "Closing help must also leave GuestList untouched");
+    await click("Toggle help");
+    assert.equal(childRenders, 1);
+    await click("Ada");
+    helpTrace.push(`pick Ada: ${displayed()}`);
+    assert.equal(childRenders, 2, "A parent selection update must rerender the ordinary GuestList");
+    await click("Switch room");
+    assert.equal(childRenders, 3);
+    await click("Maya");
+    helpTrace.push(`switch room, pick Maya: ${displayed()}`);
+    assert.equal(childRenders, 4);
+    check(helpTrace.join("\n"), localHelp.output, "help panel owns its state");
+    await click("Maya");
+    assert.equal(displayed(), "Help open | Ada in music; Maya in art; Maya in art");
+    await search("lin");
+    assert.deepEqual(rows(), ["Lin"]);
+    await click("Lin");
+    assert.equal(displayed(), "Help open | Ada in music; Maya in art; Maya in art; Lin in art");
+    await search("missing");
+    assert.deepEqual(rows(), []);
+    await search("ADA");
+    assert.deepEqual(rows(), ["Ada"]);
+
     // Exercise 5's prediction and both suggested repairs, using the real picker.
-    const readPicks = examples[2].replace(
+    const readPicks = picker.source.replace(
       "setPicks(previous => previous.concat(`${name} in ${room}`));",
       'setPicks(picks.concat(name + " in " + room));',
     );
-    assert.notEqual(readPicks, examples[2]);
+    assert.notEqual(readPicks, picker.source);
     for (const [source, expected] of [
       [readPicks, "Help closed | Maya in music"],
       [readPicks.replace("}, [room]);", "}, [picks, room]);"), "Help closed | Ada in music; Maya in music"],
-      [examples[2], "Help closed | Ada in music; Maya in music"],
+      [picker.source, "Help closed | Ada in music; Maya in music"],
     ]) {
       await mount(source);
       await click("Ada");
@@ -167,16 +221,16 @@ export async function verifyReact(lesson: string, check: (actual: string, expect
       assert.equal(displayed(), expected, "Exercise 5 behavior");
     }
     // A direct filter is the small-list alternative described in the laboratory.
-    const directFilter = examples[0].replace(
+    const directFilter = filtered.source.replace(
       /useMemo\(\s*\(\) => (names\.filter\([^\n]+\)),\s*\[query\],\s*\)/,
       "$1",
     );
-    assert.notEqual(directFilter, examples[0]);
+    assert.notEqual(directFilter, filtered.source);
     await mount(directFilter);
     await search("lin");
     assert.equal(displayed(), "Help closed | Lin");
     assert.deepEqual(errors, []);
-    return "4 React transcripts and interaction checks pass.";
+    return "5 React transcripts and interaction checks pass.";
   } finally {
     if (root) await React.act(() => root!.unmount());
     await window.happyDOM.close();

@@ -59,5 +59,8 @@ Write only `content/stages/<stageDir>/<module>/<slug>/`, containing `index.mdx`,
 ## Finish
 Run `node scripts/lint-content.mjs` and fix your lesson until it reports zero errors. Errors in other lessons are not yours to fix. Then stop and summarize what you wrote and which commands still need `RUN-OUTSIDE`.
 
+## Scratch work
+Do all verification work (virtualenvs, `pip install --target`, compiled binaries, test databases, Docker or Compose labs, downloaded packages) in a temporary folder **outside the lesson**, for example one made with `mktemp -d`, and delete it when you finish. Never create hidden folders (`.verification`, `.scratch`, `.validation`, `.venv` and the like) or install packages inside the lesson folder. The lesson folder holds only the lesson's files: `index.mdx`, its YAML files, and code or data files the lesson itself uses.
+
 ## Billing rule
 Never use an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY) or any per-token paid API. Codex must stay logged in with ChatGPT. If a usage cap is hit, wait for the reset.

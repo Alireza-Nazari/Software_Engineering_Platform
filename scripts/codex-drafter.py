@@ -23,7 +23,8 @@ GIT = os.path.join(REPO, '.git')
 CLAIMS = os.path.join(GIT, 'sea-drafting')
 STOP = os.path.join(GIT, 'sea-drafter.stop')
 LOG = os.path.join(GIT, 'sea-drafter.log')
-SCRATCH = re.compile(r'/(\.verify|\.checks|\.preview|\.venv|venv|__pycache__|node_modules)/|\.(so|pyc|dylib)$')
+# Any hidden folder inside a lesson, virtualenvs, package installs and build output are scratch, never lesson content.
+SCRATCH = re.compile(r'/(\.[^/]+|venv|env|__pycache__|node_modules|site-packages|dist-info|[^/]*\.dist-info|[^/]*\.egg-info)/|\.(so|pyc|dylib|whl)$')
 lock = threading.Lock()
 pause_until = [0.0]
 

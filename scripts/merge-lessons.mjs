@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 const LOCK = join(REPO, '.git/sea-merge-lock');
-const SCRATCH = /\/(\.verify|\.checks|\.preview|\.venv|venv|__pycache__|node_modules)\/|\.(so|pyc|dylib)$/;
+const SCRATCH = /\/(\.[^/]+|venv|env|__pycache__|node_modules|site-packages|[^/]*\.dist-info|[^/]*\.egg-info)\/|\.(so|pyc|dylib|whl)$/;
 const SIGN = 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>';
 const args = process.argv.slice(2);
 const build = args.includes('--build');

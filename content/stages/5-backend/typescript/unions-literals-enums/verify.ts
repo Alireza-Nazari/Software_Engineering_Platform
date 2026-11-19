@@ -135,7 +135,7 @@ if (args.length) {
   const blocks = fences(read("index.mdx"));
   let examples = 0;
   for (const [index, block] of blocks.entries()) {
-    if (block.lang !== "ts") continue;
+    if (block.lang !== "ts" || !/\brun\b/.test(block.meta)) continue;
     const title = /title="([^"]+)"/.exec(block.meta)?.[1] ?? `example ${index}`;
     const javascript = checked(block.code, title);
     const output = execute(javascript, title);
@@ -171,6 +171,18 @@ if (args.length) {
   if (!emittedFence) throw new Error("Missing emitted JavaScript fence");
   equal(emitted, emittedFence.code, "Emitted enum JavaScript");
   equal(execute(emittedFence.code, "emitted enum"), "csv json", "Emitted enum execution");
+
+  const numericFence = blocks.find((block) => block.lang === "js" && block.meta.includes("Emitted JavaScript for DeliveryCode"));
+  const numericSource = blocks.find((block) => block.meta.includes('title="enum-values.ts"'));
+  if (!numericFence || !numericSource) throw new Error("Missing numeric enum emit fence or source");
+  const numericEnum = numericSource.code.split("enum DeliveryName")[0] +
+    'console.log(Object.keys(DeliveryCode).join(","));\n';
+  equal(checked(numericEnum, "numeric enum"), numericFence.code, "Emitted numeric enum JavaScript");
+  equal(execute(numericFence.code, "numeric enum"), "0,8,9,Standard,Express,Overnight", "Numeric enum keys");
+  const tscFence = blocks.find((block) => block.lang === "text" && block.meta.includes("tsc output"));
+  if (!tscFence?.code.includes("error TS2345: Argument of type 'string' is not assignable to parameter of type 'Format'.")) {
+    throw new Error("Missing or wrong tsc diagnostic text");
+  }
 
   let testedExercises = 0;
   for (const exercise of exercises) {

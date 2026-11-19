@@ -1,4 +1,4 @@
-"""Verify this lesson's terminal transcript, quiz output, and exercise tests.
+"""Verify this lesson's transcript, Stepper states, update workflow, and exercises.
 
 Run from any directory with Python 3.13, Node.js, npm, zsh, and the repository's
 existing node_modules available. The npm lab needs registry access. All temporary
@@ -10,8 +10,10 @@ from __future__ import annotations
 import difflib
 from itertools import product
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -35,15 +37,17 @@ console.log(JSON.stringify(YAML.parse(fs.readFileSync(process.argv[1], 'utf8')))
 
 def check_terminal() -> None:
     source = (LESSON / "index.mdx").read_text()
-    fences = list(re.finditer(r"^```(\w+)[^\n]*\n(.*?)^```[ \t]*$", source, re.M | re.S))
+    illustrative = re.search(r'^```json[^\n]*\n(.*?)^```', source, re.M | re.S)
+    assert illustrative, "Missing illustrative manifest."
+    assert json.loads(illustrative.group(1))["dependencies"] == {"format-kit": "^2.4.1"}
+    laboratory = source.split("## Code laboratory\n", 1)[1].split("\n## Mental model", 1)[0]
+    fences = list(re.finditer(r"^```(\w+)[^\n]*\n(.*?)^```[ \t]*$", laboratory, re.M | re.S))
     commands: list[str] = []
     outputs: list[str] = []
     for position, fence in enumerate(fences):
-        if fence.group(1) == "json":
-            manifest = json.loads(fence.group(2))
-            assert manifest["dependencies"] == {"format-kit": "^2.4.1"}
         if fence.group(1) != "bash":
             continue
+        assert position + 1 < len(fences), "Terminal block is missing expected output."
         following = fences[position + 1]
         assert following.group(1) == "output", "Each terminal block needs expected output."
         commands.append(fence.group(2))
@@ -51,9 +55,24 @@ def check_terminal() -> None:
 
     assert commands, "No terminal blocks found."
     separator = "__SEMVER_LESSON_BLOCK_END__"
-    script = "\n".join(
-        command + f"\nprintf '%s\\n' '{separator}'\n" for command in commands
-    )
+    script = ""
+    for number, command in enumerate(commands, 1):
+        script += command
+        if number in (3, 4, 5):
+            # Capture the real file state without adding to the displayed transcript.
+            script += f"""
+node --input-type=commonjs <<'JS'
+const fs = require('node:fs');
+const manifest = require('./package.json');
+const lock = require('./package-lock.json');
+fs.writeFileSync('stepper-{number - 2}.json', JSON.stringify([
+  manifest.dependencies.semver,
+  lock.packages[''].dependencies.semver,
+  lock.packages['node_modules/semver'].version,
+]));
+JS
+"""
+        script += f"\nprintf '%s\\n' '{separator}'\n"
     before = set(LESSON.glob("semver-lab.*"))
     try:
         result = subprocess.run(
@@ -78,12 +97,91 @@ def check_terminal() -> None:
         created = set(LESSON.glob("semver-lab.*")) - before
         assert len(created) == 1, "Expected one disposable npm project."
         lab = created.pop()
+        check_stepper(source, lab)
         check_caret_model(lab)
         check_missing_lock(lab)
+        check_update_workflow(source, lab)
     finally:
         for path in set(LESSON.glob("semver-lab.*")) - before:
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
+
+
+def check_stepper(source: str, lab: Path) -> None:
+    stepper = re.search(r"<Stepper\b.*?</Stepper>", source, re.S)
+    assert stepper, "Missing state walkthrough."
+    states = re.findall(r"^```text\n(.*?)^```", stepper.group(), re.M | re.S)
+    assert len(states) == 3, "The walkthrough needs three file states."
+    for number, state in enumerate(states, 1):
+        expected = re.findall(r' = "([^"]+)"$', state, re.M)
+        actual = json.loads((lab / f"stepper-{number}.json").read_text())
+        assert expected == actual, f"Stepper state {number}: {expected} != {actual}"
+    print("Stepper: all three manifest, root requirement, and locked version states verified.")
+
+
+def check_update_workflow(source: str, lab: Path) -> None:
+    """Run the displayed workflow against a bounded range with an available update."""
+    practice = source.split("## In practice\n", 1)[1].split("\n## Design perspective", 1)[0]
+    block = re.search(r"^```bash[^\n]*\n(.*?)^```", practice, re.M | re.S)
+    assert block, "Missing copyable update workflow."
+    commands = [shlex.split(line) for line in block.group(1).splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+    assert [command[:2] for command in commands] == [
+        ["npm", "outdated"], ["npm", "update"], ["npm", "install"], ["npm", "audit"],
+    ]
+    project = lab / "update-workflow"
+    project.mkdir()
+    manifest_path = project / "package.json"
+    lock_path = project / "package-lock.json"
+    manifest_path.write_text(json.dumps({"name": "update-workflow", "version": "1.0.0",
+                                         "private": True}))
+    environment = {**os.environ, "npm_config_cache": str(lab / ".npm-cache"),
+                   "npm_config_update_notifier": "false", "npm_config_ignore_scripts": "true",
+                   "npm_config_fund": "false"}
+
+    def run(command: list[str], allowed: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+        command_env = {**environment, "npm_config_json": str(command[1] in ("outdated", "audit")).lower()}
+        result = subprocess.run(command, cwd=project, env=command_env,
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode in allowed, result.stdout + result.stderr
+        return result
+
+    run(["npm", "install", "--save-exact", "--no-audit", "semver@7.7.1"])
+    run(["npm", "pkg", "set", "dependencies.semver=>=7.7.1 <=7.7.2"])
+    run(["npm", "install", "--no-audit"])
+    manifest_before = manifest_path.read_bytes()
+    lock_before = lock_path.read_bytes()
+    # JSON output avoids depending on table spacing, timings, or today's latest release.
+    report = json.loads(run(commands[0], (1,)).stdout)
+    assert report["semver"]["current"] == "7.7.1", report
+    assert report["semver"]["wanted"] == "7.7.2", report
+    assert re.fullmatch(r"\d+\.\d+\.\d+", report["semver"]["latest"]), report
+    assert manifest_path.read_bytes() == manifest_before
+    assert lock_path.read_bytes() == lock_before
+
+    run(commands[1])
+    assert manifest_path.read_bytes() == manifest_before, "npm update changed the declaration."
+    assert lock_path.read_bytes() != lock_before, "npm update did not rewrite the lock."
+    lock = json.loads(lock_path.read_text())
+    assert lock["packages"][""]["dependencies"]["semver"] == ">=7.7.1 <=7.7.2"
+    assert lock["packages"]["node_modules/semver"]["version"] == "7.7.2"
+    assert json.loads((project / "node_modules/semver/package.json").read_text())["version"] == "7.7.2"
+
+    run(commands[2])
+    assert json.loads(manifest_path.read_text())["dependencies"]["semver"] == "7.7.3"
+    lock = json.loads(lock_path.read_text())
+    assert lock["packages"][""]["dependencies"]["semver"] == "7.7.3"
+    assert lock["packages"]["node_modules/semver"]["version"] == "7.7.3"
+    assert json.loads((project / "node_modules/semver/package.json").read_text())["version"] == "7.7.3"
+    manifest_before, lock_before = manifest_path.read_bytes(), lock_path.read_bytes()
+    result = run(commands[3], (0, 1))
+    audit = json.loads(result.stdout)
+    assert "error" not in audit, audit
+    vulnerabilities = audit["metadata"]["vulnerabilities"]["total"]
+    assert result.returncode == (1 if vulnerabilities else 0), audit
+    assert manifest_path.read_bytes() == manifest_before, "npm audit changed the manifest."
+    assert lock_path.read_bytes() == lock_before, "npm audit changed the lock."
+    print("Update workflow: outdated columns, in-range update, deliberate install, and audit verified.")
 
 
 def check_caret_model(lab: Path) -> None:
@@ -111,8 +209,6 @@ console.log(JSON.stringify(cases.map(([version, base]) => semver.satisfies(versi
 
 def check_missing_lock(lab: Path) -> None:
     """Confirm that npm ci cannot use node_modules as a replacement for a lock."""
-    import os
-
     manifest_before = (lab / "package.json").read_bytes()
     lock_path = lab / "package-lock.json"
     lock_before = lock_path.read_bytes()
@@ -125,7 +221,10 @@ def check_missing_lock(lab: Path) -> None:
                  "npm_config_update_notifier": "false"},
         )
         assert result.returncode != 0, "npm ci unexpectedly accepted a missing lock."
-        assert "existing package-lock.json" in result.stderr, result.stderr
+        # npm 12 wraps this message after "existing"; compare the diagnostic words.
+        diagnostic = " ".join(line.removeprefix("npm error ").strip()
+                              for line in result.stderr.splitlines())
+        assert "existing package-lock.json" in diagnostic, result.stderr
         assert not lock_path.exists(), "npm ci wrote a new lock."
         assert (lab / "package.json").read_bytes() == manifest_before
         print("Missing lock: npm ci rejects it without rewriting project files.")

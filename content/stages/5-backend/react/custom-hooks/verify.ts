@@ -3,8 +3,11 @@
 // Run from the repository root; setup and commands are documented in index.mdx.
 // Only React's real renderer runs hooks. The controlled clock replaces timer scheduling,
 // not React, and the same checks can run in jsdom or Chrome.
-import { readFileSync, rmSync } from 'node:fs';
+// jsdom lives in CUSTOM_HOOKS_VERIFY_DIR (default: os.tmpdir()/custom-hooks-verify).
+// Browser profiles and Vite caches use an isolated os.tmpdir() directory, removed on exit.
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { transform } from 'sucrase';
@@ -28,7 +31,10 @@ if (selectedId && !exercises.some((e) => e.id === selectedId && e.tests)) {
 }
 const labs = [...mdx.matchAll(/^```tsx title="([^"]+)"\n([\s\S]*?)\n```\n\n```output\n([\s\S]*?)\n```/gm)]
   .map((match) => ({ name: match[1].split('/')[0], code: match[2], expected: match[3] }));
-if (labs.length !== 4) throw new Error('Expected four complete laboratory modules and transcripts');
+const expectedLabs = ['toggle', 'counter', 'delayed', 'help', 'debug'];
+if (labs.length !== expectedLabs.length || labs.some((lab, i) => lab.name !== expectedLabs[i])) {
+  throw new Error('Expected four laboratory modules plus the debugging module, each with a transcript');
+}
 
 // Type-check the published modules in memory: no emitted files or shared build caches.
 const virtual = new Map(labs.map((lab) => [join(here, `__check_${lab.name}.tsx`), lab.code]));
@@ -227,7 +233,7 @@ async function runChecks(React, ReactDOM, data) {
         await act(() => hook.current.left.reset());
         equal(hook.current.left.count, 100);
         equal(hook.current.right.count, 15);
-      } else if (lab.name === 'delayed') {
+      } else if (lab.name === 'delayed' || lab.name === 'debug') {
         await click(container, 'Type r');
         transcript.push(`after r: draft=${container.querySelector('[data-draft]').textContent}; preview=${JSON.stringify(output())}`);
         await click(container, 'Type react');
@@ -236,6 +242,15 @@ async function runChecks(React, ReactDOM, data) {
         transcript.push(`after 299 ms: preview=${JSON.stringify(output())}`);
         await clock.advance(1);
         transcript.push(`after 300 ms: preview=${JSON.stringify(output())}`);
+        if (lab.name === 'debug') {
+          // Empty dependencies leave the preview stale; missing cleanup also leaks timers.
+          equal(output(), '');
+          await handle.unmount();
+          const hook = await mountHook(() => exports.useDelayedValue('start', 300));
+          equal(clock.pending(), 2); // Root Strict Mode replays setup without cleanup.
+          await hook.unmount();
+          equal(clock.pending(), 2);
+        }
       } else if (lab.name === 'help') {
         transcript.push(`initial=${output()}`);
         await click(container, 'Show help');
@@ -308,16 +323,17 @@ async function runChecks(React, ReactDOM, data) {
 
 if (args.includes('--browser')) {
   const { chromium } = await import('@playwright/test');
-  const profile = join(here, '.browser-check');
+  const scratch = mkdtempSync(join(tmpdir(), 'custom-hooks-browser-'));
+  const profile = join(scratch, '.browser-check');
   let browser;
   try {
-    // No dev server, generated site, network imports, or writes outside the lesson.
+    // Bundle in memory; browser and build scratch files stay outside the repository.
     const { build } = await import('vite');
     const source = `import * as React from 'react';\nimport * as ReactDOM from 'react-dom/client';\n(${runChecks.toString()})(React, ReactDOM, ${JSON.stringify(data)}).then(logs => { window.__checks = { logs }; }).catch(error => { window.__checks = { error: error.stack }; });`;
     const entry = join(here, '__virtual_browser_check.ts');
     const result = await build({
       configFile: false, root: here, publicDir: false, logLevel: 'silent',
-      cacheDir: join(here, '.vite-cache'),
+      cacheDir: join(scratch, '.vite-cache'),
       define: { 'process.env.NODE_ENV': JSON.stringify('development') },
       plugins: [{ name: 'lesson-checks', resolveId: (id) => id === entry ? entry : undefined, load: (id) => id === entry ? source : undefined }],
       build: { write: false, minify: false, lib: { entry, formats: ['iife'], name: 'LessonChecks' } },
@@ -334,12 +350,16 @@ if (args.includes('--browser')) {
     console.log(outcome.logs.join('\n'));
     console.log('Chrome: all requested checks passed');
   } finally {
-    if (browser) await browser.close();
-    rmSync(profile, { recursive: true, force: true });
+    try {
+      if (browser) await browser.close();
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }
 } else {
   const require = createRequire(import.meta.url);
-  const { JSDOM } = require('./.verification/node_modules/jsdom');
+  const verificationDir = process.env.CUSTOM_HOOKS_VERIFY_DIR || join(tmpdir(), 'custom-hooks-verify');
+  const { JSDOM } = require(join(resolve(verificationDir), 'node_modules/jsdom'));
   const dom = new JSDOM('<!doctype html><html lang="en"><body></body></html>', { url: 'http://localhost/' });
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;

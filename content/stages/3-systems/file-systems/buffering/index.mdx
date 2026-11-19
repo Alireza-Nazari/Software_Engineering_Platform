@@ -1,0 +1,769 @@
+---
+id: s3/file-systems/buffering
+code: "3.13.06"
+title: "Buffering: user-space buffers and the kernel page cache"
+description: "Trace file data through Python and kernel buffers, diagnose delayed output, and choose a buffering policy for visibility and throughput."
+stage: 3
+module: file-systems
+slug: buffering
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.1.0"
+updated: 2026-11-18
+syllabusItems: [S3-M03-I064]
+prerequisites:
+  - s3/file-systems/open-read-write-close
+  - s1/files-and-io/file-position-and-buffering
+related: [s1/files-and-io/standard-streams]
+usedLater: [s3/file-systems/fsync-and-durability]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [buffering, page-cache, file-io, flush, read-ahead, systems]
+objectives:
+  - "Trace a small file write through process memory, kernel memory, and storage."
+  - "Distinguish acceptance by a Python stream, visibility to a fresh reader, and durability."
+  - "Measure how buffering combines writes and fetches bytes ahead of reads."
+  - "Fix delayed or reordered output by choosing a flush boundary and one stream owner."
+  - "Choose a buffering policy using latency, memory, and throughput requirements."
+mastery:
+  recognize:
+    - "Identify the user-space buffer and kernel page cache in a file I/O diagram."
+  explain:
+    - "Explain why a fresh reader can see flushed bytes before those bytes are durable."
+  implement:
+    - "Write a status record and flush it before reporting that it is available."
+  debug:
+    - "Reproduce a missing-flush bug and detect a write that bypasses a buffered stream."
+  design:
+    - "Specify a flush policy with a maximum pending size and an explicit visibility deadline."
+  evaluate:
+    - "Separate evidence of fewer raw writes from claims about storage speed or crash safety."
+references:
+  - title: "io — Core tools for working with streams"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/io.html#io.TextIOWrapper
+    section: "BufferedWriter, BufferedReader, IOBase.flush, and TextIOWrapper"
+    version: "Python 3.13"
+    why: "Defines the stream boundaries exercised by the runnable experiments."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Built-in Functions: open"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/functions.html#open
+    section: "open: buffering, binary mode, and text mode"
+    version: "Python 3.13"
+    why: "Specifies the supported buffering settings without assuming a universal default size."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Page Cache"
+    author: The Linux kernel development community
+    type: docs
+    url: https://www.kernel.org/doc/html/v6.12/mm/page_cache.html#page-cache
+    section: "Page Cache"
+    version: "Linux 6.12 documentation"
+    why: "Establishes that ordinary Linux file reads and writes pass through the page cache."
+    free: true
+    offline: true
+    license: "GPL-2.0"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Documentation for /proc/sys/vm/"
+    author: The Linux kernel development community
+    type: docs
+    url: https://www.kernel.org/doc/html/v6.12/admin-guide/sysctl/vm.html#dirty-background-bytes
+    section: "dirty_background_bytes, dirty_bytes, dirty_expire_centisecs, and dirty_writeback_centisecs"
+    version: "Linux 6.12 documentation"
+    why: "Explains background writeback and why dirty memory cannot grow without limits."
+    free: true
+    offline: true
+    license: "GPL-2.0"
+    verified: true
+    verifiedAt: "2026-11-18"
+  - title: "Command line and environment: -u"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/using/cmdline.html#cmdoption-u
+    section: "1.1.3 Miscellaneous options: -u"
+    version: "Python 3.13"
+    why: "Documents unbuffered standard output and error, including the fact that stdin is unaffected."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples also under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-11-18"
+---
+
+## Why this matters
+
+A worker writes “finished” to a status file, but another program still reads an empty file and retries completed work. The worker must **flush**: send its pending output to the next layer. Flushing every tiny write can waste work, so we need to choose when to send each batch.
+
+## Where it fits
+
+[The file system calls](/learn/3-systems/file-systems/open-read-write-close/) introduced a **system call**, a request from a running program to the operating system. A **process** is a running instance of a program. [File position and buffering](/learn/1-python/files-and-io/file-position-and-buffering/) introduced **streams**, objects with operations such as `read()` and `write()`. Here we follow the bytes beyond those objects.
+
+<Figure caption="From stream operations to storage guarantees" alt="Python streams and file system calls feed buffering, then durability.">
+
+```mermaid alt="Python streams and file system calls feed buffering, which leads to durability."
+flowchart TB
+  P["Python streams"] -->|hold pending bytes| B["Buffering"]
+  S["File system calls"] -->|cross into the kernel| B
+  B -->|leaves the failure guarantee still unanswered| D["fsync and durability"]
+```
+
+<Fragment slot="guide">
+The diagram has four components: Python streams, file system calls, buffering, and durability. Read it from top to bottom. Streams hold pending bytes and file system calls cross into the kernel, and both meet at buffering. Buffering then leaves open the question that fsync and durability answers, namely which failures the data survives. The layout shows that this lesson joins the two prerequisites and prepares the failure guarantees of the next lesson.
+</Fragment>
+</Figure>
+
+**Durability** means surviving a specified failure, such as loss of power. The next lesson, [fsync and durability](/learn/3-systems/file-systems/fsync-and-durability/), teaches how to request and assess that guarantee. This lesson establishes why an ordinary flush does not provide it.
+
+## Intuitive explanation
+
+Imagine a clerk collecting receipts in a tray. Carrying one receipt downstairs takes nearly as much effort as carrying eight. Waiting for a batch saves trips, but someone downstairs cannot inspect a receipt that is still in the tray.
+
+The tray corresponds to memory inside your program. A trip corresponds to handing bytes to the next layer. An explicit `flush()` asks for the pending batch to move now. The destination may have its own tray; finishing one trip does not finish every trip.
+
+Try that first with two objects in memory. `BytesIO` is a byte destination held in memory. `BufferedWriter` wraps that destination and collects bytes before forwarding them. The prefix `b` in `b"OK"` makes a byte string. `getvalue()` returns the destination's contents.
+
+```python run title="One tray and its destination"
+import io
+
+with io.BytesIO() as destination:
+    with io.BufferedWriter(destination, buffer_size=8) as writer:
+        writer.write(b"OK")
+        print("before:", destination.getvalue())
+        writer.flush()
+        print("after:", destination.getvalue())
+```
+
+```output
+before: b''
+after: b'OK'
+```
+
+After `write()`, the wrapper holds `OK`, but the destination is empty. After `flush()`, the destination holds `OK`. Everything here stays inside the program's memory. No operating system file access is involved.
+
+## Core explanation
+
+### Two owners of temporary memory
+
+> A write acknowledges acceptance at one layer; inspect the next layer before claiming visibility.
+
+The wrapper above keeps two bytes while it waits for more. That temporary holding space is a **buffer**. **Buffering** collects output or fetches extra input so that several small operations can share one larger transfer.
+
+**User space** is where application code runs. A Python file buffer belongs to that process. The **kernel** is the part of the operating system that manages resources and handles system calls.
+
+A **cache** keeps data for reuse. The kernel's **page cache** keeps file contents in memory. Several programs can read the same cached contents through the file interface. It also holds file changes waiting to reach storage.
+
+These examples use ordinary local files with **blocking I/O**. I/O means input or output; a blocking operation may wait until it can proceed.
+
+<Callout type="deeper" title="Which files follow this path?">
+The kernel diagrams describe ordinary cached file access on Linux. Device files, remote file systems, and modes that bypass the cache can behave differently. The native examples below run on macOS; they demonstrate Python's buffering and file visibility, without measuring Linux kernel internals.
+</Callout>
+
+For a small buffered write:
+
+1. Your call gives bytes to a Python stream. It can return after accepting them into process memory.
+2. The stream later passes pending bytes to its **raw file layer**, which makes operating system requests without another Python buffer.
+3. For ordinary cached file I/O, the kernel updates cached file contents. Fresh reads can obtain those contents from memory.
+4. The kernel eventually transfers modified contents toward storage. This transfer is **writeback**.
+
+A cached region is **dirty** when it contains changes still requiring writeback. It is **clean** when it has no outstanding modifications to write back. Clean cached data can remain useful for later reads.
+
+If a fresh reader gets `OK`, the bytes are **visible** to that reader. **Visibility** means another reader can obtain the new data. It does not tell us whether the bytes will survive power loss. Compare what each observation tells us:
+
+| Observation | What it establishes | What it does not establish |
+|---|---|---|
+| Buffered `write()` returned | The stream accepted the data | A separate reader can already see it |
+| File `flush()` returned successfully | Pending Python output reached the underlying file interface | Power-loss durability |
+| A fresh local reader obtained the bytes | The file interface exposes those bytes | The read came from physical storage |
+| Successful stream `close()` | Pending output was flushed and the stream closed | An explicit durability guarantee |
+
+For example, a reader may have already fetched the old word `waiting`. Flushing a writer's replacement text cannot update that reader's private copy. Open a fresh reader when testing whether the writer's bytes have reached the file interface.
+
+### Choose when to hand over a batch
+
+To publish `ready` now, flush after writing it. That update is a **record**, one application-level item. To export a million rows, collecting several records per transfer may save work. These choices control how long Python holds output.
+
+A **binary stream** handles bytes. A **text stream** handles strings and uses an **encoding**, a rule for converting text to bytes. **Block buffering** groups bytes into chunks. **Line buffering** flushes text when a write includes `\n` (newline) or `\r` (carriage return). **Unbuffered binary I/O** removes Python's binary buffer. These choices leave ordinary kernel caching in place.
+
+| Python 3.13 setting | Meaning |
+|---|---|
+| Omit `buffering` | Use the default policy: a binary buffer of the file's `st_blksize` when the platform reports one above 1, otherwise `io.DEFAULT_BUFFER_SIZE` (8192 bytes in Python 3.13) |
+| `buffering=N`, with `N > 1` | Request an N-byte binary buffer; text has an additional wrapper |
+| Text mode with `buffering=1` | Flush when a write contains `\n` or `\r` |
+| Binary mode with `buffering=0` | Use raw binary I/O; check transfer counts |
+| `stream.flush()` | Explicitly forward pending output |
+
+The [Python `open()` reference](https://docs.python.org/3.13/library/functions.html#open) defines these settings. On the machine used here (CPython 3.13.1, macOS), `io.DEFAULT_BUFFER_SIZE` is 8192 but the file system reports `st_blksize` 4096, so `open(path, "wb")` gets a 4096-byte buffer. Check both on your own system before predicting when an unflushed write appears. Two bytes in an eight-byte buffer can wait all night if nothing triggers a flush. Buffer capacity does not set a time limit.
+
+<Callout type="deeper" title="Capacity is not an exact transfer size">
+A buffer need not send data as soon as it becomes exactly full. It may wait until the next write needs room. Large writes may pass straight through. The eight-byte examples below show the behavior observed on the stated Python versions.
+</Callout>
+
+| Goal | Wrong approach | Reliable approach |
+|---|---|---|
+| Publish a status record | Sleep and hope the buffer empties | Flush before announcing availability |
+| Display progress without a newline | Assume line buffering will trigger | Use `print("ready", end="", flush=True)` |
+| Make a fast export | Flush every byte | Keep normal buffering and flush at meaningful boundaries |
+| Survive a crash | Treat flush or close as proof | Define a durability requirement and use the next lesson's protocol |
+
+## Diagrams and flows
+
+<Figure caption="The ordinary local-file write path" alt="Application text and binary buffers sit in process memory. A raw file interface crosses into the kernel page cache, which later writes back to storage.">
+
+```mermaid alt="Top to bottom: text wrapper, binary buffer, raw file interface, kernel page cache, and storage."
+flowchart TB
+  subgraph U["Process memory: user space"]
+    T["Text wrapper"] -->|encoded bytes| B["Binary buffer"]
+    B -->|pending batch| R["Raw file interface"]
+  end
+  subgraph K["Kernel memory"]
+    C["Page cache"]
+  end
+  R -->|write system call| C
+  C ==>|writeback| D[("Storage")]
+```
+
+<Fragment slot="guide">
+**Components:** process-owned wrappers, raw interface, kernel cache, storage. **How information moves:** bytes travel downward. **What each step means:** encoding produces bytes, flushing forwards them, writeback transfers cached changes. **Why this layout:** memory ownership separates publication from persistence. **Simplification:** binary files skip the text wrapper; device caches are omitted. See Linux's [Page Cache](https://www.kernel.org/doc/html/v6.12/mm/page_cache.html).
+</Fragment>
+</Figure>
+
+Predict what a new reader sees before advancing each step. The trace assumes an initially empty file, an eight-byte Python buffer, and no background writeback until step 3. It is a teaching schedule, not a timing promise.
+
+<Stepper title="Where are the two bytes now?">
+<Step title="1. The writer accepts OK">
+
+| Location | State after the small write |
+|---|---|
+| Writer's pending buffer | `OK` |
+| Kernel's file view | Empty |
+| Storage's file contents | Empty |
+| Fresh reader | Gets no bytes |
+
+The writer has accepted two bytes. No request has yet handed them to the kernel.
+</Step>
+<Step title="2. The writer flushes">
+
+| Location | State after a successful flush |
+|---|---|
+| Writer's pending buffer | Empty |
+| Kernel's file view | `OK`, dirty |
+| Storage's file contents | Still empty in this schedule |
+| Fresh reader | Gets `OK` |
+
+Visibility changes because the kernel now holds the bytes. The reader does not need to wait for a storage read to obtain them.
+</Step>
+<Step title="3. Writeback completes">
+
+| Location | State after writeback, with no intervening write |
+|---|---|
+| Writer's pending buffer | Empty |
+| Kernel's file view | `OK`, clean |
+| Storage's file contents | `OK` accepted by the storage stack |
+| Fresh reader | Still gets `OK` |
+
+The reader's result is unchanged. That is why reading your data back cannot prove a power-loss guarantee; hardware and synchronization details still matter.
+</Step>
+</Stepper>
+
+<Figure caption="A cached region moves through writeback, which can also fail" alt="Clean cached data becomes dirty after a write, enters writeback, and becomes clean after successful completion with no intervening write. A newer write leaves pending data; a failed writeback requires error handling.">
+
+```mermaid alt="A clean region becomes dirty, then enters writeback; completion, newer writes, and errors lead to different outcomes."
+flowchart TB
+  C["Clean"] -->|new write| D["Dirty"]
+  D -->|start writeback| W["Writeback in progress"]
+  W -->|success; no newer write| C
+  W -->|newer changes pending| D
+  W -->|failure| E["Record and handle error"]
+```
+
+<Fragment slot="guide">
+**Components:** one cached region and its outcomes. **How information moves:** arrows denote events, not byte transfers. **What each step means:** writes create work; completion resolves only the version sent. **Why this layout:** the return arrow exposes newer changes. **Simplification:** dirty and writeback flags can coexist.
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="Clean does not mean durable">
+This diagram tracks outstanding work, not exact kernel flags. Linux tracks dirty data and writeback separately; a region can change while an earlier version is being written. An error does not promise an automatic retry. Storage devices can also have their own caches. These details are why reading the bytes back, or observing completed writeback, is not a complete durability test. See Linux's [writeback and error handling](https://docs.kernel.org/6.12/filesystems/vfs.html#handling-errors-during-writeback).
+</Callout>
+
+## Code laboratory
+
+Outputs were rechecked on **2026-11-18 with CPython 3.13.1 on macOS** and **Pyodide CPython 3.14.2**. Cells and exercise solutions pass **mypy 2.4.1 `--strict`**. Temporary files are removed afterward.
+
+<Callout type="deeper" title="Browser files stay in memory">
+In the browser, the file example uses a virtual file system: file operations backed by browser memory. Run native Python to investigate your operating system's files. Browser results do not measure a host kernel's page cache or physical storage.
+</Callout>
+
+### Minimal: observe a fresh reader
+
+Keep the file open while another file object reads it. This distinguishes flushing from closing.
+
+```python run title="Visibility before and after flush"
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(dir=".") as directory:
+    path = Path(directory) / "status.bin"
+    with path.open("wb", buffering=8) as writer:
+        print("accepted:", writer.write(b"OK"))
+        print("before flush:", path.read_bytes())
+        writer.flush()
+        print("after flush:", path.read_bytes())
+    print("after close:", path.read_bytes())
+```
+
+```output
+accepted: 2
+before flush: b''
+after flush: b'OK'
+after close: b'OK'
+```
+
+**Execution flow.** Every `read_bytes()` opens a new reader. Before the flush, each reader finds an empty file. After the flush, it gets `OK`. Closing leaves the same visible contents. This checks visibility while the writer stays open.
+
+### Intermediate: count transfers instead of timing them
+
+The next destination counts calls instead of writing a file. This is a **test double**, a small replacement that makes behavior easy to observe. It accepts every byte it receives. The `Buffer` type annotation accepts objects such as `bytes` and `bytearray`; `memoryview()` lets us read their bytes.
+
+```python run title="Four application writes, one raw transfer"
+import io
+from collections.abc import Buffer
+
+class CountingSink(io.RawIOBase):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+        self.data = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Buffer) -> int:
+        chunk = bytes(memoryview(data))
+        self.calls += 1
+        self.data.extend(chunk)
+        return len(chunk)
+
+for flush_each in (True, False):
+    raw = CountingSink()
+    with io.BufferedWriter(raw, buffer_size=8) as writer:
+        for _ in range(4):
+            writer.write(b"ab")
+            if flush_each:
+                writer.flush()
+        print("before final flush:", raw.calls)
+        writer.flush()
+        print("each:" if flush_each else "batch:", raw.calls, bytes(raw.data))
+```
+
+```output
+before final flush: 4
+each: 4 b'abababab'
+before final flush: 0
+batch: 1 b'abababab'
+```
+
+**Execution flow.** Flushing each write causes four transfers. Batching fills the eight-byte buffer and sends it once on flush. Both deliver identical bytes. These are test-double calls, not measured storage requests or a speedup ratio.
+
+### Advanced: a reader fetches ahead
+
+Ask for `AB`, and the reader fetches all eight bytes from this source. It saves `CDEFGH` for later. That saved data is a **read-ahead buffer**. The **logical stream position** is where the next application read starts. Compare it with how far the underlying stream has moved.
+
+```python run title="Two bytes requested, eight fetched"
+import io
+
+with io.BytesIO(b"ABCDEFGH") as raw:
+    with io.BufferedReader(raw, buffer_size=8) as reader:
+        print(reader.read(2))
+        print("logical / raw:", reader.tell(), raw.tell())
+        print(reader.read(2))
+        print("logical / raw:", reader.tell(), raw.tell())
+```
+
+```output
+b'AB'
+logical / raw: 2 8
+b'CD'
+logical / raw: 4 8
+```
+
+**Common mistake.** Reading directly from `raw` now would start after `H`, skipping `EFGH` still held by `reader`. Keep reading through `reader` to get those bytes. Read-ahead size depends on the stream; eight bytes is the observed size here.
+
+### Advanced: line buffering has a trigger
+
+Write `working` first, then finish its line. `TextIOWrapper` converts strings to bytes. Here it also supplies the line-buffering policy selected by opening a text file with `buffering=1`. An in-memory destination lets us inspect the bytes after each step.
+
+```python run title="A partial status line waits"
+import io
+
+with io.BytesIO() as destination:
+    with io.TextIOWrapper(
+        destination, encoding="utf-8", newline="\n", line_buffering=True
+    ) as status:
+        status.write("working")
+        print("partial:", destination.getvalue())
+        status.write("\n")
+        print("line:", destination.getvalue())
+        print("done", end="", file=status, flush=True)
+        print("final:", destination.getvalue())
+```
+
+```output
+partial: b''
+line: b'working\n'
+final: b'working\ndone'
+```
+
+**Alternative implementations.** Use line buffering for complete progress lines. Use explicit flushing for partial lines or groups of records. The last call publishes `done` without a newline because `flush=True` supplies the missing trigger.
+
+### Real world: prevent a stuck job monitor
+
+A worker's status file stays blank until exit, making a healthy job look stalled. Publish complete lines before returning, and test visibility **inside** the writer's lifetime; testing after close hides the bug.
+
+```python run title="Publish while the caller keeps the file open"
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+def publish_status(stream: io.TextIOBase, message: str) -> None:
+    stream.write(message + "\n")
+    stream.flush()
+
+with TemporaryDirectory(dir=".") as directory:
+    path = Path(directory) / "progress.txt"
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        publish_status(stream, "working")
+        print("monitor:", path.read_text(encoding="utf-8").strip())
+        print("writer still open:", not stream.closed)
+        publish_status(stream, "done")
+        print("records:", path.read_text(encoding="utf-8").splitlines())
+```
+
+```output
+monitor: working
+writer still open: True
+records: ['working', 'done']
+```
+
+**Execution flow.** Each fresh read models a monitor polling a local file. The publisher borrows the stream without closing it and lets failures propagate. Assume validated single-line messages; the debugging exercise guards this contract with regression tests. This demonstrates visibility; records can still arrive in pieces and are not guaranteed durable.
+
+### Debugging: find the bypass
+
+This deliberately buggy branch writes through two layers. Predict the destination order before running it.
+
+```python run title="A later raw write overtakes a buffered write"
+import io
+
+for use_raw in (True, False):
+    with io.BytesIO() as raw:
+        with io.BufferedWriter(raw, buffer_size=8) as writer:
+            writer.write(b"A")
+            if use_raw:
+                raw.write(b"B")  # BUG: bypass the pending A.
+            else:
+                writer.write(b"B")
+            writer.flush()
+            print("mixed:" if use_raw else "one owner:", raw.getvalue())
+```
+
+```output
+mixed: b'BA'
+one owner: b'AB'
+```
+
+Use this procedure for reordered output:
+
+1. List pending bytes at each layer: `A` waits in the wrapper.
+2. Find the first bypass: `raw.write(b"B")` moves `B` immediately.
+3. Route both writes through `writer`; check `AB` before close.
+4. Keep that ordering assertion as a regression check.
+
+<Figure caption="Reordered output over time" alt="Timeline of the writer buffer and the destination. A is written into the writer buffer, B goes directly to the destination, then a flush moves A, so the destination holds B then A.">
+
+```mermaid alt="Sequence of four steps showing A waiting in the writer buffer while B reaches the destination first."
+sequenceDiagram
+  participant W as Writer buffer
+  participant R as Raw destination
+  Note over W: write A, so A is pending
+  Note over R: raw write B, so destination is B
+  W->>R: flush sends A
+  Note over R: destination is B then A
+```
+
+<Fragment slot="guide">
+Time runs downward. The writer buffer first accepts `A` and holds it. The raw destination then receives `B` directly, because the bug bypassed the buffer. When the flush finally happens, the buffer hands `A` to the destination after `B`, so the destination holds `BA` instead of `AB`.
+</Fragment>
+</Figure>
+
+The same bug occurs with `os.write()` on a **file descriptor**, an integer handle for an open file.
+
+## Mental model
+
+**A successful write means “this layer accepted it.” Ask which layer.**
+
+Keep three questions separate: does Python hold `OK`, can a fresh reader get `OK`, and will `OK` survive the failure we care about? The diagrams show one batch at a time. Real systems can write one batch while collecting another.
+
+## How it works underneath
+
+### Inspect the actual wrapper chain
+
+This native command creates temporary files and prints their runtime types. `.buffer` exposes the binary wrapper; `.raw` exposes its underlying file object. Inspecting them is useful; mixing writes through them is hazardous.
+
+```bash title="Inspect CPython's file layers"
+python3 - <<'PY'
+from tempfile import TemporaryFile
+
+with TemporaryFile(mode="w+", encoding="utf-8") as stream:
+    print(type(stream).__name__)
+    print(type(stream.buffer).__name__)
+    print(type(stream.buffer.raw).__name__)
+with TemporaryFile(mode="w+b", buffering=0) as raw:
+    print("unbuffered:", type(raw).__name__)
+PY
+```
+
+```text title="File-layer inspection output, CPython 3.13.1 on macOS"
+TextIOWrapper
+BufferedRandom
+FileIO
+unbuffered: FileIO
+```
+
+`w+` allows reading and writing, hence `BufferedRandom`; write-only files use `BufferedWriter`. These are CPython types, not requirements for every implementation. `FileIO.write()` makes one system call: its returned count can be smaller than requested, a **partial write**. Buffered writers handle such retries for blocking streams. See the [raw I/O contract](https://docs.python.org/3.13/library/io.html#io.FileIO).
+
+### Count transfers on a real file
+
+The earlier laboratory counted raw writes on an in-memory double. This version uses a real file on disk. `CountingRaw` is `io.FileIO`, the raw layer that issues one operating-system `write` per call, with a counter added. Passing it to `BufferedWriter` with the same buffer size that `open()` picks reproduces the default policy.
+
+```python title="1,000 small writes to a real file"
+import io, os, tempfile
+
+class CountingRaw(io.FileIO):
+    calls = 0
+    def write(self, b):
+        CountingRaw.calls += 1
+        return super().write(b)
+
+def run(buffered):
+    CountingRaw.calls = 0
+    path = os.path.join(tempfile.mkdtemp(), "log.bin")
+    raw = CountingRaw(path, "wb")
+    size = os.fstat(raw.fileno()).st_blksize
+    f = io.BufferedWriter(raw, buffer_size=size) if buffered else raw
+    for _ in range(1000):
+        f.write(b"x" * 10)
+    f.close()
+    return CountingRaw.calls, os.path.getsize(path)
+
+print("buffering=0 ", run(False))
+print("default     ", run(True))
+```
+
+```text title="Output, CPython 3.13.1 on macOS (st_blksize 4096)"
+buffering=0  (1000, 10000)
+default      (3, 10000)
+```
+
+Both files hold 10,000 bytes. The unbuffered stream made 1,000 raw writes; the default stream made 3 (4096 + 4096 + 1808 bytes). Each raw write is one system call, so batching cut kernel crossings by a factor of about 300.
+
+To see the same effect at the kernel boundary, Linux offers `strace`. Save the loop as `script.py` using `open("out.bin", "wb", buffering=0)` and then again with the default, and run:
+
+```bash title="Count write system calls on Linux (not run on this macOS machine)"
+strace -f -e trace=write -c python3 script.py
+```
+
+The `-c` summary lists a `write` row whose `calls` column should be near 1,000 for `buffering=0` and a handful for the default, plus a few writes by the interpreter itself. This lesson was written on macOS, so the Python run above is the verified evidence and the `strace` numbers are for you to confirm. On macOS the equivalent tool, `dtruss`, requires changing System Integrity Protection, so we do not rely on it.
+
+### Why batching helps
+
+For a simplified calculation, suppose an application produces 1,024 records of 16 bytes each. That is 16,384 bytes. Sending each record separately requires 1,024 transfers. Packing them into full 4,096-byte batches requires four transfers: 256 records fit in each batch. The calculation assumes full transfers and no intermediate flushes.
+
+A system call takes work even when it carries one tiny record. Batching shares that cost across several records. The bytes still have to move; we have reduced the number of trips.
+
+**Throughput** is data processed per unit time. **Latency** is how long one operation or record waits. Larger batches can improve throughput while increasing the latency of the first record in each batch. They also consume memory per open stream. Increasing a buffer cannot remove a slow destination's long-term capacity limit.
+
+### Read caches and writeback
+
+Read a file twice, and the second read may find its bytes already in the kernel's page cache, avoiding storage access. The kernel caches file regions: separate opens of the same file can share cached contents. Python's read buffer holds a separate process-owned copy. Linux can also fetch ahead from storage; that kernel read-ahead is distinct from `BufferedReader` fetching extra bytes from its raw stream.
+
+Now imagine producing file data faster than storage can accept it. Dirty cached data accumulates. The kernel writes some in the background and can slow writers when too much builds up. Slowing producers this way is **backpressure**. Linux exposes thresholds in its [dirty-memory controls](https://www.kernel.org/doc/html/v6.12/admin-guide/sysctl/vm.html).
+
+<Callout type="deeper" title="Writeback is not a deadline">
+Linux has controls for dirty-data age and periodic writeback. They do not promise that every byte reaches durable storage within a fixed number of seconds. They also cannot send bytes still waiting in a Python buffer. Keep application flushing and kernel writeback separate when setting a deadline.
+</Callout>
+
+### Errors can arrive at a later boundary
+
+Suppose Python accepts `OK`, then the file system runs out of space. The first call may have succeeded because it only filled Python's buffer. A later flush or close can report the write error. Keep error handling around the whole `with` block, including its exit. Report publication success only after flushing succeeds.
+
+If the process ends without flushing, its pending bytes may vanish. If it already sent the bytes to the kernel, ending that writer does not erase the kernel's copy. A power failure can still lose that copy. Closing a stream and surviving power loss require different guarantees.
+
+<Callout type="deeper" title="One bypass does not bypass every layer">
+Python's `buffering=0` removes its binary buffer. `TextIOWrapper(write_through=True)` forwards text writes immediately to its underlying binary stream, which may itself buffer. Neither setting asks the operating system to bypass its page cache. The [stream documentation](https://docs.python.org/3.13/library/io.html#io.TextIOWrapper) specifies the text boundary.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="`write()` means readers see it">
+A buffered write can return while bytes remain in process memory. Flush at the publication boundary, then test with a fresh reader.
+</Callout>
+
+<Callout type="misconception" title="Read-back proves persistence">
+A read can obtain the new contents from kernel memory. Visibility and power-loss durability need different evidence.
+</Callout>
+
+<Callout type="misconception" title="A newline always flushes my file">
+Newline-triggered flushing depends on line buffering. Ordinary redirected output can use a different policy; partial lines need an explicit boundary too.
+</Callout>
+
+<Callout type="misconception" title="Unbuffered skips the kernel cache">
+Python's unbuffered mode concerns Python's stream. Ordinary operating system file caching remains in the path.
+</Callout>
+
+<Callout type="misconception" title="The biggest buffer is always fastest">
+Larger buffers consume more memory and can delay visible progress. Once transfers are large enough, another bottleneck may dominate.
+</Callout>
+
+<Callout type="still-confused" title="Ask which failure loses the receipt">
+Draw three columns: process memory, kernel memory, and storage. After the first step of the trace, killing the writer loses its pending `OK`. After the second step, killing only that writer does not remove the kernel's copy. Losing system power is a different test. Locate the newest copy before predicting what survives.
+</Callout>
+
+## In practice
+
+For exports, keep normal buffering and close the file explicitly with `with`. For progress messages, define when users should see each update. A human waiting for a prompt needs a shorter delay than a batch export needs for each row.
+
+**Standard output** is the program's normal output stream; **standard error** carries diagnostics. **Standard input** is the stream a program reads for input. When standard output is a terminal, Python line-buffers it, so each line appears at once. When it is a pipe or redirected file, as under `docker logs`, `nohup`, or `| tee`, Python uses block buffering and holds output until the buffer fills or the program exits. This is the most common real buffering bug: logs that appear all at once, or never before a crash.
+
+A script that prints "working", sleeps two seconds, then prints "done" shows the difference. A second program, `ts.py`, reads its input line by line and prints each line with the seconds elapsed since it started:
+
+```python title="ts.py: stamp each line on arrival"
+import sys, time
+t = time.time()
+for line in sys.stdin:
+    print(f"{time.time()-t:.0f}s  {line.strip()}", flush=True)
+```
+
+```bash title="Pipe a slow script through ts.py (macOS/Linux)"
+python3 -c 'import time; print("working"); time.sleep(2); print("done")' | python3 ts.py
+python3 -u -c 'import time; print("working"); time.sleep(2); print("done")' | python3 ts.py
+```
+
+```text title="Output, CPython 3.13.1 on macOS"
+2s  working
+2s  done
+0s  working
+2s  done
+```
+
+In the first run, "working" waited in the writer's buffer for two seconds and arrived together with "done". In the second run, `-u` made standard output unbuffered, so "working" arrived at once. Setting `PYTHONUNBUFFERED=1` gives the same result as `-u`, and `print(..., flush=True)` fixes a single call. The [command-line reference](https://docs.python.org/3.13/using/cmdline.html#cmdoption-u) defines the option's scope: it affects standard output and standard error, not files you open yourself or standard input.
+
+**Performance.** Measure bytes, transfer counts, and completion time separately. A **warm-cache read** uses data already cached in memory. Its elapsed time does not measure storage speed alone.
+
+**Concurrency.** CPython binary buffers lock their internal state; text wrappers are not thread-safe. Neither makes a multi-call record indivisible. Give the stream one owner, or lock around the whole record. A flush does not wait for a reader to process it. See [thread safety](https://docs.python.org/3.13/library/io.html#multi-threading).
+
+**Security.** A secret can sit in several memory copies. Flushing is a transfer operation, not secure erasure. Avoid recording secrets in the first place.
+
+**When not to tune.** A small configuration file rarely needs a custom buffer size. Start with the standard library's defaults. Investigate buffering when measurements show excessive small transfers or when readers observe output too late.
+
+## Design perspective
+
+Suppose you flush every 100 records. Twelve arrive, and then traffic stops. Those twelve can wait forever. Choose when readers need the data before choosing the buffer capacity.
+
+| Policy | Benefit | Cost or limitation |
+|---|---|---|
+| Default buffering, close at completion | Simple bulk output | Intermediate progress may wait |
+| Flush each logical record | Predictable publication boundary | More transfers for tiny records |
+| Flush by size or deadline | Batches busy traffic and flushes quiet partial batches | Needs a timer; blocking I/O can still delay completion |
+| Raw binary I/O | Direct control of each request | Caller handles transfer counts; kernel caching remains |
+
+<Figure caption="Select an output policy from the reader's needs" alt="Wait until completion, flush each urgent record, or batch by size and deadline.">
+
+```mermaid alt="Choose defaults for completion-only reads, per-record flushing for urgent updates, or size-and-deadline batching otherwise."
+flowchart TB
+  Q{"Readers need output<br/>before completion?"} -->|no| D["Default buffering<br/>and explicit close"]
+  Q -->|yes| U{"Updates sparse<br/>or urgent?"}
+  U -->|yes| F["Flush each logical record"]
+  U -->|no| B["Batch by size<br/>or deadline"]
+```
+
+<Fragment slot="guide">
+**Components:** timing questions and three policies. **How information moves:** follow yes/no arrows. **What each step means:** decide urgency before batching. **Why this layout:** buffer size follows reader needs. Leaves connect to [default buffering](/learn/1-python/files-and-io/file-position-and-buffering/), [progress output](/learn/1-python/files-and-io/standard-streams/), and the [batching exercise](#exercises). **Simplification:** assess durability separately.
+</Fragment>
+</Figure>
+
+For a job monitor, set a target: “publish completed status lines within 200 milliseconds under normal load.” Also cap pending bytes. Start a timer when the first record enters an empty batch. New records must not keep resetting that timer, or the oldest record could wait too long.
+
+A timer or an **event loop**, a mechanism that schedules work in response to events, must run even when no new records arrive. When the timer expires, flush the partial batch. Flush the last batch during normal shutdown too.
+
+<Callout type="deeper" title="Starting a flush is not finishing it">
+A timer schedules an attempt. Other work or a slow destination can delay completion. For a 200-millisecond target, trigger the flush earlier and measure arrival-to-publication time under load. A newline is a **delimiter**, a marker separating records. A reader may see part of a record before its newline arrives. It must keep that part and wait for the delimiter before treating the record as complete.
+</Callout>
+
+This policy belongs at the component that owns output. Scattering flush calls among unrelated callers makes the latency promise hard to audit. It can also defeat batching unpredictably.
+
+<Callout type="design" title="The review question">
+“Who must see these bytes, by when, and which failure must they survive?” Require separate answers for visibility, throughput, and durability.
+</Callout>
+
+## Exercises
+
+Predict first, then run the experiments. The debugging and coding tasks test publication while the stream remains open.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+Remember the three locations: user-space buffer, kernel page cache, and storage. Dirty means modified data still needs writeback; clean means no modifications are pending for that region.
+
+| Operation | Boundary to remember |
+|---|---|
+| `writer.write(data)` | Stream accepts data |
+| `writer.flush()` | Pending output moves to the underlying destination |
+| `writer.close()` | Flushes and closes; errors still matter |
+| `print("ready", flush=True)` | Flushes the selected text output stream |
+| `open(path, "wb", buffering=0)` | Raw Python binary access |
+
+### Rules, questions, and connections
+
+Use one owner per stream, make publication boundaries explicit, and check errors before announcing success. Keep acceptance, visibility, and durability separate in names and documentation.
+
+Interview practice: why can four writes produce one raw transfer? Because the wrapper batches bytes. Why can a fresh reader see data that is not durable? Because it can read kernel memory. Why can a one-byte read move the raw position farther? Because a wrapper fetches ahead.
+
+[Standard streams](/learn/1-python/files-and-io/standard-streams/) applies these policies to terminal output and redirection. [The next lesson](/learn/3-systems/file-systems/fsync-and-durability/) adds the failure guarantees that successful flushing alone cannot establish.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Draw the three storage locations and predict what a fresh reader sees before and after flushing.
+- Fix a publication bug without closing a caller-owned stream or bypassing its buffer.
+- Choose a batching policy and explain its visibility deadline, memory cost, and durability limits.
+
+</Checkpoint>
+
+<MasteryChecklist />

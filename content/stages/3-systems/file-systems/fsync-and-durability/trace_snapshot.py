@@ -30,7 +30,7 @@ def main() -> None:
 
         with patch("os.fsync", observed_sync), patch("os.replace", observed_replace):
             replace_snapshot(target, b"new")
-        print("Caller may acknowledge under the supported storage contract")
+        print("On Linux, settings.txt is ready to acknowledge using the fsync(2) rules")
 
 
 if __name__ == "__main__":

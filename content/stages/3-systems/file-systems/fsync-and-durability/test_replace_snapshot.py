@@ -2,12 +2,16 @@
 
 import os
 import stat
+import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from replace_snapshot import replace_snapshot
+from full_sync_macos import main as macos_main
 
 
 class SnapshotTests(unittest.TestCase):
@@ -64,6 +68,77 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"old")
         self.assert_no_temporary_files()
 
+    def test_failed_pages_model_requires_a_fresh_snapshot(self) -> None:
+        """Model discarded writeback pages; do not induce a real disk failure."""
+        payload = b'{"theme":"dark"}\n'  # The application's retained copy.
+        native_sync = os.fsync
+        failed_inode: int | None = None
+        failed_fd: int | None = None
+        saved: dict[int, bytes] = {}
+        names: list[Path] = []
+        events: list[str] = []
+
+        def sync_with_discarded_pages(fd: int) -> None:
+            nonlocal failed_inode, failed_fd
+            info = os.fstat(fd)
+            if stat.S_ISDIR(info.st_mode):
+                events.append("directory sync")
+                native_sync(fd)
+                return
+            if info.st_ino == failed_inode:
+                # The model has no dirty pages left: success saves nothing.
+                events.append("empty retry")
+                return
+            temporary, = self.target.parent.glob(".snapshot-*")
+            names.append(temporary)
+            self.assertEqual(temporary.read_bytes(), payload)
+            events.append("file sync")
+            if failed_inode is None:
+                failed_inode = info.st_ino
+                failed_fd = os.dup(fd)  # Keep the failed inode alive for the test.
+                self.addCleanup(os.close, failed_fd)
+                raise OSError("modeled writeback failure: pages marked clean")
+            native_sync(fd)
+            saved[info.st_ino] = temporary.read_bytes()
+
+        with patch("os.fsync", sync_with_discarded_pages):
+            with self.assertRaisesRegex(OSError, "pages marked clean"):
+                replace_snapshot(self.target, payload)
+            self.assertEqual(events, ["file sync"])  # No hidden retry or success.
+            self.assertEqual(self.target.read_bytes(), b"old")
+            self.assert_no_temporary_files()
+            assert failed_fd is not None
+            os.fsync(failed_fd)  # Successful retry still saved no modeled bytes.
+            self.assertEqual(saved, {})
+            replace_snapshot(self.target, payload)  # Rebuild from the application's copy.
+
+        self.assertEqual(events, ["file sync", "empty retry", "file sync", "directory sync"])
+        self.assertEqual(len(names), 2)
+        self.assertNotEqual(names[0], names[1])
+        self.assertNotEqual(self.target.stat().st_ino, failed_inode)
+        self.assertEqual(saved[self.target.stat().st_ino], payload)
+        self.assertEqual(self.target.read_bytes(), payload)
+        self.assert_no_temporary_files()
+
+    def test_directory_error_recovery_rewrites_retained_snapshot(self) -> None:
+        native_sync = os.fsync
+        payload = b'{"theme":"dark"}\n'
+
+        def fail_directory_sync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("injected directory sync error")
+            native_sync(fd)
+
+        with patch("os.fsync", fail_directory_sync):
+            with self.assertRaises(OSError):
+                replace_snapshot(self.target, payload)
+        with self.target.open("rb") as unconfirmed:
+            replace_snapshot(self.target, payload)
+            self.assertNotEqual(os.fstat(unconfirmed.fileno()).st_ino, self.target.stat().st_ino)
+            self.assertEqual(unconfirmed.read(), payload)
+        self.assertEqual(self.target.read_bytes(), payload)
+        self.assert_no_temporary_files()
+
     def test_directory_sync_failure_leaves_new_target_visible(self) -> None:
         native_sync = os.fsync
         failure = OSError("injected directory sync error")
@@ -114,6 +189,53 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(existing_reader.read(), b"old")
             self.assertEqual(self.target.read_bytes(), b"new")
         self.assert_no_temporary_files()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS F_FULLFSYNC")
+class MacOSSequenceTests(unittest.TestCase):
+    def test_full_sync_precedes_replace_and_directory_sync(self) -> None:
+        import fcntl
+
+        native_fcntl = fcntl.fcntl
+        native_replace = os.replace
+        native_sync = os.fsync
+        events: list[str] = []
+
+        def full_sync(fd: int, command: int) -> int:
+            self.assertEqual(command, fcntl.F_FULLFSYNC)
+            self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+            self.assertEqual(os.fstat(fd).st_size, len(b'{"theme":"dark"}\n'))
+            events.append("full file sync")
+            return native_fcntl(fd, command)
+
+        def replace(source: Path, target: Path) -> None:
+            self.assertEqual(source.parent, target.parent)
+            self.assertEqual(source.read_bytes(), b'{"theme":"dark"}\n')
+            events.append("replace")
+            native_replace(source, target)
+
+        def directory_sync(fd: int) -> None:
+            self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+            events.append("directory sync")
+            native_sync(fd)
+
+        output = StringIO()
+        with patch("fcntl.fcntl", full_sync), patch("os.replace", replace):
+            with patch("os.fsync", directory_sync), redirect_stdout(output):
+                macos_main()
+        self.assertEqual(events, ["full file sync", "replace", "directory sync"])
+        self.assertIn("directory fsync completed", output.getvalue())
+
+    def test_each_failure_prevents_completion_message(self) -> None:
+        for operation in ("fcntl.fcntl", "os.replace", "os.fsync"):
+            with self.subTest(operation=operation):
+                failure = OSError("injected " + operation)
+                output = StringIO()
+                with patch(operation, side_effect=failure), redirect_stdout(output):
+                    with self.assertRaises(OSError) as caught:
+                        macos_main()
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(output.getvalue(), "")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,7 @@
 """Demonstrate the Linux file-fsync, replace, directory-fsync protocol.
 
-The calls also run on the author's macOS volume, but that run checks control
-flow only. It does not establish a macOS power-loss durability contract.
 Requires an existing, trusted parent directory and a single writer.
+After a sync error, rebuild from payload in a new temp file; do not retry fsync.
 """
 
 import os

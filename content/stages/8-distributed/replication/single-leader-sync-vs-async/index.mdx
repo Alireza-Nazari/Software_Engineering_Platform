@@ -1,0 +1,728 @@
+---
+id: s8/replication/single-leader-sync-vs-async
+code: "8.04.01"
+title: "Single-leader replication: synchronous vs asynchronous followers"
+description: "Trace when a leader can acknowledge a write and choose a replication policy that meets explicit durability, latency, and availability requirements."
+stage: 8
+module: replication
+slug: single-leader-sync-vs-async
+order: 1
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-11-21
+syllabusItems: [S8-M01-I010-01]
+prerequisites: [s8/consistency-and-availability/eventual-consistency]
+related: [s4/postgres-operations/streaming-replication]
+usedLater:
+  - s8/replication/replication-lag
+  - s8/replication/failover-and-split-brain
+  - s8/replication/replication-logs
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [replication, single-leader, durability, latency, availability, acknowledgments]
+objectives:
+  - "Trace a write from the client through the leader and followers to the success response."
+  - "Distinguish receiving, flushing, and applying a replicated write."
+  - "Implement an acknowledgment rule that checks local durability and the required follower copies."
+  - "Diagnose premature success responses and calculate acknowledgment time from an event trace."
+  - "Choose a replication policy for a stated failure model and explain its costs."
+mastery:
+  recognize:
+    - "Identify which nodes must confirm a write before each policy permits success."
+  explain:
+    - "Explain why a durably replicated write may still be absent from a follower query."
+  implement:
+    - "Write and test a predicate for local flush plus k distinct eligible follower flushes."
+  debug:
+    - "Locate a receive-versus-flush error using a write's position and a follower status snapshot."
+  design:
+    - "Specify the acknowledgment rule, failure scope, read route, and unavailable-follower behavior for an order service."
+  evaluate:
+    - "Calculate when each policy acknowledges and which confirmed writes survive a stated leader-loss scenario."
+references:
+  - title: "Log-Shipping Standby Servers"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION
+    section: "26.2.8 Synchronous Replication"
+    version: "PostgreSQL 18"
+    why: "Explains the durability benefit, network wait, and operational cost of waiting for standby confirmation."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Write Ahead Log: synchronous_commit"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT
+    section: "19.5.1 Settings; synchronous_commit and Table 19.1"
+    version: "PostgreSQL 18"
+    why: "Separates local persistence, remote writes, remote durable flushes, and remote application."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "Replication: synchronous_standby_names"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-SYNCHRONOUS-STANDBY-NAMES
+    section: "19.6.2 Primary Server; synchronous_standby_names"
+    version: "PostgreSQL 18"
+    why: "Shows how FIRST and ANY choose the followers whose replies gate transaction completion."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-11-10"
+  - title: "MySQL 8.4 Reference Manual: Semisynchronous Replication"
+    author: Oracle
+    type: docs
+    url: https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html
+    section: "19.4.10 Semisynchronous Replication; 19.4.10.2 Configuring Semisynchronous Replication"
+    version: "MySQL 8.4"
+    why: "Explains replica confirmation, timeout fallback, and how AFTER_SYNC and AFTER_COMMIT change visibility on the source."
+    free: true
+    offline: false
+    license: "Oracle documentation license"
+    verified: true
+    verifiedAt: "2026-11-21"
+---
+
+## Why this matters
+
+A checkout service says “Order saved,” then its database machine fails. The replacement machine has yesterday's orders but not the one just confirmed. Replication can prevent that failure, but only if the success response waits for the right evidence from another machine.
+
+## Where it fits
+
+[Eventual consistency](/learn/8-distributed/consistency-and-availability/eventual-consistency/) says copies end up the same once updates stop. This lesson asks a narrower question: what must happen **before a write reports success**? The answer decides which failures a confirmed write can survive.
+
+The next lesson covers [replication lag](/learn/8-distributed/replication/replication-lag/), the delay before an update shows up on another copy. [Failover](/learn/8-distributed/replication/failover-and-split-brain/) means replacing a failed leader. That lesson covers how to pick the replacement. Here we only ask what data it must have.
+
+```mermaid caption="From eventual convergence to a promise at acknowledgment" alt="Eventual consistency leads to acknowledgment policy, which leads to read-lag analysis and safe leader replacement."
+flowchart TB
+  E["Eventual convergence"] -->|add a success boundary| A["Acknowledgment policy"]
+  A -->|inspect later visibility| R["Replication lag"]
+  A -->|preserve confirmed writes| F["Leader replacement"]
+```
+
+- **Components:** The four boxes are eventual convergence, the acknowledgment rule, replication lag, and leader replacement.
+- **How information moves:** Read downward from convergence, then follow either branch from the acknowledgment rule.
+- **What each step means:** First ask whether F1 eventually gets entry 42. Then ask whether F1 must confirm it before success. Finally ask when reads see it and which copy survives leader loss.
+- **Why it is drawn this way:** The two branches separate read visibility from recovery. A durable F1 can still be behind on replay.
+- **Simplification:** These arrows connect ideas, not network messages. They omit the procedure for selecting a new leader.
+
+## Intuitive explanation
+
+Imagine a ticket office with one booking clerk and a second clerk keeping a duplicate ledger. A customer reserves seat B7. The booking clerk writes the reservation and sends a numbered copy to the second clerk.
+
+Under one rule, the booking clerk hands over the receipt immediately after saving the reservation locally. Under another, the clerk waits for the duplicate clerk to say, “Entry 42 is safely recorded.” The seat reservation is identical; the receipt's timing changes.
+
+The booking clerk is the **leader**, the server authorized to accept writes. The duplicate clerk is a **follower**, a server that copies the leader's changes. The receipt is an **acknowledgment**, a message reporting that the requested condition has completed. A client is the program submitting the request.
+
+In **asynchronous replication**, the leader reports success without waiting for any follower. In **synchronous replication**, the leader waits until chosen followers confirm a chosen stage. Copying to followers happens in both cases. Only the wait differs.
+
+Now stop the story just after the customer receives the receipt. If the leader's ledger disappears, does another ledger contain entry 42? That question distinguishes a durable second copy from a plan to make one later. It also explains the cost of waiting: if the duplicate clerk cannot be reached, the booking clerk cannot honestly issue that stronger receipt.
+
+The duplicate clerk **hears entry 42**: received. The clerk **writes entry 42 in the ink ledger**: flushed. The clerk **posts entry 42 on the public board customers read**: applied. The ledger can contain the reservation before the public board shows it.
+
+Run this smallest example. The list copies stand for durable storage. Losing all leader storage before the follower catches up leaves only entry 41:
+
+```python run title="lost_order_minimal.py"
+leader = [41, 42]  # Entry 42 is durable locally.
+f1 = [41]  # F1 has not received entry 42 yet.
+print("async client: success")
+leader.clear()  # All leader storage is lost before replication.
+print("surviving entries:", f1)
+```
+
+```output
+async client: success
+surviving entries: [41]
+```
+
+## Core explanation
+
+### One writer, several copies
+
+**Replication** keeps copies of the same data on separate servers. Each copy is a **replica**. The leader holds one and each follower holds one. In **single-leader replication**, every write goes through one leader. Followers replay the leader's changes in the same order.
+
+One leader does not mean one client at a time. Many clients can write at once, and the leader orders their changes into one stream. More followers give you more read capacity and spare copies. They do not add write capacity for this dataset.
+
+### Three follower milestones
+
+A **log** is an ordered record of changes. A **position** identifies a point in that record. We use entry numbers such as 41 and 42; real systems may use byte positions or other identifiers.
+
+| Milestone | What happened? | What it does not establish |
+|---|---|---|
+| Received | The follower accepted the bytes into its process memory | Survival of that process crashing |
+| Flushed | The follower persisted the log to durable storage | Visibility to queries |
+| Applied | The follower replayed the change into its queryable state | That every other follower did the same |
+
+Between receipt and flush, an **OS write** copies the bytes into the operating system's file cache. That cache survives a database process crash because the operating system is still running. It can be lost in an OS crash or power cut. A process crash alone does not require a flush to preserve bytes already in that cache.
+
+**Durability** means data survives a failure. Here, a durable flush puts entry 42 on stable storage so it survives an OS crash or power loss, assuming the storage honors the flush and stays intact. It does not protect against a destroyed disk without another copy.
+
+**Replay**, also called application, means the follower uses a logged change to update its queryable data. Until replay happens, a query on that follower still returns the old value, even though the change is safely on disk.
+
+A **query snapshot** is the database view a query reads. In PostgreSQL's default Read Committed mode, a query sees committed data as of the start of that query. A query that starts before F1 replays entry 42 keeps its older view even after replay. A fresh query can see 42; some transaction modes keep an older snapshot across several queries. See [PostgreSQL 18 transaction isolation](https://www.postgresql.org/docs/18/transaction-iso.html).
+
+### The acknowledgment rule
+
+> Success may be returned only when the copies the policy names have reached the milestone the policy names for this write's position.
+
+For our model, every successful write requires a leader flush. We vary only the remote requirement:
+
+1. The client sends a write to the leader.
+2. The leader records it and flushes its log.
+3. The leader sends log records to followers, which receive, flush, and apply them.
+4. The leader returns success when its configured acknowledgment rule is satisfied.
+
+The leader may send entry 42 to F1 before its own flush finishes. Those activities can overlap. Under sync-to-F1, success still waits for both the leader's flush and F1's flush confirmation.
+
+| Policy in this lesson | Evidence needed for success | If followers cannot reply |
+|---|---|---|
+| Async | Leader flush | Writes can still succeed locally |
+| Sync to F1 | Leader flush and F1 flush confirmation | Successful completion waits |
+| Sync to any one of F1/F2 | Leader flush and either eligible follower's flush confirmation | One reply suffices; no replies means waiting |
+| Sync to both | Leader flush and both flush confirmations | Either missing reply prevents success |
+
+With F1 synchronous and F2 asynchronous, this arrangement is often called **semi-synchronous** replication, as in Martin Kleppmann's [Designing Data-Intensive Applications, chapter 5](https://www.oreilly.com/library/view/designing-data-intensive-applications/9781491903063/ch05.html). F1 must confirm entry 42; F2 may still be at 41. Products use the term for specific rules, so check their milestone and timeout behavior too.
+
+An **eligible follower** is one allowed by the configured rule. Two replies from F1 are still evidence from one machine. A confirmation must cover the target position, not merely show that the connection is alive.
+
+The word “synchronous” is incomplete without the milestone and follower rule. Some products offer confirmation after a remote write to the operating system, before a durable flush. Our examples use remote durable flush unless explicitly labeled otherwise.
+
+### State the failure before claiming protection
+
+Suppose entry 42 is durable on the leader and F1, while F2 ends at 41. Losing the leader leaves a surviving copy of 42 on F1. Replacing the leader with F2 without recovering the missing entry would abandon that protection.
+
+Now suppose one power event destroys the storage of both the leader and F1. Waiting for those two copies did not protect against that event. A **failure domain** is a group of components that can fail together, such as machines sharing a power supply. Count independent failure domains as well as copies.
+
+| Tempting shortcut | Better rule |
+|---|---|
+| “The follower received 42, so acknowledge.” | Check the promised milestone through 42. |
+| “We have three servers, so every write has three safe copies.” | Count confirmed copies of this write. |
+| “If waiting times out, report that nothing happened.” | Report an unknown outcome unless the database proves an abort. |
+
+A **timeout** means the client stopped waiting. The write may already be durable even if its response was lost. Retrying needs a stable operation identifier so the application can recognize the same request instead of performing it twice.
+
+## Diagrams and flows
+
+### Same write, different success boundary
+
+```mermaid caption="Async permits success before the remote copy exists" alt="Client sends order 42 to leader L. L flushes locally and returns success. Later L sends the log to follower F, which flushes and applies it."
+sequenceDiagram
+  participant C as Client
+  participant L as Leader L
+  participant F as Follower F
+  C->>L: Save order 42
+  L->>L: Flush entry 42
+  L-->>C: Success
+  L-->>F: Send entry 42
+  F->>F: Flush entry 42
+  F->>F: Apply entry 42
+  F-->>L: Report progress
+```
+
+- **Components:** The vertical lines are the client, leader L, and follower F, playing the role of F1.
+- **How information moves:** Read top to bottom. The request goes to L; entry 42 goes to F; replies travel back to L or the client.
+- **What each step means:** L flushes 42 and returns success. F later receives, flushes, and applies 42, then reports its progress.
+- **Why it is drawn this way:** Success appears before F's flush. If L's storage is lost before F receives 42, the confirmed order can disappear.
+- **Simplification:** This is one possible async schedule. Sending may start earlier; the policy does not require a follower reply. Arrow styles distinguish messages, not durability guarantees.
+
+```mermaid caption="Sync to one follower waits for its durable confirmation" alt="Client sends order 42 to L. L flushes locally, sends entry 42 to F, and waits. F flushes and confirms durability, after which L returns success; F may apply later."
+sequenceDiagram
+  participant C as Client
+  participant L as Leader L
+  participant F as Follower F
+  C->>L: Save order 42
+  L->>L: Flush entry 42
+  L-->>F: Send entry 42
+  F->>F: Flush entry 42
+  F-->>L: Durable through 42
+  L-->>C: Success
+  F->>F: Apply entry 42
+```
+
+- **Components:** The same client, leader L, and follower F show the same write under sync-to-F1.
+- **How information moves:** L sends entry 42 to F. F sends its flush confirmation back to L before L sends success to the client.
+- **What each step means:** L flushes locally, F flushes remotely, and L receives evidence of both copies. Replay on F can happen later.
+- **Why it is drawn this way:** The confirmation sits above success, while application sits below it. The required second copy is durable but may not yet serve a fresh read of 42.
+- **Simplification:** The diagram omits F2 and allows only one write. Real sending and local flushing can overlap; reply travel still matters.
+
+### A follower's state for one entry
+
+```mermaid caption="Received, durable, and visible are distinct states in our model" alt="An absent entry becomes received in process memory, OS-written in the file cache, durable after a storage flush, and visible after replay. A process crash can lose received bytes; an OS crash can lose unflushed cached bytes."
+stateDiagram-v2
+  [*] --> Absent: entry not present
+  Absent --> Received: receive log bytes
+  state "OS-written" as OSWritten
+  Received --> OSWritten: write to OS cache
+  Received --> Absent: process crash before OS write
+  OSWritten --> Durable: flush storage
+  OSWritten --> Absent: OS crash or power loss before flush
+  Durable --> Visible: replay for fresh queries
+```
+
+- **Components:** The states describe where F1 holds entry 42: nowhere, process memory, OS cache, stable storage, or queryable data.
+- **How information moves:** Follow the forward arrows from network receipt through OS write, flush, and replay.
+- **What each step means:** A process crash can lose bytes still only in process memory. An OS crash or power cut can lose unflushed OS-cache bytes. Flush protects the log; replay makes the change available to fresh queries.
+- **Why it is drawn this way:** The backward arrows show where entry 42 can be lost. There is no arrow that treats a crash as undoing a replayed change.
+- **Simplification:** This model puts flush before replay and omits storage destruction. After a crash, a PostgreSQL follower resumes replay from its last restartpoint, a saved recovery checkpoint. It rebuilds state from the log; it does not discard replayed changes. Hot standby refuses queries until recovery reaches a consistent point. See [PostgreSQL 18 hot standby](https://www.postgresql.org/docs/18/hot-standby.html).
+
+### Freeze the failure point
+
+<Stepper title="Entry 42: sync-to-F1, then the async contrast">
+<Step title="1. Leader finishes its local flush">
+
+| Leader durable | F1 durable | F2 durable | Client state |
+|---|---|---|---|
+| 42 | 41 | 41 | Waiting |
+
+Only one copy contains entry 42. Async could report success here, but the configured sync-to-F1 rule cannot.
+
+**Predict before pressing Next:** Can sync-to-F1 return success yet? What must F1 confirm?
+</Step>
+<Step title="2. F1 flushes and its confirmation reaches the leader">
+
+| Leader durable | F1 durable | F2 durable | Client state |
+|---|---|---|---|
+| 42 | 42 | 41 | Success permitted |
+
+The required evidence now exists. F2's delay does not block this policy; a sync-to-both policy would still wait.
+
+**Predict before pressing Next:** If the client receives success and then the leader's storage is lost, which follower can preserve entry 42?
+</Step>
+<Step title="3. The leader's storage becomes unavailable">
+
+| Leader durable | F1 durable | F2 durable | Client state |
+|---|---|---|---|
+| Unavailable | 42 | 41 | Already saw success |
+
+F1 contains the confirmed entry. Recovery must keep entry 42 when selecting or preparing the next leader.
+
+**Predict before pressing Next:** Replay the scenario with async success and F1 still at 41 when the leader is lost. Does entry 42 survive?
+</Step>
+<Step title="4. Contrast: async at the same leader-loss event">
+
+| Leader durable | F1 durable | F2 durable | Client state |
+|---|---|---|---|
+| Unavailable | 41 | 41 | Already saw success |
+
+This is a separate run, not a continuation of step 3. The client received async success after the local flush. The leader was then lost before either follower received 42. No surviving copy contains the order.
+
+**Predict before pressing Next:** If you require F1's flush confirmation in this run, could the client have seen success before the failure? Use that prediction in the code laboratory.
+</Step>
+</Stepper>
+
+The tables show durable positions after each event; compare the client column with F1 before advancing to see exactly when the promise changes.
+
+## Code laboratory
+
+These independent cells run with **CPython 3.13.1** and use only its standard library. Outputs were produced by executing them. Lists and integers represent storage facts in a deterministic model; no Python assignment below actually flushes a disk or implements a database protocol.
+
+### 1. Minimal: the missing confirmed order
+
+Run two copies of the same scenario. Only the placement of replication relative to success changes.
+
+```python run title="lost_order.py"
+def scenario(wait_for_follower: bool) -> tuple[bool, list[str]]:
+    leader = ["order-41"]
+    follower = leader.copy()
+    leader.append("order-42")  # Model a durable local write.
+    if wait_for_follower:
+        follower = leader.copy()  # Model remote flush confirmation.
+    acknowledged = True
+    leader.clear()  # Model losing access to all leader storage.
+    return acknowledged, follower
+
+for mode, wait in [("async", False), ("sync", True)]:
+    acknowledged, survivor = scenario(wait)
+    print(mode, "success:", acknowledged, "survivor:", survivor)
+```
+
+```output
+async success: True survivor: ['order-41']
+sync success: True survivor: ['order-41', 'order-42']
+```
+
+**Execution flow.** Both clients receive success. The failure happens before any further replication, so the surviving list exposes the difference. An ordinary leader process restart with intact durable storage is a different failure and need not lose the async write.
+
+### 2. Intermediate: express the promise as a predicate
+
+A **predicate** is a function returning true or false. A **continuous prefix** has no gaps: F1 at durable position 45 means entries 1 through 45 are all durable, including 42. **Same history** means both logs hold the same entries in the same order through the position being compared. These examples assume both conditions.
+
+```python run title="acknowledgment_rule.py"
+def can_ack(
+    target: int,
+    leader_flushed: int,
+    follower_flushed: dict[str, int],
+    eligible: set[str],
+    required: int,
+) -> bool:
+    if not 0 <= required <= len(eligible):
+        raise ValueError("required must fit the eligible follower set")
+    copies = sum(
+        follower_flushed.get(name, 0) >= target for name in eligible
+    )
+    return leader_flushed >= target and copies >= required
+
+positions = {"F1": 42, "F2": 41, "observer": 99}
+for required in [0, 1, 2]:
+    ready = can_ack(42, 42, positions, {"F1", "F2"}, required)
+    print(f"required={required}: {ready}")
+print("leader behind:", can_ack(42, 41, positions, {"F1", "F2"}, 1))
+```
+
+```output
+required=0: True
+required=1: True
+required=2: False
+leader behind: False
+```
+
+**Common mistake.** Counting the leader toward `required` would weaken the promise: that argument counts remote copies only. The observer is excluded because the rule does not trust it. The exercise tests these boundaries.
+
+### 3. Advanced: measure the waiting boundary
+
+Use invented event times measured from one write's start. Each remote time is when its flush confirmation reaches the leader, including network travel. These are model inputs, not benchmark results. `None` means no confirmation arrives in this scenario.
+
+```python run title="acknowledgment_time.py"
+def ack_time(
+    local_ms: int, remote_ms: list[int | None], required: int
+) -> int | None:
+    if not 0 <= required <= len(remote_ms):
+        raise ValueError("invalid follower count")
+    if required == 0:
+        return local_ms
+    confirmations = sorted(t for t in remote_ms if t is not None)
+    if len(confirmations) < required:
+        return None
+    return max(local_ms, confirmations[required - 1])
+
+scenarios: list[list[int | None]] = [[8, 35], [8, None]]
+for remote in scenarios:
+    for required in [0, 1, 2]:
+        result = ack_time(3, remote, required)
+        label = "waiting" if result is None else f"{result} ms"
+        print(f"remote={remote}, required={required}: {label}")
+```
+
+```output
+remote=[8, 35], required=0: 3 ms
+remote=[8, 35], required=1: 8 ms
+remote=[8, 35], required=2: 35 ms
+remote=[8, None], required=0: 3 ms
+remote=[8, None], required=1: 8 ms
+remote=[8, None], required=2: waiting
+```
+
+**Execution flow.** Choose the required confirmation in arrival order, then wait for both that event and the local flush. Do not add 3 to 8: both times already share the same origin. Client response travel adds further latency outside this model.
+
+For fixed F1, use F1's time rather than the first reply from any follower. **Alternative implementation:** a real server can wake waiting requests whenever its confirmed position advances. It need not sort a list for every transaction or repeatedly poll followers.
+
+### 4. Real world and debugging: the wrong progress field
+
+An incident report says, “The dashboard showed entry 42 on F1, but the promised second durable copy was missing.” Reduce the incident to a snapshot before changing the configuration.
+
+```python run title="diagnose_progress.py"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Progress:
+    received: int
+    flushed: int
+    applied: int
+
+target = 42
+leader_flushed = 42
+follower = Progress(received=42, flushed=41, applied=41)
+buggy = leader_flushed >= target and follower.received >= target
+fixed = leader_flushed >= target and follower.flushed >= target
+print("buggy success:", buggy)
+print("durable success:", fixed)
+
+follower = Progress(received=42, flushed=42, applied=41)
+print("after flush:", follower.flushed >= target)
+print("fresh follower read ready:", follower.applied >= target)
+```
+
+```output
+buggy success: True
+durable success: False
+after flush: True
+fresh follower read ready: False
+```
+
+**Debugging procedure.** First identify the write's target position. Then record local flush and each eligible follower's receive, flush, and apply positions at the decision point. Compare the actual success condition with the promised milestone. Finally reproduce a crash between receive and flush, and add a regression test for that boundary. The bug is intentional in `buggy`; `fixed` checks the required evidence.
+
+### 5. Timeout: retry the same operation
+
+The third shortcut in the earlier table treats a timeout as proof that nothing happened. Here the service saves an order, but its response is lost. The client retries the same purchase first with the original operation ID, then with a new one.
+
+```python run title="retry_after_timeout.py"
+processed: dict[str, str] = {}
+orders: list[str] = []
+
+def place_order(
+    operation_id: str, item: str, lose_response: bool = False
+) -> str:
+    if operation_id not in processed:
+        order_id = f"order-{42 + len(orders)}"
+        orders.append(f"{order_id}: {item}")
+        processed[operation_id] = order_id
+    result = processed[operation_id]
+    if lose_response:
+        raise TimeoutError("response lost after saving the order")
+    return result
+
+try:
+    place_order("request-42", "1 notebook", lose_response=True)
+except TimeoutError:
+    print("client: timeout; outcome unknown")
+print("stored after timeout:", orders)
+print("same ID retry:", place_order("request-42", "1 notebook"))
+print("orders after same ID:", orders)
+print("new ID retry:", place_order("request-43", "1 notebook"))
+print("orders after new ID:", orders)
+```
+
+```output
+client: timeout; outcome unknown
+stored after timeout: ['order-42: 1 notebook']
+same ID retry: order-42
+orders after same ID: ['order-42: 1 notebook']
+new ID retry: order-43
+orders after new ID: ['order-42: 1 notebook', 'order-43: 1 notebook']
+```
+
+**Execution flow.** The dictionary remembers the result for each processed ID. Reusing `request-42` returns `order-42` without adding an order. The new ID creates `order-43`, a duplicate purchase. The stored-order printout is our debugging view; the timed-out client does not yet know that result.
+
+**Simplification.** This cell handles requests one at a time and models storage in memory. A real service must durably save the operation ID and order together in one transaction, reject reuse of the ID with different input, and handle concurrent retries. The dictionary alone does not provide those guarantees.
+
+## Mental model
+
+Picture a checklist for entry 42 at step 2 of the sync-to-F1 trace:
+
+```text title="Entry 42: sync-to-F1 checklist"
+[x] Leader flushed 42       required
+[x] F1 flushed 42           required; confirmation reached leader
+[ ] F2 flushed 42           not required
+[ ] F1 applied 42           not required for this flush policy
+                           => success permitted
+```
+
+Now remove the leader. F1's checked flush box is the surviving copy. F2's empty box cannot replace it.
+
+**Simplification.** Entry 42 must mean the same change on the leader and F1. The disks must honor flush requests. Recovery must keep F1's copy of 42 and stop the old leader from accepting new writes. The checklist does not choose a new leader or stop the old one.
+
+## How it works underneath
+
+A database commonly records changes in a **write-ahead log (WAL)** before relying on updated data pages for recovery. Replication transports this record. A follower can preserve log bytes before spending the work to replay them, which is why durable and applied positions can differ.
+
+Writing entry 42 to a file may leave it in the operating system's memory cache. A flush asks the operating system and drive to put those bytes on stable storage. If both honor the request, an OS crash or power cut does not erase 42 from an intact disk. A network receipt alone proves none of this.
+
+The leader tracks each follower's confirmed position. F1 at durable position 45 has entries 1 through 45, so it covers entry 42 too. The leader must check that those entries match its own log. One confirmation can then release several waiting requests. One flush can also persist several writes together.
+
+A background sender can transmit log records while application sessions handle other work. “Synchronous replication” describes the condition for completing a write, not whether the server uses threads, blocking sockets, or an asynchronous programming API.
+
+For a specified set of followers, the slowest required confirmation determines the remote wait. For any-one policies, the earliest eligible confirmation suffices. Slower storage, network distance, and queues all affect the time. More remote durability therefore changes the write path even when follower reads are rare.
+
+After a leader change, two logs might contain different changes at position 42. Matching numbers alone are then insufficient. [Replication logs](/learn/8-distributed/replication/replication-logs/) are the ordered change records whose formats and ordering rules we study later; safe history selection belongs with failover.
+
+### Read PostgreSQL's progress columns
+
+This is **illustrative sample output**, not a capture from a running server. Its columns were checked against the [PostgreSQL 18 `pg_stat_replication` documentation](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW). It represents `FIRST 1 (f1, f2)`: F1 is selected and F2 is a potential replacement.
+
+```text title="pg_stat_replication, PostgreSQL 18"
+application_name | state     | sent_lsn  | write_lsn | flush_lsn | replay_lsn | sync_state | write_lag       | flush_lag       | replay_lag
+f1               | streaming | 0/30000A0 | 0/30000A0 | 0/30000A0 | 0/3000080  | sync       | 00:00:00.002000 | 00:00:00.004000 | 00:00:00.012000
+f2               | streaming | 0/30000A0 | 0/3000080 | 0/3000060 | 0/3000040  | potential  | 00:00:00.010000 | 00:00:00.018000 | 00:00:00.035000
+```
+
+An **LSN**, or log sequence number, is a byte position in the WAL, displayed in hexadecimal. It is not an entry count. Suppose entry 42's commit ends at `0/30000A0` in this example.
+
+| Column | How to read it |
+|---|---|
+| `application_name` | The follower connection's name, such as `f1` |
+| `state` | The sender's activity; `streaming` means it is sending ongoing changes |
+| `sent_lsn` | Sent by the leader; does not prove follower receipt |
+| `write_lsn` | Reported OS-write position; bytes may still be in the follower's OS cache |
+| `flush_lsn` | Reported durable-flush position |
+| `replay_lsn` | Reported applied position, available to fresh query snapshots |
+| `sync_state` | `sync`: selected by priority; `potential`: priority backup; `quorum`: candidate under `ANY`; `async`: asynchronous follower |
+| `write_lag`, `flush_lag`, `replay_lag` | Recent delays from leader flush to receipt of the corresponding follower report |
+
+There is no separate received-in-process-memory column here. F1 has flushed through the target but has not reported replay through it. F2 has not reported either milestone through the target. The lag columns measure recent delays, not time remaining to catch up; they can become `NULL` after inactivity. Use positions to check whether a particular write is covered.
+
+## Misconceptions
+
+<Callout type="misconception" title="Async means the leader does not save the write">
+Our async policy still waits for the leader's durable flush. It removes the remote wait. Disabling local durability is another decision with another failure window.
+</Callout>
+
+<Callout type="misconception" title="Synchronous means every replica is current">
+The policy may wait for only F1, and it may wait for flush rather than application. F2 can lag, and even F1 may not yet expose the write to queries.
+</Callout>
+
+<Callout type="misconception" title="A received message is a safe second copy">
+F1 may hold entry 42 only in its process memory. If the promise is to survive an OS crash or power cut, wait for F1's durable flush. A receipt message does not prove that flush happened.
+</Callout>
+
+<Callout type="misconception" title="A timeout proves my write failed">
+The client may miss a response after the write has completed. Preserve the operation identifier and check or retry through a duplicate-safe application path; do not interpret silence as rollback.
+</Callout>
+
+<Callout type="misconception" title="One synchronous follower guarantees no data loss">
+It protects the confirmed write when that follower's durable copy survives and recovery uses it. It does not protect against losing both stores, choosing an incomplete replacement, or replicating an accidental deletion.
+</Callout>
+
+<Callout type="still-confused" title="Use a checklist for one entry">
+Write three checkboxes: leader flushed 42, F1 flushed 42, F2 flushed 42. Async requires the first. Sync-to-F1 requires the first two. Sync-to-both requires all three. Now add separate boxes for “applied”: checking a flush box never automatically checks an apply box. You can decide whether success is allowed without guessing what the whole cluster is doing.
+</Callout>
+
+## In practice
+
+### Recognize the PostgreSQL controls
+
+In **PostgreSQL 18**, primary and standby are the usual names for leader and follower. For configured synchronous standbys, `synchronous_commit` selects these completion milestones:
+
+| Setting | Required processing |
+|---|---|
+| `local` | Local durable flush; no remote wait |
+| `on` | Local flush plus required standby durable flushes |
+| `remote_write` | Local flush plus required standby operating-system writes |
+| `remote_apply` | Local flush plus required standby durable storage and replay |
+| `off` | Does not wait even for local durable flush |
+
+With no synchronous standbys configured, `on` alone does not add a remote wait. See the versioned [synchronous_commit documentation](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT).
+
+The independent `synchronous_standby_names` setting selects whose replies count. `FIRST 1 (f1, f2)` uses priority to select one synchronous standby; `ANY 1 (f1, f2)` accepts either candidate's reply. These counts refer to standbys, excluding the primary. See [standby selection](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-SYNCHRONOUS-STANDBY-NAMES). These are configuration values for an already established replication setup, not a complete deployment recipe.
+
+The following SQL is **checked against the PostgreSQL 18 documentation**. Run it on the primary of a practice cluster with streaming standbys whose `application_name` values are `f1` and `f2`. Use an administrator connection with permission to change and reload configuration. Run each statement separately with autocommit enabled; `ALTER SYSTEM` cannot run inside a transaction block. This PostgreSQL configuration example belongs in `psql`, not the lesson's SQLite runner.
+
+```sql title="Wait for either standby to apply the write"
+ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (f1, f2)';
+SELECT pg_reload_conf();
+SET synchronous_commit = remote_apply;
+SELECT application_name, state, sync_state, flush_lsn, replay_lsn, flush_lag, replay_lag FROM pg_stat_replication;
+```
+
+1. [`ALTER SYSTEM`](https://www.postgresql.org/docs/18/sql-altersystem.html) saves the any-one rule in `postgresql.auto.conf`. Either `f1` or `f2` may supply the required confirmation.
+2. [`pg_reload_conf()`](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-SIGNAL) requests a configuration reload. A `true` result means the signal was sent; it does not prove standbys are connected or ready. Before writing, use a fresh connection to check `SHOW synchronous_standby_names;` and inspect the rows below.
+3. [`SET`](https://www.postgresql.org/docs/18/sql-set.html) changes the current session's completion requirement to durable replay on a required standby, in addition to local flush. Apply it in the session that performs the writes. Inside an explicit transaction, `SET LOCAL synchronous_commit = remote_apply;` limits the override to that transaction.
+4. The [`pg_stat_replication`](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW) query inspects each follower's reported flush, replay, and recent delays. Connected eligible followers under `ANY` show `quorum`, unlike `sync`/`potential` in the earlier `FIRST` sample.
+
+With this rule, either F1 or F2 can release a commit. It does not guarantee both can serve a fresh read of 42. Route a read to a copy known to have applied that write. If neither candidate confirms, the commit waits.
+
+### Compare MySQL's semisynchronous wait points
+
+MySQL 8.4's `rpl_semi_sync_source_wait_point` controls when its source, the leader, waits for a replica's confirmation. With `AFTER_SYNC`, it flushes its binary log, waits for confirmation, then commits to its storage engine. With `AFTER_COMMIT`, it commits first, then waits before replying to the writing client. **Other sessions can see the committed order during that wait**, before the replica acknowledges it. See [MySQL's wait-point configuration](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync-interface.html).
+
+The replica confirms after flushing its relay log, the local log of received changes; it need not have applied the order. MySQL's plugin can also fall back to async when its replica wait times out. That changes the protection for successful writes. Its name alone does not promise the strict waiting rule used in our Python examples. See [MySQL 8.4 semisynchronous replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html).
+
+### Make the promise operational
+
+Record the required copies and milestone with the service's success contract. Monitor local and remote progress separately. Alert when the required follower set cannot satisfy writes, and rehearse that condition before relying on it during an incident.
+
+Define **recovery point objective (RPO)** as the amount of recent data loss the service can tolerate. Define **recovery time objective (RTO)** as the acceptable time to restore service. Requiring a surviving remote copy can meet a zero-loss objective for acknowledged writes under a stated failure; it does not make recovery instantaneous.
+
+During a remote outage, a strict policy may block successful writes. Switching to async restores that ability by changing the promise. Make that a deliberate service decision, record when it happened, and identify writes accepted under the weaker rule.
+
+For performance, measure slow commits as well as averages. Long waits keep requests and connections occupied; application concurrency can amplify queues. Adding read followers still makes each follower process the replicated write stream.
+
+For security, authenticate replication connections and protect them with encryption in transit, since the stream may contain sensitive data. Restrict replication credentials and network access. For recoverability, keep backups: replication faithfully copies many unwanted changes too.
+
+**When not to add synchronous followers:** a disposable local dataset may need no replication, and rebuildable analytics can accept async copies. Start with the concrete failure and loss budget; extra servers introduce operating work even when their durability benefit is unnecessary.
+
+## Design perspective
+
+Consider an order service whose requirement is: “Once we return success, loss of the leader's machine must not erase the order.” A durable copy on a follower in a separate failure domain can satisfy that storage requirement. The service must also preserve that copy during recovery and decide how to handle writes when it cannot obtain the required confirmation.
+
+| Choice | Benefit | Cost or remaining limitation |
+|---|---|---|
+| Async followers | No remote acknowledgment wait | Confirmed writes can be absent from survivors |
+| One named sync follower | A specific remote durable copy | That follower or its connection can block success |
+| Any one of two sync candidates | Either candidate can satisfy the remote rule | Recovery must identify a copy containing confirmed history |
+| All followers sync | Every required follower confirms the milestone | The slowest or unavailable follower gates success |
+
+```mermaid caption="Choose the promise before selecting followers" alt="If acknowledged writes may be lost under leader loss, consider async. Otherwise require a remote durable copy, then choose whether to wait for storage or application based on the read requirement."
+flowchart TB
+  Q{"May leader loss erase<br/>a confirmed write?"} -->|yes, within loss budget| A["Consider async"]
+  Q -->|no| S["Require independent<br/>remote durable copy"]
+  S -->|define reads| R{"Must a fresh read on the<br/>waited-for follower see it?"}
+  R -->|no| F["Wait for remote flush"]
+  R -->|yes| P["Wait for remote apply<br/>and route to that copy"]
+  F -->|plan missing confirmations| O["Wait or report unavailable;<br/>do not silently weaken"]
+  P -->|plan missing confirmations| O
+```
+
+- **Components:** The diamonds ask about allowed loss and immediate follower reads. The boxes choose async, remote flush, remote apply, and an outage response.
+- **How information moves:** Start at the loss question. Follow its answer, then the read requirement, then plan for missing confirmations.
+- **What each step means:** Async can leave entry 42 only on the leader. Remote flush preserves it on F1. Remote apply also lets a fresh query on the waited-for copy see it. Missing required replies prevent success under that rule.
+- **Why it is drawn this way:** The path separates keeping the order from reading it. An older query snapshot can still return older data after replay.
+- **Simplification:** Independent storage and recovery that keeps entry 42 are assumed. The tree does not select a new leader or make every follower current.
+
+Continue from each outcome using these planned lesson pages:
+
+- **Consider async:** [Replication lag and its read anomalies](/learn/8-distributed/replication/replication-lag/).
+- **Wait or report unavailable:** [Failover and split brain](/learn/8-distributed/replication/failover-and-split-brain/), including replacement authority and preserving confirmed writes.
+- **Wait for remote apply:** For read-your-writes, the promise that later reads show your own completed write, continue with [replication lag](/learn/8-distributed/replication/replication-lag/). Use that page to connect replay progress with read routing.
+
+**Public-system case study.** PostgreSQL 18 supports synchronous standbys while its default streaming replication is asynchronous. Its documentation describes increased commit wait and potential contention when transactions wait for remote confirmation. This illustrates why a storage guarantee affects the application's request path. See [Synchronous Replication](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION).
+
+For the order service, use a remote durable-flush requirement in a separate failure domain, route immediate confirmation reads to an appropriate current copy, and preserve operation IDs across retries. During a missing-confirmation incident, pending requests cannot receive the original success promise. A product that instead favors continued acceptance must explicitly permit the corresponding loss risk.
+
+<Callout type="design" title="The design-review question">
+When we return success for this write, which copies have completed which milestone, and which of those copies will our recovery procedure preserve?
+</Callout>
+
+## Exercises
+
+Start with the paper trace, then implement and debug the acknowledgment rule. Finish by writing the order service's success contract and testing it against a failed follower.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+The essential terms are **leader** (accepts writes), **follower** (reproduces them), **flush** (durable log storage), **apply** (queryable state), and **acknowledgment** (confirmation of a specified milestone). Their precise definitions also appear in the glossary.
+
+| Model expression | Meaning |
+|---|---|
+| `leader_flushed >= target` | The leader has flushed every entry through this write |
+| `follower_flushed[name] >= target` | One named follower covers this write |
+| `copies >= required` | Enough distinct eligible remote copies confirmed |
+| `max(local_ms, remote_ms)` | Both events have occurred, measured from one origin |
+
+**Rules to retain.** Check entry 42, not just whether F1 is connected. Check that F1's entries match the leader's entries in the same order. F1 may have saved 42 even if its reply was lost on the way back. Before switching to async, state that success may now leave 42 only on the leader.
+
+**Interview check:** Why can an acknowledged async write disappear after leader loss? Explain the interval between local success and remote flush. Why can a synchronous write still produce an old follower read? Identify the waited-for follower, milestone, and query snapshot before answering.
+
+The next lesson's read anomalies depend on these same progress boundaries. Safe failover adds rules for authority and history selection; it cannot be replaced by counting replication connections.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the first reference for the replication trade-off, the second to check the exact completion milestone, and the third to verify whose acknowledgments count. The fourth explains MySQL's semisynchronous replication, its timeout fallback, and the `AFTER_SYNC`/`AFTER_COMMIT` distinction.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw where success occurs in async and sync-to-one traces, then identify surviving confirmed writes after leader loss.
+- Implement the acknowledgment predicate and catch a received-versus-flushed bug with a failing test.
+- Choose a policy for an order service and state its failure scope, read route, and behavior when confirmations stop.
+</Checkpoint>
+
+<MasteryChecklist />

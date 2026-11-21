@@ -1,4 +1,4 @@
-"""Run with Python 3.13: python3 -B review_example.py."""
+"""Run with Python 3.13: python3 review_example.py."""
 
 import io
 import unittest

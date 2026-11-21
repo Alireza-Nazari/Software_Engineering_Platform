@@ -61,14 +61,21 @@ class SudokuTests(unittest.TestCase):
             self.assertEqual(board, before)
 
     def test_invalid_shape_and_values(self) -> None:
+        class Digit(int):
+            pass
+
         for board in ([], [[0] * 9 for _ in range(8)], [[0] * 8 for _ in range(9)]):
             with self.assertRaises(ValueError):
                 solve_sudoku(board)
-        for value in (-1, 10, True):
-            board = [[0] * 9 for _ in range(9)]
-            board[0][0] = value
-            with self.assertRaises(ValueError):
-                solve_sudoku(board)
+        for value in (-1, 10, True, False, 1.0, 0.0, "1", None, Digit(1), Digit(0)):
+            with self.subTest(value=value):
+                board = [[0] * 9 for _ in range(9)]
+                # Deliberately bypass annotations to test runtime validation.
+                board[0][0] = value  # type: ignore[assignment]
+                before = [row[:] for row in board]
+                with self.assertRaises(ValueError):
+                    solve_sudoku(board)
+                self.assertEqual(board, before)
 
     def test_unsatisfiable_branch_after_several_placements(self) -> None:
         board = [row[:] for row in self.puzzle]

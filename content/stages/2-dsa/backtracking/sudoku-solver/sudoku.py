@@ -84,3 +84,12 @@ if __name__ == "__main__":
             print("".join(map(str, row)))
     print("input unchanged:", puzzle == before)
     print("MRV agrees:", solve_sudoku(puzzle, use_mrv=True) == answer)
+
+    blocked = [[0] * 9 for _ in range(9)]
+    blocked[0] = [1, 2, 3, 4, 5, 6, 7, 8, 0]
+    blocked[1][8] = 9
+    print("no completion:", solve_sudoku(blocked) is None)
+    try:
+        solve_sudoku([[1] * 9 for _ in range(9)])
+    except ValueError as error:
+        print("invalid puzzle:", error)

@@ -25,5 +25,7 @@ def message_type(
             field.oneof_index = len(message.oneof_decl)
             message.oneof_decl.add(name="_" + name)
     pool = descriptor_pool.DescriptorPool()
-    pool.Add(file)
-    return message_factory.GetMessageClass(pool.FindMessageTypeByName("lesson.Parcel"))
+    # The third-party DescriptorPool stubs leave these methods untyped.
+    pool.Add(file)  # type: ignore[no-untyped-call]
+    descriptor = pool.FindMessageTypeByName("lesson.Parcel")  # type: ignore[no-untyped-call]
+    return message_factory.GetMessageClass(descriptor)

@@ -49,6 +49,7 @@ if __name__ == "__main__":
         locker_id="L4", retry_limit=0,
     )
     message.parcels.add(sku="MUG", quantity=2)
+    message.parcels.add(sku="BOX", quantity=1)
     created = Timestamp()
     created.FromDatetime(datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc))
     message.created_at.CopyFrom(created)
@@ -58,6 +59,7 @@ if __name__ == "__main__":
     received = Delivery.FromString(message.SerializeToString())
     print(received.created_at.ToJsonString())
     print(received.retention.ToJsonString())
+    print("parcels:", [(p.sku, p.quantity) for p in received.parcels])
     print("valid:", problems(received))
     received.locker_id = ""
     received.priority = 99  # type: ignore[assignment]  # Simulate a newer writer.

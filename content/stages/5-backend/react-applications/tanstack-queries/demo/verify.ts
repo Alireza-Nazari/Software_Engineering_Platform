@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { QueryClient, hashKey } from "@tanstack/react-query";
@@ -10,17 +10,18 @@ import { demoTransport } from "./fixture.ts";
 
 const directory = fileURLToPath(new URL(".", import.meta.url));
 const mdx = readFileSync(new URL("../index.mdx", import.meta.url), "utf8");
-for (const name of ["cache-lab.ts", "states-lab.ts", "keys-lab.ts", "api.ts", "fixture.ts", "app.tsx"]) {
+const labs = readdirSync(directory).filter((name) => name.endsWith("-lab.ts")).sort();
+for (const name of [...labs, "api.ts", "fixture.ts", "app.tsx", "effect-version.tsx"]) {
   const source = readFileSync(new URL(name, import.meta.url), "utf8");
   assert.ok(mdx.includes(source), `${name} differs from the lesson`);
   if (!name.endsWith("-lab.ts")) continue;
   const position = mdx.indexOf(`title="${name}"`);
-  const expected = mdx.slice(position).match(/```output\n([\s\S]*?)\n```/)?.[1];
+  const expected = mdx.slice(position).match(/^title="[^"\n]+"\n[\s\S]*?\n```\s*\n```output(?: title="[^"\n]+")?\n([\s\S]*?)\n```/)?.[1];
   assert.ok(expected, `${name} has no recorded output`);
   const output = execFileSync(process.execPath, [name], { cwd: directory, encoding: "utf8" });
   assert.equal(output.trimEnd(), expected);
 }
-console.log("Lesson snippets match files; all three recorded outputs match execution.");
+console.log(`Lesson snippets match files; all ${labs.length} recorded lab outputs match execution.`);
 
 const signal = new AbortController().signal;
 assert.deepEqual(await getIssues(7, "open", signal, async (url, init) => {
@@ -68,3 +69,4 @@ for (const question of quiz.questions.filter((item) => item.type === "output")) 
 console.log("Quiz output matches execution.");
 
 await import("./policy-check.ts");
+await import("./effect-check.ts");

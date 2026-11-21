@@ -19,16 +19,18 @@ try {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto("http://127.0.0.1:5178/");
+    const statusSelect = page.locator("label", { hasText: "Status" }).locator("select");
+    const projectSelect = page.locator("label", { hasText: "Project" }).locator("select");
     await page.getByRole("status").filter({ hasText: "Loading issues" }).waitFor();
     await page.getByText("Fix login", { exact: true }).waitFor();
-    await page.getByLabel("Status", { exact: true }).selectOption("closed");
+    await statusSelect.selectOption("closed");
     await page.getByText("Write docs", { exact: true }).waitFor();
     const calls = () => page.evaluate(async () => {
       const modulePath = "/fixture.ts";
       return (await import(modulePath)).fixture.calls as number;
     });
     const beforeRevisit = await calls();
-    await page.getByLabel("Status", { exact: true }).selectOption("open");
+    await statusSelect.selectOption("open");
     await page.getByText("Fix login", { exact: true }).waitFor();
     if (await calls() !== beforeRevisit) throw new Error("Fresh revisit fetched again");
     await page.getByLabel("Fail fixture requests").check();
@@ -37,7 +39,7 @@ try {
     await page.getByText("Fix login", { exact: true }).waitFor();
     await page.getByRole("alert").filter({ hasText: "Update failed: HTTP 503. Showing saved data." }).waitFor();
     await expect(page.getByText("Fix login", { exact: true })).toBeVisible();
-    await page.getByLabel("Project", { exact: true }).selectOption("8");
+    await projectSelect.selectOption("8");
     await page.getByRole("alert").filter({ hasText: "Could not load: HTTP 503" }).waitFor();
     await page.getByLabel("Fail fixture requests").uncheck();
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -47,7 +49,7 @@ try {
     await page.getByRole("alert").filter({ hasText: "Update failed: HTTP 503. Showing saved data." }).waitFor();
     await expect(page.getByText("No issues found", { exact: true })).toBeVisible();
     await page.getByLabel("Fail fixture requests").uncheck();
-    await page.getByLabel("Project", { exact: true }).selectOption("7");
+    await projectSelect.selectOption("7");
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await page.getByText("Fix login", { exact: true }).waitFor();
     await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeEnabled();

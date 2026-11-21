@@ -362,3 +362,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-21 15:08 merged 11 lesson(s): 9-practice/code-review/reviewing-security-and-performance, 9-practice/code-review/review-comments-severity-and-tone, 9-practice/code-review/review-checklists, 9-practice/code-review/receiving-review, 9-practice/code-review/review-turnaround, 9-practice/agile-frameworks/why-iterative-delivery, 9-practice/agile-frameworks/scrum-roles-and-sprints, 9-practice/estimation-and-delivery/story-points-and-t-shirt-sizes, 9-practice/estimation-and-delivery/velocity, 9-practice/estimation-and-delivery/roadmaps-vs-backlogs, 9-practice/estimation-and-delivery/working-with-product-and-design · build FAILED
 
 - 2026-11-21 15:10 merged 5 lesson(s): 5-backend/fastapi/security-utilities, 5-backend/react-applications/react-router, 5-backend/react-applications/react-hook-form-and-zod, 5-backend/react-applications/react-performance, 5-backend/fastapi/websocket-endpoints
+
+- 2026-11-21 15:12 merged 1 lesson(s): 5-backend/fastapi/testing-fastapi

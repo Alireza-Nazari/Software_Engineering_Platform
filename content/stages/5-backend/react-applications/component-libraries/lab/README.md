@@ -44,7 +44,24 @@ Verified on November 13, 2026: dependency installation, the local HTTP server,
 TypeScript checking, both exercise CLI paths, the code cell, quiz output, bundle,
 and initial React renders all passed.
 
-Browser verification is pending: macOS sandbox restrictions denied Chromium’s
-MachPortRendezvousServer registration. No successful browser output has been recorded in the
-lesson. The front matter remains `status: draft` pending browser and lesson-page
-visual review. Verification profile files are created in `../.verify/`.
+Browser interaction verification passed on November 21, 2026:
+
+```text
+Radix example: 1440px light: naming, focus, Cancel, Confirm, Escape PASS
+MUI example: 1440px light: naming, focus, Cancel, Confirm, Escape PASS
+Radix example: 1440px dark: naming, focus, Cancel, Confirm, Escape PASS
+MUI example: 1440px dark: naming, focus, Cancel, Confirm, Escape PASS
+Radix example: 390px light: naming, focus, Cancel, Confirm, Escape PASS
+MUI example: 390px light: naming, focus, Cancel, Confirm, Escape PASS
+Radix example: 390px dark: naming, focus, Cancel, Confirm, Escape PASS
+MUI example: 390px dark: naming, focus, Cancel, Confirm, Escape PASS
+```
+
+The separate Testing Library keyboard test also passed on November 21, 2026
+with React Testing Library 16.3.3, user-event 14.6.13, Vitest 5.1.1, and jsdom
+31.0.1. The lesson's “Check accessibility automatically” section gives the
+configuration, test, and commands for a temporary project outside this lab.
+An axe scan of both open dialogs (Chromium, 1440 px, light) found 0 violations on November 21, 2026.
+
+Screen-reader testing and visual review remain to be done. The lesson remains
+`status: draft`. The browser verifier stores profile files in `../.verify/`.

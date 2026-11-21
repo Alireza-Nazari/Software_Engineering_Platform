@@ -1,18 +1,16 @@
 """A bounded, allowlisted application entry point; no HTTP or login server."""
 import json
 from dataclasses import dataclass, field
-from typing import cast
 
-from graphql import (
-    GraphQLResolveInfo, build_schema, execute_sync, parse, validate,
-)
+from graphql import GraphQLResolveInfo, build_schema, execute_sync, parse, validate
 
 SCHEMA = build_schema("""
     type Query { notes(first: Int!): [Note!]! }
     type Note { text: String! }
 """)
 DOCUMENT = parse("query Notes($first: Int!) { notes(first: $first) { text } }")
-assert not validate(SCHEMA, DOCUMENT)
+if validate(SCHEMA, DOCUMENT):
+    raise ValueError("The trusted document must match the schema")
 # This reviewed document has depth 2 and cost 1 + first.
 DEPTH = 2
 ROWS = [("mina", "Mina's note"), ("jo", "Jo's private note")]
@@ -29,8 +27,8 @@ class Context:
     calls: list[str] = field(default_factory=list)
 
 
-def notes(info: GraphQLResolveInfo, first: int) -> list[dict[str, str]]:
-    context = cast(Context, info.context)
+def notes(info: GraphQLResolveInfo[Context], first: int) -> list[dict[str, str]]:
+    context = info.context
     context.calls.append("notes")
     if context.principal.user_id == "outage":
         raise RuntimeError("database host db.internal is unavailable")
@@ -45,7 +43,7 @@ def reject(code: str, message: str) -> dict[str, object]:
 
 def handle(document_id: str, first: object, principal: Principal | None,
            audit: list[str]) -> dict[str, object]:
-    # The caller supplies principal from verified server-side authentication.
+    # The server adapter supplies principal from verified authentication.
     if principal is None:
         return reject("UNAUTHENTICATED", "Sign in required")
     if document_id != "notes-v1":

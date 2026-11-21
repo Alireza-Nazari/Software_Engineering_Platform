@@ -39,3 +39,6 @@ cases = {
 for label, selection in cases.items():
     depth, cost = measure(selection)
     print(label, depth, cost, "allow" if depth <= 3 and cost <= 100 else "reject")
+
+batch_cost = sum(measure(catalog(3, 2))[1] for _ in range(8))
+print("batch", 8, batch_cost, "allow" if batch_cost <= 100 else "reject")

@@ -4,7 +4,7 @@ from graphql import GraphQLError, GraphQLResolveInfo, build_schema, graphql_sync
 calls: list[str] = []
 
 
-def email(info: GraphQLResolveInfo) -> str:
+def email(info: GraphQLResolveInfo[None]) -> str:
     calls.append("email")
     raise GraphQLError("Email unavailable")
 

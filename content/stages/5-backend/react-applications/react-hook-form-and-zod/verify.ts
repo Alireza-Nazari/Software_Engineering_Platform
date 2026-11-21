@@ -11,7 +11,10 @@ import assert from 'node:assert/strict';
 import YAML from 'yaml';
 import matter from 'gray-matter';
 import { compile } from '@mdx-js/mdx';
+import remarkGfm from 'remark-gfm';
+import mermaid from 'mermaid';
 import { chromium } from 'playwright';
+import { parseMeta } from '../../../../../src/lib/markdown/meta.mjs';
 import { remarkRunnableCells } from '../../../../../src/lib/markdown/remark-runnable-cells.mjs';
 import { remarkMermaid } from '../../../../../src/lib/markdown/remark-mermaid.mjs';
 import { remarkLessonTemplate } from '../../../../../src/lib/markdown/remark-lesson-template.mjs';
@@ -20,6 +23,9 @@ const lesson = path.dirname(fileURLToPath(import.meta.url));
 const work = path.join(lesson, '.verification');
 fs.mkdirSync(work, { recursive: true });
 fs.writeFileSync(path.join(work, '.gitignore'), '*\n');
+const packageFile = path.join(work, 'package.json');
+const packageJson = fs.existsSync(packageFile) ? JSON.parse(fs.readFileSync(packageFile, 'utf8')) : {};
+fs.writeFileSync(packageFile, JSON.stringify({ ...packageJson, type: 'module' }, null, 2) + '\n');
 process.env.TMPDIR = work;
 const localRequire = createRequire(path.join(work, 'package.json'));
 const dependencies = {
@@ -75,10 +81,39 @@ for (const q of quiz.filter(q=>q.type==='output')) {
   assert.equal(result.stdout.trimEnd(),q.options.find(o=>o.correct).text);
   console.log(`Verified quiz output: ${q.id}`);
 }
-await compile(content,{remarkPlugins:[remarkRunnableCells,remarkMermaid,remarkLessonTemplate]});
+await compile({ value: content, path: path.join(lesson, 'index.mdx') }, {
+  remarkPlugins: [remarkGfm, remarkRunnableCells, remarkMermaid, remarkLessonTemplate],
+});
 console.log('MDX compiled with repository remark plugins');
 
-const apps=blocks.filter(b=>b.lang==='tsx');
+// Sequence syntax can be checked in Node; full SVG rendering uses --browser.
+for (const diagram of blocks.filter(b => b.lang === 'mermaid' && b.code.startsWith('sequenceDiagram'))) {
+  assert.equal((await mermaid.parse(diagram.code)).diagramType, 'sequence');
+}
+console.log('Mermaid submission sequence parsed successfully');
+
+const apps=blocks.filter(b=>b.lang==='tsx' && !parseMeta(b.meta).flags.has('excerpt'));
+assert.equal(apps.length, 2, 'Both complete App.tsx examples must execute');
+const signupSource = apps[1].code.split('\n').map(line => line.trim()).join('\n');
+for (const excerpt of blocks.filter(b => b.lang === 'tsx' && parseMeta(b.meta).flags.has('excerpt'))) {
+  // Every omitted section is marked explicitly; the remaining chunks must occur in order.
+  let offset = 0;
+  for (const chunk of excerpt.code.split(/^\s*\/\/ Other App\.tsx lines omitted\.\s*$/m)) {
+    const source = chunk.trim().split('\n').map(line => line.trim()).join('\n');
+    assert.ok(source, 'Excerpt chunks must contain source lines');
+    const at = signupSource.indexOf(source, offset);
+    assert.ok(at >= 0, `Excerpt must match the executed signup component: ${excerpt.meta}`);
+    offset = at + source.length;
+  }
+  const lines = excerpt.code.trimEnd().split('\n');
+  const highlights = parseMeta(excerpt.meta).lines;
+  assert.ok(highlights.size > 0, 'Each Stepper excerpt needs highlighted lines');
+  for (const line of highlights) {
+    assert.ok(lines[line - 1]?.trim() && !lines[line - 1].trim().startsWith('//'),
+      `Highlight ${line} must identify a source line: ${excerpt.meta}`);
+  }
+}
+console.log('Stepper excerpts and highlight ranges match the executed signup component');
 for (const [i, block] of apps.entries()) {
   const app = path.join(work, `App-${i}.tsx`);
   fs.writeFileSync(app, block.code);
@@ -142,7 +177,6 @@ try {
   page.setDefaultTimeout(5000);
   const errors=[];
   page.on('pageerror',err=>errors.push(String(err)));
-  const apps=blocks.filter(b=>b.lang==='tsx');
   for (let i=0;i<apps.length;i++) {
     const app=path.join(work,`App-${i}.tsx`);
     fs.writeFileSync(app,apps[i].code);
@@ -152,6 +186,15 @@ try {
     await page.addScriptTag({content:bundle.outputFiles[0].text});
     const email=page.getByLabel('Email',{exact:true});
     const button=page.getByRole('button');
+    assert.equal(await email.inputValue(), '');
+    assert.equal(await page.getByRole('alert').count(), 0);
+    assert.equal(await page.getByRole('status').textContent(), '');
+    assert.equal(await button.isEnabled(), true);
+    if (i === 1) {
+      assert.equal(await page.getByLabel('Seats (1–6)', {exact:true}).inputValue(), '1');
+      assert.equal(await page.locator('form').getAttribute('aria-busy'), 'false');
+      assert.equal(await button.textContent(), 'Reserve seats');
+    }
     await button.click();
     await page.getByText('Enter a valid email.',{exact:true}).waitFor();
     assert.equal(await email.getAttribute('aria-invalid'),'true');
@@ -171,6 +214,10 @@ try {
       continue;
     }
     const seats=page.getByLabel('Seats (1–6)',{exact:true});
+    assert.equal(await seats.inputValue(), '1');
+    assert.equal(await page.getByRole('status').textContent(), '');
+    assert.equal(await page.locator('form').getAttribute('aria-busy'), 'false');
+    assert.equal(await button.isEnabled(), true);
     await email.fill('ada@example.test');
     await seats.fill('');
     await button.click();
@@ -190,18 +237,43 @@ try {
       await page.getByRole('button',{name:'Saving',exact:true}).waitFor();
       assert.equal(await button.isDisabled(),true);
       assert.equal(await email.getAttribute('readonly'),'');
+      assert.equal(await seats.getAttribute('readonly'),'');
+      assert.equal(await page.locator('form').getAttribute('aria-busy'),'true');
+      assert.equal(await page.getByRole('status').textContent(),'');
       await page.getByText(message,{exact:true}).waitFor();
       messages.push(await page.getByText(message, {exact:true}).textContent());
       assert.equal(await email.inputValue(),address);
       assert.equal(await seats.inputValue(),'2');
       assert.equal(await button.isEnabled(),true);
+      assert.equal(await email.isEditable(),true);
+      assert.equal(await seats.isEditable(),true);
+      assert.equal(await page.locator('form').getAttribute('aria-busy'),'false');
+      assert.equal(await page.getByRole('status').textContent(),'');
+      if (address === 'taken@example.test') {
+        assert.equal(await email.getAttribute('aria-invalid'),'true');
+        assert.equal(await page.locator('#email-error').textContent(),message);
+      }
     }
     await email.fill('ada@example.test');
     await email.press('Enter');
+    await page.getByRole('button',{name:'Saving',exact:true}).waitFor();
+    assert.equal(await button.isDisabled(),true);
+    assert.equal(await email.inputValue(),'ada@example.test');
+    assert.equal(await seats.inputValue(),'2');
+    assert.equal(await email.getAttribute('readonly'),'');
+    assert.equal(await seats.getAttribute('readonly'),'');
+    assert.equal(await page.locator('form').getAttribute('aria-busy'),'true');
+    assert.equal(await page.getByRole('status').textContent(),'');
+    assert.equal(await page.getByRole('alert').count(),0);
     await page.getByRole('status').filter({hasText:'Saved 2 seat(s) for ada@example.test.'}).waitFor();
     assert.equal(await email.inputValue(),'');
     assert.equal(await seats.inputValue(),'1');
     assert.equal(await page.getByRole('alert').count(),0);
+    assert.equal(await email.isEditable(),true);
+    assert.equal(await seats.isEditable(),true);
+    assert.equal(await button.isEnabled(),true);
+    assert.equal(await button.textContent(),'Reserve seats');
+    assert.equal(await page.locator('form').getAttribute('aria-busy'),'false');
     for(const width of [390,1440]) {
       await page.setViewportSize({width,height:900});
       for(const theme of ['light','dark']) {

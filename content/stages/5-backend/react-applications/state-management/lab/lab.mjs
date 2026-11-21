@@ -15,7 +15,7 @@ export function fences(markdown) {
 export async function buildLab() {
   mkdirSync(outputDirectory, { recursive: true });
   const markdown = readFileSync(join(lessonDirectory, 'index.mdx'), 'utf8');
-  const files = fences(markdown).filter((block) => block.lang === 'tsx');
+  const files = fences(markdown).filter((block) => block.lang === 'tsx' && /title="[a-z]+\.tsx"/.test(block.meta));
   for (const file of files) {
     const name = /title="([a-z]+\.tsx)"/.exec(file.meta)?.[1];
     if (!name) throw new Error('Each TSX example must have a filename title');

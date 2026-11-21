@@ -1,5 +1,5 @@
 // Run from the repository root; dependencies come from the repository installation.
-// No generated files are written. --browser additionally needs installed Google Chrome.
+// Generated tool caches stay in the OS temporary directory. --browser needs Chrome.
 // --bundle-only compiles every React example and debugging variant without launching Chrome.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -13,12 +13,25 @@ import { transform } from 'sucrase';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import { ensureTools, toolRequire } from './verification-tools.ts';
+
+ensureTools({ 'happy-dom': '21.0.4' });
+const { Window } = toolRequire('happy-dom');
+const dom = new Window();
+for (const name of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'Event', 'MouseEvent']) {
+  Object.defineProperty(globalThis, name, { value: name === 'window' ? dom : dom[name], configurable: true });
+}
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+const { createRoot } = await import('react-dom/client');
+const { act } = await import('react');
 
 const folder = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const mdx = readFileSync(join(folder, 'index.mdx'), 'utf8');
 const fences = [...mdx.matchAll(/^```(\w+)([^\n]*)\n([\s\S]*?)^```/gm)]
   .map(match => ({ lang: match[1], meta: match[2], code: match[3].trimEnd() }));
+const { verifyFigures } = await import('./verify-figures.ts');
+await verifyFigures(mdx, dom);
 function execute(code: string, jsx = false) {
   const output: string[] = [];
   const exports = {};
@@ -29,9 +42,10 @@ function execute(code: string, jsx = false) {
   }).code;
   runInNewContext(js, {
     module, exports, require,
+    document: dom.document, window: dom, Event: dom.Event,
     console: { log: (...args: unknown[]) => output.push(args.map(String).join(' ')) },
   });
-  return { output: output.join('\n'), exports: module.exports as { default: () => unknown } };
+  return { output: output.join('\n'), lines: output, exports: module.exports as Record<string, any> };
 }
 
 let cells = 0;
@@ -99,8 +113,11 @@ console.log(`Pyodide (Python ${pyodide.runPython('sys.version.split()[0]')}) mat
 const apps = fences.filter(f => f.lang === 'tsx');
 assert.equal(apps.length, 2, 'Update verification when adding another application');
 assert.equal(cells, 2, 'Every executable TypeScript fence must be checked');
+const probe = fences.find(f => f.meta.includes('title="reuse-probe.ts"'))!;
+assert.ok(probe, 'The four-variant probe must be verified');
 // Type-check virtual source files without creating them on disk.
 const sources = new Map(apps.map((app, i) => [join(folder, `example-${i}.tsx`), app.code]));
+sources.set(join(folder, 'reuse-probe.ts'), probe.code);
 const reading = exercises.find(ex => ex.id === 'stale-filter').prompt.match(/```tsx\n([\s\S]*?)```/)[1];
 sources.set(join(folder, 'reading.tsx'), reading);
 const fixedReading = reading.replace('[products]', '[products, query]');
@@ -129,7 +146,7 @@ const diagnostics = ts.getPreEmitDiagnostics(program);
 assert.equal(diagnostics.length, 0, ts.formatDiagnosticsWithColorAndContext(diagnostics, {
   getCurrentDirectory: () => folder, getCanonicalFileName: path => path, getNewLine: () => '\n',
 }));
-console.log('Three React examples and two debugging variants type-check in strict mode');
+console.log('Six React sources (including the reuse probe) type-check in strict mode');
 
 const Search = execute(reading, true).exports.default;
 const searchHtml = renderToStaticMarkup(createElement(Search, {
@@ -149,6 +166,142 @@ for (const app of apps) {
   assert.equal(expected.lang, 'output');
   assert.equal(summary, expected.code);
   console.log(summary);
+}
+
+// DOM updates use real React client rendering; Happy DOM supplies no layout or paint.
+const container = dom.document.createElement('div');
+dom.document.body.append(container);
+const counts = execute(probe.code);
+await act(async () => counts.exports.runReuseProbe(container));
+assert.equal(counts.lines.join('\n'), fences[fences.indexOf(probe) + 1].code);
+console.log(counts.lines.join('\n'));
+
+async function mount(source: string, props = {}) {
+  const compiled = execute(source, true);
+  const root = createRoot(container);
+  await act(async () => root.render(createElement(compiled.exports.default, props)));
+  return { root, compiled };
+}
+async function input(index: number, value: string) {
+  const element = container.querySelectorAll('input')[index];
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(element, value);
+    element.dispatchEvent(new dom.Event('input', { bubbles: true }));
+  });
+  assert.equal(element.value, value);
+}
+async function scroll(offset: number) {
+  const region = container.querySelector('[role="region"]');
+  await act(async () => {
+    region.scrollTop = offset;
+    region.dispatchEvent(new dom.Event('scroll'));
+  });
+}
+async function click(element: any) { await act(async () => element.click()); }
+const rowCount = () => container.querySelectorAll('li').length;
+const memoSource = apps[0].code.replace(
+  'function ProductList({ rows, onPick }: ListProps) {',
+  'function ProductList({ rows, onPick }: ListProps) { console.log("list called");',
+);
+assert.notEqual(memoSource, apps[0].code);
+{
+  const { root, compiled } = await mount(memoSource);
+  const before = compiled.lines.length;
+  await input(1, 'Tomorrow');
+  assert.equal(compiled.lines.length, before, 'Note edits skip the memoized list body');
+  await input(0, 'pen');
+  assert.equal(rowCount(), 2);
+  assert.equal(compiled.lines.length, before + 1);
+  await click(container.querySelectorAll('button')[1]);
+  assert.match(container.textContent, /Selected: Pen/);
+  await input(0, 'zzz');
+  assert.equal(rowCount(), 0);
+  await input(0, '');
+  assert.equal(rowCount(), 3);
+  await act(async () => root.unmount());
+}
+
+const measurements: string[] = [];
+for (const windowed of [true, false]) {
+  console.log(`Checking ${windowed ? 'windowed' : 'full-list'} DOM updates`);
+  const { root, compiled } = await mount(apps[1].code);
+  if (!windowed) await click(container.querySelector('input[type="checkbox"]'));
+  assert.equal(rowCount(), windowed ? 12 : 10000);
+  compiled.lines.length = 0; // Exclude mounts and the mode toggle from the measurement.
+  await scroll(321);
+  assert.equal(rowCount(), windowed ? 15 : 10000);
+  assert.equal(compiled.lines.length, 1, 'One scroll should produce one Profiler update');
+  assert.match(compiled.lines[0], /^Catalog update: \d+\.\d{2} ms render$/);
+  measurements.push(`${windowed ? 'Windowed (15 mounted)' : 'Full list (10000 mounted)'}: scroll 0 -> 321 px`, compiled.lines[0]);
+  console.log(measurements.slice(-2).join('\n'));
+  const region = container.querySelector('[role="region"]');
+  const ul = container.querySelector('ul');
+  const retained = container.querySelector('li');
+  await input(1, 'Tomorrow');
+  assert.equal(compiled.lines.length, 2); // The Profiler includes the parent note update.
+  assert.equal(container.querySelector('li'), retained);
+  await input(0, windowed ? 'product' : '00000');
+  assert.equal(container.querySelector('[role="region"]'), region, 'Search must not remount the list');
+  assert.equal(container.querySelector('ul'), ul);
+  if (!windowed) assert.equal(container.querySelector('li'), retained, 'Matching rows must survive full-list search');
+  assert.equal(region.scrollTop, 0);
+  assert.equal(rowCount(), windowed ? 12 : 1);
+  if (!windowed) {
+    await input(0, 'no-such-product');
+    assert.equal(rowCount(), 0);
+    await act(async () => root.unmount());
+    continue;
+  }
+  await scroll(319680);
+  if (windowed) {
+    assert.equal(rowCount(), 12);
+    assert.equal(container.querySelector('li').getAttribute('aria-posinset'), '9989');
+  }
+  await click(container.querySelectorAll('button')[rowCount() - 1]);
+  await input(0, '09999');
+  assert.equal(rowCount(), 1);
+  assert.equal(region.scrollTop, 0);
+  assert.match(container.textContent, /Selected: Product 09999/);
+  await input(0, 'no-such-product');
+  assert.equal(rowCount(), 0);
+  await input(0, '');
+  assert.equal(rowCount(), windowed ? 12 : 10000);
+  await scroll(321);
+  await click(container.querySelector('input[type="checkbox"]'));
+  assert.equal(region.scrollTop, 0);
+  assert.equal(rowCount(), windowed ? 10000 : 12);
+  await act(async () => root.unmount());
+}
+const timing = fences.find(f => f.meta.includes('Scroll comparison — scripted Node'));
+{
+  assert.ok(timing, 'Paste the real timing output into the lesson');
+  // Timings vary; compare the labels, phase, units and numeric structure, never exact ms.
+  const normalize = (value: string) => value.replace(/\d+\.\d{2} ms render/g, '<duration> ms render');
+  assert.equal(normalize(measurements.join('\n')), normalize(timing.code));
+}
+
+for (const [i, source] of [reading, fixedReading].entries()) {
+  const { root, compiled } = await mount(source, { products: ['Pencil', 'Pen', 'Notebook'] });
+  for (const [query, expected] of [['pen', 'Pencil, Pen'], ['zzz', ''], ['', 'Pencil, Pen, Notebook']]) {
+    await input(0, query);
+    assert.equal(container.querySelector('p').textContent, i === 0 ? 'Pencil, Pen, Notebook' : expected);
+  }
+  await act(async () => root.render(createElement(compiled.exports.default, { products: ['Pen', 'Marker'] })));
+  assert.equal(container.querySelector('p').textContent, 'Pen, Marker');
+  await act(async () => root.unmount());
+}
+{
+  const { root } = await mount(staleDemo);
+  await input(0, 'pen');
+  assert.equal(rowCount(), 3);
+  await act(async () => root.unmount());
+}
+container.remove();
+console.log('DOM updates pass: memo reuse, search, selection, scroll windows, reset without remount, stale bug/fix');
+
+if (process.argv.includes('--tooling')) {
+  const { verifyTooling } = await import('./verify-tooling.ts');
+  await verifyTooling(fences, dom);
 }
 
 if (process.argv.includes('--browser') || process.argv.includes('--bundle-only')) {

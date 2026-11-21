@@ -13,7 +13,7 @@ def create_app(broken: bool) -> FastAPI:
     ) -> Response:
         if request.headers.get("X-Maintenance") == "on":
             if broken:
-                # Deliberate bug: the inner HTTPException handler cannot catch this.
+                # Deliberate bug: the route exception boundary cannot catch this.
                 raise HTTPException(status_code=503, detail="Maintenance")
             return JSONResponse(
                 status_code=503,

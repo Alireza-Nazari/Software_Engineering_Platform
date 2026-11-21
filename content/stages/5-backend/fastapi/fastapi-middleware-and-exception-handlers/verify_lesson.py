@@ -40,7 +40,7 @@ def verify_outputs() -> None:
         r'```python title="([^"]+)"\n(.*?)```\s*```text title="[^"]+"\n(.*?)```',
         lesson, re.S,
     )
-    assert len(blocks) == 8
+    assert len(blocks) == 9
     for filename, code, expected in blocks:
         assert (ROOT / filename).read_text().strip() == code.strip(), filename
         assert run_code(code) == expected, filename

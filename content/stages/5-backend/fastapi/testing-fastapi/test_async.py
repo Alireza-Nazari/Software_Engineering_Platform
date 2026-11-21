@@ -30,6 +30,15 @@ async def test_lifespan() -> None:
     async def ready() -> dict[str, bool]:
         return {"ready": events == ["startup"]}
 
+    # An HTTP request alone does not enter the app's lifespan.
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/ready")
+        assert response.status_code == 200
+        assert response.json() == {"ready": False}
+    assert events == []
+    print("without manager:", events, response.json())
+
     async with LifespanManager(app) as manager:
         transport = ASGITransport(app=manager.app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:

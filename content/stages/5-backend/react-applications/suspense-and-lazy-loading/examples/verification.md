@@ -2,30 +2,26 @@
 
 Environment: macOS arm64, Node 26.8.1, npm 11.19.0, React/React DOM
 19.3.1, TypeScript 6.0.3, Vite 8.3.7, Playwright 1.65.0.
-The lesson remains a draft because browser verification is incomplete.
 
 ## Executed checks
 
-- `npm install`: succeeded after an initial registry timeout. The final run reported
-  “up to date, audited 27 packages in 3s” and zero vulnerabilities. Added the
-  resulting package lock. These installation/audit numbers are observations, not
-  guarantees for another installation.
-- `npm run dev`: started on port 5174; an HTTP request returned the example HTML.
-- `npm run build`: passed TypeScript checking and built a separate report chunk.
-  All three TSX fences exactly match their corresponding source files. The build
-  also includes the HTML entry and `src/main.tsx`.
-- `npm run preview`: started on port 4173; an HTTP request returned the built HTML.
-- `npx playwright install chromium`: exited 0 with no output when using the cached
-  Chromium in a writable cache (`PLAYWRIGHT_BROWSERS_PATH=/tmp/suspense-browsers`).
-  The default browser cache was not writable in this sandbox.
-- `npm run test:browser`: its type-check/build stages passed. Chromium launch
-  failed before any browser assertions ran; see the limitation below.
-- The lesson's runnable TypeScript cell passed the repository code verifier with
-  its existing three-line output. The quiz program printed `saved` then `load`,
-  matching its correct answer.
-- The MDX body compiled successfully with the installed MDX compiler.
-- `node scripts/lint-content.mjs suspense-and-lazy-loading`: one lesson,
-  zero errors and zero warnings.
+- `npm ci` (fresh, no `node_modules`): added 26 packages, audited 27, zero
+  vulnerabilities. Dev server on the default port 5173 with a cold cache printed a
+  clean banner; preview on 4173; both returned HTTP 200.
+- `npm run build`: TypeScript check and Vite build passed. Output: `index-*.js`,
+  `ReportPanel-*.js`, `QuarterlyPanel-*.js`. The built `index-*.js` contains the
+  `import()` calls, Vite's preload helper with `vite:preloadError`, and React's
+  `lazy` with `_status` -1/0/1/2 (excerpts in the lesson were copied from it).
+- `npm run test:browser` was run outside the sandbox (Chromium 1.65.0). All PASS:
+  four viewport/scheme runs (deferred load, pending status text, shell clicks, note
+  retention, reopen resets notes with one request), failed-import error boundary and
+  reload recovery, stale-chunk 404 with Try again (second request, still failing),
+  `vite:preloadError` event, recovery once reachable, hover preload (one shared
+  request) and transition (old report stays, no fallback).
+- Ad hoc: resetting only the error boundary (same lazy type) after an aborted
+  request gave one request in total and the alert stayed. Not kept as a test.
+- The MDX body compiled; `node scripts/lint-content.mjs suspense-and-lazy-loading`
+  passed (see the revision commit).
 
 For each coding exercise, the YAML implementation and complete tests were combined
 in a temporary `.mts` file. Both variants type-checked under strict TypeScript,
@@ -71,16 +67,7 @@ minute. The lesson keeps all required sections and its existing diagram types.
 
 ## Remaining verification
 
-Chromium aborts during macOS Mach-port registration with `Permission denied`.
-This is a sandbox launch restriction, not an application failure. The single
-remaining `RUN-OUTSIDE` marker reruns the browser test. Deferred requests, pending
-fallbacks, interactive shell controls, input preservation/reset, failed imports,
-and reload recovery have not been verified in a browser during this pass.
-
-The lesson's visual appearance at desktop/mobile widths, light/dark themes,
-Mermaid rendering, and Stepper interactions also remain unverified. A Node-only
-Mermaid parse could check the sequence diagram, but flowchart parsing needed a
-browser DOM sanitizer. The course development command was attempted in a scratch
-copy to keep generated files outside the working repository; it timed out before
-startup. It is not retained as a `RUN-OUTSIDE` command because that result does not
-establish a sandbox prohibition on the server command.
+Visual appearance at desktop/mobile widths (beyond the no-horizontal-scroll test),
+Mermaid rendering of the new figures and Stepper pictures, and real screen-reader
+announcements have not been checked by a person. The `role="status"` text changes
+are asserted by the browser test, not heard.

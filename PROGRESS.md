@@ -374,3 +374,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-22 12:19 merged 12 lesson(s): 2-dsa/hash-tables/chaining-vs-open-addressing, 2-dsa/specialized-structures/union-find, 2-dsa/specialized-structures/lru-and-lfu-caches, 2-dsa/specialized-structures/bloom-filters, 2-dsa/arrays-and-strings/strings-as-sequences, 2-dsa/graphs/sparse-vs-dense, 2-dsa/specialized-structures/skip-lists, 2-dsa/specialized-structures/consistent-hashing, 2-dsa/dynamic-programming/overlapping-subproblems-and-optimal-substructure, 2-dsa/dynamic-programming/memoization-vs-tabulation, 2-dsa/dynamic-programming/climbing-stairs, 2-dsa/dynamic-programming/house-robber
 
 - 2026-11-22 12:42 merged 2 lesson(s): 5-backend/javascript-async-and-dom/dom-manipulation, 5-backend/javascript-async-and-dom/async-await
+
+- 2026-11-22 12:44 merged 2 lesson(s): 3-systems/process-memory/pointers-and-addresses, 3-systems/process-memory/memory-leaks

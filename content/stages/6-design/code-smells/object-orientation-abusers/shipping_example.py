@@ -44,6 +44,11 @@ class Quote:
     days: int
 
 
+def format_quote(q: Quote) -> str:
+    unit = "day" if q.days == 1 else "days"
+    return f"{q.cents} cents, {q.days} {unit}"
+
+
 class QuoteEngine:
     def quote(self, policy: DeliveryPolicy, weight_kg: int, insured: bool) -> Quote:
         if weight_kg <= 0:
@@ -101,6 +106,9 @@ def check_contracts() -> None:
     assert not hasattr(view, "save")
     store.save(Quote(900, 1))
     assert view.read() == Quote(900, 1)
+    assert format_quote(Quote(900, 1)) == "900 cents, 1 day"
+    assert format_quote(Quote(1200, 5)) == "1200 cents, 5 days"
+    assert format_quote(Quote(0, 0)) == "0 cents, 0 days"
 
 
 if __name__ == "__main__":
@@ -109,7 +117,7 @@ if __name__ == "__main__":
     standard = engine.quote(make_policy("standard"), 2, True)
     store = QuoteStore(standard)
     view = QuoteView(store)
-    print(f"standard: {view.read().cents} cents, {view.read().days} days")
+    print(f"standard: {format_quote(view.read())}")
     store.save(engine.quote(make_policy("express"), 2, False))
-    print(f"express: {view.read().cents} cents, {view.read().days} day")
+    print(f"express: {format_quote(view.read())}")
     print("shipping checks passed")

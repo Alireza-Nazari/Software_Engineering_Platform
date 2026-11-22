@@ -6,6 +6,10 @@ message.parcels.add(sku="MUG", quantity=2)
 spare = Parcel(sku="BOX", quantity=1)
 message.parcels.append(spare)
 spare.quantity = 9
+try:
+    message.labels = ["express"]  # type: ignore[assignment]
+except AttributeError:
+    print("labels cannot be assigned")
 print(Priority.Name(message.priority))
 print(list(message.labels))
 print([(p.sku, p.quantity) for p in message.parcels])

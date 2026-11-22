@@ -14,6 +14,10 @@ def shipping_fee_cents(discounted_subtotal_cents: int) -> int:
     0
     >>> shipping_fee_cents(5001)
     0
+    >>> shipping_fee_cents(-1)
+    Traceback (most recent call last):
+        ...
+    ValueError: subtotal must be nonnegative
     """
     if discounted_subtotal_cents < 0:
         raise ValueError("subtotal must be nonnegative")

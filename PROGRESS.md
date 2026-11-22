@@ -378,3 +378,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-22 12:44 merged 2 lesson(s): 3-systems/process-memory/pointers-and-addresses, 3-systems/process-memory/memory-leaks
 
 - 2026-11-22 13:01 merged 1 lesson(s): 3-systems/c-programming/valgrind-and-sanitizers
+
+- 2026-11-22 13:24 merged 12 lesson(s): 6-design/readable-code/naming, 6-design/readable-code/small-single-purpose-functions, 6-design/readable-code/parameters-and-flag-arguments, 6-design/readable-code/side-effects-and-cqs, 6-design/readable-code/self-documenting-code, 6-design/readable-code/guard-clauses-and-nesting, 6-design/readable-code/code-is-read-more-than-written, 6-design/readable-code/formatting-and-vertical-order, 6-design/readable-code/exceptions-over-error-codes, 6-design/readable-code/handling-absence, 6-design/code-smells/bloaters-size, 6-design/readable-code/immutability-by-default

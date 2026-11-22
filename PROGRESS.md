@@ -376,3 +376,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-22 12:42 merged 2 lesson(s): 5-backend/javascript-async-and-dom/dom-manipulation, 5-backend/javascript-async-and-dom/async-await
 
 - 2026-11-22 12:44 merged 2 lesson(s): 3-systems/process-memory/pointers-and-addresses, 3-systems/process-memory/memory-leaks
+
+- 2026-11-22 13:01 merged 1 lesson(s): 3-systems/c-programming/valgrind-and-sanitizers

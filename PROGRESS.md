@@ -364,3 +364,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-21 15:10 merged 5 lesson(s): 5-backend/fastapi/security-utilities, 5-backend/react-applications/react-router, 5-backend/react-applications/react-hook-form-and-zod, 5-backend/react-applications/react-performance, 5-backend/fastapi/websocket-endpoints
 
 - 2026-11-21 15:12 merged 1 lesson(s): 5-backend/fastapi/testing-fastapi
+
+- 2026-11-22 12:02 merged 1 lesson(s): 3-systems/process-memory/heap-and-malloc

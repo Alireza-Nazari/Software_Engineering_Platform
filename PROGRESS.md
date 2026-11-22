@@ -366,3 +366,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-21 15:12 merged 1 lesson(s): 5-backend/fastapi/testing-fastapi
 
 - 2026-11-22 12:02 merged 1 lesson(s): 3-systems/process-memory/heap-and-malloc
+
+- 2026-11-22 12:11 merged 5 lesson(s): 5-backend/django/projects-apps-settings, 5-backend/django/django-forms, 5-backend/graphql/graphql-errors-and-security, 5-backend/grpc/protocol-buffers, 5-backend/grpc/protobuf-compatibility

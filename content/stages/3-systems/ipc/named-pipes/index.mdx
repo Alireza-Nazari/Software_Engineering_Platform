@@ -2,7 +2,7 @@
 id: s3/ipc/named-pipes
 code: "3.12.02"
 title: "Named pipes (FIFOs)"
-description: "How a pipe with a file name lets unrelated processes talk, when open() waits for a partner, what end-of-file and broken pipes mean for a FIFO, and how to clean up."
+description: "Create a FIFO, predict when open() blocks or fails, and build a client and server that survive end-of-file, broken pipes and stale FIFOs."
 stage: 3
 module: ipc
 slug: named-pipes
@@ -17,7 +17,7 @@ prerequisites: [s3/ipc/pipes]
 related: []
 usedLater: [s3/ipc/unix-domain-sockets]
 forwardRefs: []
-estimatedMinutes: 25
+estimatedMinutes: 35
 difficulty: intermediate
 tags: [ipc, fifo, named-pipes, mkfifo, open, pipe-buf, sigpipe]
 objectives:
@@ -33,7 +33,7 @@ mastery:
   explain:
     - "Explain why a blocking open of a FIFO waits for the other end."
   implement:
-    - "Write a small server that reads commands from a FIFO and reopens it after each client."
+    - "Write a small FIFO command server that keeps a write end open and stops on an explicit command."
   debug:
     - "Find why a client hangs on a stale FIFO and make it fail fast."
   design:
@@ -123,12 +123,13 @@ flowchart LR
 
 ## Intuitive explanation
 
-Picture a mail slot in a shared hallway wall. Anyone can walk up to the wall, because the slot has a fixed location. One person drops letters in from one side. Another person takes them out on the other side. The slot itself stores nothing. If nobody is waiting on the far side, the person with the letters stands there and waits.
+Picture a mail slot with a small tray behind it in a shared hallway wall. Its fixed location is the FIFO's path; the tray is the kernel buffer. The slot is usable for sending while someone is at each side. One person drops letters into the tray, where they sit until the other person takes them. The sender can finish dropping a letter before the receiver takes it. If the tray fills, the sender waits for space. In the usual blocking mode, arriving at the slot means waiting until someone opens the other side.
 
 A FIFO is that slot. Its location is a path such as `/tmp/jobs.fifo`. Try it. The shell command `mkfifo` creates the slot. Then one background `cat` waits at the reading side while `echo` drops a line in.
 
 ```zsh title="Create a FIFO and use it"
-cd "$(mktemp -d)"
+dir=$(mktemp -d)
+cd "$dir"
 mkfifo demo.fifo
 ls -l demo.fifo | cut -c1-10
 stat -f "%HT" demo.fifo
@@ -136,6 +137,8 @@ cat demo.fifo &
 echo "hello via fifo" > demo.fifo
 wait
 rm demo.fifo
+cd - >/dev/null
+rmdir "$dir"
 ```
 
 ```output
@@ -152,11 +155,11 @@ The first letter `p` in `prw-r--r--` is the file type: pipe. The shell opened th
 
 A **FIFO** ("first in, first out") is a special file type. The system call `mkfifo(path, mode)` creates it. The name is only a **directory entry**. It holds no data, so `ls -l` shows size 0. The bytes live in a **kernel buffer** only while some process has the FIFO open, exactly as with an anonymous pipe. It is still one-way and still a byte stream with no message boundaries.
 
-After creation, any process with permission can call `open()` on the path. The `mode` you pass is reduced by the process's umask, so a FIFO made with `0o666` usually ends up as `rw-r--r--`.
+After creation, any process with permission can call `open()` on the path. The **umask** is a process setting that removes permission bits when a file is created. The `mode` you pass is reduced by that mask: `0o666` with umask `0o022` becomes `0o644` (`rw-r--r--`).
 
 ### Opening is a rendezvous
 
-`mkfifo` does not open anything. The meeting happens at `open()`. The rule (POSIX and Linux agree):
+`mkfifo` does not open anything. A **rendezvous** is a meeting where two participants wait for each other; here it happens at `open()`. For read-only or write-only opens in blocking mode, the rule is:
 
 - Opening for **reading** blocks until some process opens the FIFO for writing.
 - Opening for **writing** blocks until some process opens the FIFO for reading.
@@ -176,7 +179,7 @@ These rules match the anonymous-pipe lesson.
 - A read on an empty FIFO waits while any process has it open for writing. When the **last** writer closes it, the read returns zero bytes. That is **end-of-file**.
 - A write to a FIFO with no reader open fails with **EPIPE**, and the kernel also sends the writer **SIGPIPE**, which kills it by default.
 
-With a FIFO there is one extra twist. End-of-file only means no writer is connected right now. The name still exists, and another client can open it a moment later. A long-running server therefore **reopens** the FIFO after each end-of-file.
+With a FIFO there is one extra twist. End-of-file only means no writer is connected right now and the buffer is empty. The name still exists, and another client can open it a moment later. Closing and reopening after end-of-file introduces a race: a new writer can open and send bytes before the old read end closes, and those unread bytes can be lost when all descriptors close. A long-running server instead holds a **keeper**, its own extra write descriptor, so reads wait between clients. It stops on an explicit command such as `stop`, because the keeper suppresses end-of-file.
 
 ### Many writers and PIPE_BUF
 
@@ -188,9 +191,13 @@ A FIFO stays in the file system until someone removes it with `rm` or `unlink()`
 
 ### The common wrong way and the right way
 
-A wrong way: write a server that reads one client's lines, sees end-of-file and exits.
+| Approach | What happens | What to do instead |
+|---|---|---|
+| Exit at the first end-of-file | The next client's blocking write-only `open()` hangs because no reader remains. | Keep the service alive until an explicit shutdown command. |
+| Close and reopen after end-of-file | A client can write after the EOF read but before the old reader closes; unread bytes can be discarded when all descriptors close. | Keep the read descriptor open and hold a keeper write descriptor. |
+| Open read-only with `O_NONBLOCK`, open the keeper write end, then make reads blocking | The keeper prevents EOF between clients; the server waits in `read()` for the next command. | Close both descriptors at shutdown, then unlink the FIFO. |
 
-A right way: wrap the open and the read loop in an outer loop. Each end-of-file means one client finished. Then reopen and wait for the next.
+Example 4 runs the first wrong way, shows the second client hanging in `open()`, and then runs the keeper-based fix.
 
 ## Diagrams and flows
 
@@ -223,21 +230,23 @@ sequenceDiagram
 </Fragment>
 </Figure>
 
-The second diagram shows what the FIFO looks like to a reader that stays alive across clients.
+The second diagram shows a server that holds a keeper write end and stays alive across clients.
 
-<Figure caption="States seen by a long-running reader" alt="A state diagram. The reader starts waiting in open. A writer arrives and the reader enters reading. When the last writer closes, the reader sees end-of-file and goes back to waiting in open.">
-```mermaid alt="State diagram of a server that reopens a FIFO after each client."
+<Figure caption="States seen by a server with a keeper" alt="A state diagram. The server opens a non-blocking read end and a keeper write end, then makes reads blocking. It waits in read between commands, stays open when clients disconnect, and closes both ends on stop.">
+```mermaid alt="State diagram of a server that keeps both ends open between clients."
 stateDiagram-v2
-  [*] --> WaitingInOpen
-  WaitingInOpen --> Reading: a writer opens
-  Reading --> Reading: bytes arrive
-  Reading --> EndOfFile: last writer closes
-  EndOfFile --> WaitingInOpen: server reopens
+  [*] --> Setup
+  Setup --> WaitingInRead: open reader and keeper, make reads blocking
+  WaitingInRead --> Handling: command arrives
+  Handling --> WaitingInRead: command handled
+  WaitingInRead --> WaitingInRead: client closes, keeper stays open
+  Handling --> Stopped: stop command, close both ends
+  Stopped --> [*]
 ```
 <Fragment slot="guide">
-**Components.** Three states of the reader.
+**Components.** Setup, waiting, command handling and shutdown states.
 
-**How information moves.** Arrows are events. The loop at the bottom is the reopen step.
+**How information moves.** Arrows are events. Client disconnects leave the server waiting in `read()` because the keeper remains open. Shutdown is explicit, not triggered by end-of-file.
 </Fragment>
 </Figure>
 
@@ -286,10 +295,11 @@ import tempfile
 import threading
 import time
 
-path = os.path.join(tempfile.mkdtemp(), "gate.fifo")
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "gate.fifo")
 os.mkfifo(path)
 
-def opener():
+def opener() -> None:
     started = time.monotonic()
     fd = os.open(path, os.O_WRONLY)          # blocks until a reader opens the FIFO
     waited = time.monotonic() - started
@@ -305,6 +315,7 @@ t.join()
 print("writer finished:", not t.is_alive())
 os.close(reader)
 os.unlink(path)
+os.rmdir(directory)
 PY
 ```
 
@@ -326,12 +337,14 @@ import errno
 import os
 import tempfile
 
-path = os.path.join(tempfile.mkdtemp(), "probe.fifo")
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "probe.fifo")
 os.mkfifo(path)
 
 try:
     os.open(path, os.O_WRONLY | os.O_NONBLOCK)
 except OSError as err:
+    assert err.errno is not None
     print("write-only, no reader:", errno.errorcode[err.errno])
 
 reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)   # succeeds at once
@@ -344,6 +357,7 @@ os.close(writer)
 print("after last writer closes:", os.read(reader, 10))
 os.close(reader)
 os.unlink(path)
+os.rmdir(directory)
 PY
 ```
 
@@ -401,9 +415,71 @@ reader saw end-of-file
 
 ### 4. Intermediate: a server that outlives its clients
 
-Here the server reopens the FIFO after every end-of-file. Three shell commands act as three separate clients. The third sends `stop`.
+First, run the wrong way: this server exits at its first end-of-file. We wait for that exit before starting client 2, so the second client has no reader. The test terminates the blocked client after observing the hang.
 
-```zsh title="Reopen after each client"
+```zsh title="Wrong way: exit at the first end-of-file"
+python3 - <<'PY'
+import os
+import subprocess
+import sys
+import tempfile
+
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "inbox.fifo")
+os.mkfifo(path)
+
+server_code = '''
+import sys
+with open(sys.argv[1], "r") as inbox:
+    for line in inbox:
+        print("server got:", line.strip())
+print("server exited at EOF")
+'''
+server = subprocess.Popen(
+    [sys.executable, "-c", server_code, path], stdout=subprocess.PIPE, text=True
+)
+with open(path, "w") as client1:
+    client1.write("ping\n")
+output, _ = server.communicate(timeout=3)
+assert server.returncode == 0
+print(output, end="")
+
+client_code = '''
+import os, sys
+print("client 2: entering open", flush=True)
+fd = os.open(sys.argv[1], os.O_WRONLY)
+print("client 2: open returned", flush=True)
+os.close(fd)
+'''
+client2 = subprocess.Popen(
+    [sys.executable, "-c", client_code, path], stdout=subprocess.PIPE, text=True
+)
+assert client2.stdout is not None
+print(client2.stdout.readline(), end="")
+try:
+    client2.wait(timeout=0.3)
+    raise AssertionError("client 2 should still be waiting for a reader")
+except subprocess.TimeoutExpired:
+    print("client 2 still blocked in open: True")
+finally:
+    client2.terminate()
+    client2.wait()
+    client2.stdout.close()
+    os.unlink(path)
+    os.rmdir(directory)
+PY
+```
+
+```output
+server got: ping
+server exited at EOF
+client 2: entering open
+client 2 still blocked in open: True
+```
+
+Now the fix: keep a read end and a keeper write end open for the service's whole lifetime. Three shell commands act as separate clients. The third sends `stop`.
+
+```zsh title="Keep both ends open across clients"
 dir=$(mktemp -d)
 mkfifo "$dir/inbox.fifo"
 
@@ -412,22 +488,28 @@ import os
 import sys
 
 path = sys.argv[1]
-running = True
-while running:
-    # Each open() waits for a client. Each EOF means one client finished.
-    with open(path, "r") as inbox:
-        for line in inbox:
-            command = line.strip()
-            print("server got:", command, flush=True)
-            if command == "stop":
-                running = False
-                break
+reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # create a reader without waiting
+try:
+    keeper = os.open(path, os.O_WRONLY)             # succeeds because our reader exists
+    try:
+        os.set_blocking(reader, True)              # wait in read() between clients
+        # closefd=False leaves descriptor cleanup to the outer finally block.
+        with os.fdopen(reader, "r", closefd=False) as inbox:
+            for line in inbox:
+                command = line.strip()
+                print("server got:", command, flush=True)
+                if command == "stop":
+                    break
+    finally:
+        os.close(keeper)
+finally:
+    os.close(reader)
 print("server stopped")
 PY
 
 python3 "$dir/server.py" "$dir/inbox.fifo" &
 echo "ping" > "$dir/inbox.fifo"        # client 1: open, write, close
-echo "status" > "$dir/inbox.fifo"      # client 2: a new open after the first EOF
+echo "status" > "$dir/inbox.fifo"      # client 2: the server still has its read end
 echo "stop" > "$dir/inbox.fifo"        # client 3
 wait
 rm "$dir/server.py" "$dir/inbox.fifo"
@@ -441,7 +523,7 @@ server got: stop
 server stopped
 ```
 
-**Execution flow.** Each `echo >` opens the FIFO, writes one line and closes. The server's loop sees end-of-file after each one, leaves the inner loop, and reopens. A client that arrives during the gap just waits in its own `open`.
+**Execution flow.** The non-blocking read-only open returns immediately. The keeper write-only open then succeeds because a reader is present. After switching the reader to blocking mode, each `echo >` writes one line and closes, but the keeper prevents end-of-file. The server waits for more lines on the same read end, without a close/reopen gap that could lose a client's bytes. `stop` ends the loop; the `finally` blocks close both descriptors, and the shell removes the FIFO and directory. The keeper also means a crashed client cannot signal shutdown through EOF; commands need newline framing and shutdown must be explicit.
 
 ### 5. Advanced: many writers and PIPE_BUF
 
@@ -453,7 +535,8 @@ import os
 import re
 import tempfile
 
-path = os.path.join(tempfile.mkdtemp(), "log.fifo")
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "log.fifo")
 os.mkfifo(path)
 print("PIPE_BUF here:", os.pathconf(path, "PC_PIPE_BUF"), "bytes")
 
@@ -489,6 +572,7 @@ print("intact lines:", len(intact))
 os.close(reader)
 os.close(keeper)
 os.unlink(path)
+os.rmdir(directory)
 PY
 ```
 
@@ -511,7 +595,8 @@ import os
 import signal
 import tempfile
 
-path = os.path.join(tempfile.mkdtemp(), "gone.fifo")
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "gone.fifo")
 os.mkfifo(path)
 
 signal.signal(signal.SIGPIPE, signal.SIG_IGN)       # report the failure as an exception instead
@@ -525,12 +610,14 @@ os.close(reader)                                    # the only reader goes away
 try:
     os.write(writer, b"second\n")
 except BrokenPipeError as err:
+    assert err.errno is not None
     print("write with no reader:", errno.errorcode[err.errno])
 
 os.close(writer)
 print("FIFO file still exists:", os.path.exists(path))
 os.unlink(path)
 print("after unlink:", os.path.exists(path))
+os.rmdir(directory)
 PY
 ```
 
@@ -583,7 +670,8 @@ import errno
 import os
 import tempfile
 
-path = os.path.join(tempfile.mkdtemp(), "stale.fifo")
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "stale.fifo")
 os.mkfifo(path)     # simulates a FIFO left behind by a server that was killed
 
 def send(message: bytes) -> None:
@@ -594,12 +682,15 @@ def send(message: bytes) -> None:
             print("no server is listening on", os.path.basename(path))
             return
         raise
-    os.write(fd, message)
-    os.close(fd)
+    try:
+        os.write(fd, message)
+    finally:
+        os.close(fd)
     print("sent")
 
 send(b"status\n")
 os.unlink(path)
+os.rmdir(directory)
 PY
 ```
 
@@ -611,20 +702,72 @@ no server is listening on stale.fifo
 
 ## Mental model
 
-A FIFO is a **mail slot in a wall**: the slot has an address, nothing is stored in the wall, a person with a letter waits until someone is at the other side, and when the last person leaves, the other side sees the slot go quiet. Two simplifications. The "wall" is the kernel's buffer and holds a few kilobytes, not nothing. And the slot has only one direction.
+A FIFO is a **mail slot with a small tray behind it**. The address is the path, the tray is the kernel buffer, and people at the two sides are open read and write descriptors. Sending requires both sides to be open, but bytes can sit in the tray before a reader takes them. An empty tray with no writers gives end-of-file; a keeper keeps a writer present so the reader waits instead. The analogy is one-way, and the tray holds bytes, not separate letters or messages.
+
+Capacity is separate from PIPE_BUF. Linux pipes and FIFOs normally hold **64 KiB** (16 pages with 4 KiB pages); resource limits or configuration can change that. See [Linux pipe(7), Pipe capacity](https://man7.org/linux/man-pages/man7/pipe.7.html). On macOS, anonymous pipe buffers start at **16 KiB** and can grow to **64 KiB**, as defined in [Apple's pipe buffer constants](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/pipe.h). Do not assume that range for macOS FIFOs: [Apple implements them with local sockets](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/miscfs/fifofs/fifo_vnops.c), and the FIFO probe below buffered **8 KiB** on this machine. Programs must handle a full buffer instead of relying on a particular capacity.
 
 ## How it works underneath
 
-The kernel treats a FIFO and an anonymous pipe almost the same. Both have a kernel buffer, a count of readers and a count of writers. The difference is how a process finds it. An anonymous pipe is found through an inherited descriptor. A FIFO is found through a directory entry whose inode type says "FIFO".
+The kernel gives a FIFO and an anonymous pipe similar read/write behavior. Both have a kernel buffer, a count of readers and a count of writers. The difference is how a process finds it. An anonymous pipe is found through an inherited descriptor. A FIFO is found through a directory entry referring to an **inode**, the file system's metadata record containing a file's type, owner and permissions. Its type says "FIFO".
 
 When a process calls `open()` on that entry, the kernel looks at the open mode. It increments the reader or writer count and then, in blocking mode, puts the process to sleep until the opposite count becomes nonzero. This is the rendezvous. A read finds an empty buffer and returns zero bytes when the writer count is zero. A write checks the reader count first, and fails with EPIPE (and sends SIGPIPE) when it is zero.
 
 The directory entry costs almost nothing, and it holds no data. When all descriptors close, the buffer is freed. The inode stays until `unlink`. File permissions on the FIFO decide who may open it, using the same owner, group and other bits as regular files. That is the only access control a FIFO offers.
 
+Here is a real OS observation, run with **CPython 3.13.1 on macOS 26.6.2 (Darwin 25.6.0, arm64)**. `os.stat()` asks the kernel for the inode's metadata. The write finishes before any read, yet the FIFO's file size stays zero. The final loop measures how many bytes this FIFO accepts in 512-byte writes before it would block.
+
+```zsh title="Observe the FIFO type, permissions and buffered bytes"
+python3 - <<'PY'
+import os
+import stat
+import tempfile
+
+directory = tempfile.mkdtemp()
+path = os.path.join(directory, "observe.fifo")
+saved_umask = os.umask(0o022)
+try:
+    os.mkfifo(path, 0o666)
+finally:
+    os.umask(saved_umask)
+
+reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+try:
+    metadata = os.stat(path)
+    print("inode type is FIFO:", stat.S_ISFIFO(metadata.st_mode))
+    print("permissions:", oct(stat.S_IMODE(metadata.st_mode)))
+    print("write returned before any read:", os.write(writer, b"queued\n"))
+    print("FIFO file size after write:", os.stat(path).st_size)
+    print("later read:", os.read(reader, 512))
+    buffered = 0
+    try:
+        while True:
+            buffered += os.write(writer, b"x" * 512)
+    except BlockingIOError:
+        print("bytes buffered before EAGAIN:", buffered)
+finally:
+    os.close(writer)
+    os.close(reader)
+    os.unlink(path)
+    os.rmdir(directory)
+PY
+```
+
+```output
+inode type is FIFO: True
+permissions: 0o644
+write returned before any read: 7
+FIFO file size after write: 0
+later read: b'queued\n'
+bytes buffered before EAGAIN: 8192
+```
+
+The last value is an observation on this OS, not a portable promise. EAGAIN (also called EWOULDBLOCK here) means the non-blocking write would have to wait for space. File size, buffer capacity and the PIPE_BUF atomic-write limit are three different quantities.
+
 ## Misconceptions
 
 <Callout type="misconception" title="A FIFO is a file where the data waits until someone reads it">
-It is not. No data is stored in the file system, and a writer cannot finish an open without a reader. The data exists only in a small kernel buffer while the FIFO is open.
+No data is stored on disk. In blocking mode, a write-only `open()` cannot finish without a reader. With `O_NONBLOCK`, that open fails with ENXIO if there is no reader; on Linux, `O_RDWR` succeeds because it opens both ends itself. Once connected, a writer can finish a write before the reader consumes the bytes: they wait in the kernel buffer.
 </Callout>
 
 <Callout type="misconception" title="Opening a FIFO for writing always returns immediately, like writing to a file">
@@ -632,7 +775,11 @@ In the default blocking mode, the open call waits for a reader. That is why `ech
 </Callout>
 
 <Callout type="misconception" title="End-of-file means the FIFO is finished">
-It means every writer has closed right now. A new writer can open the same path afterwards. Servers reopen after each end-of-file.
+It means the buffer is empty and every writer has closed right now. A new writer can open the same path afterwards. A server can hold its own keeper write end to prevent EOF between clients, then stop on an explicit command.
+</Callout>
+
+<Callout type="misconception" title="Closing and reopening after EOF safely handles every new client">
+A client that arrives after the read end closes waits in its blocking `open()`. But a client that arrives after the EOF read and before that close opens immediately. It can write and close successfully, then the server closes the last descriptor and the kernel discards those unread bytes. Keep the read end open and hold a keeper write end, as in Example 4, to avoid this race. EOF describes the current set of writers, not a reliable boundary between individual clients.
 </Callout>
 
 <Callout type="misconception" title="Several clients can talk to a server through one FIFO and each get a private reply">
@@ -720,7 +867,7 @@ The exercises start with the open rules and move to repairing and designing smal
 | `os.pathconf(path, "PC_PIPE_BUF")` | The atomic write limit on this system |
 | `os.unlink(path)` | Remove the FIFO name |
 
-Common pitfalls: a reader that exits at the first end-of-file, a client that waits forever on a stale FIFO, writes larger than PIPE_BUF from several processes, and a FIFO left in a shared directory.
+Common pitfalls: a reader that exits at the first end-of-file, data lost during a close/reopen race, a client that waits forever on a stale FIFO, writes larger than PIPE_BUF from several processes, and a FIFO left in a shared directory.
 
 Interview questions to practice: "How is a named pipe different from an anonymous pipe?", "Why does `echo hi > fifo` hang?" and "How would you let many processes log to one FIFO safely?"
 

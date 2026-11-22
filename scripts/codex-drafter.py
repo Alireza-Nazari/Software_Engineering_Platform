@@ -128,7 +128,7 @@ def draft(l):
         os.symlink(os.path.join(REPO, 'node_modules'), os.path.join(wt, 'node_modules'))
         subprocess.run(['npm', 'run', '-s', 'syllabus:quiet'], cwd=wt, capture_output=True)
         env = {k: v for k, v in os.environ.items() if k not in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY')}
-        prompt = f"Follow docs/codex-brief.md exactly. Your lesson is {lid}. Write only inside {folder}/."
+        prompt = f"LIMITS (RAM and disk are small): never build, preview or serve the site (no npm run build, astro build/dev/preview, browsers), never copy the repository or node_modules anywhere, and do scratch work only in one mktemp -d folder that you delete before finishing; the lesson folder holds only lesson files. Follow docs/codex-brief.md exactly. Your lesson is {lid}. Write only inside {folder}/."
         if wip:
             prompt += (f" A partial draft of this lesson already exists in {folder}/ (an earlier writer was interrupted). "
                        "Read it, keep what is correct and good, and complete the lesson to the full standard of the brief.")
@@ -151,7 +151,7 @@ def draft(l):
                 log(f'FAIL {lid}: codex exit {rc}')
             raise RuntimeError('no draft')
         # Second Codex pass: verify and simplify, so the Claude step only has to check (saves Claude usage).
-        verify = (f"Lesson {lid} in {folder}/ was just drafted per docs/codex-brief.md. Now VERIFY AND IMPROVE it, editing only that folder: "
+        verify = (f"LIMITS (RAM and disk are small): never build, preview or serve the site (no npm run build, astro build/dev/preview, browsers), never copy the repository or node_modules anywhere, and do scratch work only in one mktemp -d folder that you delete before finishing; the lesson folder holds only lesson files. Lesson {lid} in {folder}/ was just drafted per docs/codex-brief.md. Now VERIFY AND IMPROVE it, editing only that folder: "
                   "1) run every code block and command and replace each shown output with the real output (keep RUN-OUTSIDE markers only where the sandbox truly blocks the command); "
                   "2) run each exercise's tests against its solution (must pass) and its starter (must fail), and fix them; "
                   "3) check every technical claim and reference URL, fixing or marking verified: false; "
@@ -170,7 +170,7 @@ def draft(l):
                     log(f'VERIFY TIMEOUT {lid}: keeping the first draft')
             # Third Codex pass: a strict review against the same rubric Opus uses, then fix everything found.
             # Raises first-pass quality, so fewer lessons need a Claude revision after the Opus review.
-            review = (f"You are a strict senior reviewer. Read docs/review-rubric.md (the golden standard and checklist) and review the lesson in {folder}/ against EVERY item, "
+            review = (f"LIMITS (RAM and disk are small): never build, preview or serve the site (no npm run build, astro build/dev/preview, browsers), never copy the repository or node_modules anywhere, and do scratch work only in one mktemp -d folder that you delete before finishing; the lesson folder holds only lesson files. You are a strict senior reviewer. Read docs/review-rubric.md (the golden standard and checklist) and review the lesson in {folder}/ against EVERY item, "
                       "as if scoring it 0-10 on accuracy, depth, pedagogy (beginner clarity), exercises and quiz, diagrams and references. "
                       "Then FIX every problem you find, editing only that folder, until it would score at least 9 on each: wrong or imprecise facts, "
                       "outputs that do not match real runs (re-run the code), missing or shallow sections, unclear prose for a beginner, weak or unrealistic exercises, "

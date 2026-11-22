@@ -1,4 +1,4 @@
-"""Small proto3 schemas for the compatibility lesson; requires protobuf==5.29.5."""
+"""Small proto3 schemas for the compatibility lesson; requires protobuf==7.36.2."""
 
 from typing import Any
 

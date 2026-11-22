@@ -89,7 +89,7 @@ references:
 
 ## Why this matters
 
-You change a server's config file. Now the running server must notice. You do not want to restart it. You want to tap it on the shoulder and say "look again". That tap is a **signal**: a small notification the kernel delivers to a process. Nginx, many database servers and most daemons use exactly this to reload their settings. The tap is cheap and works between any two processes on one machine. It also has sharp limits, and knowing them tells you when not to use it.
+You change a server's config file. Now the running server must notice. You do not want to restart it. You want to tap it on the shoulder and say "look again". That tap is a **signal**: a small notification the kernel delivers to a process. Nginx, many database servers and most daemons use exactly this to reload their settings. The tap is cheap and works between any two processes on one machine. It also has sharp limits, and knowing them tells you when not to use it. A typical failure: a job worker treated each SIGUSR1 as "one new job" and counted them. Under load, ten sends merged into two deliveries, the worker ran two jobs, and eight jobs were silently skipped with no error anywhere. The signal was fine; the design was wrong.
 
 ## Where it fits
 
@@ -159,7 +159,7 @@ sent 4, pending: ['USR1', 'USR2']
 delivered: ['USR1', 'USR2']
 ```
 
-Four sends became two deliveries, one per distinct signal. The model keeps pending signals in a set, so a repeat adds nothing. The real kernel does the same thing with one bit per signal.
+Four sends became two deliveries, one per distinct signal. The model keeps pending signals in a set, so a repeat adds nothing. The real kernel behaves the same way: a repeat of a pending standard signal adds nothing.
 
 ## Core explanation
 
@@ -173,7 +173,7 @@ Four sends became two deliveries, one per distinct signal. The model keeps pendi
 2. **Block** the signal and call `sigwait`, which sleeps until it arrives and hands it over as a return value. There is no handler and no interruption.
 3. Ignore it.
 
-**Permission.** You can only signal a process that belongs to your user (or any process if you are root). A refused send fails with `EPERM`. A pid that no longer exists fails with `ESRCH` ([kill, POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/functions/kill.html)).
+**Permission.** You can only signal a process that belongs to your user (or any process if you are root). A refused send fails with `EPERM`. A pid that no longer exists fails with `ESRCH` ([kill, POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/functions/kill.html)). This rule is a simplification. POSIX compares the sender's real or effective user ID with the target's real or saved set-user-ID, `SIGCONT` has a same-session exception, and on Linux a process with the `CAP_KILL` capability can signal anyone. Read the POSIX `kill` page for the exact rule.
 
 ### What a signal carries
 
@@ -264,7 +264,7 @@ The signal carried no value. The file carried it.
 
 ## Code laboratory
 
-All terminal programs ran on macOS 26.6 (Darwin 25.6) with CPython 3.13.1 and Apple clang. Python examples use only portable calls (macOS and Linux). Run them from the lesson folder (`content/stages/3-systems/ipc/signals-as-ipc`). The example files are beside this lesson. Linux was not available for this verification; the Linux-only example in section 5 is shown and not run.
+All terminal programs ran on macOS 26.6 (Darwin 25.6) with CPython 3.13.1 and Apple clang 16.0.0 (clang-1600.0.26.4). Python examples use only portable calls (macOS and Linux). Run them from the lesson folder (`content/stages/3-systems/ipc/signals-as-ipc`). The example files are beside this lesson. Linux was not available for this verification; the Linux-only examples in section 5 are shown and not run.
 
 ### 1. Minimal: three sends, one delivery
 
@@ -439,9 +439,49 @@ sender uid is my uid: yes
 
 **Execution flow.** `sigsuspend` unblocks SIGUSR1 and sleeps as one step, so there is no gap where the signal could slip past. The handler only stores two numbers and a flag, which is safe inside a handler. The receiver can now check who is asking, which is the only "authentication" signals offer.
 
-### 3a. Debugging: signal 0 and the two errors
+### 3a. Debugging demonstration: "my signal got lost"
 
-A sender often needs to know whether its target is alive. Signal number 0 sends nothing; it only runs the checks. The two failures tell you different things.
+A signal can go missing in three ways: the receiver was not ready and died, the target is gone or not yours, or repeats merged. First reproduce the commonest one. The receiver below needs half a second to install its handler, and the sender fires at once.
+
+```python title="lostsignal.py"
+import os
+import signal
+import subprocess
+import sys
+
+# A receiver that is slow to get ready: it installs its handler only after 0.5 s.
+receiver_code = """
+import signal, time
+time.sleep(0.5)
+signal.signal(signal.SIGUSR1, lambda s, f: print("got it", flush=True))
+signal.pause()
+"""
+
+receiver = subprocess.Popen([sys.executable, "-c", receiver_code])
+receiver.send_signal(signal.SIGUSR1)           # fired too early: no handler yet
+receiver.wait()                                # the default action already ended it
+print("returncode:", receiver.returncode, "->", signal.Signals(-receiver.returncode).name)
+
+# The checklist step "is the target alive?" now gives a different answer.
+try:
+    os.kill(receiver.pid, 0)
+    print("kill -0: alive")
+except ProcessLookupError:
+    print("kill -0: ProcessLookupError, the target is gone")
+```
+
+```bash
+python3 lostsignal.py
+```
+
+```text
+returncode: -30 -> SIGUSR1
+kill -0: ProcessLookupError, the target is gone
+```
+
+**Execution flow.** The signal was not lost in transit. It arrived while SIGUSR1 still had its default action, so the kernel ended the receiver. A negative `Popen.returncode` means "killed by that signal number". SIGUSR1 is 30 on macOS (shown above) and 10 on Linux, so the same run gives `-10` there. The fix is the one from `reloader.py`: block the signal before anything else, or wait for "ready".
+
+Now the second and third failures. A sender often needs to know whether its target is alive. Signal number 0 sends nothing; it only runs the checks.
 
 ```python title="deadpid.py"
 import os
@@ -474,7 +514,14 @@ this process: exists and we may signal it
 | Error | Python exception | Meaning | What to do |
 |---|---|---|---|
 | `ESRCH` | `ProcessLookupError` | No process has that pid. | Treat the target as gone. Re-read its pid file. |
-| `EPERM` | `PermissionError` | The process exists but belongs to another user. | Run as the right user, or use a different channel. |
+| `EPERM` | `PermissionError` | The process exists but you may not signal it (usually another user's). | Run as the right user, or use a different channel. |
+
+**Procedure for "my signal got lost".**
+
+1. **Is the target alive?** Run `kill -0 PID`. `ESRCH` means it is gone, perhaps killed by an early signal as above. Check its exit status (`returncode` or `$?`; 128 plus the signal number in a shell).
+2. **Is it my process?** `EPERM` from `kill -0` means it exists but you may not signal it. Also confirm the pid still belongs to the program you expect (`ps -p PID -o command=`).
+3. **Was the signal blocked or handled at send time?** On Linux read `grep -E 'SigBlk|SigCgt|SigPnd' /proc/PID/status`. These are hex masks: bit N-1 is signal N. If the signal's bit is in `SigCgt`, a handler exists; in `SigBlk`, it is blocked and only delayed; in neither, the default action applies.
+4. **Did repeats merge?** If the signal was pending (`SigPnd`) or was sent several times quickly, one delivery may stand for many. Check that the receiver does all pending work per delivery.
 
 <Callout type="deeper" title="Stale pids">
 A pid file can name a process that died, and the kernel may later give that number to an unrelated program. A signal then goes to the wrong target. Check that the pid is yours and still the program you expect before you send anything that matters, such as SIGTERM.
@@ -522,17 +569,70 @@ Real-time signals queue, and `sigqueue` attaches one integer. macOS has no `sigq
 ```c title="rt_send.c (Linux, not run here)"
 #define _POSIX_C_SOURCE 200809L
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s PID INTEGER\n", argv[0]);
+        return 2;
+    }
     pid_t pid = (pid_t)atoi(argv[1]);
     union sigval v;
     v.sival_int = atoi(argv[2]);          /* the one integer that travels */
-    return sigqueue(pid, SIGRTMIN, v);
+    if (sigqueue(pid, SIGRTMIN, v) == -1) {
+        perror("sigqueue");
+        return 1;
+    }
+    return 0;
 }
 ```
 
-The receiver installs an `SA_SIGINFO` handler for `SIGRTMIN` and reads `info->si_value.sival_int`. If the system's queue limit is reached, `sigqueue` fails with `EAGAIN`. One integer is still not a message protocol: for anything bigger, use a queue or a socket.
+A minimal receiver blocks nothing special: it installs an `SA_SIGINFO` handler for `SIGRTMIN` and prints the integer.
+
+```c title="rt_recv.c (Linux, not run here)"
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t last_value;
+static volatile sig_atomic_t got;
+
+static void handler(int signo, siginfo_t *info, void *ctx) {
+    (void)signo; (void)ctx;
+    last_value = info->si_value.sival_int;
+    got = 1;
+}
+
+int main(void) {
+    struct sigaction sa;
+    sa.sa_sigaction = handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGRTMIN, &sa, NULL);
+
+    printf("pid %d ready\n", (int)getpid());
+    fflush(stdout);
+    while (!got)
+        pause();
+    printf("received integer %d\n", (int)last_value);
+    return 0;
+}
+```
+
+Start `./rt_recv`, then run `./rt_send PID 42` from another terminal; the receiver should print `received integer 42`. **Neither program was run: no Linux system was available, so this is the expected behavior, not captured output.** If the system's queue limit is reached, `sigqueue` fails with `EAGAIN`. One integer is still not a message protocol: for anything bigger, use a queue or a socket.
+
+### Alternative implementations
+
+The same "wait for a signal" job can be built four ways:
+
+| Approach | How | Trade-off |
+|---|---|---|
+| Handler plus flag | Tiny handler sets a flag; the main loop checks it | Simple, but the loop must wake up to look (use `sigsuspend` or `pause` with care) |
+| `sigwait` | Block the signals, then sleep until one is pending | No handler, no interruption; cannot also wait on sockets |
+| `set_wakeup_fd` / self-pipe | The handler writes a byte to a descriptor | Works with `select` and `poll`; portable |
+| `signalfd` (Linux) / `EVFILT_SIGNAL` (kqueue, macOS and BSD) | The kernel gives a descriptor that becomes readable on a signal | Cleanest in an event loop; not portable |
 
 ## Mental model
 
@@ -542,7 +642,7 @@ This simplifies two things. Real-time signals can carry one integer and queue. A
 
 ## How it works underneath
 
-The kernel keeps, for each process, a **pending set**: one bit per standard signal. `kill` sets the bit and, if the signal is not blocked, wakes the target so it can run its handler. The kernel checks pending bits when the process returns to user mode. That is why a second send before delivery changes nothing: the bit is already set. A **signal mask** lists the signals the process currently blocks; blocked signals stay pending.
+Think of it as one pending bit per standard signal. The kernel implements this idea with per-thread and process-wide pending sets, and on Linux a standard signal still gets a small queue entry, but a check refuses to add a second entry for a signal that is already pending. So the observable rule is the bit. `kill` sets the bit and, if the signal is not blocked, wakes the target so it can run its handler. The kernel checks pending bits when the process returns to user mode. That is why a second send before delivery changes nothing: the signal is already pending. A **signal mask** lists the signals the process currently blocks; blocked signals stay pending.
 
 `SIGKILL` and `SIGSTOP` cannot be caught, blocked or ignored ([signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html)). Real-time signals keep a queue of records instead of a bit, and Linux limits those records per user.
 
@@ -561,7 +661,7 @@ A signal carries a number and, at most, one integer. It has no buffering and no 
 </Callout>
 
 <Callout type="misconception" title="kill always kills">
-`kill` sends any signal. SIGUSR1, SIGHUP and signal 0 do not end a process that handles them (signal 0 sends nothing). Only the default action for signals like SIGTERM ends it.
+`kill` sends whatever signal you name. Most signals, including SIGUSR1, SIGHUP and SIGTERM, terminate a process by default, but a handler (or `SIG_IGN`) replaces that default. Signal 0 sends nothing.
 </Callout>
 
 <Callout type="misconception" title="Anyone on the machine can signal my program">
@@ -575,11 +675,37 @@ For any message you want to send, ask: "if the receiver only learns that somethi
 ## In practice
 
 - **Common conventions.** SIGHUP and SIGUSR1 often mean "reload config", SIGUSR2 or SIGUSR1 "rotate logs" or "dump status", and SIGTERM "shut down". Check each program's documentation; the meanings are not standard.
-- **From the shell.** `kill -USR1 <pid>` sends SIGUSR1. `kill -0 <pid>` checks that a pid exists and that you may signal it.
 - **Find the pid reliably.** Prefer a parent that keeps the child handle, or a pid file written by the daemon. `pgrep -f` can match the wrong process.
 - **Block before you start.** Block the signals you wait for before any code that could receive them, as in `reloader.py`. Otherwise an early signal can kill the process by its default action.
 - **Add a way to confirm.** Because a signal gives no reply, have the receiver log "reloaded" or touch a file so the sender can verify.
 - **Python threads.** Python runs handlers only in the main thread. `signal.signal` fails in other threads.
+
+Commands you can copy:
+
+```bash
+kill -USR1 1234                              # send SIGUSR1 to pid 1234
+kill -HUP "$(cat /run/myapp.pid)"            # ask a daemon to reload, pid from its pid file
+kill -0 1234 && echo alive                   # signal 0: does the pid exist, may I signal it?
+kill -l                                      # list signal names and numbers on this system
+ps -p 1234 -o pid,user,command               # is this pid the program I think it is?
+grep -E 'SigBlk|SigCgt|SigPnd' /proc/1234/status   # Linux: blocked, caught, pending masks
+```
+
+- `kill -USR1 1234` sends one signal; the default `kill` without a name sends SIGTERM.
+- The pid-file form avoids typing a pid and avoids `pgrep` guesses.
+- `kill -0` prints nothing on success and sets the exit status; `&&` runs the echo only on success.
+- `kill -l` shows the numbers, which differ between macOS and Linux (SIGUSR1 is 30 and 10).
+- `ps` confirms the pid was not recycled by an unrelated program.
+- `/proc` exists on Linux only; the masks are hex, bit N-1 for signal N.
+
+**Security and performance.** Any process running as your user can signal your program, and a signal does not prove who sent it, so never treat one as authentication. In C, `si_pid` and `si_uid` help for logging. Sending is cheap (one system call), but each delivery interrupts the target and runs a handler, so signals are poor for many events per second.
+
+**When not to use signals.**
+
+- **Data.** A standard signal carries a number, not content. Use a pipe, socket or queue.
+- **High-frequency events.** Repeats merge and each delivery has overhead; you will lose counts.
+- **Libraries and multithreaded code.** Signal dispositions are process-wide, so a library that installs a handler can break the host program. In threaded programs, which thread receives the signal is hard to control; dedicate one thread to `sigwait` and block the signals everywhere else.
+- **Across machines.** A pid means nothing on another host. Use a network protocol.
 
 ## Design perspective
 

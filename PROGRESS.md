@@ -404,3 +404,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 19:29 merged 4 lesson(s): 3-systems/linux-administration/ulimit, 3-systems/linux-administration/swap-configuration, 3-systems/linux-administration/time-locales-hostname, 3-systems/linux-operations/system-monitoring
 
 - 2026-11-23 19:29 merged 1 lesson(s): 5-backend/node-and-packages/es-versions-and-transpilation
+
+- 2026-11-23 19:39 merged 4 lesson(s): 2-dsa/math-for-algorithms/probability-basics, 2-dsa/problem-solving-method/identify-the-pattern, 2-dsa/problem-solving-method/restate-and-examples, 2-dsa/problem-solving-method/brute-force-first

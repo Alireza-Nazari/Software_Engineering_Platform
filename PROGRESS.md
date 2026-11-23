@@ -394,3 +394,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 19:12 merged 4 lesson(s): 2-dsa/bit-manipulation/twos-complement, 2-dsa/bit-manipulation/and-or-xor-not, 2-dsa/bit-manipulation/shifts, 2-dsa/bit-manipulation/masks
 
 - 2026-11-23 19:15 merged 4 lesson(s): 3-systems/c-programming/c-linked-list-and-hash-table, 3-systems/linux-administration/cron-and-timers, 3-systems/linux-administration/var-log-and-log-rotation, 3-systems/linux-administration/shell-startup-files-on-servers
+
+- 2026-11-23 19:16 merged 2 lesson(s): 2-dsa/bit-manipulation/power-of-two-checks, 2-dsa/bit-manipulation/xor-tricks

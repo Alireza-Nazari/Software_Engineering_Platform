@@ -410,3 +410,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 19:56 merged 4 lesson(s): 6-design/code-smells/change-preventers, 6-design/refactoring/extract-inline-and-rename, 6-design/refactoring/function-declaration-and-parameter-object, 6-design/refactoring/combine-functions-and-split-phase · build FAILED
 
 - 2026-11-23 20:10 merged 3 lesson(s): 3-systems/linux-operations/lsof, 3-systems/linux-operations/ssh-keys-and-authorized-keys, 3-systems/linux-operations/ps-pgrep-kill · build FAILED
+
+- 2026-11-23 20:10 merged 4 lesson(s): 2-dsa/problem-solving-method/optimize, 2-dsa/problem-solving-method/test-with-edge-cases, 2-dsa/problem-solving-method/code-it-cleanly, 2-dsa/problem-solving-method/state-the-complexity

@@ -1,4 +1,4 @@
-"""Run with CPython 3.13: compare the original receipt with its refactored form.
+"""Run with CPython 3.13.1: compare the original receipt with its refactored form.
 
 Inputs are nonnegative integer prices in cents and a Boolean membership flag.
 The original policy checks shipping against the subtotal AFTER the discount.

@@ -412,3 +412,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 20:10 merged 3 lesson(s): 3-systems/linux-operations/lsof, 3-systems/linux-operations/ssh-keys-and-authorized-keys, 3-systems/linux-operations/ps-pgrep-kill · build FAILED
 
 - 2026-11-23 20:10 merged 4 lesson(s): 2-dsa/problem-solving-method/optimize, 2-dsa/problem-solving-method/test-with-edge-cases, 2-dsa/problem-solving-method/code-it-cleanly, 2-dsa/problem-solving-method/state-the-complexity
+
+- 2026-11-23 20:14 merged 4 lesson(s): 6-design/refactoring/encapsulate-records-and-primitives, 6-design/refactoring/extract-class-and-hide-delegate, 6-design/refactoring/moving-features, 6-design/refactoring/simplifying-conditionals

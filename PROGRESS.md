@@ -400,3 +400,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 19:18 merged 3 lesson(s): 5-backend/javascript-async-and-dom/events-and-delegation, 5-backend/css/transitions-and-animations, 5-backend/javascript-async-and-dom/browser-storage
 
 - 2026-11-23 19:27 merged 4 lesson(s): 2-dsa/math-for-algorithms/primes-and-sieve, 2-dsa/math-for-algorithms/modular-arithmetic, 2-dsa/math-for-algorithms/combinatorics-basics, 2-dsa/math-for-algorithms/gcd-and-lcm · build FAILED
+
+- 2026-11-23 19:29 merged 4 lesson(s): 3-systems/linux-administration/ulimit, 3-systems/linux-administration/swap-configuration, 3-systems/linux-administration/time-locales-hostname, 3-systems/linux-operations/system-monitoring

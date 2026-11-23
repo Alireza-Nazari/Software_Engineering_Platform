@@ -390,3 +390,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-22 14:12 merged 12 lesson(s): 2-dsa/greedy-algorithms/greedy-and-exchange-arguments, 2-dsa/greedy-algorithms/interval-scheduling, 2-dsa/greedy-algorithms/when-greedy-fails, 2-dsa/greedy-algorithms/activity-selection, 2-dsa/greedy-algorithms/huffman-coding, 2-dsa/backtracking/subsets, 2-dsa/backtracking/permutations, 2-dsa/backtracking/combinations, 2-dsa/backtracking/pruning, 2-dsa/backtracking/n-queens, 2-dsa/backtracking/sudoku-solver, 2-dsa/backtracking/word-search
 
 - 2026-11-22 14:19 merged 1 lesson(s): 6-design/code-smells/dispensables · build FAILED
+
+- 2026-11-23 19:12 merged 4 lesson(s): 2-dsa/bit-manipulation/twos-complement, 2-dsa/bit-manipulation/and-or-xor-not, 2-dsa/bit-manipulation/shifts, 2-dsa/bit-manipulation/masks

@@ -14,12 +14,12 @@ class DispatchContractTests(unittest.TestCase):
 
     def test_repeated_queries_and_updates(self) -> None:
         for implementation in (LegacyDispatch, Dispatch):
-            parcel = implementation("Mina", 250, 35)
-            self.assertEqual(parcel.delivery_cents(), 105)
-            self.assertEqual(parcel.delivery_cents(), 105)
-            parcel.reweigh(100)
-            self.assertEqual(parcel.delivery_cents(), 35)
-            self.assertEqual(parcel.label(), "To: Mina | 35 cents")
+            dispatch = implementation("Mina", 250, 35)
+            self.assertEqual(dispatch.delivery_cents(), 105)
+            self.assertEqual(dispatch.delivery_cents(), 105)
+            dispatch.reweigh(100)
+            self.assertEqual(dispatch.delivery_cents(), 35)
+            self.assertEqual(dispatch.label(), "To: Mina | 35 cents")
 
     def test_independent_dispatches(self) -> None:
         for implementation in (LegacyDispatch, Dispatch):
@@ -38,16 +38,16 @@ class DispatchContractTests(unittest.TestCase):
 
     def test_rejected_update_preserves_state(self) -> None:
         for implementation in (LegacyDispatch, Dispatch):
-            parcel = implementation("Mina", 250, 35)
+            dispatch = implementation("Mina", 250, 35)
             with self.assertRaisesRegex(ValueError, "^weight must be nonnegative$"):
-                parcel.reweigh(-1)
-            self.assertEqual(parcel.label(), "To: Mina | 105 cents")
+                dispatch.reweigh(-1)
+            self.assertEqual(dispatch.label(), "To: Mina | 105 cents")
 
     def test_zero_rate_and_recipient_change(self) -> None:
         for implementation in (LegacyDispatch, Dispatch):
-            parcel = implementation("Mina", 250, 0)
-            parcel.recipient = "Jo"
-            self.assertEqual(parcel.label(), "To: Jo | 0 cents")
+            dispatch = implementation("Mina", 250, 0)
+            dispatch.recipient = "Jo"
+            self.assertEqual(dispatch.label(), "To: Jo | 0 cents")
 
 
 if __name__ == "__main__":

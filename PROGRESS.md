@@ -396,3 +396,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 19:15 merged 4 lesson(s): 3-systems/c-programming/c-linked-list-and-hash-table, 3-systems/linux-administration/cron-and-timers, 3-systems/linux-administration/var-log-and-log-rotation, 3-systems/linux-administration/shell-startup-files-on-servers
 
 - 2026-11-23 19:16 merged 2 lesson(s): 2-dsa/bit-manipulation/power-of-two-checks, 2-dsa/bit-manipulation/xor-tricks
+
+- 2026-11-23 19:18 merged 3 lesson(s): 5-backend/javascript-async-and-dom/events-and-delegation, 5-backend/css/transitions-and-animations, 5-backend/javascript-async-and-dom/browser-storage

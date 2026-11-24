@@ -416,3 +416,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-23 20:14 merged 4 lesson(s): 6-design/refactoring/encapsulate-records-and-primitives, 6-design/refactoring/extract-class-and-hide-delegate, 6-design/refactoring/moving-features, 6-design/refactoring/simplifying-conditionals
 
 - 2026-11-24 19:33 merged 6 lesson(s): 2-dsa/bit-manipulation/counting-bits, 2-dsa/bit-manipulation/bitmask-dp, 2-dsa/practice/curated-problem-set, 2-dsa/practice/testing-data-structures, 2-dsa/practice/benchmarking-against-built-ins, 2-dsa/practice/profiling-and-explaining
+
+- 2026-11-24 19:42 merged 5 lesson(s): 5-backend/typescript/generics, 5-backend/typescript/tsconfig-strict-and-declarations, 5-backend/typescript/typed-api-clients, 5-backend/typescript/utility-types, 5-backend/typescript/zod

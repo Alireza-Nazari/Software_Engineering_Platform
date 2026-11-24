@@ -420,3 +420,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-24 19:42 merged 5 lesson(s): 5-backend/typescript/generics, 5-backend/typescript/tsconfig-strict-and-declarations, 5-backend/typescript/typed-api-clients, 5-backend/typescript/utility-types, 5-backend/typescript/zod
 
 - 2026-11-24 19:56 merged 6 lesson(s): 3-systems/linux-operations/ssh-config-and-agent, 3-systems/linux-operations/rsync-and-scp, 3-systems/linux-operations/tmux-and-screen, 3-systems/network-models/osi-and-tcp-ip-models, 3-systems/linux-operations/ssh-port-forwarding, 3-systems/linux-operations/host-firewalls
+
+- 2026-11-24 20:03 merged 5 lesson(s): 6-design/refactoring/ide-refactoring-and-boy-scout-rule, 6-design/refactoring/refactoring-vs-rewriting, 6-design/principles/encapsulation-and-information-hiding, 6-design/principles/cohesion-and-kinds-of-coupling, 6-design/principles/coupling-metrics-and-instability

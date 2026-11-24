@@ -11,7 +11,7 @@ const run = (name: string) => execFileSync(process.execPath, [name], { cwd: dire
 
 // 1. Every file shown in the lesson matches the file on disk, and every recorded output matches a fresh run.
 const labs = readdirSync(directory).filter((name) => name.endsWith("-lab.ts")).sort();
-for (const name of [...labs, "fixture.ts", "app.tsx"]) {
+for (const name of [...labs, "fixture.ts", "app.tsx", "ui-optimistic.tsx"]) {
   assert.ok(mdx.includes(readFileSync(new URL(name, import.meta.url), "utf8").trimEnd()), `${name} differs from the lesson`);
 }
 for (const name of [...labs, "reach-check.ts"]) {

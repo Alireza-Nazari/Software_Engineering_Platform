@@ -418,3 +418,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-24 19:33 merged 6 lesson(s): 2-dsa/bit-manipulation/counting-bits, 2-dsa/bit-manipulation/bitmask-dp, 2-dsa/practice/curated-problem-set, 2-dsa/practice/testing-data-structures, 2-dsa/practice/benchmarking-against-built-ins, 2-dsa/practice/profiling-and-explaining
 
 - 2026-11-24 19:42 merged 5 lesson(s): 5-backend/typescript/generics, 5-backend/typescript/tsconfig-strict-and-declarations, 5-backend/typescript/typed-api-clients, 5-backend/typescript/utility-types, 5-backend/typescript/zod
+
+- 2026-11-24 19:56 merged 6 lesson(s): 3-systems/linux-operations/ssh-config-and-agent, 3-systems/linux-operations/rsync-and-scp, 3-systems/linux-operations/tmux-and-screen, 3-systems/network-models/osi-and-tcp-ip-models, 3-systems/linux-operations/ssh-port-forwarding, 3-systems/linux-operations/host-firewalls

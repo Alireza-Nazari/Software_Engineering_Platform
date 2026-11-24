@@ -424,3 +424,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-24 20:03 merged 5 lesson(s): 6-design/refactoring/ide-refactoring-and-boy-scout-rule, 6-design/refactoring/refactoring-vs-rewriting, 6-design/principles/encapsulation-and-information-hiding, 6-design/principles/cohesion-and-kinds-of-coupling, 6-design/principles/coupling-metrics-and-instability
 
 - 2026-11-24 20:04 merged 1 lesson(s): 6-design/principles/separation-of-concerns
+
+- 2026-11-24 20:16 merged 6 lesson(s): 5-backend/react/components-and-jsx, 5-backend/react/rendering-and-reconciliation, 5-backend/react/usecontext-and-usereducer, 5-backend/react-applications/tanstack-mutations, 5-backend/react/props, 5-backend/react/controlled-forms

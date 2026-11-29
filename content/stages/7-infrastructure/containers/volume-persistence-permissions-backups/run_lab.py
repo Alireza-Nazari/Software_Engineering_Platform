@@ -4,7 +4,8 @@ Usage: python3 run_lab.py persistence
        python3 run_lab.py permissions --print
 
 The lesson is trusted local code. Docker labs create and remove their documented
-demo volumes. The backup lab retains an archive directory beside this script.
+demo volumes. The backup lab keeps its archive in a temporary directory outside the repository
+and prints the path.
 """
 
 import argparse

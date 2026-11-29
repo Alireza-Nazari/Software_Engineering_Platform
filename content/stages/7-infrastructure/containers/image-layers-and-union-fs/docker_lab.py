@@ -1,6 +1,8 @@
 """Run the lesson's real Docker experiments with isolated resource names.
 
 Requires Python 3.13+, Docker with a running Linux-container engine, and Buildx.
+Builds use your active buildx builder, which must be able to use local images as
+a base (the docker driver; check `docker buildx ls`).
 Run from any directory: python3 /path/to/docker_lab.py lifecycle|cache
 Build contexts are temporary directories beside this script. Only resources with
 this run's unique names are removed. Base images and build cache are retained.
@@ -43,7 +45,7 @@ def cleanup(*args: str) -> None:
 
 def build(context: Path, image: str) -> None:
     docker(
-        "buildx", "build", "--builder", "default", "--progress=plain", "--load",
+        "buildx", "build", "--progress=plain", "--load",
         "--tag", image, str(context),
     )
 

@@ -1,5 +1,7 @@
 """A file-free HTTP service for the container-to-host laboratory."""
 
+import os
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -14,8 +16,9 @@ class HostHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    with ThreadingHTTPServer(("0.0.0.0", 9000), HostHandler) as server:
-        print("Host service listening on port 9000; stop with Ctrl-C.", flush=True)
+    bind = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HOST_SERVICE_BIND", "127.0.0.1")
+    with ThreadingHTTPServer((bind, 9000), HostHandler) as server:
+        print(f"Host service listening on {bind}:9000; stop with Ctrl-C.", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

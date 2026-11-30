@@ -466,3 +466,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 19:12 merged 2 lesson(s): 3-systems/secure-channels/tls-handshake-and-sni, 3-systems/secure-channels/lets-encrypt-and-tls-termination
 
 - 2026-11-30 19:25 merged 1 lesson(s): 6-design/creational-patterns/singleton
+
+- 2026-11-30 19:39 merged 2 lesson(s): 6-design/structural-patterns/bridge, 6-design/structural-patterns/composite

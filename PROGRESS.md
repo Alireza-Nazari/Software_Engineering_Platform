@@ -446,3 +446,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 16:59 merged 1 lesson(s): 5-backend/javascript-async-and-dom/event-loop
 
 - 2026-11-30 17:07 merged 1 lesson(s): 6-design/principles/functional-core-imperative-shell
+
+- 2026-11-30 17:40 merged 3 lesson(s): 3-systems/transport-layer/tcp-reliable-delivery, 3-systems/transport-layer/tcp-flow-control, 3-systems/transport-layer/tcp-congestion-control · build FAILED

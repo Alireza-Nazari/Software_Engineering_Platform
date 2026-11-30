@@ -484,3 +484,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 23:46 merged 2 lesson(s): 3-systems/http/http-caching, 3-systems/http/redirects
 
 - 2026-11-30 23:47 merged 4 lesson(s): 7-infrastructure/dockerfiles/layer-ordering-cache, 7-infrastructure/dockerfiles/multi-stage-builds, 7-infrastructure/dockerfiles/copy-add-and-dockerignore, 7-infrastructure/dockerfiles/metadata-instructions
+
+- 2026-11-30 23:48 merged 2 lesson(s): 6-design/behavioral-patterns/observer, 6-design/behavioral-patterns/state

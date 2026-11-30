@@ -454,3 +454,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 18:07 merged 1 lesson(s): 6-design/managing-complexity/deep-and-shallow-modules
 
 - 2026-11-30 18:08 merged 2 lesson(s): 3-systems/dns/dns-resolution-and-hierarchy, 3-systems/dns/dns-record-types
+
+- 2026-11-30 18:27 merged 3 lesson(s): 6-design/creational-patterns/factory-method, 6-design/managing-complexity/design-it-twice, 6-design/creational-patterns/anatomy-of-a-design-pattern

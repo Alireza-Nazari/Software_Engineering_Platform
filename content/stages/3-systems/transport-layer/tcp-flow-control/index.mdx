@@ -1,0 +1,842 @@
+---
+id: s3/transport-layer/tcp-flow-control
+code: "3.18.04"
+title: "TCP flow control and the receive window"
+description: "Calculate how many new bytes a TCP sender may transmit, explain zero-window recovery, and design a receiver that bounds its queued data."
+stage: 3
+module: transport-layer
+slug: tcp-flow-control
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.3"
+updated: 2026-11-30
+syllabusItems: [S3-M04-I020-06]
+prerequisites: [s3/transport-layer/tcp-reliable-delivery]
+related: [s3/transport-layer/ports-and-sockets]
+usedLater: [s3/transport-layer/tcp-congestion-control]
+forwardRefs:
+  - s3/dns/dns-resolution-and-hierarchy
+  - s3/secure-channels/tls-handshake-and-sni
+  - s3/http/http-messages
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [tcp, flow-control, receive-window, backpressure, buffering]
+objectives:
+  - "Calculate a receive window's right edge and the remaining allowance for new bytes."
+  - "Distinguish a TCP acknowledgment from application consumption and a window update."
+  - "Trace a zero window through probing and reopening without treating it as a closed connection."
+  - "Decode a scaled window using the correct direction's negotiated shift."
+  - "Choose bounded buffers and a slow-consumer policy for a streaming receiver."
+mastery:
+  recognize:
+    - "Identify which data direction an advertised window controls."
+  explain:
+    - "Explain why an advancing ACK can leave the window's right edge unchanged."
+    - "Explain how a probe recovers from a lost window update."
+  implement:
+    - "Implement byte-credit arithmetic that accounts for outstanding data and clamps at zero."
+  debug:
+    - "Find an over-send caused by treating the whole advertised window as unused credit."
+  design:
+    - "Bound both socket-side and application-side queued bytes for a slow consumer."
+  evaluate:
+    - "Decide whether a larger buffer addresses a temporary burst or hides a sustained processing deficit."
+references:
+  - title: "RFC 9293: Transmission Control Protocol (TCP)"
+    author: "Wesley M. Eddy, editor; IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6
+    section: "3.1 Header Format; 3.3.1 State Variables; 3.8.2 Congestion Control; 3.8.6 Managing the Window"
+    version: "RFC 9293 / STD 7, August 2022"
+    why: "The base TCP specification defines usable windows, zero-window probes, and avoidance of tiny window updates."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions / BCP 78; preserve notices when storing the unmodified document."
+    verified: true
+    verifiedAt: "2026-11-30"
+  - title: "RFC 7323: TCP Extensions for High Performance"
+    author: "David Borman, Bob Braden, Van Jacobson, and Richard Scheffenegger, editor; IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc7323.html#section-2
+    section: "2.1–2.3 TCP Window Scale Option; 2.4 Addressing Window Retraction"
+    version: "RFC 7323, September 2014"
+    why: "Specifies the scale negotiation, separate shifts for each direction, and the exception for SYN windows."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions / BCP 78; preserve notices when storing the unmodified document."
+    verified: true
+    verifiedAt: "2026-11-30"
+  - title: "socket — Low-level networking interface"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/socket.html#socket.socket.send
+    section: "Socket objects: accept, recv, send, sendall, shutdown; Notes on socket timeouts"
+    version: "Python 3.13 documentation; models executed on CPython 3.13.1"
+    why: "Connects transport buffering to the Python socket methods an application actually calls."
+    free: true
+    offline: true
+    license: "PSF License Agreement for Python documentation"
+    verified: true
+    verifiedAt: "2026-11-30"
+  - title: "tcp(7) — Linux TCP protocol"
+    author: "Linux man-pages project"
+    type: docs
+    url: https://man7.org/linux/man-pages/man7/tcp.7.html#DESCRIPTION
+    section: "DESCRIPTION: socket buffer sizes; tcp_moderate_rcvbuf; tcp_rmem"
+    version: "Linux man-pages 6.19, 2026-04-19; retrieved 2026-11-30"
+    why: "Explains receive-buffer autotuning, TCP buffer limits, and Linux's doubled socket-buffer accounting."
+    free: true
+    offline: true
+    license: "Freely redistributable Linux manual page; preserve its copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-11-30"
+---
+
+## Why this matters
+
+A paused disk worker can fill TCP's **receive buffer**, storage for unread bytes. **TCP (Transmission Control Protocol) flow control** slows the sender until receiving room returns. Recognizing this healthy pause prevents unnecessary retries and buffer increases.
+
+## Where it fits
+
+[Reliable delivery](/learn/3-systems/transport-layer/tcp-reliable-delivery/) tracks receipt; flow control asks how much more the receiver can accept; [congestion control](/learn/3-systems/transport-layer/tcp-congestion-control/) protects the network path.
+
+<Figure caption="Flow control between receipt and network capacity" alt="TCP reliable delivery leads to this flow-control lesson, then congestion control; ports and sockets sits beside flow control.">
+
+```mermaid alt="TCP reliable delivery leads to this flow-control lesson, then congestion control; ports and sockets sits beside flow control."
+flowchart LR
+  R["tcp-reliable-delivery"] --> F["tcp-flow-control<br/>You are here"] --> C["tcp-congestion-control"]
+  P["ports-and-sockets"] --- F
+  style F fill:#dbeafe,stroke:#1d4ed8,stroke-width:3px,color:#111827
+```
+
+<Fragment slot="guide">
+Components: three TCP lessons and the socket API. Follow the arrows in learning order; the highlighted node is this lesson. The side branch connects the protocol to application calls, not another protocol layer.
+</Fragment>
+</Figure>
+
+For a URL's resource, [DNS](/learn/3-systems/dns/dns-resolution-and-hierarchy/) resolves the host, [TLS](/learn/3-systems/secure-channels/tls-handshake-and-sni/) authenticates and encrypts, and [HTTP](/learn/3-systems/http/http-messages/) carries requests and responses.
+
+## Intuitive explanation
+
+A mailroom clerk (**kernel TCP**) signs for envelopes (**ACKs**) and puts them on a tray (**receive buffer**). A separate office worker (**the application**) takes envelopes off the tray. The clerk signs, not the worker: acknowledging delivery does not empty the tray.
+
+With one envelope per byte, five envelopes occupy an eight-place tray. The clerk advertises three free places; the worker removes three envelopes, leaving six.
+
+```python run title="tray.py"
+capacity = 8
+unread = 5
+print("room before read:", capacity - unread)
+unread -= 3  # The office worker (application) takes envelopes off the tray.
+print("room after read:", capacity - unread)
+```
+
+```output
+room before read: 3
+room after read: 6
+```
+
+TCP numbers bytes so a repeated offer cannot be counted twice.
+
+## Core explanation
+
+### Room belongs to one direction
+
+B's **advertised receive window**, `rwnd`, offers B's storage for A-to-B data. A advertises a separate window for B-to-A data; an upload stall need not stop the reverse stream.
+
+An **ACK** is a cumulative receipt: `ACK = 1000` means all earlier bytes arrived without a gap. **Outstanding bytes** have been sent but their ACK has not reached the sender.
+
+Our models start after setup, with in-order arrivals, fixed capacity, immediate updates, and integer positions without wraparound.
+
+### Put the window on a number line
+
+B reports `ACK = 1000, window = 4000`. This offers positions 1000 through 4999. The **right edge**, 5000, is exclusive: byte 5000 is outside the offer. A has already sent through byte 2499, so its next new byte would be 2500.
+
+| Quantity | Calculation | Meaning |
+|---|---|---|
+| Window right edge | `1000 + 4000 = 5000` | First position outside the offer |
+| Outstanding bytes | `2500 - 1000 = 1500` | Already sent, awaiting ACK |
+| New-byte allowance | `5000 - 2500 = 2500` | Unused portion of the offer |
+
+TCP calls the oldest unacknowledged position `SND.UNA`, the next new position `SND.NXT`, and the accepted peer window `SND.WND`. The **usable window** subtracts outstanding bytes from that offer; **new-byte credit** clamps negative results to zero:
+
+`max(0, SND.UNA + SND.WND - SND.NXT)`
+
+After A sends through 4999, a repeated `ACK = 1000, window = 4000` still gives `1000 + 4000 - 5000 = 0` credit.
+
+A **segment** is a TCP header plus data; a network **packet** carries it. Windows count **bytes, not packets**, and are not rates. Retransmissions reuse their original positions.
+
+### Receiving and reading move different things
+
+Suppose the buffer starts empty with capacity 4000 and next expected byte 1000:
+
+1. A sends 1500 bytes. B stores them and reports `ACK = 2500, window = 2500`.
+2. The ACK advances, but the right edge remains 5000. B has received data without freeing storage.
+3. B's application reads 1000 buffered bytes. B can now report `ACK = 2500, window = 3500`.
+4. The right edge advances to 6000. No new data arrived during the read, so the ACK stays unchanged.
+
+A **window update** reports changed room. Receiving advances the ACK; reading frees storage. Real TCP may delay or combine reports.
+
+### Two limits, two purposes
+
+The sender's **congestion window**, `cwnd`, limits outstanding data according to network conditions; it is not the header's advertised Window field. In steady state:
+
+`credit = max(0, min(rwnd, cwnd) - outstanding)`
+
+With `rwnd = 4000`, `cwnd = 2000`, and 1500 outstanding bytes, credit is 500. Flow control protects receiver storage; congestion control protects the path. Loss recovery needs additional accounting.
+
+## Diagrams and flows
+
+### The header travels inside other layers
+
+**Encapsulation** wraps application bytes in a TCP segment, an addressed IP (Internet Protocol) packet, then a local-link frame; the peer reads the ACK and Window fields shown below.
+
+<Figure caption="The 20-byte base TCP header, before any options" alt="Five four-byte rows. Ports occupy bytes 0 to 3, sequence number 4 to 7, acknowledgment 8 to 11, control fields 12 to 13, receive window 14 to 15, checksum 16 to 17, and urgent pointer 18 to 19.">
+<svg xmlns="http://www.w3.org/2000/svg" style={{ width: "100%", maxWidth: "360px", height: "auto" }} viewBox="0 0 360 295" role="img" aria-label="TCP header with byte offsets and the two-byte window field highlighted">
+  <rect x="181" y="162" width="168" height="40" fill="var(--accent-soft)" />
+  <g fill="none" stroke="currentColor">
+    <rect x="10" y="35" width="340" height="210" />
+    <path d="M10 77H350 M10 119H350 M10 161H350 M10 203H350 M180 35V77 M180 161V245" />
+  </g>
+  <g fill="currentColor" fontSize="18" textAnchor="middle">
+    <text x="180" y="23">Four bytes per row</text>
+    <text x="95" y="61">Src port · 0–1</text>
+    <text x="265" y="61">Dst port · 2–3</text>
+    <text x="180" y="103">Sequence · bytes 4–7</text>
+    <text x="180" y="145">ACK · bytes 8–11</text>
+    <text x="95" y="187">Control · 12–13</text>
+    <text x="265" y="187">Window · 14–15</text>
+    <text x="95" y="229">Checksum · 16–17</text>
+    <text x="265" y="229">Urgent ptr · 18–19</text>
+    <text x="180" y="275">Then options, then data</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+Components: four-byte rows with zero-based offsets; Src/Dst mean source/destination. Read ACK with the highlighted 16-bit Window field. Options can add a scale factor; control flags are grouped here.
+
+</Fragment>
+</Figure>
+
+### Fill, stop, reopen
+
+A four-byte receive buffer fills up. The receiver reports a **zero window**, an offer of no room for ordinary new data. The sender waits and periodically sends a **zero-window probe**, a small transmission that asks for the current window. The probe does not force the application to read.
+
+<Figure caption="A slow reader closes and reopens its receive window" alt="In order: R offers four bytes; S sends bytes 1000 to 1003; R reports ACK 1004 and zero window; a probe gets the same report; the app reads two bytes; R offers two and S resumes.">
+
+```mermaid alt="In order: R offers four bytes; S sends bytes 1000 to 1003; R reports ACK 1004 and zero window; a probe gets the same report; the app reads two bytes; R offers two and S resumes."
+flowchart TB
+  O["R to S: ACK 1000, win 4"] --> D["S to R: bytes 1000–1003"]
+  D --> Z["R to S: ACK 1004, win 0"]
+  Z -->|probe and reply| P["R to S: ACK 1004, win 0"]
+  P --> A["App reads two bytes from R"]
+  A --> W["R to S: ACK 1004, win 2"]
+  W --> N["S to R: bytes 1004–1005"]
+```
+
+<Fragment slot="guide">
+Components: sender S, receiver R, and its application. Follow time downward: arrival fills storage, a probe requests a report, and reading frees room. Here updates are immediate and probes add no accepted bytes.
+
+</Fragment>
+</Figure>
+
+Before Next, predict each endpoint's state. Highlighted values show changes; filled slots hold unread bytes. The sender's next new position stays 1004 throughout.
+
+<Stepper title="Predict receiver room and sender knowledge">
+<Step title="Four bytes arrive; the zero-window ACK reaches the sender">
+
+**Changed:** all four slots fill and ACK advances to 1004; both endpoints know window 0.
+
+**Predict before Next:** the worker reads two bytes, but its window update is lost. Which endpoint learns about the free room?
+
+<Figure caption="Full receiver; sender knows zero credit" alt="Receiver has four unread bytes, ACK 1004 and window 0. Sender knows ACK 1004, window 0, credit 0.">
+<svg xmlns="http://www.w3.org/2000/svg" style={{ width: "100%", maxWidth: "360px", height: "auto" }} viewBox="0 0 360 230" role="img" aria-label="Full receiver above sender's zero-credit state">
+  <rect x="10" y="10" width="340" height="120" rx="6" fill="var(--accent-soft)" stroke="currentColor" />
+  <rect x="10" y="145" width="340" height="75" rx="6" fill="none" stroke="currentColor" />
+  <g fill="currentColor" fontSize="18" textAnchor="middle">
+    <text x="180" y="36">Receiver: four filled slots</text>
+    <text x="180" y="66">1000 | 1001 | 1002 | 1003</text>
+    <text x="180" y="96" fontWeight="bold">ACK 1004 · window 0</text>
+    <text x="180" y="120">Right edge 1004</text>
+    <text x="180" y="174">Sender: last known ACK 1004</text>
+    <text x="180" y="204" fontWeight="bold">Window 0 · credit 0</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+Components: receiver above sender. The ACK carries the highlighted arrival state downward; no free storage means zero credit. Slots show logical byte positions, not memory addresses.
+</Fragment>
+</Figure>
+</Step>
+
+<Step title="Two bytes are read; the window update is lost">
+
+**Changed at receiver only:** two places are free and its window is 2. The sender still knows ACK 1004/window 0/credit 0.
+
+**Predict before Next:** can the sender use that room before learning about it? What should a probe reply report?
+
+<Figure caption="Lost update separates room from knowledge" alt="Receiver holds 1002 and 1003 with two free slots, ACK 1004 and window 2. Sender's last known ACK is 1004, window 0, credit 0.">
+<svg xmlns="http://www.w3.org/2000/svg" style={{ width: "100%", maxWidth: "360px", height: "auto" }} viewBox="0 0 360 245" role="img" aria-label="Receiver has two free bytes while sender still knows zero credit">
+  <rect x="10" y="10" width="340" height="120" rx="6" fill="none" stroke="currentColor" />
+  <rect x="175" y="45" width="165" height="35" fill="var(--accent-soft)" />
+  <rect x="20" y="85" width="320" height="35" fill="var(--accent-soft)" />
+  <rect x="10" y="160" width="340" height="75" rx="6" fill="none" stroke="currentColor" />
+  <g fill="currentColor" fontSize="18" textAnchor="middle">
+    <text x="180" y="35">Receiver: two unread bytes</text>
+    <text x="180" y="69">1002 | 1003 | free | free</text>
+    <text x="180" y="109" fontWeight="bold">ACK 1004 · window 2 · edge 1006</text>
+    <text x="180" y="151">Window update lost ×</text>
+    <text x="180" y="189">Sender: last known ACK 1004</text>
+    <text x="180" y="219">Window 0 · credit 0</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+Components: separate receiver and sender panels. The lost report carries no information across their boundary. Highlights mark freed room; the unchanged lower panel explains why ordinary sending still waits.
+</Fragment>
+</Figure>
+</Step>
+
+<Step title="The probe reply reaches the sender">
+
+**Changed at sender:** the reply delivers ACK 1004/window 2, so credit becomes `1004 + 2 - 1004 = 2`.
+
+**Predict before Next (or review):** if bytes 1004–1005 arrive without another read, what window will the receiver report? Answer: 0, with ACK 1006.
+
+<Figure caption="Probe reply restores two bytes of credit" alt="Receiver still has two bytes free. Its probe reply reaches the sender, whose window and credit become 2 while ACK stays 1004.">
+<svg xmlns="http://www.w3.org/2000/svg" style={{ width: "100%", maxWidth: "360px", height: "auto" }} viewBox="0 0 360 245" role="img" aria-label="Probe reply connects receiver room to newly available sender credit">
+  <rect x="10" y="10" width="340" height="120" rx="6" fill="none" stroke="currentColor" />
+  <rect x="10" y="160" width="340" height="75" rx="6" fill="var(--accent-soft)" stroke="currentColor" />
+  <g fill="currentColor" fontSize="18" textAnchor="middle">
+    <text x="180" y="35">Receiver: two unread bytes</text>
+    <text x="180" y="69">1002 | 1003 | free | free</text>
+    <text x="180" y="109">ACK 1004 · window 2 · edge 1006</text>
+    <text x="180" y="151">↓ Probe reply delivered ↓</text>
+    <text x="180" y="189">Sender: last known ACK 1004</text>
+    <text x="180" y="219" fontWeight="bold">Window 2 · credit 2</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+Components: the same two panels. Follow the delivered reply downward to the highlighted sender state. Only knowledge changes here: this model probe carries no newly accepted data.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+<Figure caption="Already-sent bytes occupy part of the offered window" alt="The window spans byte positions 1000 to 4999. The first 1500 bytes are outstanding; the remaining 2500 bytes are new-byte credit. Position 5000 is excluded.">
+<svg xmlns="http://www.w3.org/2000/svg" style={{ width: "100%", maxWidth: "360px", height: "auto" }} viewBox="0 0 360 190" role="img" aria-label="Outstanding bytes and unused credit on a byte-position ruler">
+  <rect x="20" y="55" width="120" height="50" fill="var(--accent-soft)" stroke="currentColor" />
+  <rect x="140" y="55" width="200" height="50" fill="none" stroke="currentColor" />
+  <path d="M20 45V120 M140 45V120 M340 45V120" fill="none" stroke="currentColor" />
+  <g fill="currentColor" fontSize="18" textAnchor="middle">
+    <text x="180" y="25">4000-byte offered window</text>
+    <text x="80" y="85">1500 sent</text>
+    <text x="240" y="85">2500 unused</text>
+    <text x="20" y="140" textAnchor="start">1000</text>
+    <text x="140" y="140">2500</text>
+    <text x="340" y="140" textAnchor="end">5000</text>
+    <text x="20" y="170" textAnchor="start">ACK</text>
+    <text x="140" y="170">Next new</text>
+    <text x="340" y="170" textAnchor="end">Edge</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+Components: shaded outstanding bytes and empty unused credit. Sending moves “Next new” toward the exclusive edge. Subtract 2500 from 5000: credit is 2500; repeated reports cannot refill it.
+
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Runnable cells are independent accounting models; outputs were checked on **CPython 3.13.1**. The local-terminal scripts use real loopback TCP and cannot run in the embedded runner.
+
+### Minimal: count only unused credit
+
+Use one connection's accepted ACK, window, and next new position from the same moment.
+
+```python run title="credit.py"
+def new_byte_credit(acked: int, next_seq: int, window: int) -> int:
+    if acked < 0 or next_seq < acked or window < 0:
+        raise ValueError("invalid snapshot")
+    return max(0, acked + window - next_seq)
+
+print(new_byte_credit(1000, 2500, 4000))
+print(new_byte_credit(2500, 5000, 2500))
+print(new_byte_credit(5000, 5000, 0))
+
+def sending_credit(rwnd: int, cwnd: int, outstanding: int) -> int:
+    if min(rwnd, cwnd, outstanding) < 0:
+        raise ValueError("negative byte count")
+    return max(0, min(rwnd, cwnd) - outstanding)
+
+print("network-limited:", sending_credit(4000, 2000, 1500))
+print("receiver-limited:", sending_credit(2000, 8000, 1500))
+```
+
+```output
+2500
+0
+0
+network-limited: 500
+receiver-limited: 500
+```
+
+**Execution flow.** Subtract the next position from the edge and clamp at zero. A positive window can already be fully occupied.
+
+### Intermediate: separate receipt from reading
+
+The table prints the state after each event. This model advertises all free space immediately and accepts only in-order data that fits.
+
+```python run title="receiver.py"
+capacity = 4000
+next_expected = 1000
+unread = 0
+events = [("arrive", 1500), ("read", 1000), ("arrive", 3500), ("read", 2000)]
+
+print("event ACK unread window edge")
+for event, size in events:
+    if event == "arrive":
+        assert size <= capacity - unread
+        unread += size
+        next_expected += size
+    else:
+        assert size <= unread
+        unread -= size
+    window = capacity - unread
+    print(event, next_expected, unread, window, next_expected + window)
+```
+
+```output
+event ACK unread window edge
+arrive 2500 1500 2500 5000
+read 2500 500 3500 6000
+arrive 6000 4000 0 6000
+read 6000 2000 2000 8000
+```
+
+**Common mistake.** Advancing `next_expected` on a read acknowledges bytes that never arrived: only storage changes in the `read` rows.
+
+### Advanced: decode the window field
+
+<a id="scaled-window" />
+
+B announces shift 7 during setup. After both peers enable scaling, B's Window field of 1000 means `1000 × 128 = 128000` bytes. **Window scaling** gives the field larger units: multiply its raw value by `2**shift`.
+
+The field has 16 bits and can hold at most 65,535. Each direction's shift is fixed during setup and ranges from 0 through 14. **SYN** is the flag that marks connection setup. A segment with SYN set always carries an unscaled Window field, including the server's SYN-ACK reply. [RFC 7323 §2](https://www.rfc-editor.org/rfc/rfc7323.html#section-2) defines these rules.
+
+```python run title="scaled_window.py"
+def decode_window(raw: int, shift: int, *, syn: bool = False) -> int:
+    if not 0 <= raw <= 65535 or not 0 <= shift <= 14:
+        raise ValueError("invalid field or negotiated shift")
+    return raw if syn else raw << shift
+
+print("established:", decode_window(1000, 7))
+print("SYN:", decode_window(1000, 7, syn=True))
+print("zero window:", decode_window(0, 7))
+
+rtt = 0.1
+target_bytes_per_second = 10_000_000
+required = int(target_bytes_per_second * rtt)
+minimum_shift = next(s for s in range(15) if decode_window(65535, s) >= required)
+assert decode_window(65535, minimum_shift - 1) < required
+assert decode_window(62500, minimum_shift) == required
+print("unscaled bytes/s:", int(decode_window(65535, 0) / rtt))
+print("required window:", required)
+print("minimum shift:", minimum_shift)
+```
+
+```output
+established: 128000
+SYN: 1000
+zero window: 0
+unscaled bytes/s: 655350
+required window: 1000000
+minimum shift: 4
+```
+
+**Execution flow.** `<< 7` multiplies by 128. Use the advertiser's shift, or zero without negotiation. Scaling changes units; it allocates no storage. The final checks connect the 16-bit limit to the bandwidth-delay product in **Performance** below.
+
+### Advanced: keep pressure connected to the worker
+
+A **socket** is an application communication endpoint; a **work queue** stores bytes awaiting processing. Reading into an unlimited queue frees TCP storage while unfinished work grows.
+
+**Backpressure** slows an upstream producer when downstream room runs out. Each simulated tick offers 4000 bytes, moves what fits into the work queue, then processes 1000. Compare unlimited storage with a 4000-byte queue; a tick is not a timed second.
+
+```python run title="bounded_reader.py"
+def simulate(queue_limit: int | None) -> tuple[int, int, int]:
+    receive_capacity = 4000
+    unread = 0
+    queued = 0
+    accepted = 0
+    for _ in range(6):
+        arriving = min(4000, receive_capacity - unread)
+        unread += arriving
+        accepted += arriving
+        room = unread if queue_limit is None else max(0, queue_limit - queued)
+        moved = min(unread, room)
+        unread -= moved
+        queued += moved
+        queued -= min(1000, queued)
+    return accepted, unread, queued
+
+for limit in (None, 4000):
+    accepted, unread, queued = simulate(limit)
+    print(f"limit={limit}: accepted={accepted}, TCP={unread}, work={queued}")
+```
+
+```output
+limit=None: accepted=24000, TCP=0, work=18000
+limit=4000: accepted=12000, TCP=3000, work=3000
+```
+
+**Execution flow.** Both workers finish 6000 bytes. With the bound, 3000 remain in TCP and 3000 in the queue: all 12,000 accepted bytes are accounted for. Combined buffers peak at 8000 payload bytes before processing, excluding object overhead.
+
+Process before reading again, or use a queue bounded in bytes; an item-count limit also needs a maximum item size.
+
+### Real world: process before the next socket read
+
+Save this as `bounded_socket.py`: it processes each chunk before reading again. **Loopback**, `127.0.0.1`, stays on this computer; port `0` asks the OS for a free port. Context managers close sockets and timeouts bound waits.
+
+```python title="bounded_socket.py — local terminal only"
+import socket
+
+def consume(peer: socket.socket, chunk_bytes: int) -> int:
+    if chunk_bytes <= 0:
+        raise ValueError("chunk size must be positive")
+    processed = 0
+    while True:
+        chunk = peer.recv(chunk_bytes)
+        if not chunk:
+            return processed
+        processed += len(chunk)  # Stand-in for completing this chunk's work.
+        del chunk  # Release it before allocating the next chunk.
+
+payload = b"hello world!"
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    listener.settimeout(2)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    with socket.create_connection(listener.getsockname(), timeout=2) as sender:
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            sender.sendall(payload)
+            sender.shutdown(socket.SHUT_WR)
+            print("accepted by sender before any app read:", len(payload))
+            print("processed by receiver:", consume(peer, 4))
+```
+
+```text title="bounded_socket.py output, CPython 3.13.1 on macOS"
+accepted by sender before any app read: 12
+processed by receiver: 12
+```
+
+**Execution flow.** `sendall()` returns before any application read. `recv(4)` reads up to four bytes; after `shutdown(SHUT_WR)` and draining buffered data, it returns `b""` (**end of stream**). Without data or end of stream, a blocking read waits.
+
+Only one four-byte chunk lives outside TCP. A real worker must finish or await its write before reading again. This tiny transfer does not demonstrate a window closing; the next script creates backpressure.
+
+### Local terminal: fill the buffers and resume
+
+Save as `backpressure.py`. It requests small receive/send buffers, keeps the receiver idle, and calls nonblocking `send()` until `BlockingIOError` persists for 0.25 seconds. It then drains **N = all previously accepted bytes** and sends again. Counts and ports vary with OS buffering and scheduling; local acceptance is not remote processing.
+
+```python title="backpressure.py — local terminal only"
+import select
+import socket
+import subprocess
+import time
+
+requested = 4096
+with socket.socket() as listener, socket.socket() as sender:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, requested)
+    sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, requested)
+    listener.settimeout(2)
+    sender.settimeout(2)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    sender.connect(listener.getsockname())
+    receiver, _ = listener.accept()
+    with receiver:
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, requested)
+        receiver.settimeout(2)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, requested)
+        sender.setblocking(False)
+        print("receiver port:", port)
+        print("SO_RCVBUF:", receiver.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        print("SO_SNDBUF:", sender.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF))
+        accepted = 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and accepted < 16 * 1024 * 1024:
+            try:
+                accepted += sender.send(b"x" * 1024)
+            except BlockingIOError:
+                # Retry transient stalls; the receiver has not read anything.
+                if not select.select([], [sender], [], 0.25)[1]:
+                    break
+        else:
+            raise RuntimeError("no sustained stall within the demo limits")
+        print("bytes accepted before stall:", accepted)
+        print("netstat -an -p tcp (while stalled):")
+        result = subprocess.run(
+            ["netstat", "-an", "-p", "tcp"], capture_output=True, text=True,
+            timeout=2,
+        )
+        if result.returncode or result.stderr:
+            print(result.stderr.strip() or result.stdout.strip())
+        else:
+            for line in result.stdout.splitlines():
+                if "Recv-Q" in line or (f"127.0.0.1.{port} " in line and "ESTABLISHED" in line):
+                    print(line)
+        read = 0
+        while read < accepted:
+            chunk = receiver.recv(min(4096, accepted - read))
+            if not chunk:
+                raise RuntimeError("unexpected end of stream")
+            read += len(chunk)
+        print("receiver read:", read)
+        if not select.select([], [sender], [], 3)[1]:
+            raise TimeoutError("sender did not resume after the read")
+        print("sender resumed, bytes accepted:", sender.send(b"y" * 1024))
+```
+
+```text title="backpressure.py output, macOS 26.6.2, CPython 3.13.1"
+receiver port: 54191
+SO_RCVBUF: 4096
+SO_SNDBUF: 4096
+bytes accepted before stall: 528384
+netstat -an -p tcp (while stalled):
+Proto Recv-Q Send-Q  Local Address                                 Foreign Address                               (state)    
+tcp4  525312      0  127.0.0.1.54191        127.0.0.1.54192        ESTABLISHED
+tcp4       0   3072  127.0.0.1.54192        127.0.0.1.54191        ESTABLISHED
+receiver read: 528384
+sender resumed, bytes accepted: 1024
+```
+
+While stalled, the receiver's row (port 54191) shows Recv-Q 525312: bytes TCP holds that the application has not read. The sender's row shows Send-Q 3072: bytes it still holds. macOS auto-grew the tiny buffers, so far more than 4096 bytes were accepted before the stall. Counts and ports vary per run. Linux uses `ss -tmi` for queue and memory detail; field names and buffer accounting differ.
+
+**Watch it on the wire (needs root).** **Not captured in this lesson.** In a permitted terminal, replace `PORT` with the receiver port and capture a repeat run (use that port instead of `0` in `bind()`):
+
+```bash
+sudo tcpdump -i lo0 -n 'tcp port PORT'
+# Linux: use -i lo instead of -i lo0.
+```
+
+Look for `win 0`, a zero-window probe after an RTO, and a positive window update after reading resumes. Start before connection setup to see scaling; hold the receiver idle longer to observe a probe. `BlockingIOError` alone is not packet evidence of window zero.
+
+### Debugging: the over-send that looks plausible
+
+This faulty calculation ignores outstanding bytes.
+
+```python run title="debug_credit.py"
+acked, next_seq, window = 1000, 4500, 4000
+pending = 2000
+wrong = min(pending, window)
+right = min(pending, max(0, acked + window - next_seq))
+edge = acked + window
+print("wrong send:", wrong, "end:", next_seq + wrong)
+print("right send:", right, "end:", next_seq + right)
+print("offered edge:", edge)
+assert next_seq + right <= edge
+```
+
+```output
+wrong send: 2000 end: 6500
+right send: 500 end: 5000
+offered edge: 5000
+```
+
+**Debugging procedure.** Compare the proposed end position with `ACK + window`. Subtract outstanding positions, then test partly used and zero windows.
+
+## Mental model
+
+**An ACK is a receipt. A window is an offer of storage. A read makes room.** Track byte positions separately from unread storage.
+
+## How it works underneath
+
+### The operating system and the application have separate queues
+
+The **kernel**, the OS's privileged core, owns TCP's receive and send buffers. A read transfers bytes into application storage; processing can happen later. If reading stops, outgoing bytes eventually fill the sender's buffer too.
+
+A **blocking operation** waits; a **nonblocking operation** reports inability to proceed with `BlockingIOError`. `send()` returns a possibly partial byte count; `sendall()` retries until all bytes are accepted or an error occurs. Neither proves remote work completed. [Python socket methods](https://docs.python.org/3.13/library/socket.html#socket.socket.send)
+
+### Why a zero window needs a timer
+
+After a lost positive window update, the sender still knows only window zero. Its **persist mechanism** uses timed probes to elicit current ACK/window information and restore credit. Zero window alone does not close a connection. [RFC 9293 §3.8.6.1](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.1)
+
+<Callout type="deeper" title="Why real TCP needs more bookkeeping">
+One-byte reads need not trigger one-byte offers: avoiding **silly window syndrome** prevents repeated tiny transfers. Scaling rounds room into units; out-of-order data and reserved storage also affect the offer.
+
+Sequence numbers wrap after `2**32`. TCP validates reports against connection state to reject stale updates; these integer models do not. Receivers should avoid retracting the right edge, but senders must tolerate retraction. A **packet trace** records traffic; capture setup to learn both scale factors.
+
+A probe may carry new or retransmitted data; if newly accepted, its reply can advance the ACK. The **retransmission timeout (RTO)** measures how long TCP waits before retrying unacknowledged data. The first probe should follow an RTO, with increasing intervals thereafter. Application deadlines still apply. [RFC 9293 §3.8.6](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6)
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="An ACK means the receiver finished the work">
+It confirms transport receipt. Proof of parsing, persistence, or completed transactions needs an application response.
+</Callout>
+
+<Callout type="misconception" title="A 4000-byte window lets me send 4000 more bytes">
+Only if none of that window is occupied by outstanding data. With 3500 bytes already sent inside it, just 500 remain available for new bytes.
+</Callout>
+
+<Callout type="misconception" title="Zero window means the connection is broken">
+Check application reads and probe responses: a healthy but busy receiver can still exceed your deadline.
+</Callout>
+
+<Callout type="misconception" title="The window in B's packet limits B's sending">
+B advertises its receiving capacity. Its Window field limits A-to-B data; A advertises the limit for B-to-A data.
+</Callout>
+
+<Callout type="misconception" title="A bigger receive buffer fixes a slow worker">
+It absorbs bursts; sustained overload just stores more unfinished work. Measure completed work alongside accepted bytes.
+</Callout>
+
+<Callout type="still-confused" title="Use two counters">
+Unread bytes equal arrivals minus reads: `4 - 0 = 4`, then `4 - 2 = 2`. Room changes; arrival progress does not.
+</Callout>
+
+## In practice
+
+For an A-to-B stall, compare B's advertised window, application reads, queued bytes, and completed work. Capture setup to decode scaling; the Window field cannot prove completed work.
+
+Save both socket scripts, then run these commands in a local terminal. The OS branches keep Linux-only commands off macOS:
+
+```bash
+python3 --version                  # Identify the interpreter.
+python3 bounded_socket.py           # Receipt versus application consumption.
+python3 backpressure.py             # Fill buffers, stall, read, resume.
+case "$(uname -s)" in
+  Linux)
+    ss -tmi                        # TCP state (-t), memory (-m), details (-i).
+    sysctl net.ipv4.tcp_rmem        # Receive-buffer minimum, default, maximum.
+    ;;
+  Darwin)
+    sysctl net.inet.tcp.recvspace   # macOS default TCP receive space.
+    ;;
+esac
+python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    print("SO_RCVBUF:", sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+PY
+```
+
+Linux `ss -tmi` exposes `rcv_space` (an autotuning estimate), `rcv_wnd` (receive window, when supported), and `skmem` (socket memory use/limits); these are different measurements. [ss(8)](https://man7.org/linux/man-pages/man8/ss.8.html#OPTIONS)
+
+**Autotuning** adjusts buffers to observed demand within system limits. Manually setting `SO_RCVBUF` on Linux disables receive autotuning for that socket. Linux also doubles the requested buffer value for bookkeeping, subject to bounds; `getsockopt()` reports that accounting size, not the advertised window. [Kernel TCP settings](https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables), [tcp(7)](https://man7.org/linux/man-pages/man7/tcp.7.html#DESCRIPTION)
+
+Actual macOS 26.6.2 / CPython 3.13.1 results:
+
+```text title="Buffer inspection output, macOS 26.6.2, CPython 3.13.1"
+net.inet.tcp.recvspace: 131072
+SO_RCVBUF: 131072
+```
+
+The `sysctl` value is the system default receive space; a fresh socket's `getsockopt()` reports the same 131072 bytes here.
+
+| Observation during a stall | Next check |
+|---|---|
+| B advertises zero; its queue is full | Inspect B's worker and its pause policy. |
+| B advertises room; A has no unused credit | Check outstanding bytes and returning ACKs. |
+| A has receive-window credit but sends nothing | Check pending data, congestion control, and scheduling. |
+| Socket reads continue while memory grows | Look for an unbounded application queue. |
+
+**Performance.** The **bandwidth-delay product** is target bytes/second × **round-trip time (RTT)**. At 10,000,000 bytes/s (**10 MB/s**, decimal) and 0.1 s RTT, it requires 1,000,000 bytes outstanding. A 64,000-byte window caps the window-only estimate at 640,000 bytes/s.
+
+Without scaling, the maximum window is 65,535 bytes: `65535 / 0.1 = 655350` bytes/s, about **655 KB/s**. Shift 3 allows only 524,280 bytes; shift **4 or greater** can cover 1,000,000 (raw 62,500 × 16). [scaled_window.py above](#scaled-window) verifies these calculations. `window / RTT` assumes a reader, path, and congestion window able to sustain the rate; it is not a benchmark.
+
+**Memory and concurrency.** 10,000 connections × 64,000 payload bytes require 640 MB before overhead. Give queue accounting one owner or synchronize it.
+
+**Security and deadlines.** Set byte limits and a **progress deadline**, the maximum pause without useful work; for uploads, measure completed writes.
+
+**When not to tune.** Let autotuning work first. Keep application storage bounded, measure the bottleneck, then consider larger buffers for demonstrated bursts or delay.
+
+## Design perspective
+
+When a disk worker pauses, choose where bytes wait and how the sender slows.
+
+| Choice | Useful when | Cost and remaining limit |
+|---|---|---|
+| Process before the next read | Simple streaming work | Little queued memory; less overlap |
+| Bounded reader-to-worker queue | Short worker stalls and useful overlap | More coordination; stalls propagate when full |
+| Larger receive buffer | Measured delay or brief bursts need more room | More memory; sustained worker speed is unchanged |
+| Spill to bounded disk storage | Work may safely wait outside memory | Disk space, cleanup, and persistence policy |
+
+<Figure caption="Choose a response to a slow receiving application" alt="A decision flow checks whether the worker keeps up on average, then whether a bounded burst or delay requires more buffering.">
+
+```mermaid alt="A decision flow checks whether the worker keeps up on average, then whether a bounded burst or delay requires more buffering."
+flowchart TB
+  Q{"Worker keeps up<br/>on average?"} -->|no| B["Bound queues<br/>Slow or reject input"]
+  Q -->|yes| M{"Burst or delay<br/>needs more room?"}
+  M -->|yes| C["Set a byte budget<br/>Measure again"]
+  M -->|no| K["Keep ordinary<br/>buffering"]
+```
+
+<Fragment slot="guide">
+Components: two questions distinguish sustained overload from bursts. Follow yes/no arrows to admission control, a measured budget, or ordinary buffering. Every leaf still requires bounded storage.
+
+</Fragment>
+</Figure>
+
+Follow the leaves: [bound application queues](#real-world-process-before-the-next-socket-read), [measure both sending limits](/learn/3-systems/transport-layer/tcp-congestion-control/), or use ordinary [socket APIs](/learn/3-systems/transport-layer/ports-and-sockets/).
+
+A **proxy** forwards between connections. Bound each handoff so a stalled downstream connection also slows upstream reads.
+
+<Callout type="design" title="The review question">
+“If this consumer stops for a minute, where do the bytes wait, what bounds them, and what tells the producer to slow down?” Name the owner, byte limit, and progress policy for each queue.
+</Callout>
+
+## Exercises
+
+Predict before running. Work from window arithmetic through a lost-update analysis to a receiver design.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Notation and rules
+
+| Term or expression | Meaning in this lesson's model |
+|---|---|
+| `ACK` / `SND.UNA` | First byte not cumulatively acknowledged at the sender |
+| `SND.NXT` | Next new byte position to transmit |
+| `rwnd` / `SND.WND` | Accepted peer receive-window size in bytes |
+| `ACK + rwnd` | Exclusive right edge |
+| `max(0, ACK + rwnd - SND.NXT)` | Credit for ordinary new bytes |
+| `max(0, min(rwnd, cwnd) - outstanding)` | Credit with both limits in the steady-state model |
+| `raw << shift` | Decode an established connection's scaled window |
+| `recv(n)` with positive `n` | Read up to `n` bytes; empty bytes means end of stream |
+| `sendall(data)` | Submit all bytes locally or raise an error; no remote completion guarantee |
+| Backpressure | Downstream limits slowing upstream production |
+
+Keep direction, units, and observation time together.
+
+### Interview checks
+
+1. Can an ACK advance without the right edge moving? Yes: data arrives and occupies previously offered space.
+2. Can the right edge advance without the ACK moving? Yes: the application reads and a window update offers more room.
+3. Why does an unlimited work queue weaken protection? It releases TCP storage while keeping unfinished bytes elsewhere.
+
+[Congestion control](/learn/3-systems/transport-layer/tcp-congestion-control/) adds the path's limit to the receiver's offer.
+
+<KeyPoints />
+
+## Go deeper
+
+Compare these models with the window-management rules and socket-buffer documentation.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Calculate the last permitted byte and unused credit from an ACK, a decoded window, and a next-send position.
+- Trace a full buffer through an application read, a lost update, and a probe response.
+- Design a receiver with bounded queued bytes and explain why its ACKs do not prove completed work.
+</Checkpoint>
+
+<MasteryChecklist />

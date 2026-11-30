@@ -470,3 +470,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 19:39 merged 2 lesson(s): 6-design/structural-patterns/bridge, 6-design/structural-patterns/composite
 
 - 2026-11-30 20:04 merged 2 lesson(s): 3-systems/secure-channels/ssh-protocol, 3-systems/http/url-structure-and-encoding
+
+- 2026-11-30 20:11 merged 1 lesson(s): 3-systems/http/http-methods · build FAILED

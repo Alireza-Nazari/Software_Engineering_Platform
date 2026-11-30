@@ -107,7 +107,7 @@ def release(l):
 def draft(l):
     lid, br = l['id'], branch_of(l['id'])
     folder = f"content/stages/{l['stageDir']}/{l['module']}/{l['slug']}"
-    wt = os.path.join(REPO, '.claude', 'worktrees', 'draft-' + br[len('team/l-'):])
+    wt = os.path.join(os.path.dirname(REPO), '.sea-drafts', 'draft-' + br[len('team/l-'):])  # outside .claude/worktrees: Claude Code sweeps unchanged folders there
     wip = l.get('_wip')
     try:
         if os.path.exists(wt):

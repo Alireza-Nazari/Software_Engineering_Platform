@@ -30,3 +30,17 @@ ON CONFLICT (sku) DO NOTHING
 RETURNING sku, qty;
 
 SELECT sku, qty FROM inventory ORDER BY sku;
+
+-- Generated IDs and conflicts: a skipped or updating upsert still consumes an identity value.
+CREATE TEMP TABLE items (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    sku TEXT NOT NULL UNIQUE,
+    qty INTEGER NOT NULL
+);
+INSERT INTO items (sku, qty) VALUES ('bolt', 6)
+RETURNING id, sku, qty;
+INSERT INTO items (sku, qty) VALUES ('bolt', 3)
+ON CONFLICT (sku) DO NOTHING
+RETURNING id, sku, qty;
+INSERT INTO items (sku, qty) VALUES ('nut', 4)
+RETURNING id, sku, qty;

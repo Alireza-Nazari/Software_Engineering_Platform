@@ -440,3 +440,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 15:49 merged 1 lesson(s): 3-systems/transport-layer/ports-and-sockets
 
 - 2026-11-30 16:14 merged 1 lesson(s): 3-systems/transport-layer/tcp-connection-lifecycle
+
+- 2026-11-30 16:53 merged 2 lesson(s): 6-design/principles/fail-fast-and-design-by-contract, 6-design/principles/illegal-states-unrepresentable

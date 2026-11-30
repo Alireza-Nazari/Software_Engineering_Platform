@@ -434,3 +434,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 15:14 merged 1 lesson(s): 3-systems/internet-layer/ipv6-basics · build ok
 
 - 2026-11-30 15:15 merged 3 lesson(s): 6-design/principles/single-responsibility, 6-design/principles/open-closed, 6-design/principles/dependency-inversion
+
+- 2026-11-30 15:47 merged 2 lesson(s): 6-design/principles/least-astonishment-and-explicitness, 6-design/principles/law-of-demeter-and-tell-dont-ask

@@ -448,3 +448,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 17:07 merged 1 lesson(s): 6-design/principles/functional-core-imperative-shell
 
 - 2026-11-30 17:40 merged 3 lesson(s): 3-systems/transport-layer/tcp-reliable-delivery, 3-systems/transport-layer/tcp-flow-control, 3-systems/transport-layer/tcp-congestion-control · build FAILED
+
+- 2026-11-30 17:48 merged 1 lesson(s): 6-design/managing-complexity/complexity-and-strategic-programming · build FAILED

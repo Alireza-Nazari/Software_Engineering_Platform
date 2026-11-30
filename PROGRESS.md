@@ -460,3 +460,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 18:32 merged 3 lesson(s): 3-systems/secure-channels/public-key-and-symmetric-crypto, 3-systems/dns/dns-tools-hosts-and-doh, 3-systems/dns/domain-registration-and-zones
 
 - 2026-11-30 18:54 merged 1 lesson(s): 3-systems/secure-channels/certificates-and-chains-of-trust · build FAILED
+
+- 2026-11-30 19:03 merged 2 lesson(s): 6-design/creational-patterns/abstract-factory, 6-design/creational-patterns/builder · build FAILED

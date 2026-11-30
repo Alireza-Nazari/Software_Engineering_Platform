@@ -14,6 +14,24 @@ const filter = args.find((a) => !a.startsWith('--'));
 
 const { lessons, stageErrors } = lintAll();
 const selected = filter ? lessons.filter((l) => l.path.includes(filter) || l.id.includes(filter)) : lessons;
+
+// MDX syntax: compile each selected lesson so errors that would break the site build
+// (HTML comments, stray braces or <, unescaped quotes in attributes) fail lint first.
+{
+  const { compile } = await import('@mdx-js/mdx');
+  const gfm = (await import('remark-gfm')).default;
+  const { readFileSync, existsSync } = await import('node:fs');
+  for (const l of selected) {
+    const file = `content/stages/${l.path}/index.mdx`;
+    if (!existsSync(file)) continue;
+    const src = readFileSync(file, 'utf8').replace(/^---\n[\s\S]*?\n---\n/, (m) => m.replace(/[^\n]/g, ''));
+    try {
+      await compile(src, { remarkPlugins: [gfm] });
+    } catch (e) {
+      l.errors.push(`MDX syntax (breaks the site build) at line ${e.line ?? '?'}:${e.column ?? '?'}: ${String(e.reason || e.message).split('\n')[0]}. Use {/* */} for comments, \\{ \\} or \\< for literal braces and <, and single-quoted attributes when the text has double quotes.`);
+    }
+  }
+}
 const errorCount = selected.reduce((a, l) => a + l.errors.length, 0) + stageErrors.length;
 const warnCount = selected.reduce((a, l) => a + l.warnings.length, 0);
 

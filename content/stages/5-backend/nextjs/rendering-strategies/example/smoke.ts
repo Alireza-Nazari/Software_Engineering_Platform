@@ -33,3 +33,5 @@ console.log(`/api/time -> ${api.time}`);
 console.log(`/products/2 -> ${(await html("/products/2")).includes("Product 2")}`);
 const missing = await fetch(base + "/products/99");
 console.log(`/products/99 -> HTTP ${missing.status}`);
+
+export {};

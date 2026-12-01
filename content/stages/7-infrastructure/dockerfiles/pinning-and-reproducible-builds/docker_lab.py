@@ -3,8 +3,12 @@
 Run from any directory with Python 3.13, Docker, and Docker Buildx installed.
 Select a builder that supports OCI export (for example, docker-container),
 with BuildKit 0.13 or newer. Network access is needed to resolve/pull the base.
-All local artifacts go into a new directory next to this script.
+All local artifacts go into a new system temp directory (or --workdir PATH),
+whose path is printed. Delete it when done. Use --platform to pick a target;
+linux/amd64 on an arm64 host runs under emulation.
 """
+
+import argparse
 
 import hashlib
 import json
@@ -21,6 +25,10 @@ def capture(args: list[str]) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", default="linux/amd64")
+    parser.add_argument("--workdir", default=None, help="existing empty directory for artifacts")
+    args = parser.parse_args()
     if shutil.which("docker") is None:
         raise SystemExit("Docker is required; run this lab on a Docker-enabled host.")
 
@@ -34,10 +42,11 @@ def main() -> None:
     if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
         raise ValueError("The registry did not return a full SHA-256 digest")
     base = f"{tag}@{digest}"
-    platform = "linux/amd64"
+    platform = args.platform
     epoch = 1735689600
 
-    root = Path(tempfile.mkdtemp(prefix="docker-lab-", dir=Path(__file__).resolve().parent))
+    root = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="docker-lab-"))
+    root.mkdir(parents=True, exist_ok=True)
     context = root / "context"
     context.mkdir()
     app = b'print("release input fixed")\n'

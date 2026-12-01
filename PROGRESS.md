@@ -490,3 +490,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 23:50 merged 4 lesson(s): 4-databases/reading-and-writing-rows/built-in-functions, 4-databases/reading-and-writing-rows/returning-and-upsert, 4-databases/joins-and-aggregation/inner-join, 4-databases/reading-and-writing-rows/case-coalesce-nullif
 
 - 2026-12-01 01:14 merged 1 lesson(s): 3-systems/http/same-origin-policy · build FAILED
+
+- 2026-12-01 01:17 merged 4 lesson(s): 7-infrastructure/dockerfiles/base-images, 7-infrastructure/compose/compose-fundamentals, 7-infrastructure/dockerfiles/pinning-and-reproducible-builds, 7-infrastructure/dockerfiles/buildkit-and-build-secrets

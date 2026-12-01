@@ -488,3 +488,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-11-30 23:48 merged 2 lesson(s): 6-design/behavioral-patterns/observer, 6-design/behavioral-patterns/state
 
 - 2026-11-30 23:50 merged 4 lesson(s): 4-databases/reading-and-writing-rows/built-in-functions, 4-databases/reading-and-writing-rows/returning-and-upsert, 4-databases/joins-and-aggregation/inner-join, 4-databases/reading-and-writing-rows/case-coalesce-nullif
+
+- 2026-12-01 01:14 merged 1 lesson(s): 3-systems/http/same-origin-policy · build FAILED

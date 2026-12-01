@@ -16,6 +16,7 @@ syllabusItems: [S7-M01-I031]
 prerequisites: [s7/dockerfiles/pinning-and-reproducible-builds]
 related: []
 usedLater: [s7/compose/compose-fundamentals]
+forwardRefs: []
 estimatedMinutes: 35
 difficulty: intermediate
 tags: [docker, buildkit, secrets, build-cache]
@@ -27,7 +28,7 @@ objectives:
 mastery:
   recognize: [Identify secret mounts and distinguish them from build arguments.]
   explain: [Trace a credential from its source through a temporary mount to teardown.]
-  implement: [Build the fake-token example and check that its final image lacks the mount.]
+  implement: [Build the fake-token example, find the in-build teardown check in the build log, and show with a deliberately leaky variant why a final-image check alone proves little.]
   debug: [Force execution to distinguish a cached result from a successful authentication attempt.]
   design: [Choose a credential source and a narrow artifact boundary for a private dependency build.]
   evaluate: [Explain why a clean final filesystem alone does not prove that a build kept credentials private.]
@@ -130,6 +131,63 @@ The identifier is a name, not the credential value. The source path belongs to t
 
 `ENV` persists configuration in the image. `ARG` is not automatically a runtime environment variable, but its value can still appear in history, build metadata, or files created by commands. Neither is a secret transport. Deleting a file in a new layer changes the merged view; it does not rewrite the bytes of old layers.
 
+**A tool that checks the ARG/ENV row.** BuildKit includes a build check named `SecretsUsedInArgOrEnv`. It warns when an `ARG` or `ENV` name looks like a secret, such as `TOKEN`, `PASSWORD` or `API_KEY`. Run it with `docker buildx build --check`. Build checks arrive with Dockerfile frontend 1.8 and newer, which includes the 1.10 frontend this lesson uses; the rule is listed in Docker's [build checks reference](https://docs.docker.com/reference/build-checks/secrets-used-in-arg-or-env/). I could not run it while revising this lesson, so confirm it on your Buildx version. It matches names only, so a secret stored under an innocent name passes.
+
+### Seeing copy-then-delete persist
+
+An image is a stack of layers. Each layer is a tar archive of the changes one instruction made. A deletion is recorded as a small marker entry (a "whiteout"), not an erasure. The model below builds three layers in memory with Python's `tarfile`: copy the app, copy a fake token, then delete the token. It prints what a container would see, then checks each layer's raw bytes.
+
+```python title="layers.py"
+import io, tarfile
+
+def layer(files=None, whiteouts=()):
+    """Build one layer tar in memory. A deletion is a whiteout entry, not an erase."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in (files or {}).items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        for name in whiteouts:
+            d, _, base = name.rpartition("/")
+            info = tarfile.TarInfo(f"{d}/.wh.{base}".lstrip("/"))
+            info.size = 0
+            tar.addfile(info, io.BytesIO(b""))
+    return buf.getvalue()
+
+TOKEN = b"demo-only-token"
+layers = [
+    layer({"app/hello.txt": b"hi\n"}),            # layer 1: COPY app
+    layer({"app/token": TOKEN}),                   # layer 2: COPY token
+    layer(whiteouts=["app/token"]),                # layer 3: RUN rm app/token
+]
+
+def merged_view(layers):
+    view = {}
+    for blob in layers:
+        with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
+            for m in tar.getmembers():
+                d, _, base = m.name.rpartition("/")
+                if base.startswith(".wh."):
+                    view.pop(f"{d}/{base[4:]}", None)
+                else:
+                    view[m.name] = tar.extractfile(m).read()
+    return view
+
+print("merged view files:", sorted(merged_view(layers)))
+for i, blob in enumerate(layers, 1):
+    print(f"layer {i}: {len(blob):5d} bytes, contains token bytes: {TOKEN in blob}")
+```
+
+```text title="python3 -I layers.py output, Python 3.13.1 on macOS"
+merged view files: ['app/hello.txt']
+layer 1: 10240 bytes, contains token bytes: False
+layer 2: 10240 bytes, contains token bytes: True
+layer 3: 10240 bytes, contains token bytes: False
+```
+
+The merged view looks clean, yet layer 2 still holds the token. Anyone who pulls the image and unpacks its layers can read it. This is a model of the layer format, not a Docker run; the Docker version of the same experiment is in the laboratory below.
+
 ### Lifetime, failure, and cache
 
 With `required=true`, a missing secret fails a step that actually executes. Without it, the secret is optional, and your command must deliberately handle absence. The default file target is `/run/secrets/` followed by the identifier. A custom `target` changes that path. For a non-root build user, review mount ownership and permissions rather than making the credential broadly readable. The [Dockerfile reference](https://docs.docker.com/reference/dockerfile/) specifies these options.
@@ -156,7 +214,13 @@ flowchart TB
   R -->|ordinary file changes| I[("Image layers")]
 ```
 
-Read from the two client inputs toward the image: source files and credentials enter by different routes, and only ordinary output changes belong in the image. On macOS the Linux build process runs in a VM or remote Linux worker, not directly in the macOS kernel. The separate boxes make the trust boundary visible: the worker and its processes must be trusted with the offered credential.
+**Components.** The client machine holds the source context and the credential source. The builder host or VM runs the BuildKit worker, the `RUN` process, and a temporary secret mount. The image layers are the output.
+
+**How information moves.** Source files go to the worker as ordinary inputs. The credential goes through a separate secret session into the mount. The worker starts the `RUN` process, which reads the mount, and only ordinary file changes flow out into image layers.
+
+**What each step means.** "Source inputs" and "secret session" are two different routes, so the credential is never part of the build context. "Ordinary file changes" is the only arrow into the image: anything the process writes goes there, including a copy of the token.
+
+**Why it is drawn this way.** The two subgraphs make the trust boundary visible: the worker and its processes must be trusted with the offered credential. On macOS the Linux build process runs in a VM or remote Linux worker, not directly in the macOS kernel.
 
 ```mermaid caption="Pipeline: a cache decision precedes execution" alt="A Dockerfile is translated into a graph. A cache hit reuses a result; a miss executes with a secret mount, removes the mount, and records ordinary output. Both paths lead to export."
 flowchart TB
@@ -169,10 +233,17 @@ flowchart TB
   H -->|reuse output| E
 ```
 
-Follow the decision before looking for a mounted file: the reuse branch never executes the command, which explains why a rotated credential may remain untested. This simplified pipeline shows a single operation; an actual graph contains many such decisions.
+**Components.** The Dockerfile frontend, the operation graph, a cache decision, an execute-with-mount step, a mount-removal step, and the image export.
+
+**How information moves.** The frontend translates the Dockerfile into a graph. For each operation, BuildKit checks the inputs against the cache. A hit goes straight to export. A miss executes with the mount, removes it, and records the ordinary output before export.
+
+**What each step means.** "Reuse result" means the command never runs, so nothing reads the token. "Remove mount" ends visibility of the secret but does not touch the recorded output.
+
+**Why it is drawn this way.** The decision comes first because it explains why a rotated credential may remain untested: the reuse branch bypasses the mount entirely. This simplified pipeline shows one operation; an actual graph contains many such decisions.
 
 ```mermaid caption="Lifecycle of one requested secret mount" alt="A secret mount begins absent, becomes available when an executing step obtains it, and becomes absent again after success or failure. Missing required input causes failure before execution."
 stateDiagram-v2
+  [*] --> Absent
   Absent --> Mounted: step starts with secret
   Absent --> Failed: required secret missing
   Mounted --> Released: step succeeds
@@ -180,7 +251,13 @@ stateDiagram-v2
   Released --> Absent: next step starts
 ```
 
-Read each arrow as an event affecting visibility: mounting grants access for one operation, and teardown ends that access on either outcome. This is a mount lifecycle, not a promise to erase any copy the command made or to remove the original client file.
+**Components.** Four states: Absent, Mounted, Released and Failed. The filled dot is the start.
+
+**How information moves.** A step that requests the secret moves the mount from Absent to Mounted. A missing required secret goes from Absent to Failed before the command runs. After the step ends, by success or failure, the mount is Released, and the next step starts from Absent again.
+
+**What each step means.** Each arrow is an event that changes visibility. Mounting grants access for one operation; teardown ends that access on either outcome.
+
+**Why it is drawn this way.** Both outcomes lead to Released to show teardown does not depend on success. This is a mount lifecycle, not a promise to erase any copy the command made or to remove the original client file.
 
 ## Code laboratory
 
@@ -206,7 +283,7 @@ CMD ["cat", "/receipt.txt"]
 DOCKERFILE
 ```
 
-The setup produces no terminal output. `test` returns a success or failure status without printing the token. The `&&` writes the receipt only if validation succeeds. The second `RUN` checks mount disappearance; the final stage copies only the intended artifact. Alpine's tag is convenient for this experiment; a production build should use the reviewed digest pinning taught in the prerequisite.
+The setup produces no terminal output. In the Dockerfile, `test` returns a success or failure status without printing the token. The `&&` writes the receipt only if validation succeeds. The second `RUN` checks mount disappearance; the final stage copies only the intended artifact. Alpine's tag is convenient for this experiment; a production build should use the reviewed digest pinning taught in the prerequisite.
 
 ### Intermediate: offer, build, and inspect
 
@@ -222,19 +299,62 @@ docker buildx inspect
 {/* <!-- RUN-OUTSIDE: docker buildx version --> */}
 {/* <!-- RUN-OUTSIDE: docker buildx inspect --> */}
 
+These commands print version numbers and builder details that differ per machine, so no output is shown for them. Note your Engine and Buildx versions; the labs below assume Engine 23.0 or newer.
+
 Now offer the environment variable under the identifier the Dockerfile requests. `--load` imports the single-platform result into the local Docker image store so `docker run` can use it. `--progress=plain` makes the operation log readable as text.
 
 ```sh
 docker buildx build --load --progress=plain --secret id=repo_token,env=DEMO_TOKEN -t secret-lab:demo lab
 docker run --rm secret-lab:demo
-docker run --rm secret-lab:demo sh -c 'test ! -e /run/secrets/repo_token && echo mount-absent'
 ```
 
 {/* <!-- RUN-OUTSIDE: DEMO_TOKEN=demo-only-token docker buildx build --load --progress=plain --secret id=repo_token,env=DEMO_TOKEN -t secret-lab:demo lab --> */}
 {/* <!-- RUN-OUTSIDE: docker run --rm secret-lab:demo --> */}
-{/* <!-- RUN-OUTSIDE: docker run --rm secret-lab:demo sh -c 'test ! -e /run/secrets/repo_token && echo mount-absent' --> */}
 
-**Execution flow.** The build checks the token, records the receipt, checks teardown, and exports the final stage. Running the image reads the receipt; it does not authenticate again. The absence check covers this path only. It cannot prove that no other file, intermediate result, or log contains sensitive data.
+**What to expect.** These blocks show the expected shape of the output. Docker was not available when this lesson was revised, so they were not captured from a real run: step numbers, timings and digests will differ on your machine. Replace them with your own captured output when you verify the lab.
+
+```text title="expected output shape, successful build (not captured), Engine 23+ / Buildx"
+#5 [fetch 2/3] RUN --mount=type=secret,id=repo_token,required=true     test "$(cat /run/secrets/repo_token)" = 'demo-only-token' &&     printf 'dependency prepared\n' > /receipt.txt
+#5 DONE 0.3s
+
+#6 [fetch 3/3] RUN test ! -e /run/secrets/repo_token
+#6 DONE 0.2s
+```
+
+```text title="expected output, docker run --rm secret-lab:demo"
+dependency prepared
+```
+
+**Where the real teardown check is.** The step labeled `[fetch 3/3] RUN test ! -e /run/secrets/repo_token` is the meaningful check. It runs in the same stage as the secret-consuming step, right after it, and the build fails if the mount is still visible. If you see `DONE` on that step, the mount was gone when the next instruction started.
+
+Do not rely on running `test ! -e /run/secrets/repo_token` in the finished image. The final stage starts from a fresh `FROM alpine:3.20` that never had a secret mount, so that check passes whatever happened in the fetch stage.
+
+To see the real risk, build a deliberately bad variant that copies the token into an ordinary file and deletes it later. The final stage here builds on the leaky stage, as a careless Dockerfile might. Save it as `lab/Dockerfile.leaky` (fake token only).
+
+```sh
+cat > lab/Dockerfile.leaky <<'DOCKERFILE'
+# syntax=docker/dockerfile:1.10
+FROM alpine:3.20
+RUN --mount=type=secret,id=repo_token,required=true \
+    cp /run/secrets/repo_token /token.txt
+RUN rm /token.txt
+CMD ["ls", "/"]
+DOCKERFILE
+docker buildx build --load --progress=plain -f lab/Dockerfile.leaky --secret id=repo_token,env=DEMO_TOKEN -t secret-lab:leaky lab
+docker run --rm secret-lab:leaky ls /token.txt
+docker history secret-lab:leaky
+mkdir -p leaky-out && docker save secret-lab:leaky | tar -x -C leaky-out && grep -rl demo-only-token leaky-out
+rm -rf leaky-out
+```
+
+{/* <!-- RUN-OUTSIDE: docker buildx build --load --progress=plain -f lab/Dockerfile.leaky --secret id=repo_token,env=DEMO_TOKEN -t secret-lab:leaky lab --> */}
+{/* <!-- RUN-OUTSIDE: docker run --rm secret-lab:leaky ls /token.txt --> */}
+{/* <!-- RUN-OUTSIDE: docker history secret-lab:leaky --> */}
+{/* <!-- RUN-OUTSIDE: docker save secret-lab:leaky | tar -x -C leaky-out && grep -rl demo-only-token leaky-out --> */}
+
+Expected result, not captured: `ls /token.txt` fails with "No such file or directory" because the merged view is clean, `docker history` lists a `cp` layer and an `rm` layer as separate rows, and `grep -rl` finds one layer blob under `leaky-out` that contains `demo-only-token`. That last line is the leak, and the Python model above shows why it happens.
+
+**Execution flow.** The build checks the token, records the receipt, checks teardown, and exports the final stage. Running the image reads the receipt; it does not authenticate again. The in-build `test ! -e` step covers this path only. It cannot prove that no other file, intermediate result, or log contains sensitive data.
 
 ### Advanced: distinguish reuse from authentication
 
@@ -247,6 +367,21 @@ DEMO_TOKEN=wrong-token docker buildx build --no-cache --load --progress=plain --
 
 {/* <!-- RUN-OUTSIDE: DEMO_TOKEN=wrong-token docker buildx build --load --progress=plain --secret id=repo_token,env=DEMO_TOKEN -t secret-lab:cached lab --> */}
 {/* <!-- RUN-OUTSIDE: DEMO_TOKEN=wrong-token docker buildx build --no-cache --load --progress=plain --secret id=repo_token,env=DEMO_TOKEN -t secret-lab:recheck lab --> */}
+
+```text title="expected output shape, wrong token, cached build (not captured)"
+#5 [fetch 2/3] RUN --mount=type=secret,id=repo_token,required=true ...
+#5 CACHED
+
+#6 [fetch 3/3] RUN test ! -e /run/secrets/repo_token
+#6 CACHED
+```
+
+```text title="expected output shape, wrong token with --no-cache (not captured)"
+#5 [fetch 2/3] RUN --mount=type=secret,id=repo_token,required=true ...
+#5 0.2s ERROR: process "/bin/sh -c test \"$(cat /run/secrets/repo_token)\" = 'demo-only-token' && ..." did not complete successfully: exit code: 1
+```
+
+The first build prints `CACHED` for both fetch steps and exits successfully: the wrong token was never read. Only the second build executes the comparison and fails.
 
 The first build can reuse the successful receipt if its cache is still available. The second must run the comparison and should fail. A cache may have been cleared between commands, so read the operation log rather than assuming a cache hit. This deliberate failure is a test of execution, not an installation problem.
 
@@ -267,6 +402,11 @@ DEMO_TOKEN=demo-only-token docker buildx build --no-cache --load --progress=plai
 ```
 
 {/* <!-- RUN-OUTSIDE: DEMO_TOKEN=demo-only-token docker buildx build --no-cache --load --progress=plain --secret id=other_token,env=DEMO_TOKEN -t secret-lab:missing lab --> */}
+
+```text title="expected output shape, missing identifier (not captured)"
+#5 [fetch 2/3] RUN --mount=type=secret,id=repo_token,required=true ...
+#5 ERROR: failed to solve: secret repo_token: not found
+```
 
 This should fail because the required identifier is unavailable. Diagnose it in order: confirm which builder received the command, check whether the operation executed, compare the two identifiers, then check source availability and mount permissions. Correct `other_token` to `repo_token` and rerun the intermediate build. Do not debug by printing the secret. For a real credential, test only presence and the operation it authorizes.
 
@@ -290,18 +430,35 @@ This explains why a final-image check is useful but incomplete. Review the whole
 
 ## Misconceptions
 
-- **“Deleting the credential later removes it from the image.”** A later deletion does not remove earlier-layer bytes. Avoid putting it in an ordinary layer in the first place.
-- **“A secret mount makes any command safe.”** The mounted input is temporary; copying or printing it still leaks. Review the consumer.
-- **“Rotating my token means the next build tests it.”** A cached result can bypass execution. Force a fresh execution when testing the replacement token.
-- **“`required=true` means every build must authenticate.”** It requires the secret when that operation executes. It does not turn off caching or force unused stages to run.
-- **“Build secrets become runtime secrets.”** Build-time mounts end before the application starts. Runtime credential delivery is a separate responsibility.
+<Callout type="misconception" title="I deleted the token in a later step, so it is gone from the image">
+A deletion in a later layer only hides the file in the merged view. The earlier layer still holds the bytes, as the layer model above shows. Keep the credential out of ordinary layers in the first place.
+</Callout>
 
-<details>
-<summary>Still confused? Track three columns.</summary>
+<Callout type="misconception" title="I used a secret mount, so my build cannot leak the token">
+The mount is temporary, but the command that reads it can copy it to a file, write it into a receipt, or print it to a log. Review what the consumer does with the credential.
+</Callout>
 
+<Callout type="misconception" title="I rotated my token, so the next build tests the new one">
+A cached result can bypass execution, and token bytes are not part of the cache key. Use `--no-cache` (or a nonsecret revision argument) when you want to test the replacement token.
+</Callout>
+
+<Callout type="misconception" title="required=true means every build must authenticate">
+It requires the secret only when that operation executes. It does not turn off caching or force unused stages to run.
+</Callout>
+
+<Callout type="misconception" title="An ARG is safe as long as the final stage does not declare it">
+Build arguments can still show up in `docker history`, build metadata, and files commands write in earlier stages. Not redeclaring an `ARG` in the last stage hides it from that stage's environment, not from history or from the layers where it was used. Use a secret mount instead.
+</Callout>
+
+<Callout type="misconception" title="Build secrets become runtime secrets">
+Build-time mounts end before the application starts. Runtime credential delivery is a separate responsibility.
+</Callout>
+
+<Callout type="still-confused" title="Track three columns">
 Draw columns labeled input, ordinary output, and log. Put the mounted token under input. Put the receipt under output. Put anything printed under log. At step completion, cross out the mount in the input column only. Nothing automatically crosses out the other columns. On a cache hit, copy the previous output column without performing the input-reading step at all.
 
-</details>
+Worked check: a step mounts the token, runs `cp /run/secrets/repo_token /work/t.txt`, and prints nothing. Input: the mount, crossed out at the end. Output: `/work/t.txt`, not crossed out. Log: empty. So the token persists in the output column even though the mount is gone.
+</Callout>
 
 ## In practice
 
@@ -332,7 +489,13 @@ flowchart TB
   T -->|SSH| H["SSH mount"]
 ```
 
-Follow the time-of-use branch first, then choose the transport: this keeps runtime concerns out of image construction and makes artifact preparation an explicit alternative.
+**Components.** Two decisions (when access is needed, and whether a verified artifact exists), one question about authentication method, and four outcomes: runtime credential, build from artifact, secret mount, SSH mount.
+
+**How information moves.** Start at the top question and follow the answer arrows. Runtime-only needs end at runtime configuration. Build-time needs first ask for a verified artifact; only if none exists do you pick a mount by authentication method.
+
+**What each step means.** "Build from artifact" means another trusted job did the authenticated fetch, so the builder needs no credential. The mount boxes are the fallback when the builder itself must authenticate.
+
+**Why it is drawn this way.** Time of use comes first because it keeps runtime concerns out of image construction. Artifact preparation sits before the mounts to show it is an explicit alternative.
 
 Fetching outside the builder narrows its privileges but moves responsibility into another job. That job must verify the artifact's identity and deliver it through an authorized channel. Fetching inside the builder keeps the process together but grants its commands temporary access. Neither design removes the need to review who controls the fetching code.
 
@@ -358,7 +521,7 @@ The design-review question is: **“Which process can read this credential, and 
 
 A secret is sensitive input; an artifact is a build product; a cache is stored work available for reuse. Keep those roles separate even when all three happen to be represented as files.
 
-Interview check: why can a build succeed after a token is revoked? Explain cache reuse before proposing an authentication bug. Review check: why is an absent `/run/secrets` file insufficient evidence? Identify a different output destination that could contain a copy.
+Interview check: why can a build succeed after a token is revoked? Explain cache reuse before proposing an authentication bug. Review check: why is an absent `/run/secrets` file in the final image insufficient evidence? Identify a different output destination that could contain a copy.
 
 The connection to reproducibility is subtle: credentials control access, while pins identify content. A new credential should not silently mean a new package version. Conversely, a reproducible cached artifact does not prove that today's credential can fetch it.
 

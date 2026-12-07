@@ -1,0 +1,716 @@
+---
+id: s4/normalization/denormalization
+code: "4.08.05"
+title: "Denormalizing for reads, deliberately"
+description: "Choose a stored summary for a measured read problem, maintain it safely, and detect and repair stale values."
+stage: 4
+module: normalization
+slug: denormalization
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-08
+syllabusItems: [S4-M01-I023]
+prerequisites: [s4/normalization/bcnf]
+related: [s4/joins-and-aggregation/aggregates-and-group-by, s4/normalization/update-anomalies]
+usedLater: [s4/normalization/star-and-snowflake]
+forwardRefs:
+  - s4/transactions/acid
+  - s4/indexing/btree-indexes
+  - s4/indexing/explain-and-explain-analyze
+  - s4/postgres-features/views-and-materialized-views
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [denormalization, normalization, sql, read-performance, consistency, sqlite]
+objectives:
+  - "Distinguish a redundant current value from an independent historical fact."
+  - "Compare an aggregate query with a stored total using their query plans."
+  - "Maintain a stored total in the same transaction as its source change."
+  - "Detect and rebuild stale totals, including orders with no lines."
+  - "Choose a maintenance strategy using read cost, write cost, and freshness needs."
+mastery:
+  recognize:
+    - "Identify the authoritative rows and the derived value in an order summary."
+  explain:
+    - "Explain why eliminating an aggregate from reads adds work to writes."
+  implement:
+    - "Recompute stored totals from source lines and assign zero to empty orders."
+  debug:
+    - "Reproduce a stale total, find the omitted write path, and verify rollback on failure."
+  design:
+    - "Specify a summary's owner, freshness rule, update paths, audit, and rebuild procedure."
+  evaluate:
+    - "Choose between an indexed query and a stored summary using workload evidence."
+references:
+  - title: "EXPLAIN QUERY PLAN"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/eqp.html#table_and_index_scans
+    section: "1. The EXPLAIN QUERY PLAN Command; 1.1 Table and Index Scans"
+    version: "SQLite 3; lab verified on 3.45.3"
+    why: "Explains SEARCH, SCAN, and why query-plan output can change between versions."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Transaction"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions
+    section: "2.1 Read/write transactions; 2.2 DEFERRED, IMMEDIATE, EXCLUSIVE; 3. Response To Errors Within A Transaction"
+    version: "SQLite 3; lab verified on 3.45.3"
+    why: "Describes the write reservation used to keep the source change and total update together."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control-via-the-isolation-level-attribute
+    section: "Transaction control via the isolation_level attribute; How to use placeholders to bind values in SQL queries"
+    version: "Python 3.13; lab verified on CPython 3.13.1"
+    why: "Documents explicit SQL transactions and parameter binding in the Python lab."
+    free: true
+    offline: true
+    license: PSF License Version 2
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Materialized Views"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/rules-materializedviews.html#RULES-MATERIALIZEDVIEWS
+    section: "39.3 Materialized Views"
+    version: "PostgreSQL 18"
+    why: "Shows how persisted query results trade fresher data for cheaper repeated reporting."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Query Planning"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/queryplanner.html#covidx
+    section: "1.2 Lookup By Rowid; 1.3 Lookup By Index; 1.7 Covering Indexes"
+    version: "SQLite 3; lab verified on 3.45.3"
+    why: "Shows how indexed lookups locate rows and how a covering index avoids extra table lookups."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+An order contains lines: entries for the items being purchased. Its page might add hundreds of line amounts every time someone opens it. Storing the total can save that repeated work, but a missed update can make the page show the wrong amount. You need to decide when faster reads justify keeping another value correct.
+
+## Where it fits
+
+[Boyce–Codd normal form (BCNF)](/learn/4-databases/normalization/bcnf/) helps separate facts so they do not repeat unnecessarily. Here you deliberately store some answers that readers request often. The next lesson introduces [star and snowflake schemas](/learn/4-databases/normalization/star-and-snowflake/): arrangements of measurement and descriptive tables for reports.
+
+<Figure caption="From organizing facts to storing selected answers" alt="BCNF leads to deliberate denormalization, which leads to analytical schema choices.">
+
+```mermaid alt="BCNF organizes facts; denormalization stores selected answers; analytical schemas organize reporting."
+flowchart TB
+  N["BCNF: organize facts"] -->|identify redundant answers| D["Denormalization: store answers"]
+  D -->|choose reporting structure| A["Star and snowflake schemas"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are design topics. **How information moves:** arrows run downward. **What each step means:** organize facts, select derived answers, then choose reporting structures. **Why it is drawn this way:** denormalization builds on understanding dependencies. **Simplification:** reporting can also use normalized tables directly.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+A cashier has two receipts for one order: 1,200 cents and 800 cents. Whenever someone asks for the total, the cashier can add the receipts. Alternatively, the cashier can write “2,000 cents” on the folder. Reading the folder is quicker, but adding another receipt now requires changing the label too.
+
+The receipts represent **source rows**, the records used to calculate an answer. The label represents a **stored summary**, an answer saved for later reads. Adding the receipts represents an **aggregate query**, which combines several rows into a result such as a sum. Updating the label is **maintenance**: keeping the saved answer correct after its inputs change.
+
+Run the smallest version of the problem:
+
+```python run title="A stored answer can fall behind"
+amounts = [1200, 800]
+stored_total = sum(amounts)
+amounts.append(500)
+print("stored:", stored_total)
+print("recomputed:", sum(amounts))
+```
+
+```output
+stored: 2000
+recomputed: 2500
+```
+
+**Execution flow.** The assignment stores one number. It does not create a formula that Python reruns when the list changes. A database column holding a total has the same maintenance problem.
+
+## Core explanation
+
+### Keep the meaning precise
+
+The 2,000-cent label repeats information already present in the receipts. **Denormalization** deliberately stores redundant or derived data to reduce work for selected reads. Redundant means repeated. **Derived data** is an answer calculated from other data, such as this total.
+
+If the label and receipts disagree, we trust the receipts. They are the **source of truth**: the authoritative records used to settle the disagreement. Our database follows the same rule. Line amounts are authoritative; the stored order total is derived.
+
+A report might need one row per order with its total and line count. That layout is a **read model**: a representation shaped for particular queries. You can keep the source tables normalized, with facts separated to avoid unnecessary repetition, and add this summary beside them.
+
+Suppose a customer changes their name from Sam to Alex. An order's `current_customer_name` should follow that change. Its `customer_name_at_purchase` should still say Sam. The second field is a **historical snapshot**: it records a past fact. Decide which question a field answers before deciding how to synchronize it, or keep its copies in agreement.
+
+### Write the rule before the column
+
+Order 7 has lines worth 1,200 and 800 cents, so its stored total must be 2,000. This is an **invariant**, a condition the system must preserve:
+
+> The stored total equals the sum of its current line amounts, or zero when it has no lines.
+
+All example amounts use integer cents. A column named `total` without a formula leaves two developers free to calculate different answers.
+
+<Callout type="deeper" title="Deeper dive: define the money model">
+These examples assume small, nonnegative integer amounts in one currency; they are not a complete checkout implementation. A real total also needs rules for taxes, discounts, refunds, and rounding. SQLite's `INTEGER` declaration alone does not reject every noninteger input. Validate inputs and choose bounds that keep sums within the supported integer range.
+</Callout>
+
+Adding a 500-cent line raises the total to 2,500. Editing, deleting, or importing lines can change it too. Moving a line affects both its old and new orders. List every path that changes these inputs.
+
+A **primary key** uniquely identifies a row. A **foreign key** requires a non-null reference to match an existing parent key. Here `NOT NULL` also makes every line name an order. Neither constraint verifies the total's arithmetic.
+
+| Goal | Common wrong way | Deliberate approach |
+|---|---|---|
+| Faster order totals | Add a total because joins sound slow | Measure the query and compare simpler improvements |
+| Current customer names | Copy once and forget | Name an owner and update every current copy |
+| Historical receipts | Replace old names after a rename | Preserve the name captured at purchase |
+| Correct totals | Commit source and summary separately | Maintain both in one transaction; cover every write path |
+
+For an initially correct sum, the maintenance arithmetic is predictable:
+
+| Source change | Required total change |
+|---|---|
+| Insert an amount | Add the amount |
+| Edit an amount | Add new minus old, called the **delta** |
+| Delete a line | Subtract its old amount, including the final line |
+| Move a line | Subtract from the old order; add to the new order |
+
+Read old amounts and apply all dependent changes inside the same write transaction. Rebuilding instead replaces the total with a fresh sum; it also repairs earlier drift.
+
+### Choose when the stored answer changes
+
+A checkout needs the current amount due. A sales dashboard might accept yesterday's results. **Freshness** describes how closely a stored answer reflects current source data. **Staleness** is the gap between them. Choose a policy for each screen:
+
+1. **Compute on read:** calculate from the source each time. There is no separately stored answer to maintain.
+2. **Maintain on write:** change the source and answer together in a **transaction**, a group of database operations. **Commit** publishes the changes together; **rollback** undoes them. The [ACID lesson](/learn/4-databases/transactions/acid/) develops these guarantees.
+3. **Refresh later:** rebuild answers after source changes. Readers may see older results until refresh succeeds. A **refresh lag** measures how far the maintained result trails its source.
+
+A job scheduled every minute can fail for an hour. Its schedule does not prove that the answer is fresh. Track the source changes included in the last successful refresh. Decide whether an overdue result gets a warning, a fresh source query, or no result.
+
+## Diagrams and flows
+
+### One source, one extra answer
+
+<Figure caption="The total is derived from the order's lines" alt="An order with an order identifier and stored total has zero or more lines, each carrying an amount and an order foreign key.">
+
+```mermaid alt="ORDERS has order_id and total_cents; LINES has line_id, order_id, and amount_cents. Each line belongs to one order."
+erDiagram
+  ORDERS ||--o{ LINES : contains
+  ORDERS {
+    int order_id PK
+    int total_cents "derived"
+  }
+  LINES {
+    int line_id PK
+    int order_id FK
+    int amount_cents "authoritative"
+  }
+```
+
+<Fragment slot="guide">
+**Components:** boxes are tables; PK and FK mark primary and foreign keys. **How information moves:** sum line amounts into the order total. **What each step means:** `||` means exactly one order; `o{` means zero or more lines. **Why it is drawn this way:** ownership differs from arithmetic. **Simplification:** only relevant columns appear.
+</Fragment>
+</Figure>
+
+### Follow the state after each write
+
+This sequence shows a missed update and its repair. Read each row from source amounts to stored and recomputed totals; predict what changes before advancing.
+
+<Stepper title="What happens when maintenance is skipped?">
+<Step title="1. Both representations agree">
+
+| Source line amounts | Stored total | Recomputed total |
+|---|---:|---:|
+| 1,200; 800 | 2,000 | 2,000 |
+
+The folder label agrees with the receipts.
+</Step>
+<Step title="2. A new line is committed alone">
+
+| Source line amounts | Stored total | Recomputed total |
+|---|---:|---:|
+| 1,200; 800; 500 | 2,000 | 2,500 |
+
+The database accepted a line. No rule automatically changed the total.
+</Step>
+<Step title="3. Rebuild the answer from its source">
+
+| Source line amounts | Stored total | Recomputed total |
+|---|---:|---:|
+| 1,200; 800; 500 | 2,500 | 2,500 |
+
+Replacing the stored value with the recomputed sum repairs this order. Preventing recurrence requires fixing the write path too.
+</Step>
+</Stepper>
+
+### The dangerous gap between two commits
+
+<Figure caption="A reader can arrive between separate commits" alt="Time flows downward: a line is committed, a reader observes total 2000 although lines sum to 2500, and a later commit updates the total.">
+
+```mermaid alt="Timeline: commit line 500; source sum becomes 2500; reader still sees total 2000; commit total 2500."
+flowchart TB
+  W["Writer: commit line 500"] --> S["Lines: 2500; total: 2000"]
+  S --> R["Reader sees total 2000"]
+  R --> C["Writer: commit total 2500"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes show actions and committed state. **How information moves:** time flows downward. **What each step means:** a reader arrives before maintenance commits. **Why it is drawn this way:** correct individual writes can expose a wrong answer. **Simplification:** a crash after the first commit can make the gap permanent.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were produced with **CPython 3.13.1 and SQLite 3.45.3**. Each cell is independent and uses an in-memory database. SQL runs through Python's standard `sqlite3` module; no database server or package installation is needed.
+
+`execute` runs one SQL statement; `executescript` creates the demonstration schema and seed rows. `fetchall` returns a list of row tuples. Keep `executescript` out of the explicit write transactions below: in this connection mode it commits pending work first.
+
+### Minimal: distinguish current copies from historical facts
+
+Sam renames an account to Alex. The current-name copy needs maintenance; the purchase-time name must stay Sam. Predict the two names before running.
+
+```python run title="Update the current copy, preserve the snapshot"
+import sqlite3
+
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.executescript("""
+    CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, current_name TEXT NOT NULL);
+    CREATE TABLE orders (
+        order_id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL,
+        current_customer_name TEXT NOT NULL, customer_name_at_purchase TEXT NOT NULL
+    );
+    INSERT INTO customers VALUES (1, 'Sam');
+    INSERT INTO orders VALUES (7, 1, 'Sam', 'Sam');
+    BEGIN IMMEDIATE;
+    UPDATE customers SET current_name = 'Alex' WHERE customer_id = 1;
+    UPDATE orders SET current_customer_name = 'Alex' WHERE customer_id = 1;
+    COMMIT;
+""")
+print(db.execute("SELECT current_customer_name, customer_name_at_purchase FROM orders").fetchall())
+db.close()
+```
+
+```output
+[('Alex', 'Sam')]
+```
+
+**Common mistake.** Omitting the second update leaves a stale current name. Updating both name columns destroys the snapshot. This fixed-data script illustrates meaning; the advanced example adds reusable failure handling.
+
+### Intermediate: compare the work done on reads
+
+Both queries ask for order 7's total. The first finds its lines and adds their amounts. The second reads the saved number. An **index** is an additional lookup structure; here it helps find lines by order identifier. A **query plan** lists the operations the database chooses to answer a query.
+
+```python run title="Compare source, stored, and covering-index reads"
+import sqlite3
+
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.execute("PRAGMA foreign_keys = ON")
+db.executescript("""
+    CREATE TABLE orders (
+        order_id INTEGER PRIMARY KEY,
+        total_cents INTEGER NOT NULL
+    );
+    CREATE TABLE lines (
+        line_id INTEGER PRIMARY KEY,
+        order_id INTEGER NOT NULL REFERENCES orders(order_id),
+        amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0)
+    );
+    CREATE INDEX lines_order ON lines(order_id);
+    INSERT INTO orders VALUES (7, 2000);
+    INSERT INTO lines VALUES (1, 7, 1200), (2, 7, 800);
+""")
+queries = [
+    ("source", "SELECT COALESCE(SUM(amount_cents), 0) FROM lines WHERE order_id = 7"),
+    ("stored", "SELECT total_cents FROM orders WHERE order_id = 7"),
+]
+for label, query in queries:
+    print(label, db.execute(query).fetchall())
+db.execute("CREATE INDEX lines_cover ON lines(order_id, amount_cents)")
+print("covering:", db.execute(queries[0][1]).fetchall())
+db.close()
+```
+
+```output
+source [(2000,)]
+stored [(2000,)]
+covering: [(2000,)]
+```
+
+**Execution flow.** `SUM` adds the amounts. With no matching amounts it returns `NULL`, SQL's marker for a missing value. `COALESCE` selects the first non-null argument, so the query returns zero for an empty order. Both queries return 2,000 here. The first visits every matching line; the second reads one order. `PRAGMA foreign_keys = ON` enables foreign-key enforcement on this SQLite connection.
+
+**Alternative implementation.** `lines_cover` is a **covering index**: it contains every column this sum needs. It can supply amounts without extra table lookups. SQLite maintains it automatically, but the query still adds every matching amount. Inspect the plans in “How it works underneath.”
+
+<Callout type="deeper" title="Deeper dive: plans are not timings">
+Plans describe lookup operations, not measured duration. Two tiny rows cannot establish a production speedup. The later [query-plan lesson](/learn/4-databases/indexing/explain-and-explain-analyze/) develops this diagnostic: a description of how the database executes a query.
+</Callout>
+
+<Figure caption="An indexed sum still consumes every matching amount" alt="A conceptual source query tree searches matching lines, fetches amounts, and sums them. The stored query searches one order and returns its total.">
+
+```mermaid alt="Source: search lines index, fetch matching amounts, sum. Stored: search order primary key, return total."
+flowchart TB
+  SI["Search lines_order for 7"] -->|matching row ids| F["Fetch line amounts"]
+  F -->|1200 and 800| SUM["Sum to 2000"]
+  O["Search order key 7"] -->|one stored amount| T["Return 2000"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are lookup and aggregation operations. **How information moves:** arrows carry identifiers or amounts downward. **What each step means:** source reads fetch and sum; stored reads return one value. **Why it is drawn this way:** an index lookup does not eliminate aggregation. **Simplification:** the covering index skips the table fetch.
+</Fragment>
+</Figure>
+
+### Advanced: maintain the invariant in one transaction
+
+Add a 500-cent line and raise the total from 2,000 to 2,500. Then try another insertion that deliberately fails before updating the total. Rollback must remove that unfinished insertion. The function starts and ends its own transaction; call it only when the connection has no active transaction.
+
+```python run title="Commit the source and total together"
+import sqlite3
+
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.execute("PRAGMA foreign_keys = ON")
+db.executescript("""
+    CREATE TABLE orders (
+        order_id INTEGER PRIMARY KEY,
+        total_cents INTEGER NOT NULL
+    );
+    CREATE TABLE lines (
+        line_id INTEGER PRIMARY KEY,
+        order_id INTEGER NOT NULL REFERENCES orders(order_id),
+        amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0)
+    );
+    INSERT INTO orders VALUES (7, 2000);
+    INSERT INTO lines VALUES (1, 7, 1200), (2, 7, 800);
+""")
+
+def add_line(
+    db: sqlite3.Connection, line_id: int, order_id: int,
+    amount: int, fail_after_insert: bool = False,
+) -> None:
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("INSERT INTO lines VALUES (?, ?, ?)", (line_id, order_id, amount))
+        if fail_after_insert:
+            raise RuntimeError("injected failure")
+        db.execute(
+            "UPDATE orders SET total_cents = total_cents + ? WHERE order_id = ?",
+            (amount, order_id),
+        )
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+add_line(db, 3, 7, 500)
+print("after success:", db.execute("SELECT total_cents FROM orders").fetchall())
+try:
+    add_line(db, 4, 7, 900, fail_after_insert=True)
+except RuntimeError:
+    print("failed operation rolled back")
+print("lines:", db.execute("SELECT COUNT(*), SUM(amount_cents) FROM lines").fetchall())
+print("stored:", db.execute("SELECT total_cents FROM orders").fetchall())
+db.close()
+```
+
+```output
+after success: [(2500,)]
+failed operation rolled back
+lines: [(3, 2500)]
+stored: [(2500,)]
+```
+
+**Execution flow.** `BEGIN IMMEDIATE` starts the write transaction before inserting the line. The SQL increment adds its amount to the existing total. `COMMIT` publishes both changes. On failure, roll back any still-active transaction and re-raise the original error. `BaseException` also catches interruptions for cleanup. The `?` placeholders bind values separately from SQL text.
+
+**Common mistake.** The increment assumes the total was correct before insertion. It preserves that agreement; it does not repair an already-wrong total. Edits, deletions, and moves need their own maintenance too.
+
+<Callout type="deeper" title="Deeper dive: transaction settings and retries">
+With Python 3.13's default legacy transaction control, `isolation_level=None` allows explicit SQL transaction commands ([Python's sqlite3 reference](https://docs.python.org/3.13/library/sqlite3.html)). `BEGIN IMMEDIATE` can fail if another connection holds the write transaction. It sits outside `try` because a failed begin leaves this function with nothing to roll back ([SQLite transactions](https://www.sqlite.org/lang_transaction.html)).
+
+Some SQLite errors already roll back the transaction; `in_transaction` prevents a second rollback from masking the original error. A duplicate `line_id` also raises an error. Decide separately whether a repeated request returns earlier success or reports the duplicate. Retry from fresh input.
+</Callout>
+
+### Real world and debugging: find drift, then rebuild
+
+An import inserts, edits, and deletes lines without maintaining totals. Reproduce those missed writes below. The disagreements are **drift**; **reconciliation** detects them by comparing stored answers with source calculations. Predict which order an inner join would miss before inspecting the audit.
+
+```python run title="Audit and repair stored totals"
+import sqlite3
+
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.execute("PRAGMA foreign_keys = ON")
+db.executescript("""
+    CREATE TABLE orders (order_id INTEGER PRIMARY KEY, total_cents INTEGER NOT NULL);
+    CREATE TABLE lines (
+        line_id INTEGER PRIMARY KEY,
+        order_id INTEGER NOT NULL REFERENCES orders(order_id),
+        amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0)
+    );
+    CREATE INDEX lines_order ON lines(order_id);
+    INSERT INTO orders VALUES (7, 1200), (8, 400), (9, 123);
+    INSERT INTO lines VALUES (1, 7, 1200), (3, 8, 400), (4, 9, 123);
+""")
+# A legacy importer bypasses the maintained write path.
+db.execute("INSERT INTO lines VALUES (2, 7, 800)")
+db.execute("UPDATE lines SET amount_cents = 500 WHERE line_id = 3")
+db.execute("DELETE FROM lines WHERE line_id = 4")
+audit = """
+    SELECT o.order_id, o.total_cents, COALESCE(SUM(l.amount_cents), 0) AS actual
+    FROM orders AS o LEFT JOIN lines AS l ON l.order_id = o.order_id
+    GROUP BY o.order_id, o.total_cents
+    HAVING o.total_cents <> COALESCE(SUM(l.amount_cents), 0)
+    ORDER BY o.order_id
+"""
+print("mismatches:", db.execute(audit).fetchall())
+db.execute("BEGIN IMMEDIATE")
+try:
+    db.execute("""
+        UPDATE orders SET total_cents = (
+            SELECT COALESCE(SUM(amount_cents), 0)
+            FROM lines WHERE lines.order_id = orders.order_id
+        )
+    """)
+    db.execute("COMMIT")
+except BaseException:
+    if db.in_transaction:
+        db.execute("ROLLBACK")
+    raise
+print("after repair:", db.execute(audit).fetchall())
+print("all totals:", db.execute("SELECT * FROM orders ORDER BY order_id").fetchall())
+db.close()
+```
+
+```output
+mismatches: [(7, 1200, 2000), (8, 400, 500), (9, 123, 0)]
+after repair: []
+all totals: [(7, 2000), (8, 500), (9, 0)]
+```
+
+**Execution flow.** `LEFT JOIN` keeps empty order 9, which an inner join omits. `GROUP BY` gathers each order's rows; `HAVING` keeps groups whose totals disagree. The repair uses a **correlated subquery**: its inner sum refers to the order currently being updated. Replacement is **idempotent**: repeating it with unchanged inputs leaves totals unchanged.
+
+Use this debugging procedure:
+
+1. Recompute the answer from authoritative rows and compare values for the same order.
+2. Find which writer last changed those rows: application, import, admin tool, or repair job.
+3. Reproduce that path and inject a failure between the dependent writes.
+4. Route imports through maintained insert, edit, and delete operations; rebuild and rerun the audit. Keep failure-injection tests so future imports cannot silently reintroduce the bug.
+
+**Alternative implementations.** A database **trigger** runs specified logic when a table changes. It can keep maintenance in one place, but still needs rules for every operation. A **materialized view** saves a query result. PostgreSQL 18 refreshes that result when explicitly requested, so it can be older than its source. An **ordinary view** stores the query definition rather than its result. See the later [views and materialized views lesson](/learn/4-databases/postgres-features/views-and-materialized-views/) and [PostgreSQL's documentation](https://www.postgresql.org/docs/18/rules-materializedviews.html).
+
+## Mental model
+
+**A stored answer comes with a maintenance obligation.** Name its source, who updates it, when readers may trust it, and how to rebuild it.
+
+<Callout type="deeper" title="Deeper dive: where the rule stops">
+This rule describes recalculable answers. A purchase-time name records a historical fact; updating it after every account rename would change its meaning. A calculated answer can also depend on several tables. Write down its meaning and all its inputs before choosing how to maintain it.
+</Callout>
+
+## How it works underneath
+
+Run this complete diagnostic as `inspect_plans.py`. `EXPLAIN QUERY PLAN` reports chosen operations; `row[3]` is each operation's description. `SEARCH` narrows a lookup by key; `COVERING` means the index supplies the requested values.
+
+```python title="inspect_plans.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.executescript("""
+    CREATE TABLE orders (order_id INTEGER PRIMARY KEY, total_cents INTEGER NOT NULL);
+    CREATE TABLE lines (
+        line_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL, amount_cents INTEGER NOT NULL
+    );
+    CREATE INDEX lines_order ON lines(order_id);
+    INSERT INTO orders VALUES (7, 2000);
+    INSERT INTO lines VALUES (1, 7, 1200), (2, 7, 800);
+""")
+source = "SELECT COALESCE(SUM(amount_cents), 0) FROM lines WHERE order_id = 7"
+stored = "SELECT total_cents FROM orders WHERE order_id = 7"
+for query in (source, stored):
+    for row in db.execute("EXPLAIN QUERY PLAN " + query):
+        print(row[3])
+db.execute("CREATE INDEX lines_cover ON lines(order_id, amount_cents)")
+for row in db.execute("EXPLAIN QUERY PLAN " + source):
+    print(row[3])
+db.close()
+```
+
+```text title="Query-plan output, CPython 3.13.1 / SQLite 3.45.3"
+SEARCH lines USING INDEX lines_order (order_id=?)
+SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH lines USING COVERING INDEX lines_cover (order_id=?)
+```
+
+**Execution flow.** The first lookup fetches amounts from the table; the third can read them from the index. Both still sum all matching lines. Plan wording and choices can change across SQLite versions; this is diagnostic output, not an application interface ([SQLite documentation](https://www.sqlite.org/eqp.html)).
+
+To find order 7, the database follows key ranges toward the records containing 7. A **B-tree** organizes those ranges as a balanced search tree. A **page** is a fixed-size block of database storage; one page can hold several records. This structure avoids searching every order. The [B-tree index lesson](/learn/4-databases/indexing/btree-indexes/) develops its costs.
+
+<Figure caption="Finding a stored order total through a B-tree" alt="A simplified routing page sends order identifier 7 to the page holding order records 7 and 8, where total 2000 is stored.">
+
+```mermaid alt="A root routing page points to low and high key pages. Order 7 is in the page for keys at most 8."
+flowchart TB
+  ROOT["Routing page: key 8"] -->|at most 8| L["7: 2000; 8: 500"]
+  ROOT -->|above 8| R["10: 900; 12: 100"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are storage pages; entries pair order identifiers with totals. **How information moves:** a lookup follows key ranges. **What each step means:** 7 takes the “at most 8” branch. **Why it is drawn this way:** finding the total does not visit lines. **Simplification:** real pages hold more records ([SQLite file format](https://www.sqlite.org/fileformat2.html)).
+</Fragment>
+</Figure>
+
+An index on `lines(order_id)` narrows the source read to one order's lines, but summing still consumes their amounts. A stored total avoids that repeated aggregation. If an order has 200 lines and its total is requested 1,000 times, computing on each read visits 200,000 matching line amounts. Storing the answer changes the read work to 1,000 order lookups, plus maintenance whenever lines change. These counts illustrate work; they are not latency measurements.
+
+Adding one line now changes two rows: the line and its order. **Write amplification** is this extra storage work caused by one logical change. The database must also record changes for recovery after a failure. The read benefit must pay for that work.
+
+<Callout type="deeper" title="Deeper dive: writers and readers can overlap">
+Two writers might both read 2,000, add 500 locally, and each save 2,500. The correct result is 3,000. This is a **lost update**: one writer overwrites another's contribution. The lab starts its write transaction first and increments the database value directly.
+
+SQLite permits one write transaction at a time for a database, even when writers target different orders. Waiting for shared resources is **contention**. A long rebuild can therefore delay unrelated writes. Other databases use different locking rules; check those before adapting this recipe.
+
+Readers comparing source and stored values must also use one consistent database snapshot, a view of data from one point in time. The audit uses one statement. Two separate reads could straddle a valid commit and appear to disagree.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Normalized tables are always too slow">
+Normalization alone does not determine speed. Measure the actual query, returned rows, and available indexes before adding another representation to maintain.
+</Callout>
+
+<Callout type="misconception" title="A foreign key keeps my total correct">
+A foreign key checks a relationship. It does not compare the parent's total with an aggregate over its children. The valid relationship can coexist with a wrong total.
+</Callout>
+
+<Callout type="misconception" title="Two successful writes are as safe as one transaction">
+A reader or crash can arrive between commits. Put dependent changes in the same transaction when they must become visible together.
+</Callout>
+
+<Callout type="misconception" title="Refreshing every minute means data is never older than a minute">
+A failed run leaves the previous result in place. Measure successful refresh progress and define what happens when the result becomes too old.
+</Callout>
+
+<Callout type="misconception" title="Every copied field should follow future changes">
+A name captured on a historical receipt answers a different question from the customer's current name. Synchronizing it blindly destroys the historical meaning.
+</Callout>
+
+<Callout type="still-confused" title="Compare two ways to answer one question">
+Use a bookkeeping check. Start with lines 1,200 and 800 and a stored total of 2,000. Change 1,200 to 1,500: the source now sums to 2,300. Remove the old contribution, then add the new one: 2,000 − 1,200 + 1,500 = 2,300. Adding the whole 1,500 instead would count the original 1,200 twice.
+</Callout>
+
+## In practice
+
+Start with one slow read and its required response time. Record table sizes, lines per order, and reads and writes per hour. Use the lab's `EXPLAIN QUERY PLAN` command to inspect how it finds rows. Then measure response times under a realistic workload.
+
+Save the diagnostic above as `inspect_plans.py`, then run these commands from its directory. The first two identify your runtimes; the third prints the plans. These commands were checked with the versions stated in the laboratory.
+
+```bash
+python3 --version
+python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
+python3 inspect_plans.py
+```
+
+Compare the covering-index alternative before adding a total. It reduces table lookups without application-maintained arithmetic, but still costs index storage and write work ([SQLite query planning](https://www.sqlite.org/queryplanner.html)).
+
+Write an ownership note beside each derived field: formula, authoritative tables, maintenance owner, freshness limit, and repair procedure. Require imports and admin tools to use that owner too. Add reconciliation checks that report mismatched order identifiers and the last successful refresh. Test empty orders and the removal of the final line, since a grouped query over lines alone omits those orders entirely.
+
+Suppose you add totals after a million orders already exist. A **backfill** calculates the new values for those existing orders. It must coordinate with incoming writes so an old calculation cannot overwrite a newer total. Compare the new answers with source calculations before switching reads. Keep a way to switch back if they disagree.
+
+Copied names and addresses need the same access controls as their sources. Include those copies in deletion workflows too. If several organizations share a database, each is a **tenant**. Include the tenant identifier when grouping tenant-specific data, and restrict each query to the tenant allowed to read it.
+
+Avoid denormalization when an indexed query already meets the requirement, reads are rare, the formula changes often, or nobody can own repairs. Storage is only part of the price; every additional writer and representation increases the number of paths you must keep correct.
+
+## Design perspective
+
+| Approach | Read work | Maintenance and freshness |
+|---|---|---|
+| Query normalized tables | Find and combine source rows | No extra answer; reads use source data |
+| Ordinary view | Typically the underlying query's work | Centralizes SQL, without persisting answers |
+| Stored total in the write transaction | Look up one answer | More write work; correctness requires complete maintenance |
+| Periodically refreshed result | Read persisted results | Cheaper repeated reporting; explicit lag and failure policy |
+
+<Figure caption="Choose the smallest justified read optimization" alt="If the indexed query meets the target, keep it. Otherwise choose transactional maintenance for fresh results or delayed refresh for permitted lag, provided maintenance and repair can be owned.">
+
+```mermaid alt="Decision flow checks performance, freshness, and ownership before choosing stored results."
+flowchart TB
+  Q{"Indexed query meets target?"} -->|yes| KEEP["Keep source query"]
+  Q -->|no| F{"Must answer be current?"}
+  F -->|yes| TX["Consider transaction maintenance"]
+  F -->|no| JOB["Consider delayed refresh"]
+  TX -->|verify ownership| OWN{"Can you maintain and repair it?"}
+  JOB -->|verify ownership| OWN
+  OWN -->|yes| TRY["Measure candidate under load"]
+  OWN -->|no| RE["Revisit query or requirements"]
+```
+
+<Fragment slot="guide">
+**Components:** diamonds are decisions; rectangles are actions. **How information moves:** follow labeled branches downward. **What each step means:** establish need, freshness, then ownership. **Why it is drawn this way:** a read saving must justify maintenance. **Leaves:** keep an [indexed source query](/learn/4-databases/indexing/btree-indexes/), [measure the candidate](/learn/4-databases/indexing/explain-and-explain-analyze/), or [revisit source structure](/learn/4-databases/normalization/bcnf/). **Simplification:** measure writes and failures too.
+</Fragment>
+</Figure>
+
+For example, a dashboard of yesterday's sales may tolerate a nightly refresh and display its data cutoff. A checkout showing a current payable amount needs a calculation based on the authoritative pricing rules at the time of purchase. A dashboard's stale summary should not silently become the checkout's authority.
+
+Once several screens read the summary, they depend on its updater. A failed refresh can affect all of them. Name who handles the failure and how they rebuild the result before switching those screens to the new read path.
+
+<Callout type="design" title="The review question">
+“Which measured read improves, and who restores the answer if a source change, failed write, or missed refresh makes it wrong?” An answer should name a query, an owner, a freshness rule, and a tested rebuild procedure.
+</Callout>
+
+## Exercises
+
+Work from classification to repair and design. For each implementation, run the tests on both a broken version and your fix.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain:** denormalization stores selected redundancy; a source of truth settles disagreements; an invariant states what must stay correct; reconciliation finds drift; backfill initializes derived values for existing data.
+
+| Tool or expression | Purpose in this lesson |
+|---|---|
+| `EXPLAIN QUERY PLAN` | Inspect the chosen SQLite read operations |
+| `COALESCE(SUM(amount_cents), 0)` | Give an empty order a zero total |
+| `BEGIN IMMEDIATE` | Start the SQLite write transaction before reading or changing source data |
+| `COMMIT` / `ROLLBACK` | Publish all changes or undo the transaction |
+| `total_cents = total_cents + ?` | Apply an insertion's amount inside the database |
+
+Keep the formula and units explicit. Preserve source rows needed for rebuilding. Audit all write paths. Use replacement rather than repeated addition when rebuilding a complete answer.
+
+**Interview practice:** Why can an indexed sum remain expensive? It must consume matching amounts. Why can a repair job be unsafe? It can publish an old calculation over a newer write. Why is a copied purchase price not necessarily a redundant current price? It records a fact at a different time.
+
+The connection back to normalization is deliberate control of redundancy. The connection forward to transactions is deciding which changes must succeed and become visible together.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Explain which read work the stored order total removes and which write work it introduces.
+- Find a stale total, repair it from source lines, and demonstrate rollback after a failed dependent write.
+- Choose a freshness policy and name the owner, audit, and rebuild procedure for a proposed summary.
+
+</Checkpoint>
+
+<MasteryChecklist />

@@ -524,3 +524,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 15:38 merged 3 lesson(s): 3-systems/http/cors, 3-systems/real-time/long-polling, 3-systems/real-time/server-sent-events
 
 - 2026-12-07 16:06 merged 3 lesson(s): 7-infrastructure/container-operations/hardening-containers, 7-infrastructure/container-operations/alternatives-and-devcontainers, 7-infrastructure/container-operations/secrets-out-of-images · build ok
+
+- 2026-12-07 16:07 merged 2 lesson(s): 3-systems/real-time/websockets, 3-systems/other-protocols/how-email-works

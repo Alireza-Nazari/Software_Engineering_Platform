@@ -39,7 +39,7 @@ try {
         source.onerror = () => {
             if (source.readyState === EventSource.CLOSED) {
                 clearTimeout(deadline);
-                console.log("stopped; state=2");
+                console.log(`stopped; state=${source.readyState}`);
                 resolve();
             }
         };

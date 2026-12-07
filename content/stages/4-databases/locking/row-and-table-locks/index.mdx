@@ -1,0 +1,778 @@
+---
+id: s4/locking/row-and-table-locks
+code: "4.10.01"
+title: "Row-level and table-level locks"
+description: "Predict which PostgreSQL statements block each other by reading lock modes, and diagnose a stuck query with pg_locks and pg_blocking_pids()."
+stage: 4
+module: locking
+slug: row-and-table-locks
+order: 1
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-07
+syllabusItems: [S4-M02-I047-01, S4-M02-I047-02]
+prerequisites: [s4/transactions/vacuum-and-bloat]
+related: [s4/transactions/mvcc, s4/transactions/repeatable-read]
+usedLater:
+  - s4/locking/deadlocks
+  - s4/locking/long-transactions
+forwardRefs:
+  - s4/locking/for-update-skip-locked-advisory
+  - s4/locking/deadlocks
+  - s4/locking/optimistic-locking
+  - s4/locking/long-transactions
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [postgresql, locks, row-locks, table-locks, concurrency, pg_locks, ddl]
+objectives:
+  - "Explain why a plain `SELECT` is never blocked by a row lock, and which statements are."
+  - "Name the lock mode that `SELECT`, `UPDATE`, `CREATE INDEX` and `ALTER TABLE` take on a table, and say which pairs conflict."
+  - "Use `SELECT ... FOR UPDATE` to make a read-modify-write safe, and show what goes wrong without it."
+  - "Diagnose a waiting query with `pg_stat_activity`, `pg_locks` and `pg_blocking_pids()`."
+  - "Predict how a queued `ALTER TABLE` stalls every later query on the table, and limit the damage with `lock_timeout`."
+mastery:
+  recognize:
+    - "Recognize that `ALTER TABLE`, `VACUUM FULL`, `TRUNCATE` and plain `LOCK TABLE` take ACCESS EXCLUSIVE."
+  explain:
+    - "Explain why row locks live in the row header and do not appear as rows in `pg_locks`."
+    - "Explain why a waiting `ACCESS EXCLUSIVE` request blocks even plain reads that arrive after it."
+  implement:
+    - "Write a lock-aware read-modify-write with `SELECT ... FOR UPDATE`, and a DDL step guarded by `lock_timeout`."
+  debug:
+    - "Given a hanging query, find the blocking session with `pg_blocking_pids()` and decide what to do about it."
+  design:
+    - "Plan a schema change on a busy table so that it takes its strong lock briefly and retries on timeout."
+  evaluate:
+    - "Judge whether a statement needs a row lock, a table lock, or neither, and what that costs concurrent users."
+references:
+  - title: "PostgreSQL 16 documentation: Explicit Locking"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/explicit-locking.html
+    section: "13.3.1 Table-Level Locks and 13.3.2 Row-Level Locks (anchors #LOCKING-TABLES, #LOCKING-ROWS)"
+    version: "PostgreSQL 16"
+    why: "The authoritative list of table lock modes, the commands that take them, and both conflict matrices. The tables in this lesson come from here."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "PostgreSQL 16 documentation: SELECT, the locking clause"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/sql-select.html#SQL-FOR-UPDATE-SHARE
+    section: "The Locking Clause (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE, NOWAIT, SKIP LOCKED)"
+    version: "PostgreSQL 16"
+    why: "The exact syntax and behavior of the four row-lock clauses and NOWAIT."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "PostgreSQL 16 documentation: The pg_locks view"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/view-pg-locks.html
+    section: "pg_locks, including the note on row-level locks and pg_blocking_pids()"
+    version: "PostgreSQL 16"
+    why: "Explains each column of the view you use to see held and awaited locks, and why row locks mostly do not appear in it."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "File Locking And Concurrency In SQLite Version 3"
+    author: SQLite project
+    type: docs
+    url: https://www.sqlite.org/lockingv3.html
+    section: "3.0 Locking (SHARED, RESERVED, PENDING, EXCLUSIVE)"
+    version: "Describes the default rollback-journal mode; checked against SQLite 3.45.3"
+    why: "Shows the opposite design: one lock for the whole database file, with no row locks at all."
+    free: true
+    offline: true
+    license: "Public domain"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "MySQL 8.4 Reference Manual: InnoDB Locking"
+    author: Oracle Corporation
+    type: docs
+    url: https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html
+    section: "InnoDB Locking (record locks, intention locks)"
+    version: "MySQL 8.4"
+    why: "How another popular engine locks index records and uses table-level intention locks. Useful for comparison."
+    free: true
+    offline: false
+    verified: false
+---
+
+## Why this matters
+
+Two people try to change the same bank balance at the same moment. Without a rule, one of the changes is silently lost. A **lock** is that rule: a note on a piece of data that says "someone is working here, wait your turn." A database takes locks for you on every write, so most of the time you never see them.
+
+You meet them in two bad ways. A query hangs, and nobody knows why. Or a "harmless" `ALTER TABLE` on a busy table freezes the whole application for a minute. Both are lock problems, and both are easy to diagnose once you know what the locks are.
+
+## Where it fits
+
+In [MVCC](/learn/4-databases/transactions/mvcc/) you saw that PostgreSQL keeps several versions of a row, so readers do not wait for writers. Locks cover what MVCC cannot: two writers aiming at the same row, and schema changes that need a quiet table. In [VACUUM and bloat](/learn/4-databases/transactions/vacuum-and-bloat/) you saw that `VACUUM` cleans old row versions while the table stays in use. The reason it can is a lock mode that does not block writers, which you will meet below.
+
+```mermaid caption="Where row and table locks sit in the course" alt="Flowchart, top to bottom. MVCC leads to VACUUM and bloat, which leads to this lesson on row-level and table-level locks. This lesson leads to four later lessons: SELECT FOR UPDATE with SKIP LOCKED and advisory locks, deadlocks, optimistic locking, and long transactions."
+flowchart TB
+  MVCC["MVCC · 4.09.06"] --> VAC["VACUUM and bloat · 4.09.07"]
+  VAC --> THIS["Row and table locks · 4.10.01"]
+  THIS --> FU["FOR UPDATE, SKIP LOCKED, advisory"]
+  THIS --> DL["Deadlocks"]
+  THIS --> OPT["Optimistic locking"]
+  THIS --> LT["Long transactions"]
+```
+
+Later lessons build on this one: [`FOR UPDATE`, `SKIP LOCKED` and advisory locks](/learn/4-databases/locking/for-update-skip-locked-advisory/) (a job queue made from row locks), [deadlocks](/learn/4-databases/locking/deadlocks/) (two sessions each waiting for the other), [optimistic locking](/learn/4-databases/locking/optimistic-locking/) (avoiding locks with a version number) and [long transactions](/learn/4-databases/locking/long-transactions/) (why holding locks for minutes hurts).
+
+All examples use PostgreSQL 16.14. Other engines are compared at the end.
+
+## Intuitive explanation
+
+Think of a library with a shelf of books and a front door.
+
+- **A row lock is a "reserved" slip inside one book.** Only people who want that exact book have to wait. Everyone else keeps browsing, even people who just want to read that book's last-returned copy.
+- **A table lock is a sign on the library door.** "Open, everyone welcome" is a weak sign. "Closed for renovation" is a strong sign: it keeps everyone out, and it also waits until everyone inside has left.
+
+The mapping is exact. A book is a row. The shelf is a table. The slip is a row lock, and the door sign is a table lock. People who only read are visitors; people who borrow and return are writers.
+
+Here is the smallest real example. We use a table of three accounts:
+
+```sql
+CREATE TABLE accounts (
+  id      integer PRIMARY KEY,
+  owner   text    NOT NULL,
+  balance integer NOT NULL
+);
+INSERT INTO accounts VALUES (1, 'Ana', 100), (2, 'Ben', 100), (3, 'Chi', 100);
+```
+
+Session A starts a transaction and changes Ana's balance, but has not committed yet. Then session B tries three things. This is what B sees (run on PostgreSQL 16.14 with `psql`):
+
+```text title="Session B while session A has an open UPDATE of row 1"
+B> SELECT id, owner, balance FROM accounts WHERE id = 1;
+ id | owner | balance
+----+-------+---------
+  1 | Ana   |     100
+(1 row)
+
+B> UPDATE accounts SET balance = balance + 1 WHERE id = 2;
+UPDATE 1
+
+B> UPDATE accounts SET balance = balance + 1 WHERE id = 1;   -- with lock_timeout = '1s'
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while updating tuple (0,1) in relation "accounts"
+```
+
+The read works and shows the old balance, 100. The write to a different row works. Only the write to the same row waits. After one second, `lock_timeout` gave up and raised an error. Without the timeout, B would wait until A commits or rolls back.
+
+That is the whole idea of row locks: **they block only other writers of the same row.**
+
+## Core explanation
+
+### Two levels of locks
+
+PostgreSQL locks at two levels.
+
+| Level | What it protects | Taken by |
+|---|---|---|
+| **Table-level** (also called relation-level) | The whole table: its existence, its shape and its data | Every statement, automatically, on every table it touches |
+| **Row-level** | One row | Writers and `SELECT ... FOR ...`, automatically or by request |
+
+Most statements take a table lock and, if they write, row locks as well. An `UPDATE` first takes a weak table lock ("I am going to write some rows in here"), then a row lock on each row it changes.
+
+A **lock mode** says how strong a lock is. Two locks **conflict** if two transactions cannot hold them on the same object at the same time. The one who asks second waits. A lock is held until the end of the transaction (commit or rollback), not until the statement ends.
+
+### Row-level lock modes
+
+There are four row lock modes, from strongest to weakest.
+
+| Mode | Taken by | Plain meaning |
+|---|---|---|
+| `FOR UPDATE` | `DELETE`; `UPDATE` that changes a key column; `SELECT ... FOR UPDATE` | "I may delete this row or change its key." |
+| `FOR NO KEY UPDATE` | `UPDATE` that changes no key column; `SELECT ... FOR NO KEY UPDATE` | "I will change this row's data but not its key." |
+| `FOR SHARE` | `SELECT ... FOR SHARE` | "Nobody may change this row while I look at it, but others may look too." |
+| `FOR KEY SHARE` | Foreign-key checks; `SELECT ... FOR KEY SHARE` | "Nobody may delete this row or change its key." |
+
+A *key column* here means a column with a unique index that a foreign key could point to, such as the primary key. Why the four modes? Inserting an order that points at customer 7 must keep customer 7 from being deleted. It does not need to stop someone from changing customer 7's address. `FOR KEY SHARE` and `FOR NO KEY UPDATE` exist so that those two actions do not block each other.
+
+Which pairs conflict? An `X` means the second request waits (PostgreSQL 16 documentation, Table 13.3):
+
+| Held ↓ / Requested → | FOR KEY SHARE | FOR SHARE | FOR NO KEY UPDATE | FOR UPDATE |
+|---|---|---|---|---|
+| **FOR KEY SHARE** | | | | X |
+| **FOR SHARE** | | | X | X |
+| **FOR NO KEY UPDATE** | | X | X | X |
+| **FOR UPDATE** | X | X | X | X |
+
+Two facts about row locks matter more than the table:
+
+1. **Row locks never block plain reads.** A `SELECT` without a `FOR` clause takes no row lock and waits for nobody.
+2. **Row locks are held until the transaction ends.** Not until the statement ends.
+
+### Table-level lock modes
+
+There are eight table lock modes. The names are historical and confusing (`ROW EXCLUSIVE` is a table lock). Learn them as a ladder, weakest to strongest.
+
+| Mode | Taken by (examples) |
+|---|---|
+| `ACCESS SHARE` | `SELECT` and any other read |
+| `ROW SHARE` | `SELECT ... FOR UPDATE / SHARE` |
+| `ROW EXCLUSIVE` | `INSERT`, `UPDATE`, `DELETE`, `MERGE` |
+| `SHARE UPDATE EXCLUSIVE` | `VACUUM` (without `FULL`), `ANALYZE`, `CREATE INDEX CONCURRENTLY` |
+| `SHARE` | `CREATE INDEX` (without `CONCURRENTLY`) |
+| `SHARE ROW EXCLUSIVE` | `CREATE TRIGGER`, some `ALTER TABLE` forms |
+| `EXCLUSIVE` | `REFRESH MATERIALIZED VIEW CONCURRENTLY` |
+| `ACCESS EXCLUSIVE` | `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `REINDEX`, most `ALTER TABLE` forms, and `LOCK TABLE` with no mode |
+
+You do not need the whole conflict matrix by heart. Remember these rules, which follow from the official matrix:
+
+- **Reads and writes get along.** `ACCESS SHARE`, `ROW SHARE` and `ROW EXCLUSIVE` do not conflict with each other. Thousands of `SELECT`s, `UPDATE`s and `INSERT`s can run together on one table.
+- **Maintenance that must coexist with writes uses `SHARE UPDATE EXCLUSIVE`.** It conflicts with itself, so only one `VACUUM` runs per table. It does not conflict with `ROW EXCLUSIVE`, so writes continue. This is why plain `VACUUM` is safe on a live table.
+- **`SHARE` blocks writers but not readers.** A plain `CREATE INDEX` therefore stops all `INSERT`, `UPDATE` and `DELETE` on the table until it finishes. `CREATE INDEX CONCURRENTLY` exists to avoid that.
+- **`ACCESS EXCLUSIVE` conflicts with every mode.** It is the only mode that blocks a plain `SELECT`. While someone holds it, the table is closed to everyone.
+
+> A table lock conflicts with another only if one of them is strong enough to need quiet. Reads and writes are weak locks. Schema and rewrite operations are strong locks.
+
+### Wrong way and right way: read-modify-write
+
+A **read-modify-write** reads a value, computes a new one in the application, then writes it back. It is the classic place where a missing lock loses data.
+
+| Goal | Wrong | Right |
+|---|---|---|
+| Subtract 10 from a balance after checking it | `SELECT balance ...` then `UPDATE ... SET balance = <computed value>` | `SELECT balance ... FOR UPDATE`, then `UPDATE`, in one transaction |
+| Even better, when possible | | `UPDATE accounts SET balance = balance - 10 WHERE id = 1` (the database does the arithmetic) |
+
+The next sections show this running.
+
+## Diagrams and flows
+
+```mermaid caption="Session B waits for session A on the same row" alt="Sequence diagram with two sessions, A and B, and the table row. A begins and updates row 1; the row is now locked by A. B reads row 1 and immediately gets the old value. B updates row 2 and succeeds. B updates row 1 and must wait. A commits and the lock is released. B's update then proceeds."
+sequenceDiagram
+  participant A as Session A
+  participant R as Row 1
+  participant B as Session B
+  A->>R: BEGIN, UPDATE (row lock taken)
+  B->>R: SELECT (no lock needed)
+  R-->>B: old value, immediately
+  B->>R: UPDATE row 2 (different row)
+  R-->>B: done, immediately
+  B->>R: UPDATE row 1
+  Note over B,R: B waits for A
+  A->>R: COMMIT (lock released)
+  R-->>B: B's UPDATE proceeds
+```
+
+<Figure caption="Which table-lock modes conflict with the two everyday ones" alt="Two-column comparison. ROW EXCLUSIVE, taken by writes, conflicts with SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE and ACCESS EXCLUSIVE. ACCESS SHARE, taken by reads, conflicts only with ACCESS EXCLUSIVE.">
+<Comparison
+  columns={['Held by a reader: ACCESS SHARE', 'Held by a writer: ROW EXCLUSIVE']}
+  rows={[
+    { label: 'Another `SELECT` (ACCESS SHARE)', cells: ['no wait', 'no wait'] },
+    { label: 'Another `UPDATE` (ROW EXCLUSIVE)', cells: ['no wait', 'no wait'] },
+    { label: '`VACUUM` (SHARE UPDATE EXCLUSIVE)', cells: ['no wait', 'no wait'] },
+    { label: '`CREATE INDEX` (SHARE)', cells: ['no wait', '**waits**'] },
+    { label: '`ALTER TABLE`, `VACUUM FULL`, `TRUNCATE` (ACCESS EXCLUSIVE)', cells: ['**waits**', '**waits**'] },
+  ]}
+/>
+<Fragment slot="guide">
+Read each row as "a request for this lock arrives while the column's lock is held." Only the bottom two rows ever wait, and only `ACCESS EXCLUSIVE` waits for readers.
+</Fragment>
+</Figure>
+
+The most important picture in this lesson is the **lock queue**. A request that has to wait joins a line, and later requests join behind it, even if they would not have conflicted with the lock that is actually held.
+
+<Stepper title="How one ALTER TABLE stalls every query behind it">
+<Step title="1. A long reader holds a weak lock">
+
+Session A ran `BEGIN; SELECT count(*) FROM accounts;` and has not committed. It holds `ACCESS SHARE`. Nothing is wrong yet.
+
+```text
+accounts   held: A ACCESS SHARE     queue: (empty)
+```
+
+</Step>
+<Step title="2. ALTER TABLE asks for ACCESS EXCLUSIVE and waits">
+
+Session B runs `ALTER TABLE accounts ADD COLUMN note text`. It needs `ACCESS EXCLUSIVE`, which conflicts with A's read lock. B joins the queue.
+
+```text
+accounts   held: A ACCESS SHARE     queue: B ACCESS EXCLUSIVE
+```
+
+</Step>
+<Step title="3. A new plain SELECT arrives and also waits">
+
+Session C runs `SELECT * FROM accounts`. Its `ACCESS SHARE` does not conflict with A. But it would conflict with B, which is ahead in the queue, so C waits for B.
+
+```text
+accounts   held: A ACCESS SHARE     queue: B ACCESS EXCLUSIVE, C ACCESS SHARE
+```
+
+</Step>
+<Step title="4. A commits; B runs; then C runs">
+
+When A commits, B gets its lock, changes the table, and commits. Then C proceeds. A tiny `ALTER TABLE` took the whole table offline for as long as A stayed open.
+
+```text
+accounts   held: (empty)  ->  B ACCESS EXCLUSIVE  ->  C ACCESS SHARE
+```
+
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Everything below was run on PostgreSQL 16.14 (Homebrew build, macOS, `psql`). The two-session examples were scripted with two `psql` processes, so each block shows what the named session ran and saw. Transaction IDs (`xid`) and process IDs differ on every run. The setup table is the `accounts` table from above, recreated before each example.
+
+### Minimal: what does a writer hold?
+
+Session A updates a row and stays open. From another session we look at A's locks.
+
+```sql
+-- Session A (stays open)
+BEGIN;
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+
+-- Any other session
+SELECT l.locktype, l.relation::regclass AS relation, l.mode, l.granted
+FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE a.application_name = 'session_a'
+  AND l.locktype IN ('relation', 'transactionid', 'tuple')
+ORDER BY l.locktype, l.relation::regclass::text;
+```
+
+```text title="Output (PostgreSQL 16.14)"
+   locktype    |   relation    |       mode       | granted
+---------------+---------------+------------------+---------
+ relation      | accounts      | RowExclusiveLock | t
+ relation      | accounts_pkey | RowExclusiveLock | t
+ transactionid |               | ExclusiveLock    | t
+(3 rows)
+```
+
+Read it like this. A holds a table lock (`ROW EXCLUSIVE`) on `accounts` and on its primary-key index. It also holds an `ExclusiveLock` on its own transaction ID. That last lock is how other sessions wait: they ask for a lock on A's transaction ID and sleep until A ends.
+
+**Where is the row lock?** It is not in the list. This is expected, and the next example shows where it is.
+
+### Intermediate: the row lock is written in the row
+
+```sql
+SELECT id, xmin, xmax, balance FROM accounts ORDER BY id;
+SELECT locked_row, locker, multi, modes FROM pgrowlocks('accounts');  -- needs: CREATE EXTENSION pgrowlocks;
+```
+
+```text title="Output (xid numbers vary per run)"
+ id | xmin | xmax | balance
+----+------+------+---------
+  1 |  743 |  744 |     100
+  2 |  743 |    0 |     100
+  3 |  743 |    0 |     100
+(3 rows)
+
+ locked_row | locker | multi |       modes
+------------+--------+-------+-------------------
+ (0,1)      |    744 | f     | {"No Key Update"}
+(1 row)
+```
+
+Row 1 has `xmax = 744`. That is session A's transaction ID, written into the row itself. Rows 2 and 3 have `xmax = 0`, meaning "nobody." The `pgrowlocks` extension decodes this: row at position `(0,1)` is locked by transaction 744 in mode "No Key Update", which is what a plain `UPDATE` takes. Note that the `SELECT` still reports `balance = 100`: it reads the old version, as MVCC says.
+
+### Advanced: row-lock modes against each other
+
+Session A holds one row-lock mode on row 1. Session B tries four things, each with `lock_timeout = '300ms'` so it fails fast instead of waiting.
+
+```text title="Output (PostgreSQL 16.14)"
+=== A holds: FOR SHARE
+B> SELECT id FROM accounts WHERE id = 1 FOR SHARE NOWAIT
+     id
+    ----
+      1
+    (1 row)
+B> SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT
+    ERROR:  could not obtain lock on row in relation "accounts"
+B> UPDATE accounts SET balance = balance + 1 WHERE id = 1
+    ERROR:  canceling statement due to lock timeout
+B> DELETE FROM accounts WHERE id = 1
+    ERROR:  canceling statement due to lock timeout
+=== A holds: FOR KEY SHARE
+B> SELECT id FROM accounts WHERE id = 1 FOR SHARE NOWAIT
+     id
+    ----
+      1
+    (1 row)
+B> SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT
+    ERROR:  could not obtain lock on row in relation "accounts"
+B> UPDATE accounts SET balance = balance + 1 WHERE id = 1
+    UPDATE 1
+B> DELETE FROM accounts WHERE id = 1
+    ERROR:  canceling statement due to lock timeout
+```
+
+This matches the conflict table. `FOR SHARE` allows another `FOR SHARE` but blocks an `UPDATE`. `FOR KEY SHARE` is weaker: it lets an `UPDATE` of a non-key column through (`UPDATE 1`), and blocks only `DELETE` and `FOR UPDATE`. `NOWAIT` means "do not wait; raise an error at once if the lock is taken." It is the per-statement version of `lock_timeout`.
+
+### Real world 1: the lost update, and the lock that fixes it
+
+Two clients each subtract from Ana's balance of 100. Client A subtracts 10; client B subtracts 20. Each reads the balance, computes `balance - amount` in the application, and writes the result. The correct final balance is 70. The timing is: B reads, A reads, B writes and commits, A writes and commits.
+
+```text title="Without a lock on the read"
+=== read clause: (none)
+B: B read 100
+A: A read 100
+final balance: 90
+```
+
+A overwrote B's change. B's 20 vanished. Now the same program with `SELECT ... FOR UPDATE` as the read:
+
+```text title="With FOR UPDATE on the read"
+=== read clause: FOR UPDATE
+A: A read 100
+B: B read 90
+final balance: 70
+```
+
+Now A got the row first. B's `FOR UPDATE` waited, then returned A's committed value, 90. B computed 90 - 20 = 70. The lock turned a race into a queue.
+
+The simplest fix, when the arithmetic can live in SQL, needs no explicit lock at all:
+
+```sql
+UPDATE accounts SET balance = balance - 20 WHERE id = 1;
+```
+
+The `UPDATE` takes the row lock itself, and when it has to wait, PostgreSQL re-reads the newest committed row before applying `balance - 20`. We ran this against an open `balance - 10` update from another session. The waiting `UPDATE` finished after the first one committed, and the final balance was 70.
+
+### Real world 2: table locks and the stalled query queue
+
+This reproduces the stepper above on a live server. Session A holds an open read. B runs `ALTER TABLE`. C runs a plain `SELECT`. Then we ask who waits for whom:
+
+```sql
+SELECT a.application_name AS session, a.wait_event_type, a.wait_event,
+       (SELECT string_agg(b.application_name, ',') FROM pg_stat_activity b
+         WHERE b.pid = ANY (pg_blocking_pids(a.pid))) AS blocked_by
+FROM pg_stat_activity a
+WHERE a.application_name LIKE 'session_%'
+ORDER BY a.application_name;
+
+SELECT a.application_name AS session, l.mode, l.granted
+FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE l.relation = 'accounts'::regclass AND a.application_name LIKE 'session_%'
+ORDER BY a.application_name;
+```
+
+```text title="Output (PostgreSQL 16.14)"
+  session  | wait_event_type | wait_event | blocked_by
+-----------+-----------------+------------+------------
+ session_a | Timeout         | PgSleep    |
+ session_b | Lock            | relation   | session_a
+ session_c | Lock            | relation   | session_b
+(3 rows)
+
+  session  |        mode         | granted
+-----------+---------------------+---------
+ session_a | AccessShareLock     | t
+ session_b | AccessExclusiveLock | f
+ session_c | AccessShareLock     | f
+(3 rows)
+```
+
+The first table is the one to remember. Session A is idle in a transaction (here it just sleeps). B waits for A. And C, a plain `SELECT` that conflicts with nothing A holds, waits for B. In the second table, `granted = f` marks the two waiters. After A committed, the `ALTER TABLE` ran and `\d accounts` showed the new `note` column.
+
+### Debugging demonstration: "my query is stuck"
+
+A procedure, not a guess:
+
+1. **Find the waiting query.** `SELECT pid, wait_event_type, wait_event, state, query FROM pg_stat_activity WHERE wait_event_type = 'Lock';`
+2. **Find who blocks it.** `SELECT pg_blocking_pids(<waiting pid>);` The function returns the process IDs of the sessions it waits behind, including those ahead in the lock queue.
+3. **Look at the blocker.** `SELECT pid, state, xact_start, query FROM pg_stat_activity WHERE pid = <blocking pid>;` A `state` of `idle in transaction` is the classic culprit: someone ran `BEGIN` and a statement, then did nothing.
+4. **Decide.** Ask the owner to commit or roll back. If you must, `SELECT pg_cancel_backend(<pid>)` cancels the current query, and `pg_terminate_backend(<pid>)` closes the connection (and rolls back its transaction).
+5. **Prevent it.** Set `lock_timeout`, `idle_in_transaction_session_timeout`, and keep transactions short.
+
+### Alternative: a lock-aware schema change
+
+`ALTER TABLE` needs a strong lock only for a moment, but it has to wait in the queue first. Cap the wait and retry, so a long reader cannot make you freeze the table:
+
+```sql
+SET lock_timeout = '2s';
+ALTER TABLE accounts ADD COLUMN note text;
+RESET lock_timeout;
+```
+
+If it times out, nothing changed and nobody was blocked for more than two seconds. Run the step again a bit later. Many teams wrap this in a retry loop in their migration tool.
+
+And two more table-lock facts we checked against an open `UPDATE` in another session. `VACUUM accounts` finished at once, because it takes `SHARE UPDATE EXCLUSIVE`, which does not conflict with writers. These timed out or failed:
+
+```text title="Output (PostgreSQL 16.14), while another session has an open UPDATE"
+B> VACUUM accounts;
+VACUUM
+B> VACUUM FULL accounts;                              -- lock_timeout = 500ms
+ERROR:  canceling statement due to lock timeout
+B> CREATE INDEX ON accounts (owner);                  -- lock_timeout = 500ms
+ERROR:  canceling statement due to lock timeout
+B> BEGIN; LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE NOWAIT;
+ERROR:  could not obtain lock on relation "accounts"
+```
+
+### Another engine: SQLite locks the whole database
+
+SQLite has no row locks. In its default mode (rollback journal), a writer locks the entire database file. This runs in Python's built-in `sqlite3` module, and `timeout=0` means "fail at once instead of waiting":
+
+```python run title="sqlite_writer_lock.py"
+import os
+import sqlite3
+import tempfile
+
+path = os.path.join(tempfile.mkdtemp(), "shop.db")
+
+a = sqlite3.connect(path, timeout=0, isolation_level=None)
+b = sqlite3.connect(path, timeout=0, isolation_level=None)
+a.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)")
+a.execute("INSERT INTO accounts VALUES (1, 100), (2, 100)")
+
+a.execute("BEGIN IMMEDIATE")
+a.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1")
+
+print("B reads:", b.execute("SELECT balance FROM accounts WHERE id = 2").fetchone())
+try:
+    b.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 2")
+except sqlite3.OperationalError as err:
+    print("B writes a different row:", err)
+
+a.execute("COMMIT")
+b.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 2")
+print("After A commits, B writes:", b.execute("SELECT balance FROM accounts WHERE id = 2").fetchone())
+```
+
+```output
+B reads: (100,)
+B writes a different row: database is locked
+After A commits, B writes: (101,)
+```
+
+B wrote a different row from A, and was still refused. Compare with PostgreSQL, where the same write succeeded. That is the difference between a lock for the whole database and a lock per row.
+
+## Mental model
+
+**Rows are books, tables are the library. Reading never waits. Writers queue per book. Schema changes need the whole library empty, and they make everyone behind them wait too.**
+
+Before running any statement on a busy table, ask two questions: *Which table lock mode does this take?* and *Who could be holding a conflicting one, now or in a minute?*
+
+This is a simplification in two places. First, locks are not only "table" and "row": there are also locks on transaction IDs (how waiting is done), on advisory keys, and short internal locks on memory pages. Second, a row lock is not stored in memory like a table lock is; it is written into the row, as the next section shows.
+
+## How it works underneath
+
+**Table locks live in shared memory.** PostgreSQL keeps a lock table in shared memory, with one entry per (object, mode, holder). `pg_locks` is a view over it. A request that conflicts puts its backend process to sleep on a queue. When the holder ends, PostgreSQL wakes the waiters in order. The deadlock check (the [deadlocks lesson](/learn/4-databases/locking/deadlocks/)) starts after a wait of `deadlock_timeout`, which is one second by default.
+
+**Row locks live in the row.** The PostgreSQL manual says it "doesn't remember any information about modified rows in memory, so there is no limit on the number of rows locked at one time." Instead, each row version has a header field `xmax`. Locking a row writes the locker's transaction ID there and sets flag bits for the mode. You saw `xmax = 744` above. Two consequences follow:
+
+- **There is no lock-table overflow.** Locking a million rows does not use a million memory slots.
+- **Locking a row writes to disk.** The manual notes that `SELECT ... FOR UPDATE` "modifies selected rows to mark them locked, and so will result in disk writes." A `SELECT ... FOR UPDATE` over a large table is a write workload.
+
+**How does B wait for a row, then?** When B wants a row that A has locked, B looks at `xmax`, learns A's transaction ID, and takes a heavyweight lock on that transaction ID, which A already holds in exclusive mode. That is the `transactionid` lock you saw in `pg_locks`. When A ends, the lock is released and B wakes. This is why the manual says a process waiting for a row lock "will usually appear in the view as waiting for the permanent transaction ID of the current holder."
+
+**Why the queue behaves the way it does.** If PostgreSQL granted every compatible request at once, a steady stream of readers could starve an `ACCESS EXCLUSIVE` request forever. So a waiting strong request makes later requests queue behind it. That is fair, and it is also the cause of the "one `ALTER TABLE` freezes everything" incident.
+
+<Callout type="deeper" title="Which statements take row locks without saying so?">
+
+Besides `UPDATE` and `DELETE`, inserting a row that has a foreign key takes `FOR KEY SHARE` on the parent row it points to. That is why deleting a parent row can wait for transactions that are inserting its children. Foreign-key locking is also the reason `FOR NO KEY UPDATE` was added (PostgreSQL 9.3): ordinary updates to a parent no longer block child inserts.
+
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A SELECT will wait if someone is updating the same row">
+Not in PostgreSQL. A plain `SELECT` reads the last committed version of the row, takes only `ACCESS SHARE` on the table, and takes no row lock. It waits only for `ACCESS EXCLUSIVE`, for example during `ALTER TABLE` or `VACUUM FULL`. `SELECT ... FOR UPDATE` is different: it asks for a row lock and does wait.
+</Callout>
+
+<Callout type="misconception" title="ROW EXCLUSIVE is a lock on a row">
+It is a lock on the whole table, named for the fact that it is the mode taken by statements that write rows. The row itself is protected separately, by a row lock. The names of table modes are "historical," in the manual's own word.
+</Callout>
+
+<Callout type="misconception" title="Row locks are in pg_locks, so I can list every locked row there">
+Row locks are written to disk in the row header, so they normally do not appear in `pg_locks`. You will see the table locks and, for waiters, a lock on the holder's transaction ID. To list locked rows, use the `pgrowlocks` extension or look at `xmax`.
+</Callout>
+
+<Callout type="misconception" title="A quick ALTER TABLE only blocks things for a moment">
+The `ALTER TABLE` itself may take milliseconds. But it first has to wait for every conflicting transaction to finish, and while it waits, everything after it queues too. One idle open transaction can turn a millisecond change into minutes of downtime.
+</Callout>
+
+<Callout type="misconception" title="Locks are released when the statement finishes">
+Locks are held until the transaction ends (or until a rollback to a savepoint that was set before the lock was taken). An `UPDATE` inside `BEGIN` keeps its row lock until you `COMMIT` or `ROLLBACK`, however long you wait in between.
+</Callout>
+
+<Callout type="still-confused" title="Try it as a single question per statement">
+
+If the lock modes still blur together, ignore the names and answer one question about each statement: **"What must stay still while I run?"**
+
+- `SELECT`: only the table's existence. (Almost nothing, so many can run at once.)
+- `UPDATE` / `DELETE`: the table's shape, and the rows I touch.
+- `CREATE INDEX`: the table's shape and all of its data.
+- `ALTER TABLE`, `VACUUM FULL`: everything, including readers.
+
+Two statements wait for each other only if what one needs to keep still is what the other changes.
+
+</Callout>
+
+## In practice
+
+**Where you will see these locks.** Every Rails, Django, Spring or Node application that talks to PostgreSQL takes them silently. Teams notice them in three situations: a deploy runs a migration, a batch job updates many rows, or someone leaves a transaction open in a debugger or a notebook.
+
+**How teams avoid the incidents.**
+
+- **Set `lock_timeout` for migrations.** `SET lock_timeout = '2s';` before DDL means a blocked migration fails and retries instead of freezing the table. This works the same way in any migration tool that lets you run a SQL statement first.
+- **Prefer the weak forms of maintenance commands.** `CREATE INDEX CONCURRENTLY` instead of `CREATE INDEX`. Plain `VACUUM` instead of `VACUUM FULL`. Both avoid the strong lock, at the cost of more total work.
+- **Keep transactions short.** A transaction that waits for a human, a network call or a file upload while holding locks is the usual root cause. `idle_in_transaction_session_timeout` ends such sessions on the server.
+- **Do arithmetic in SQL.** `SET balance = balance - 20` needs no explicit lock and no read round trip.
+- **Lock what you read only when you will write it.** `FOR UPDATE` on a row you will not change slows other writers for nothing.
+
+The commands to look at lock trouble on a live server:
+
+```sql
+-- Sessions that are waiting on a lock, and who blocks them
+SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type, state, left(query, 60) AS query
+FROM pg_stat_activity
+WHERE cardinality(pg_blocking_pids(pid)) > 0;
+
+-- Sessions that opened a transaction and went quiet
+SELECT pid, now() - xact_start AS open_for, query
+FROM pg_stat_activity
+WHERE state = 'idle in transaction'
+ORDER BY xact_start;
+```
+
+The first query lists only sessions that are blocked right now, with the process IDs of their blockers. The second finds the usual culprits by how long their transaction has been open.
+
+**Performance.** Locks are cheap when nobody conflicts. The cost is waiting, not the lock. A hot row (a counter that every request updates) turns parallel traffic into a queue of one. Spread the contention out (one counter row per shard, then sum) or move it out of the database.
+
+**Security and safety.** A role that can lock a table in a strong mode can block everyone who uses it. Per the `LOCK` documentation for PostgreSQL 16, any lock mode is allowed to the table owner, superusers and roles with `UPDATE`, `DELETE` or `TRUNCATE` on the table. A role with only `INSERT` may take `ROW EXCLUSIVE` or weaker, and one with only `SELECT` may take `ACCESS SHARE`. So grant write privileges only to roles that need them.
+
+**When not to bother.** On a small, quiet table, or in a development database, a strong lock for a few milliseconds hurts nobody. Do not hand-write `LOCK TABLE` in application code to "be safe". Row locks and the automatic table locks already do the right thing.
+
+## Design perspective
+
+Choosing how to protect a change is a trade-off between safety, speed and who gets blocked.
+
+<Comparison
+  caption="Ways to protect a concurrent update of one row"
+  columns={['Who waits?', 'Cost', 'Fails with']}
+  rows={[
+    { label: 'Atomic SQL: `SET balance = balance - 20`', cells: ['Only same-row writers, briefly', 'Lowest: one statement', 'Nothing to handle'] },
+    { label: '`SELECT ... FOR UPDATE`, then `UPDATE`', cells: ['Same-row writers, until you commit', 'One extra statement; keep the transaction short', 'Lock timeout, deadlock (if rows are locked in different orders)'] },
+    { label: 'Optimistic: version column, retry on conflict', cells: ['Nobody holds a lock while thinking', 'Retry logic in the application', 'Conflict, which you retry'] },
+    { label: '`LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE`', cells: ['Every writer to the table', 'Highest; serializes all writes', 'Timeout; low throughput'] },
+  ]}
+/>
+
+For one row, prefer the atomic statement. Use `FOR UPDATE` when you must read, decide and then write. Use [optimistic locking](/learn/4-databases/locking/optimistic-locking/) when reads are long or human-paced. Avoid explicit table locks in application code.
+
+<DecisionTree
+  title="A statement is waiting. Why, and what now?"
+  root={{
+    question: 'Does `pg_blocking_pids()` return any process?',
+    options: [
+      {
+        label: 'No: it waits on something else',
+        next: { answer: 'Not a heavyweight lock wait', why: 'Check wait_event in pg_stat_activity: it may be I/O, CPU, or a lightweight internal lock. Locks are not the problem.' },
+      },
+      {
+        label: 'Yes',
+        next: {
+          question: 'What is the state of the blocking session?',
+          options: [
+            { label: 'idle in transaction', next: { answer: 'Find the owner and end the transaction', why: 'It started a transaction and is doing nothing. Ask them to commit or roll back; as a last resort pg_terminate_backend. Then set idle_in_transaction_session_timeout.' } },
+            { label: 'active: a long statement', next: { answer: 'Wait, or cancel with pg_cancel_backend', why: 'Check whether it is a legitimate batch job. Shorten or batch the work next time.', lesson: 's4/locking/long-transactions' } },
+            { label: 'It is waiting too (a chain)', next: { answer: 'Follow pg_blocking_pids up the chain', why: 'The root blocker is the first session in the chain that is not itself waiting. A cycle is a deadlock, which PostgreSQL resolves automatically.', lesson: 's4/locking/deadlocks' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs worth naming.** Strong locks give you simple reasoning ("I am alone on this table") and cost availability. Weak locks and row locks give you throughput and cost you careful ordering. A schema change that needs `ACCESS EXCLUSIVE` is a small, short outage by design, so plan it like one: short timeout, retry, off-peak when possible.
+
+**Architectural impact.** Every shared mutable row is a point where requests queue. A system with one "global counter" row has a throughput ceiling set by the commit time of a transaction. Locks also tie your deployment process to your traffic: a migration is a concurrent client, and it must be written to coexist with the others.
+
+<Callout type="design" title="The design-review question">
+"What lock does this statement take, how long will it hold it, and who will be waiting behind it?" Ask it of every migration, every batch job, and every transaction that talks to another service before it commits.
+</Callout>
+
+## Exercises
+
+Work through them in order: they climb from recall to design. Hints appear one at a time, and the solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Lock**: a record that a transaction is using an object, which makes some other transactions wait.
+- **Lock mode**: how strong a lock is; each mode lists the modes it conflicts with.
+- **Conflict**: two lock requests that cannot both be granted on the same object at once.
+- **Row-level lock**: a lock on one row version, stored in the row header (`xmax`).
+- **Table-level lock**: a lock on a whole table, held in shared memory and visible in `pg_locks`.
+- **Lock queue**: the line of waiting requests on one object. A waiting request blocks later ones that conflict with it.
+- **Read-modify-write**: reading a value, computing in the application, writing back. Needs a lock or an atomic statement.
+- **`lock_timeout`**: the longest a statement waits for a lock before it fails.
+- **`NOWAIT`**: do not wait for the lock; fail at once.
+
+### Syntax reference
+
+| Statement | What it does |
+|---|---|
+| `SELECT ... FOR UPDATE` | Locks the rows read, mode `FOR UPDATE` |
+| `SELECT ... FOR SHARE` | Locks the rows read, shared mode |
+| `... FOR UPDATE NOWAIT` | Same, but error at once if a row is locked |
+| `LOCK TABLE t IN <mode> MODE [NOWAIT]` | Takes a table lock explicitly; default mode is `ACCESS EXCLUSIVE` |
+| `SET lock_timeout = '2s'` | Fail a statement that waits longer than 2 seconds for a lock |
+| `SELECT pg_blocking_pids(pid)` | Process IDs that a waiting process is blocked behind |
+| `SELECT * FROM pg_locks` | Held and awaited locks (table level and transaction ID; not rows) |
+| `SELECT * FROM pgrowlocks('t')` | Locked rows of a table (needs the `pgrowlocks` extension) |
+
+### Rules and pitfalls
+
+- Plain `SELECT` takes no row lock and never waits for one.
+- Row and table locks are held until the transaction ends.
+- `ACCESS EXCLUSIVE` is the only table mode that blocks plain reads; a waiting request for it blocks later readers too.
+- Before DDL on a busy table, set `lock_timeout` and be ready to retry.
+- Use `CREATE INDEX CONCURRENTLY` and plain `VACUUM` on live tables.
+- Do not leave transactions open while waiting for something slow.
+
+### Interview questions
+
+1. Does a `SELECT` block while another session updates the same row? *(No: MVCC; plain `SELECT` takes no row lock.)*
+2. Why can a quick `ALTER TABLE` cause an outage? *(It waits for `ACCESS EXCLUSIVE`, and everything that arrives after it queues behind.)*
+3. Why can `VACUUM` run while writes continue? *(It takes `SHARE UPDATE EXCLUSIVE`, which does not conflict with `ROW EXCLUSIVE`.)*
+4. How do you find what blocks a query? *(`pg_blocking_pids()` with `pg_stat_activity`.)*
+5. Where does PostgreSQL store row locks, and why is that useful? *(In the row header; no memory limit on locked rows, but locking writes to disk.)*
+
+### Connections
+
+Next you will use these row locks on purpose: [`FOR UPDATE`, `SKIP LOCKED` and advisory locks](/learn/4-databases/locking/for-update-skip-locked-advisory/) build a job queue. Then [deadlocks](/learn/4-databases/locking/deadlocks/) show what happens when two sessions lock rows in opposite order. [Optimistic locking](/learn/4-databases/locking/optimistic-locking/) avoids holding locks at all, and [long transactions](/learn/4-databases/locking/long-transactions/) show why holding them for minutes is costly.
+
+### Other engines, in brief
+
+MySQL's InnoDB engine also locks at the row level (on index records) and uses table-level "intention" locks to coordinate with table locks; consult its manual for the exact rules (we could not fetch that page when checking this lesson, so treat it as a pointer, not a citation). SQLite locks the whole database file for writing, as the code laboratory showed.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Say which statement waits and which does not when one session holds an open `UPDATE` on a row, and why.
+- Name the table lock mode of `SELECT`, `UPDATE`, `CREATE INDEX` and `ALTER TABLE`, and which pairs conflict.
+- Take a hanging query, find its blocker with `pg_blocking_pids()`, and choose a safe next step.
+</Checkpoint>
+
+<MasteryChecklist />

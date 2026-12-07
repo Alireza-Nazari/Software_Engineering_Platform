@@ -1,4 +1,4 @@
-"""Inspect the kernel's truncation flag on macOS (requires recvmsg)."""
+"""Inspect MSG_TRUNC; checked on macOS, same on Linux (requires recvmsg)."""
 
 import socket
 

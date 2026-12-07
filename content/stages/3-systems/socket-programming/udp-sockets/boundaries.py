@@ -1,4 +1,4 @@
-"""Observe short receives and empty datagrams on macOS."""
+"""Observe short receives and empty datagrams; checked on macOS, same on Linux."""
 
 import socket
 

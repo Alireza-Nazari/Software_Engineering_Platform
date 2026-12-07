@@ -540,3 +540,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 17:41 merged 2 lesson(s): 6-design/patterns-beyond-gof/registry-and-plugins, 6-design/patterns-beyond-gof/pipeline-and-middleware
 
 - 2026-12-07 17:41 merged 2 lesson(s): 4-databases/transactions/vacuum-and-bloat, 4-databases/locking/row-and-table-locks
+
+- 2026-12-07 17:42 merged 1 lesson(s): 7-infrastructure/ci-concepts/caching-and-parallelism

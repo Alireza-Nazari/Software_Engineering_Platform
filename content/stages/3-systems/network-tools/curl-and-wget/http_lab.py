@@ -9,7 +9,7 @@ It is a teaching fixture, not a general-purpose HTTP server.
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 ARTIFACT = b"alpha\nbeta\ngamma\n"
@@ -48,7 +48,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(413, b"body too large\n")
             return
         body = self.rfile.read(length)
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         if path == "/inspect":
             report = (
                 f"method={self.command}\n"
@@ -56,6 +57,9 @@ class Handler(BaseHTTPRequestHandler):
                 f"content-type={self.headers.get('Content-Type', '(absent)')}\n"
                 f"body={body.decode('utf-8', errors='replace')!r}\n"
             )
+            if parse_qs(url.query).get("headers") == ["1"]:
+                for name in ("X-Request-Id", "User-Agent", "Accept"):
+                    report += f"{name.lower()}={self.headers.get(name, '(absent)')}\n"
             self.reply(200, report.encode())
         elif self.command not in {"GET", "HEAD"}:
             self.reply(405, b"method not allowed\n", {"Allow": "GET, HEAD"})

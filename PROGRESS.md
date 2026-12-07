@@ -520,3 +520,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 15:22 merged 4 lesson(s): 5-backend/build-tooling/bundling-tree-shaking-splitting, 5-backend/nextjs/images-fonts-metadata, 5-backend/nextjs/nextjs-env-and-deployment, 5-backend/build-tooling/vite-and-assets
 
 - 2026-12-07 15:37 merged 3 lesson(s): 6-design/structural-patterns/facade, 6-design/structural-patterns/proxy, 6-design/behavioral-patterns/chain-of-responsibility · build ok
+
+- 2026-12-07 15:38 merged 3 lesson(s): 3-systems/http/cors, 3-systems/real-time/long-polling, 3-systems/real-time/server-sent-events

@@ -76,13 +76,15 @@ export function sriValue(bytes: Uint8Array | string, algo: Algo = "sha384"): str
   return `${algo}-${createHash(algo).update(bytes).digest("base64")}`;
 }
 
-// What a browser does with an integrity attribute: the file is used if any listed hash matches.
+// What a browser does with an integrity attribute: only the hashes of the strongest
+// algorithm listed count, and the file is used if any one of those matches.
 export function sriMatches(bytes: Uint8Array | string, integrity: string): boolean {
-  return integrity
+  const rank = ["sha256", "sha384", "sha512"];
+  const tokens = integrity
     .split(/\s+/)
-    .filter(Boolean)
-    .some((token) => {
-      const algo = token.split("-")[0] as Algo;
-      return ["sha256", "sha384", "sha512"].includes(algo) && sriValue(bytes, algo) === token;
-    });
+    .filter((t) => rank.includes(t.split("-")[0]));
+  const strongest = Math.max(-1, ...tokens.map((t) => rank.indexOf(t.split("-")[0])));
+  return tokens
+    .filter((t) => rank.indexOf(t.split("-")[0]) === strongest)
+    .some((t) => sriValue(bytes, t.split("-")[0] as Algo) === t);
 }

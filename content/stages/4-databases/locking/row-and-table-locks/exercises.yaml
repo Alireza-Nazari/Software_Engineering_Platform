@@ -1,0 +1,249 @@
+exercises:
+  - id: who-waits
+    title: Who waits?
+    kind: conceptual
+    bloom: remember
+    difficulty: beginner
+    prompt: |
+      Session A ran `BEGIN; UPDATE accounts SET balance = balance - 10 WHERE id = 1;` and has not
+      committed. For each statement in another session, say whether it waits or runs at once:
+
+      1. `SELECT * FROM accounts WHERE id = 1;`
+      2. `UPDATE accounts SET balance = 0 WHERE id = 2;`
+      3. `UPDATE accounts SET balance = 0 WHERE id = 1;`
+      4. `SELECT * FROM accounts WHERE id = 1 FOR UPDATE;`
+      5. `ALTER TABLE accounts ADD COLUMN note text;`
+    hints:
+      - "Ask two questions: does the statement need a row lock on row 1, and does it need a table lock that conflicts with `ROW EXCLUSIVE`?"
+      - "A plain `SELECT` takes no row lock. `ALTER TABLE` takes the strongest table lock."
+    answer: |
+      1. Runs at once. A plain `SELECT` takes no row lock and reads the last committed version (balance 100).
+      2. Runs at once. It is a different row, and `ROW EXCLUSIVE` does not conflict with `ROW EXCLUSIVE`.
+      3. Waits. A holds `FOR NO KEY UPDATE` on row 1, and another `UPDATE` needs the same lock.
+      4. Waits. `FOR UPDATE` conflicts with every row lock mode.
+      5. Waits. `ALTER TABLE` needs `ACCESS EXCLUSIVE`, which conflicts with A's `ROW EXCLUSIVE` table lock.
+    explanation: "Only writers and lockers of the same row wait on a row lock. Strong table locks wait for everything."
+
+  - id: read-the-queue
+    title: Read the wait chain
+    kind: code-reading
+    bloom: understand
+    difficulty: intermediate
+    prompt: |
+      This was the output of a query on `pg_stat_activity` using `pg_blocking_pids()`:
+
+      ```text
+        session  | wait_event_type | wait_event | blocked_by
+      -----------+-----------------+------------+------------
+       session_a | Client          | ClientRead |
+       session_b | Lock            | relation   | session_a
+       session_c | Lock            | relation   | session_b
+      ```
+
+      Session A is `idle in transaction` after a `SELECT`. Session B is an `ALTER TABLE`. Session C is
+      a plain `SELECT` on the same table. (1) Why is C blocked by B and not by A? (2) Which session
+      would you end to free everyone, and why?
+    hints:
+      - "Does a `SELECT` conflict with another `SELECT`? Does it conflict with an `ALTER TABLE`?"
+      - "Follow the `blocked_by` column until you reach a session that is not waiting."
+    answer: |
+      (1) C's `ACCESS SHARE` lock does not conflict with A's `ACCESS SHARE`. It conflicts with B's
+      waiting `ACCESS EXCLUSIVE` request. A waiting request is ahead of C in the queue, so C waits
+      behind B.
+
+      (2) End A (ask its owner to commit or roll back, or use `pg_terminate_backend`). A is the root
+      of the chain: it is not waiting for anyone. Once it ends, B gets its lock, finishes, and C
+      runs. Cancelling B would also free C, but the migration would then need a retry.
+    explanation: "The root blocker is the first session in the chain that is not itself waiting. Idle-in-transaction sessions are the usual root."
+
+  - id: row-lock-conflicts
+    title: Row-lock conflict table
+    kind: coding
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      Write `must_wait(held, requested)`. `held` is a list of row-lock modes that other transactions
+      currently hold on one row, and `requested` is the mode a new transaction wants. Modes are the
+      strings `"KEY SHARE"`, `"SHARE"`, `"NO KEY UPDATE"` and `"UPDATE"`. Return `True` if the new
+      request has to wait, `False` if it can be granted now. Use the conflict table in the lesson
+      (Table 13.3 of the PostgreSQL manual).
+    starter: |
+      def must_wait(held: list[str], requested: str) -> bool:
+          # TODO: encode which modes conflict, then check every held mode.
+          return False
+    solution: |
+      CONFLICTS: dict[str, set[str]] = {
+          "KEY SHARE": {"UPDATE"},
+          "SHARE": {"NO KEY UPDATE", "UPDATE"},
+          "NO KEY UPDATE": {"SHARE", "NO KEY UPDATE", "UPDATE"},
+          "UPDATE": {"KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE"},
+      }
+
+
+      def must_wait(held: list[str], requested: str) -> bool:
+          return any(requested in CONFLICTS[mode] for mode in held)
+    tests: |
+      def test_nothing_held():
+          assert must_wait([], "UPDATE") is False
+
+      def test_shares_do_not_conflict():
+          assert must_wait(["SHARE", "SHARE"], "SHARE") is False
+          assert must_wait(["SHARE"], "KEY SHARE") is False
+
+      def test_update_conflicts_with_everything():
+          for mode in ["KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE"]:
+              assert must_wait([mode], "UPDATE") is True
+              assert must_wait(["UPDATE"], mode) is True
+
+      def test_plain_update_passes_key_share():
+          assert must_wait(["KEY SHARE"], "NO KEY UPDATE") is False
+          assert must_wait(["NO KEY UPDATE"], "KEY SHARE") is False
+
+      def test_share_blocks_updates_of_data():
+          assert must_wait(["SHARE"], "NO KEY UPDATE") is True
+
+      def test_any_one_conflict_is_enough():
+          assert must_wait(["KEY SHARE", "SHARE"], "NO KEY UPDATE") is True
+    hints:
+      - "Build a dictionary: for each mode, the set of modes it conflicts with. The table is symmetric, so check your entries against each other."
+      - "`FOR UPDATE` conflicts with all four modes; `FOR KEY SHARE` conflicts only with `FOR UPDATE`."
+      - "A request waits if it conflicts with at least one held mode. Use `any(...)`."
+
+  - id: fix-queue
+    title: Fix the lock queue simulator
+    kind: debugging
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      `simulate(requests)` models the lock queue on one table. Requests arrive in order and nobody
+      releases anything. Modes are `"ACCESS SHARE"`, `"ROW EXCLUSIVE"` and `"ACCESS EXCLUSIVE"`.
+      `ACCESS EXCLUSIVE` conflicts with all three; the other two do not conflict with each other.
+      It returns `"granted"` or `"waiting"` for each request. Users report that a plain `SELECT`
+      sneaks past a waiting `ALTER TABLE`, which does not match PostgreSQL. Fix it: a request must
+      also wait if it conflicts with any request ahead of it that is still waiting.
+    starter: |
+      CONFLICTS = {
+          ("ACCESS EXCLUSIVE", "ACCESS SHARE"),
+          ("ACCESS EXCLUSIVE", "ROW EXCLUSIVE"),
+          ("ACCESS EXCLUSIVE", "ACCESS EXCLUSIVE"),
+      }
+
+
+      def conflicts(a: str, b: str) -> bool:
+          return (a, b) in CONFLICTS or (b, a) in CONFLICTS
+
+
+      def simulate(requests: list[str]) -> list[str]:
+          granted: list[str] = []
+          result: list[str] = []
+          for mode in requests:
+              if any(conflicts(mode, g) for g in granted):
+                  result.append("waiting")
+              else:
+                  granted.append(mode)
+                  result.append("granted")
+          return result
+    solution: |
+      CONFLICTS = {
+          ("ACCESS EXCLUSIVE", "ACCESS SHARE"),
+          ("ACCESS EXCLUSIVE", "ROW EXCLUSIVE"),
+          ("ACCESS EXCLUSIVE", "ACCESS EXCLUSIVE"),
+      }
+
+
+      def conflicts(a: str, b: str) -> bool:
+          return (a, b) in CONFLICTS or (b, a) in CONFLICTS
+
+
+      def simulate(requests: list[str]) -> list[str]:
+          ahead: list[str] = []  # every earlier request, granted or still waiting
+          result: list[str] = []
+          for mode in requests:
+              if any(conflicts(mode, earlier) for earlier in ahead):
+                  result.append("waiting")
+              else:
+                  result.append("granted")
+              ahead.append(mode)
+          return result
+    tests: |
+      def test_no_conflict_all_granted():
+          assert simulate(["ACCESS SHARE", "ROW EXCLUSIVE", "ACCESS SHARE"]) == ["granted"] * 3
+
+      def test_alter_waits_for_reader():
+          assert simulate(["ACCESS SHARE", "ACCESS EXCLUSIVE"]) == ["granted", "waiting"]
+
+      def test_reader_queues_behind_waiting_alter():
+          assert simulate(["ACCESS SHARE", "ACCESS EXCLUSIVE", "ACCESS SHARE"]) == [
+              "granted", "waiting", "waiting"]
+
+      def test_writer_queues_behind_waiting_alter():
+          assert simulate(["ACCESS SHARE", "ACCESS EXCLUSIVE", "ROW EXCLUSIVE"]) == [
+              "granted", "waiting", "waiting"]
+
+      def test_empty():
+          assert simulate([]) == []
+    hints:
+      - "Run `simulate([\"ACCESS SHARE\", \"ACCESS EXCLUSIVE\", \"ACCESS SHARE\"])`. What does the third request get, and what should it get?"
+      - "The bug is the list the new request is compared against. It only contains granted requests."
+      - "Compare each new request with every earlier request, granted or waiting. The first conflict is enough to make it wait."
+
+  - id: lost-update-trace
+    title: Trace the lost update
+    kind: conceptual
+    bloom: analyze
+    difficulty: intermediate
+    prompt: |
+      Balance is 100. Client A and client B each run, in READ COMMITTED: `SELECT balance` into the
+      application, compute `balance - amount`, `UPDATE accounts SET balance = <computed>`, `COMMIT`.
+      A subtracts 10; B subtracts 20. In order: B reads, A reads, B writes and commits, A writes and
+      commits. (1) What is the final balance and why? (2) Show two different ways to fix it.
+    hints:
+      - "What value did A compute from, and what did B's commit do to the row before A's write?"
+      - "One fix changes the read. The other removes the read entirely."
+    answer: |
+      (1) The final balance is 90. B read 100 and wrote 80. A had also read 100, so it wrote
+      100 - 10 = 90, replacing B's 80. B's debit is lost. Neither `UPDATE` waited, because B had
+      already committed when A wrote. Nothing told A its read was stale.
+
+      (2) First fix: read with `SELECT balance ... FOR UPDATE`. Then whichever client reads second
+      waits at the `SELECT` until the first commits, and sees the new balance: 100, then 90, then 70.
+      Second fix: let the database do the arithmetic, `UPDATE accounts SET balance = balance - 20`,
+      which takes the row lock and recomputes from the newest committed value. A third option is
+      optimistic locking with a version column.
+    explanation: "A read without a lock has no claim on the row. Either lock the row from the read on, or do the read and write in one statement."
+
+  - id: safe-migration
+    title: Plan a risky migration
+    kind: design
+    bloom: evaluate
+    difficulty: advanced
+    prompt: |
+      Your orders table takes 500 writes per second and has a nightly report that sometimes runs for
+      20 minutes in one transaction. You must (a) add a nullable column and (b) add an index on
+      `customer_id`. Describe how you would run each change, which table lock each takes, what could
+      go wrong, and how you limit the damage. Name at least three settings, statements or practices.
+    hints:
+      - "Which of the two changes takes a lock that blocks writers? Is there a weaker form of it?"
+      - "Even a fast `ALTER TABLE` first waits for the report. What happens to the 500 writes per second while it waits?"
+    answer: |
+      (a) `ALTER TABLE ... ADD COLUMN` (nullable, so no table rewrite) needs `ACCESS EXCLUSIVE`
+      only briefly, but it must first wait for the 20-minute report to finish. While it waits, every
+      read and write on the table queues behind it. So set `lock_timeout` (for example 2 seconds)
+      before the statement, and retry if it times out. Run it when the report is not running if you
+      can. Without the timeout, one slow report plus one migration is a table-wide outage.
+
+      (b) A plain `CREATE INDEX` takes `SHARE`, which blocks all writes for as long as the build
+      takes. Use `CREATE INDEX CONCURRENTLY` (`SHARE UPDATE EXCLUSIVE`), which lets writes continue.
+      It takes longer, cannot run inside a transaction block, and can leave an invalid index if it
+      fails, so check for that and drop it before retrying.
+
+      Further damage limiters: `idle_in_transaction_session_timeout` for forgotten transactions,
+      moving the report to a replica, and watching `pg_stat_activity` for sessions with
+      `wait_event_type = 'Lock'` during the change.
+    rubric:
+      - "Identifies that the ALTER TABLE queues behind the long report and blocks later queries."
+      - "Uses lock_timeout (or similar) with retry for the strong-lock step."
+      - "Uses CREATE INDEX CONCURRENTLY and states why plain CREATE INDEX blocks writers."
+      - "Names at least one extra safeguard (replica for reports, idle transaction timeout, monitoring)."

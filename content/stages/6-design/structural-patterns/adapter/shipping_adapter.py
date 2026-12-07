@@ -4,6 +4,9 @@ class QuoteUnavailable(RuntimeError):
 class CarrierOffline(RuntimeError):
     pass
 
+class CarrierResponseError(RuntimeError):
+    pass
+
 class LegacyCarrier:
     def __init__(self, online: bool = True) -> None:
         self.online = online
@@ -29,10 +32,10 @@ class CarrierAdapter:
             status, cents = self._carrier.estimate(kilograms)
         except CarrierOffline as error:
             raise QuoteUnavailable("carrier unavailable") from error
+        if status not in ("ok", "too-heavy") or cents < 0:
+            raise CarrierResponseError("invalid carrier response")
         if status == "too-heavy":
             raise QuoteUnavailable("parcel exceeds carrier limit")
-        if status != "ok" or cents < 0:
-            raise ValueError("invalid carrier response")
         return cents
 
 def main() -> None:

@@ -514,3 +514,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 15:00 merged 2 lesson(s): 7-infrastructure/container-operations/entering-and-logs, 7-infrastructure/container-operations/time-zones-and-locales
 
 - 2026-12-07 15:01 merged 3 lesson(s): 6-design/structural-patterns/adapter, 6-design/structural-patterns/decorator-pattern, 6-design/creational-patterns/prototype
+
+- 2026-12-07 15:20 merged 3 lesson(s): 3-systems/http/status-codes-success-and-redirection, 3-systems/http/status-codes-errors, 3-systems/http/safety-and-idempotency · build ok

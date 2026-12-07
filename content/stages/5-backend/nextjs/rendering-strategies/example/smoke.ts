@@ -22,7 +22,7 @@ for (const path of ["/ssg", "/ssr"]) {
 console.log("/isr, one request per second (revalidate = 3):");
 for (let second = 0; second <= 9; second++) {
   const copy = stamp(await html("/isr"));
-  console.log(`  t=${second}s asked at ${new Date().toISOString().slice(11, 23)} got a copy built at ${copy}`);
+  console.log(`  t=${second}s answered at ${new Date().toISOString().slice(11, 23)} got a copy built at ${copy}`);
   await sleep(1000);
 }
 

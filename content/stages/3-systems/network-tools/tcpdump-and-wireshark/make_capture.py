@@ -89,8 +89,12 @@ def main() -> None:
         raise SystemExit("usage: python3 make_capture.py OUTPUT.pcap")
     capture = build_capture()
     # Exclusive creation prevents accidentally replacing an existing capture.
-    with Path(sys.argv[1]).open("xb") as output:
-        output.write(capture)
+    path = Path(sys.argv[1])
+    try:
+        with path.open("xb") as output:
+            output.write(capture)
+    except FileExistsError:
+        raise SystemExit(f"{path} already exists; choose a new filename")
     print(f"Wrote 12 packets ({len(capture)} bytes).")
 
 

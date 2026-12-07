@@ -21,7 +21,7 @@ forwardRefs:
   - s4/query-performance/statistics-and-analyze
   - s4/postgres-operations/configuration-basics
   - s4/postgres-operations/monitoring
-estimatedMinutes: 40
+estimatedMinutes: 50
 difficulty: intermediate
 tags: [postgresql, vacuum, autovacuum, bloat, mvcc, dead-tuples, maintenance]
 objectives:
@@ -103,7 +103,7 @@ references:
 
 ## Why this matters
 
-A team runs a small table of account balances. Every night a job updates every row. The table holds 100,000 live rows and should take about 3.5 MB. A year later the file is 4 GB, queries scan it slowly, and a disk alert wakes someone at night. Nobody inserted much data. The space went to old copies of rows that nothing cleaned up.
+A team runs a small table of account balances. Every night a job updates every row. The table holds 100,000 live rows and should take about 3.5 MB. Autovacuum had been switched off for this one table during a data load two years ago, and nobody switched it back on. A year of nightly rewrites adds about 365 x 3.5 MB, so the file is now about 1.3 GB. Queries scan it slowly, and a disk alert wakes someone at night. Nobody inserted much data. The space went to old copies of rows that nothing cleaned up.
 
 This lesson explains where those copies come from, who removes them, and how to tell when the removal is failing. You will see real output from PostgreSQL 16.14, including a table that grows four times larger and a single open transaction that stops cleanup on the whole database.
 
@@ -146,6 +146,7 @@ CREATE TABLE accounts (id integer PRIMARY KEY, balance integer NOT NULL)
 CREATE INDEX accounts_balance_idx ON accounts (balance);
 INSERT INTO accounts SELECT g, 100 FROM generate_series(1, 5) AS g;
 UPDATE accounts SET balance = balance + 10 WHERE id = 1;
+SELECT pg_stat_force_next_flush();   -- publish this session's counters now (used in the debugging section)
 
 CREATE EXTENSION pageinspect;
 SELECT lp, lp_flags, t_ctid, t_xmin, t_xmax
@@ -183,6 +184,7 @@ VACUUM accounts;
 SELECT lp, lp_flags, t_ctid, t_xmin, t_xmax
 FROM heap_page_items(get_raw_page('accounts', 0));
 INSERT INTO accounts VALUES (6, 100);
+SELECT pg_stat_force_next_flush();
 SELECT ctid, id FROM accounts ORDER BY id;
 ```
 
@@ -210,11 +212,13 @@ Slot 1 has `lp_flags = 0`, which means unused. The next `INSERT` put account 6 i
 
 **Bloat** is the space in a table or index file that holds dead tuples or empty slots instead of useful data. A bloated table is larger than its live rows need, so queries read more pages for the same answer.
 
-**Autovacuum** is a background process that runs VACUUM and ANALYZE for you. It wakes every `autovacuum_naptime` (one minute by default) and checks each table. It starts a VACUUM when the number of dead tuples passes this threshold:
+**Autovacuum** is a background process that runs VACUUM and ANALYZE for you. A launcher process starts one worker for each database, spread over every `autovacuum_naptime` (one minute by default), and the worker checks the tables of that database. A worker starts a VACUUM on a table when the number of dead tuples passes this threshold:
 
 > threshold = `autovacuum_vacuum_threshold` + `autovacuum_vacuum_scale_factor` x number of rows in the table
 
 The defaults are 50 and 0.2. For a table of 1,000 rows, the threshold is 50 + 0.2 x 1,000 = 250 dead tuples. For a table of 100 million rows, it is 20,000,050. That is the first design consequence: the larger the table, the longer autovacuum waits.
+
+Two other triggers exist. Since PostgreSQL 13, inserts alone can start a vacuum: when the rows inserted since the last vacuum pass `autovacuum_vacuum_insert_threshold` (1,000) plus `autovacuum_vacuum_insert_scale_factor` (0.2) x rows. Such a run removes nothing, because an insert leaves no dead tuple. It sets visibility-map bits and freezes old rows, which keeps index-only scans fast. And when a table's oldest unfrozen transaction number gets too old, autovacuum runs to prevent wraparound, even if autovacuum is switched off (see the Deeper dive on wraparound).
 
 ### Wrong way and right way
 
@@ -239,6 +243,10 @@ The picture below follows one page through an update, a vacuum and a reuse. It u
 
 Every row has one version. Nothing is dead.
 
+```sql
+INSERT INTO accounts SELECT g, 100 FROM generate_series(1, 5) AS g;
+```
+
 **Predict:** where will PostgreSQL write the new balance of account 1?
 
 </Step>
@@ -250,7 +258,13 @@ Every row has one version. Nothing is dead.
 | 2 to 5 | 2 to 5 | live |
 | 6 | 1, balance 110 | live: created by transaction 751 |
 
+```sql
+UPDATE accounts SET balance = balance + 10 WHERE id = 1;
+```
+
 The new version goes into free space. The old one is not touched, except that its `xmax` is set. An older transaction can still need it.
+
+**Predict:** will VACUUM free slot 1 if a reader that started before transaction 751 is still open?
 
 </Step>
 <Step title="2. VACUUM frees slot 1">
@@ -261,7 +275,13 @@ The new version goes into free space. The old one is not touched, except that it
 | 2 to 5 | 2 to 5 | live |
 | 6 | 1, balance 110 | live |
 
-VACUUM first removed the index entries that pointed at slot 1, then marked the slot unused. The page is still the same 8 kB.
+```sql
+VACUUM accounts;
+```
+
+VACUUM first removed the index entries that pointed at slot 1, then marked the slot unused. The page is still the same 8 kB. (Answer to the prediction in step 1: no. The old reader might still need the old balance, so VACUUM keeps slot 1.)
+
+**Predict:** if you now insert account 6, will the file grow?
 
 </Step>
 <Step title="3. INSERT reuses slot 1">
@@ -271,6 +291,10 @@ VACUUM first removed the index entries that pointed at slot 1, then marked the s
 | 1 | 6, balance 100 | live |
 | 2 to 5 | 2 to 5 | live |
 | 6 | 1, balance 110 | live |
+
+```sql
+INSERT INTO accounts VALUES (6, 100);
+```
 
 The file did not grow. This is the goal of vacuuming: a steady table size, not a smaller one.
 
@@ -306,7 +330,7 @@ sequenceDiagram
 
 ## Code laboratory
 
-All output below comes from PostgreSQL 16.14 on macOS (Homebrew build), with the default settings, except that `autovacuum_naptime` was set to 5 seconds so the autovacuum demo finishes quickly. Sizes are from `pg_table_size`. Run the examples against a scratch database, never against production.
+All output below comes from PostgreSQL 16.14 on macOS (Homebrew build), and the Python cell was run with Python 3.13, with the default settings, except that `autovacuum_naptime` was set to 5 seconds so the autovacuum demo finishes quickly. Sizes are from `pg_table_size`. Run the examples against a scratch database, never against production.
 
 ### Minimal: a toy VACUUM in Python
 
@@ -353,7 +377,7 @@ slots: [None, (2, 100), (1, 110)]
 
 ### Intermediate: a table grows and VACUUM does not shrink it
 
-Now a table with 100,000 rows. An index on `balance` makes every update write a new version in a new place.
+Now a table with 100,000 rows. The index on `balance` makes each update non-HOT (it changes an indexed column, so every new version needs a new index entry; see the Deeper dive on HOT updates). The new versions go to new pages because the existing pages are full (the default `fillfactor` is 100, so a freshly loaded page has no spare room). The same `ledger` table is used in the next two labs, so run them in order.
 
 ```sql
 CREATE TABLE ledger (id integer PRIMARY KEY, balance integer NOT NULL)
@@ -401,8 +425,12 @@ Three updates made the table four times larger, though it still has 100,000 live
 
 The statistics view `pg_stat_user_tables` counts dead tuples by estimate. The `pgstattuple` extension reads the table and reports exact numbers, including free space. It reads every page, so avoid it on a huge production table at busy hours.
 
+First, rewrite the 14 MB `ledger` into a compact copy with `VACUUM FULL`, so the next steps start from a clean file. (The Alternative implementations section explains why this command is a special tool.) Then delete 90% of the rows and run a plain VACUUM.
+
 ```sql
 CREATE EXTENSION pgstattuple;
+VACUUM FULL ledger;
+SELECT pg_size_pretty(pg_table_size('ledger')) AS size_after_vacuum_full;
 DELETE FROM ledger WHERE id % 10 <> 0;   -- delete 90,000 of 100,000 rows
 VACUUM (VERBOSE) ledger;
 SELECT pg_size_pretty(pg_table_size('ledger')) AS size_after_delete_vacuum;
@@ -412,9 +440,13 @@ SELECT round(free_percent::numeric, 1) AS free_pct FROM pgstattuple('ledger');
 The `VACUUM (VERBOSE)` command prints a report. These are the lines that matter. The other lines show timing and index details.
 
 ```text title="psql output, PostgreSQL 16.14 (VACUUM VERBOSE, shortened)"
+ size_after_vacuum_full 
+------------------------
+ 3544 kB
+
 pages: 0 removed, 443 remain, 443 scanned (100.00% of total)
 tuples: 90000 removed, 10000 remain, 0 are dead but not yet removable
-removable cutoff: 773, which was 0 XIDs old when operation ended
+removable cutoff: 800, which was 0 XIDs old when operation ended
 index "ledger_pkey": pages: 276 in total, 0 newly deleted, 0 currently deleted, 0 reusable
 index "ledger_balance_idx": pages: 87 in total, 0 newly deleted, 0 currently deleted, 0 reusable
 
@@ -427,13 +459,13 @@ index "ledger_balance_idx": pages: 87 in total, 0 newly deleted, 0 currently del
  80.1
 ```
 
-Read the report like this. `tuples: 90000 removed` is the count of dead tuples freed. `0 are dead but not yet removable` says that nothing held VACUUM back. `removable cutoff` is the horizon. The table file stays at 3576 kB (443 pages) because the freed slots are scattered, and `free_pct` says 80.1% of the file is free space.
+`VACUUM FULL` brought the 14 MB file back to 3544 kB (443 pages). Read the VACUUM report like this. `tuples: 90000 removed` is the count of dead tuples freed. `0 are dead but not yet removable` says that nothing held VACUUM back. `removable cutoff` is the horizon. The table file stays at 3576 kB (443 pages, the same as before the delete, plus the small free-space and visibility maps) because the freed slots are scattered, and `free_pct` says 80.1% of the file is free space.
 
 PostgreSQL does give pages back to the operating system in one case: when the last pages of the file are completely empty, VACUUM cuts them off, if it can get a brief exclusive lock on the table. Scattered holes, as here, stay.
 
 ### Advanced: one old transaction blocks VACUUM
 
-Session 1 opens a transaction and reads one row. It then sits there. Session 2 updates every row and vacuums. The output shows what session 2 sees.
+This continues with the `ledger` table from the previous lab (443 pages, 10,000 live rows). Session 1 opens a transaction and reads the table. It then sits there. Session 2 updates every row and vacuums. The output shows what session 2 sees.
 
 ```sql
 -- Session 1: stays open for the whole demo
@@ -451,34 +483,40 @@ VACUUM (VERBOSE) ledger;
 ```text title="psql output, PostgreSQL 16.14 (VACUUM VERBOSE, shortened; pid and xmin vary)"
   pid  | state  | backend_xmin 
 -------+--------+--------------
- 98017 | active |          776
+ 16587 | active |          800
 
 UPDATE 10000
-pages: 0 removed, 89 remain, 89 scanned (100.00% of total)
+pages: 0 removed, 443 remain, 443 scanned (100.00% of total)
 tuples: 0 removed, 20000 remain, 10000 are dead but not yet removable
-removable cutoff: 776, which was 1 XIDs old when operation ended
+removable cutoff: 800, which was 1 XIDs old when operation ended
 ```
 
 ```text title="the same VACUUM after session 1 committed"
+pages: 0 removed, 443 remain, 443 scanned (100.00% of total)
 tuples: 10000 removed, 10000 remain, 0 are dead but not yet removable
-removable cutoff: 777, which was 0 XIDs old when operation ended
+removable cutoff: 801, which was 0 XIDs old when operation ended
 ```
 
-The first run removed nothing. `backend_xmin = 776` is the snapshot horizon of session 1, and the 10,000 old versions ended after it, so session 1 could still need them. `10000 are dead but not yet removable` is the warning sign. After session 1 committed, the cutoff moved to 777 and the second run removed all 10,000 versions.
+The first run removed nothing. `backend_xmin = 800` is the snapshot horizon of session 1, and the 10,000 old versions ended after it, so session 1 could still need them. `10000 are dead but not yet removable` is the warning sign. The 10,000 new versions fit into free slots left by the earlier delete, so the file stayed at 443 pages here. In a table with no free space they would have made it grow. After session 1 committed, the cutoff moved to 801 and the second run removed all 10,000 versions.
 
-In real systems, the holder is often not a long query. It can be a session that is `idle in transaction` (an app opened a transaction and forgot to commit), a replication slot nobody reads, or a prepared transaction that nobody finished. Autovacuum is blocked in the same way as the manual command.
+In real systems, the holder is often not a long query. It can be a session that is `idle in transaction` (an app opened a transaction and forgot to commit), a prepared transaction that nobody finished, or a replication slot. A physical slot holds the horizon only when the standby has `hot_standby_feedback` on and reports an old xmin through it. A logical slot that nobody reads holds `catalog_xmin`, which bloats the system catalogs, and it keeps WAL on disk, but it does not hold back vacuum of your own tables. Autovacuum is blocked in the same way as the manual command.
 
 ### Real world: autovacuum on a table
 
 Autovacuum works on the table with no manual command. Here the table has 1,000 rows, so the threshold is 250 dead tuples. We make exactly 250 dead tuples first, wait, then add 50 more.
 
+Two lines in the script need a reason. `ANALYZE orders;` gives the table a row estimate. On a table that has never been vacuumed or analyzed, `reltuples` is -1, and autovacuum treats that as 0 rows, so the threshold would be just 50 and autovacuum would run during our first wait. After the ANALYZE, `reltuples` is 1000 and the threshold is 250. `SELECT pg_stat_force_next_flush();` publishes this session's counters right away. Without it, they may reach the statistics system only after the sleep, and autovacuum would see different numbers than we expect.
+
 ```sql
 CREATE TABLE orders (id integer PRIMARY KEY, status text NOT NULL);
 INSERT INTO orders SELECT g, 'new' FROM generate_series(1, 1000) AS g;
+ANALYZE orders;                                         -- reltuples = 1000
 UPDATE orders SET status = 'paid' WHERE id <= 250;     -- 250 dead tuples
+SELECT pg_stat_force_next_flush();
 SELECT pg_sleep(8);
 SELECT n_dead_tup, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'orders';
 UPDATE orders SET status = 'paid' WHERE id > 250 AND id <= 300;   -- 300 dead tuples
+SELECT pg_stat_force_next_flush();
 SELECT pg_sleep(12);
 SELECT n_dead_tup, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'orders';
 ```
@@ -493,18 +531,24 @@ SELECT n_dead_tup, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'or
           0 |                1
 ```
 
-At 250 dead tuples, autovacuum did nothing, because the count must pass the threshold. At 300, it ran once and brought the count to 0. (Each session reports its counters with a short delay. In this test, `SELECT pg_stat_force_next_flush();` ran before each read, so the numbers were current.)
+At 250 dead tuples, autovacuum did nothing, because the count must pass the threshold. At 300, it ran once and brought the count to 0.
 
 ### Debugging demonstration: a table is huge, so what now?
 
 Work through these checks in order.
 
-1. **Is it bloat or real data?** Compare `pg_table_size` with the live row count and the average row width. If the file is much bigger than the rows, it is bloat.
+1. **Is it bloat or real data?** Compare `pg_table_size` with the expected size of the live rows (the row count times the average row width). If the file is much bigger than the rows, it is bloat.
 2. **How many dead tuples, and when did autovacuum last run?**
 3. **If dead tuples are high and autovacuum ran, are they not removable?** Run `VACUUM (VERBOSE)` and read `dead but not yet removable`.
 4. **If so, find the holder.** Look for old `backend_xmin` in `pg_stat_activity`, then replication slots and prepared transactions.
 
 ```sql
+-- 1. file size against the size of the live rows (an estimate: no row headers)
+SELECT pg_size_pretty(pg_table_size('ledger')) AS file_size,
+       pg_size_pretty(sum(pg_column_size(l.*))::bigint) AS live_data
+FROM ledger l;
+
+-- 2. dead tuples and autovacuum history
 SELECT relname, n_live_tup, n_dead_tup,
        round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_pct,
        last_autovacuum IS NOT NULL AS ever_autovacuumed
@@ -512,30 +556,60 @@ FROM pg_stat_user_tables
 ORDER BY n_dead_tup DESC
 LIMIT 3;
 
-SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction';
-SELECT slot_name FROM pg_replication_slots;
+-- 4. the holders: open snapshots, replication slots, prepared transactions
+SELECT pid, state, xact_start, age(backend_xmin) AS xmin_age
+FROM pg_stat_activity
+WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid()
+ORDER BY age(backend_xmin) DESC;
+SELECT slot_name, slot_type, active, xmin, catalog_xmin FROM pg_replication_slots;
 SELECT * FROM pg_prepared_xacts;
 ```
 
-```text title="psql output, PostgreSQL 16.14 (the scratch database of this lesson)"
+First the healthy case: the scratch database right after the labs above, with no session open.
+
+```text title="psql output, PostgreSQL 16.14 (healthy: the scratch database of this lesson)"
+ file_size | live_data 
+-----------+-----------
+ 3576 kB   | 312 kB
+
  relname  | n_live_tup | n_dead_tup | dead_pct | ever_autovacuumed 
 ----------+------------+------------+----------+-------------------
- accounts |         11 |          1 |      8.3 | f
- ledger   |      10000 |          0 |      0.0 | f
+ accounts |          6 |          0 |      0.0 | f
  orders   |       1000 |          0 |      0.0 | t
+ ledger   |      10000 |          0 |      0.0 | f
 
- count 
--------
-     0
+ pid | state | xact_start | xmin_age 
+-----+-------+------------+----------
 
- slot_name 
------------
+ slot_name | slot_type | active | xmin | catalog_xmin 
+-----------+-----------+--------+------+--------------
 
  transaction | gid | prepared | owner | database 
 -------------+-----+----------+-------+----------
 ```
 
-Here nothing is wrong: no idle transactions, no slots, no prepared transactions. On a sick system, one of the last three queries returns a row.
+Read it as a worked result. Step 1: `ledger` has a 3576 kB file for about 312 kB of live rows, so it is bloated, about 11 times. That is the leftover of the earlier delete. Step 2: it has no dead tuples now, so the file is stable. Step 4: nothing holds the horizon back. The conclusion is "bloated but healthy". A rewrite would return the space, and nothing is urgent.
+
+Now the sick case. A second session runs `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM orders;` and then does nothing, so it stays `idle in transaction`. Meanwhile one session updates every `ledger` row, and a few other transactions commit.
+
+```text title="the same queries with that session open (steps 2 and 4 only; step 1 is unchanged)"
+ relname  | n_live_tup | n_dead_tup | dead_pct | ever_autovacuumed 
+----------+------------+------------+----------+-------------------
+ ledger   |      10000 |      10000 |     50.0 | f
+ accounts |          6 |          0 |      0.0 | f
+ orders   |       1000 |          0 |      0.0 | t
+
+  pid  |        state        |           xact_start            | xmin_age 
+-------+---------------------+---------------------------------+----------
+ 17732 | idle in transaction | 2026-12-07 20:28:51.77266+03:30 |        4
+```
+
+```text title="VACUUM (VERBOSE) ledger, shortened"
+tuples: 0 removed, 20000 remain, 10000 are dead but not yet removable
+removable cutoff: 807, which was 4 XIDs old when operation ended
+```
+
+Half of the `ledger` rows are dead, VACUUM cannot remove them, and one `idle in transaction` session is four transactions behind. That is the holder. It read a different table (`orders`), and it still blocks `ledger`, because the horizon is shared by the whole database. End it with `SELECT pg_terminate_backend(17732);` or ask its owner to commit. The replication slot query returns no rows here. When it does, `slot_type` tells you which case you have: a physical slot with a non-null `xmin` holds the horizon (through `hot_standby_feedback`), and a logical slot with a `catalog_xmin` bloats the system catalogs and keeps WAL.
 
 ### Alternative implementations
 
@@ -554,7 +628,7 @@ SELECT relname, reloptions FROM pg_class WHERE relname = 'orders';
 
 For a table of 100 million rows, the trigger point falls from about 20 million dead tuples to 1,000,100.
 
-**Rewrite the table once.** `VACUUM FULL ledger` writes a new compact copy of the table and its indexes, then drops the old file. On the `ledger` table (after 5 full updates, 14 MB) it brought the table back to 3544 kB. It holds an `ACCESS EXCLUSIVE` lock the whole time, so no query can read or write the table, and it needs free disk space for the copy. Use it once, in a maintenance window, not as a schedule.
+**Rewrite the table once.** `VACUUM FULL ledger` writes a new compact copy of the table and its indexes, then drops the old file. On the `ledger` table (after 5 full updates, 14 MB, in the Measure bloat lab above) it brought the table back to 3544 kB. It holds an `ACCESS EXCLUSIVE` lock the whole time, so no query can read or write the table, and it needs free disk space for the copy. Use it once, in a maintenance window, not as a schedule.
 
 **Rebuild a bloated index without blocking.** `REINDEX INDEX CONCURRENTLY orders_pkey;` builds a fresh copy of the index and swaps it in without blocking writes (PostgreSQL 12 and later). Plain VACUUM keeps an index from growing without bound, but it cannot always compact it.
 
@@ -578,10 +652,10 @@ This is a simplification. Real pages also hold redirect pointers for updates tha
 
 **What the horizon is.** Each transaction that has a snapshot has an `xmin`: the oldest transaction number it may still need to see. VACUUM takes the smallest such value across the database as the cutoff. Row versions ended before it are safe to remove. This is why one old session blocks cleanup in every table, not only the table it read.
 
-**Why autovacuum is a threshold, not a schedule.** Each backend counts its inserts, updates and deletes and reports them to the statistics system. The autovacuum launcher compares those counts with the formula once per `autovacuum_naptime` and starts a worker for each table above the line. Workers sleep briefly while they work (`autovacuum_vacuum_cost_delay`, 2 ms by default) so they do not saturate the disk.
+**Why autovacuum is a threshold, not a schedule.** Each backend counts its inserts, updates and deletes and reports them to the statistics system. The autovacuum launcher starts a worker in each database about once per `autovacuum_naptime`, and the worker compares those counts with the formula for each table and vacuums the ones above the line. Workers sleep briefly while they work (`autovacuum_vacuum_cost_delay`, 2 ms by default) so they do not saturate the disk.
 
 <Callout type="deeper" title="HOT updates, pruning and fillfactor">
-When an `UPDATE` changes no indexed column, and the new version fits in the same page, PostgreSQL can make a heap-only tuple (HOT). The index needs no new entry. Later, any query that visits the page can prune dead versions inside it, without running VACUUM, and leave a redirect pointer in place of the first slot. When the first demo was run without the index on `balance`, VACUUM left slot 1 as a redirect (`lp_flags = 2`) to slot 6, instead of freeing it. The demo uses an index on `balance` so the update cannot be HOT, and the effect is visible. HOT is why many update-heavy tables bloat less than you expect. Setting a lower `fillfactor` (for example 80) leaves room on each page for HOT updates.
+When an `UPDATE` changes no indexed column, and the new version fits in the same page, PostgreSQL can make a heap-only tuple (HOT). The index needs no new entry. Later, a query that visits the page can prune dead versions inside it, without running VACUUM, and leave a redirect pointer in place of the first slot. This on-access pruning happens only when the page is nearly full: its free space is below the larger of 10% of the page and the room reserved by `fillfactor`. When the first demo was run without the index on `balance`, VACUUM left slot 1 as a redirect (`lp_flags = 2`) to slot 6, instead of freeing it. The demo uses an index on `balance` so the update cannot be HOT, and the effect is visible. HOT is why many update-heavy tables bloat less than you expect. Setting a lower `fillfactor` (for example 80) leaves room on each page for HOT updates.
 </Callout>
 
 <Callout type="deeper" title="Transaction ID wraparound">
@@ -591,7 +665,7 @@ Transaction numbers are 32-bit. After about two billion transactions, an old num
 ## Misconceptions
 
 <Callout type="misconception" title="DELETE frees the disk space">
-`DELETE` only sets `xmax` on the row. The space comes back for reuse after VACUUM, and goes back to the operating system only if it is at the end of the file. In the lab above, deleting 90% of the rows left the file at 3576 kB.
+`DELETE` only sets `xmax` on the row. The space comes back for reuse after VACUUM, and goes back to the operating system only if it is at the end of the file. In the lab above, the file was 3544 kB before the delete, and deleting 90% of the rows followed by VACUUM left it at 3576 kB.
 </Callout>
 
 <Callout type="misconception" title="VACUUM FULL is just a stronger VACUUM, so I can run it every night">
@@ -599,7 +673,7 @@ It is a different operation. It rewrites the whole table under an `ACCESS EXCLUS
 </Callout>
 
 <Callout type="misconception" title="Autovacuum is running, so my table cannot bloat">
-Autovacuum can run and still remove nothing. One old transaction, an unread replication slot or a prepared transaction can hold the horizon. The sign is `dead but not yet removable` in the VACUUM report.
+Autovacuum can run and still remove nothing. One old transaction, a prepared transaction or a replication slot (a physical one with `hot_standby_feedback`) can hold the horizon. The sign is `dead but not yet removable` in the VACUUM report.
 </Callout>
 
 <Callout type="misconception" title="Bloat only hurts disk usage">
@@ -610,8 +684,10 @@ Bloat also hurts speed. A sequential scan reads every page, including pages that
 A few dead tuples are normal. Every update makes one. A healthy table has a small, steady count, which autovacuum clears again and again. The sign of trouble is a count that keeps growing.
 </Callout>
 
-<Callout type="still-confused" title="Follow one slot">
-Pick slot 1 of the account page and follow it. Step 1: it holds the live balance of account 1. Step 2: an UPDATE ends it, and a new version appears elsewhere. The old one is dead but still in the slot. Step 3: VACUUM sees that no open transaction can need it, and marks the slot unused. Step 4: an INSERT takes the slot. If step 3 does not happen, the slot is never reused, and the table must grow instead. If an old transaction is open, step 3 is not allowed, because that transaction might still read the old balance.
+<Callout type="still-confused" title="The horizon as a bookkeeping procedure">
+Forget the pages for a minute and do it with a list. Step 1: write down the `xmin` of every open transaction that holds a snapshot. Step 2: take the smallest number. That is the horizon. Step 3: go through the row versions and remove each one whose `xmax` is set (not 0) and is smaller than the horizon.
+
+Worked check. Open transactions have xmins 776 and 790, so the horizon is 776. Three versions have `xmax` 775, 776 and 0. The version with 775 goes: 775 is below 776, so the transaction that ended it finished before anyone who is still reading started. The version with 776 stays, because 776 is not below the horizon (the reader at 776 might still see it). The version with 0 is live, and stays. Now the transaction at 776 commits. The open xmins are just 790, so the horizon is 790, and the version with `xmax` 776 goes too.
 </Callout>
 
 ## In practice
@@ -640,11 +716,11 @@ Pick slot 1 of the account page and follow it. Step 1: it holds the live balance
 
 ### Security and cost
 
-VACUUM needs ownership of the table (or a role with the right privilege). It does not change data that applications can see. It does use disk and CPU, and the writes also go to the write-ahead log. Autovacuum's cost delay exists to limit that.
+In PostgreSQL 16, VACUUM needs the table owner, the database owner or a superuser. (The `MAINTAIN` privilege and the `pg_maintain` role arrive only in PostgreSQL 17.) It does not change data that applications can see. It does use disk and CPU, and the writes also go to the write-ahead log. Autovacuum's cost delay exists to limit that.
 
 ### When not to bother
 
-A small table that is rewritten rarely, or an insert-only log table, produces almost no dead rows. The defaults are fine. Put your effort on the few tables that are updated many times per row per day.
+A small table that is rewritten rarely produces almost no dead rows, and the defaults are fine. An insert-only log table also makes no dead rows, but it still gets insert-triggered autovacuums (which freeze rows and set visibility-map bits) and wraparound runs, so leave autovacuum on and watch it only at large sizes. Put your effort on the few tables that are updated many times per row per day.
 
 ## Design perspective
 
@@ -663,12 +739,14 @@ The third column is not part of core PostgreSQL. Extensions such as `pg_repack` 
 ```mermaid alt="First check for not-yet-removable dead rows and end the old transaction. Then check autovacuum timing and tune per table. Last, rewrite the table once."
 flowchart TB
   A["Table file is too large"] --> B{"VACUUM VERBOSE shows<br/>dead but not yet removable?"}
-  B -->|yes| C["Find the old transaction,<br/>slot or prepared transaction<br/>and end it"]
+  B -->|yes| C["Find the old transaction,<br/>slot or prepared transaction<br/>and end it (see monitoring)"]
   B -->|no| D{"Autovacuum runs too late?"}
   D -->|yes| E["Lower scale factor<br/>for this table"]
   D -->|no| F{"Size must shrink now?"}
   F -->|yes| G["Rewrite once:<br/>VACUUM FULL or online tool"]
   F -->|no| H["Do nothing. A stable size<br/>is healthy"]
+  click C href "/learn/4-databases/postgres-operations/monitoring/" "Monitoring"
+  click E href "/learn/4-databases/postgres-operations/configuration-basics/" "Configuration basics"
 ```
 
 <Fragment slot="guide">
@@ -681,6 +759,12 @@ flowchart TB
 **Why it is drawn this way.** A decision tree stops people from running `VACUUM FULL` first, which locks the table and often does not fix anything.
 </Fragment>
 </Figure>
+
+### Trade-off: old versions in the heap, or in an undo log
+
+PostgreSQL keeps old row versions in the table itself and removes them later with VACUUM. The alternative is an undo log, used by InnoDB (MySQL) and Oracle: the table holds only the newest version, and old versions live in a separate undo area. Rollback is cheap in an undo design, and there is no VACUUM to tune. The costs are different: the undo area can grow when a long transaction needs old versions, and a reader that needs a version that was already purged can fail (Oracle's `snapshot too old` error). PostgreSQL pays with background cleanup work and bloat. It never fails a reader for that reason.
+
+The architectural impact is on schema design. Keep hot, frequently updated tables narrow, so that each update copies few bytes. Move a column that changes constantly (a counter, a "last seen" time) into its own small table, so that updates of that column do not rewrite wide rows and do not touch the indexes of the rest. Leave `fillfactor` below 100 for tables with HOT-friendly updates. The tools for the cleanup side are in [configuration basics](/learn/4-databases/postgres-operations/configuration-basics/) and [monitoring](/learn/4-databases/postgres-operations/monitoring/).
 
 <Callout type="design" title="The review question">
 "For this table, how many rows are updated or deleted per day, how long does the longest transaction on the system run, and what makes autovacuum start for this table sooner than for an average one?"
@@ -711,7 +795,7 @@ Start with a recall question, then predict, fix and write code. The coding exerc
 
 **Rules.** Keep autovacuum on. Keep transactions short. Tune big tables one by one. Treat `VACUUM FULL` as a rare, planned event.
 
-**Interview questions.** Why does PostgreSQL need VACUUM? Updates and deletes leave old versions that open transactions might still need. Does VACUUM shrink a table? Not normally, it makes space reusable. Why can autovacuum run and bloat grow anyway? A long transaction, an unread replication slot or a prepared transaction holds the horizon. When is the autovacuum threshold a problem? On very large tables, where 20% is a huge number of rows.
+**Interview questions.** Why does PostgreSQL need VACUUM? Updates and deletes leave old versions that open transactions might still need. Does VACUUM shrink a table? Not normally, it makes space reusable. Why can autovacuum run and bloat grow anyway? A long transaction, a prepared transaction or a replication slot with an old `xmin` holds the horizon. When is the autovacuum threshold a problem? On very large tables, where 20% is a huge number of rows.
 
 **Connections.** The [MVCC lesson](/learn/4-databases/transactions/mvcc/) explains the row versions. [Repeatable read](/learn/4-databases/transactions/repeatable-read/) shows why a long transaction keeps a snapshot. The [B-tree indexes lesson](/learn/4-databases/indexing/btree-indexes/) (a later lesson on the sorted index structure) explains the index pages that VACUUM cleans. [Configuration basics](/learn/4-databases/postgres-operations/configuration-basics/) (how to change server settings) shows where the autovacuum settings live.
 

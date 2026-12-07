@@ -383,58 +383,143 @@ Row 1 has `xmax = 744`. That is session A's transaction ID, written into the row
 
 ### Advanced: row-lock modes against each other
 
-Session A holds one row-lock mode on row 1. Session B tries four things, each with `lock_timeout = '300ms'` so it fails fast instead of waiting.
+Session A holds one row-lock mode on row 1. Session B tries four statements, with `lock_timeout = '300ms'` so a blocked statement fails fast instead of waiting. Run the script twice on a fresh `accounts` table: once with `FOR SHARE` in session A, once with `FOR KEY SHARE`. Use two `psql` windows and do the steps in this order.
 
-```text title="Output (PostgreSQL 16.14)"
-=== A holds: FOR SHARE
-B> SELECT id FROM accounts WHERE id = 1 FOR SHARE NOWAIT
-     id
-    ----
-      1
-    (1 row)
-B> SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT
-    ERROR:  could not obtain lock on row in relation "accounts"
-B> UPDATE accounts SET balance = balance + 1 WHERE id = 1
-    ERROR:  canceling statement due to lock timeout
-B> DELETE FROM accounts WHERE id = 1
-    ERROR:  canceling statement due to lock timeout
-=== A holds: FOR KEY SHARE
-B> SELECT id FROM accounts WHERE id = 1 FOR SHARE NOWAIT
-     id
-    ----
-      1
-    (1 row)
-B> SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT
-    ERROR:  could not obtain lock on row in relation "accounts"
-B> UPDATE accounts SET balance = balance + 1 WHERE id = 1
-    UPDATE 1
-B> DELETE FROM accounts WHERE id = 1
-    ERROR:  canceling statement due to lock timeout
+```sql
+-- Step 1, Session A: take one row-lock mode on row 1 and stay open
+BEGIN;
+SELECT id FROM accounts WHERE id = 1 FOR SHARE;         -- second run: FOR KEY SHARE
+
+-- Step 2, Session B: try four statements, one after the other
+SET lock_timeout = '300ms';
+SELECT id FROM accounts WHERE id = 1 FOR SHARE NOWAIT;
+SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT;
+UPDATE accounts SET balance = balance + 1 WHERE id = 1;
+DELETE FROM accounts WHERE id = 1;
+
+-- Step 3, Session A: release the lock
+ROLLBACK;
 ```
 
-This matches the conflict table. `FOR SHARE` allows another `FOR SHARE` but blocks an `UPDATE`. `FOR KEY SHARE` is weaker: it lets an `UPDATE` of a non-key column through (`UPDATE 1`), and blocks only `DELETE` and `FOR UPDATE`. `NOWAIT` means "do not wait; raise an error at once if the lock is taken." It is the per-statement version of `lock_timeout`.
+```text title="Session B's output (PostgreSQL 16.14)"
+=== A holds: FOR SHARE
+ id
+----
+  1
+(1 row)
+
+ERROR:  could not obtain lock on row in relation "accounts"
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while updating tuple (0,1) in relation "accounts"
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while deleting tuple (0,1) in relation "accounts"
+
+=== A holds: FOR KEY SHARE
+ id
+----
+  1
+(1 row)
+
+ERROR:  could not obtain lock on row in relation "accounts"
+UPDATE 1
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while deleting tuple (0,4) in relation "accounts"
+```
+
+The four results in each run belong to the four statements, in order. This matches the conflict table. `FOR SHARE` allows another `FOR SHARE` but blocks an `UPDATE`. `FOR KEY SHARE` is weaker: it lets an `UPDATE` of a non-key column through (`UPDATE 1`), and blocks only `DELETE` and `FOR UPDATE`.
+
+**What does `NOWAIT` mean?** `NOWAIT` makes the statement fail at once, with no waiting at all, if a row it wants is locked. It is not the same as `lock_timeout`, and it differs in two ways. First, `lock_timeout = 0` means "no limit", so the statement waits forever. It does not mean "do not wait". Second, `NOWAIT` applies only to the row locks named in the `FOR` clause. A `SELECT ... FOR UPDATE NOWAIT` still takes its `ROW SHARE` table lock in the ordinary way, and that lock waits if the table is locked in a conflicting mode. Only `LOCK TABLE ... NOWAIT` skips the wait for a table lock.
 
 ### Real world 1: the lost update, and the lock that fixes it
 
-Two clients each subtract from Ana's balance of 100. Client A subtracts 10; client B subtracts 20. Each reads the balance, computes `balance - amount` in the application, and writes the result. The correct final balance is 70. The timing is: B reads, A reads, B writes and commits, A writes and commits.
+Two clients each subtract from Ana's balance of 100. Client A subtracts 10; client B subtracts 20. Each reads the balance, computes `balance - amount` in the application, and writes the result. The correct final balance is 70. The timing is: B reads, A reads, B writes and commits, A writes and commits. Both clients run in `READ COMMITTED`, the default.
+
+The script below is the "client program". It starts two `psql` processes, one per client, and runs the four steps in that order. It needs the `accounts` table from above in your default database (set `PGDATABASE` if needed).
+
+```python title="lost_update.py"
+import subprocess
+import time
+
+
+class Client:
+    """One psql process that stands for one application client."""
+
+    def __init__(self, name):
+        self.name = name
+        self.psql = subprocess.Popen(
+            ["psql", "-X", "-q", "-A", "-t"],  # quiet, unaligned, tuples only
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+
+    def send(self, sql):
+        # \echo marks where this statement's output ends
+        self.psql.stdin.write(sql + ";\n\\echo __END__\n")
+        self.psql.stdin.flush()
+
+    def result(self):
+        lines = []
+        while (line := self.psql.stdout.readline().strip()) != "__END__":
+            lines.append(line)
+        return "\n".join(lines)
+
+    def run(self, sql):
+        self.send(sql)
+        return self.result()
+
+
+def reset():
+    subprocess.run(["psql", "-X", "-q", "-c",
+                    "UPDATE accounts SET balance = 100 WHERE id = 1"], check=True)
+
+
+for read_clause in ["", "FOR UPDATE"]:
+    reset()
+    a, b = Client("A"), Client("B")
+    print("=== read clause:", read_clause or "(none)")
+    read = f"SELECT balance FROM accounts WHERE id = 1 {read_clause}"
+
+    b.run("BEGIN")
+    a.run("BEGIN")
+    b_read = int(b.run(read))                 # step 1: B reads
+    print("B read", b_read)
+    a.send(read)                              # step 2: A reads (may have to wait)
+    time.sleep(0.5)
+    b.run(f"UPDATE accounts SET balance = {b_read - 20} WHERE id = 1")
+    b.run("COMMIT")                           # step 3: B writes and commits
+    a_read = int(a.result())                  # A's read returns now, if it waited
+    print("A read", a_read)
+    a.run(f"UPDATE accounts SET balance = {a_read - 10} WHERE id = 1")
+    a.run("COMMIT")                           # step 4: A writes and commits
+
+    final = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-c",
+        "SELECT balance FROM accounts WHERE id = 1"], capture_output=True, text=True)
+    print("final balance:", final.stdout.strip())
+    a.psql.stdin.close()
+    b.psql.stdin.close()
+```
+
+With an empty read clause, the output is:
 
 ```text title="Without a lock on the read"
 === read clause: (none)
-B: B read 100
-A: A read 100
+B read 100
+A read 100
 final balance: 90
 ```
 
-A overwrote B's change. B's 20 vanished. Now the same program with `SELECT ... FOR UPDATE` as the read:
+A overwrote B's change. B's 20 vanished. The second pass uses `SELECT ... FOR UPDATE` as the read. The steps and their order are exactly the same. Step 2 is different: A's `FOR UPDATE` asks for the row that B has already locked, so it waits. The script sleeps half a second, then B writes and commits, and only then does A's read return.
 
 ```text title="With FOR UPDATE on the read"
 === read clause: FOR UPDATE
-A: A read 100
-B: B read 90
+B read 100
+A read 80
 final balance: 70
 ```
 
-Now A got the row first. B's `FOR UPDATE` waited, then returned A's committed value, 90. B computed 90 - 20 = 70. The lock turned a race into a queue.
+B locked the row first, so B went first. A's `FOR UPDATE` waited, and when B committed it returned B's committed value, 80, not the 100 that was there when A asked. A computed 80 - 10 = 70. The lock turned a race into a queue.
+
+This re-read is `READ COMMITTED` behavior. Under `REPEATABLE READ`, A's waiting `FOR UPDATE` would fail with `could not serialize access due to concurrent update`, and the program would have to retry the transaction. See [Repeatable read](/learn/4-databases/transactions/repeatable-read/).
 
 The simplest fix, when the arithmetic can live in SQL, needs no explicit lock at all:
 
@@ -442,14 +527,28 @@ The simplest fix, when the arithmetic can live in SQL, needs no explicit lock at
 UPDATE accounts SET balance = balance - 20 WHERE id = 1;
 ```
 
-The `UPDATE` takes the row lock itself, and when it has to wait, PostgreSQL re-reads the newest committed row before applying `balance - 20`. We ran this against an open `balance - 10` update from another session. The waiting `UPDATE` finished after the first one committed, and the final balance was 70.
+The `UPDATE` takes the row lock itself, and when it has to wait, PostgreSQL (in `READ COMMITTED`) re-reads the newest committed row before applying `balance - 20`. We ran this against an open `balance - 10` update from another session. The waiting `UPDATE` finished after the first one committed, and the final balance was 70.
 
 ### Real world 2: table locks and the stalled query queue
 
-This reproduces the stepper above on a live server. Session A holds an open read. B runs `ALTER TABLE`. C runs a plain `SELECT`. Then we ask who waits for whom:
+This reproduces the stepper above on a live server. Use four `psql` windows. Each window sets a name first, so the output can say who is who. Run the steps in this order, and give each step a second to take effect before the next.
 
 ```sql
-SELECT a.application_name AS session, a.wait_event_type, a.wait_event,
+-- Step 1, Session A: an open read, then idle
+SET application_name = 'session_a';
+BEGIN;
+SELECT count(*) FROM accounts;
+
+-- Step 2, Session B: waits for A's read lock
+SET application_name = 'session_b';
+ALTER TABLE accounts ADD COLUMN note text;
+
+-- Step 3, Session C: a plain read, which also waits
+SET application_name = 'session_c';
+SELECT * FROM accounts;
+
+-- Step 4, Session D (the observer): who waits for whom?
+SELECT a.application_name AS session, a.state, a.wait_event_type, a.wait_event,
        (SELECT string_agg(b.application_name, ',') FROM pg_stat_activity b
          WHERE b.pid = ANY (pg_blocking_pids(a.pid))) AS blocked_by
 FROM pg_stat_activity a
@@ -460,14 +559,17 @@ SELECT a.application_name AS session, l.mode, l.granted
 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
 WHERE l.relation = 'accounts'::regclass AND a.application_name LIKE 'session_%'
 ORDER BY a.application_name;
+
+-- Step 5, Session A: let everything go
+COMMIT;
 ```
 
-```text title="Output (PostgreSQL 16.14)"
-  session  | wait_event_type | wait_event | blocked_by
------------+-----------------+------------+------------
- session_a | Timeout         | PgSleep    |
- session_b | Lock            | relation   | session_a
- session_c | Lock            | relation   | session_b
+```text title="Output of step 4 (PostgreSQL 16.14)"
+  session  |        state        | wait_event_type | wait_event | blocked_by
+-----------+---------------------+-----------------+------------+------------
+ session_a | idle in transaction | Client          | ClientRead |
+ session_b | active              | Lock            | relation   | session_a
+ session_c | active              | Lock            | relation   | session_b
 (3 rows)
 
   session  |        mode         | granted
@@ -478,14 +580,16 @@ ORDER BY a.application_name;
 (3 rows)
 ```
 
-The first table is the one to remember. Session A is idle in a transaction (here it just sleeps). B waits for A. And C, a plain `SELECT` that conflicts with nothing A holds, waits for B. In the second table, `granted = f` marks the two waiters. After A committed, the `ALTER TABLE` ran and `\d accounts` showed the new `note` column.
+The first table is the one to remember. Session A is `idle in transaction`: it ran `BEGIN` and a query, and now it is waiting for the client to send the next command (`Client` / `ClientRead`). B waits for A. And C, a plain `SELECT` that conflicts with nothing A holds, waits for B. In the second table, `granted = f` marks the two waiters. After A committed (step 5), the `ALTER TABLE` ran and `\d accounts` showed the new `note` column.
+
+If you want A to look different, replace its `SELECT` with `SELECT pg_sleep(600);`. A is then `active` with `Timeout` / `PgSleep`: a long-running statement, not an idle transaction. B and C wait for it in the same way. The decision tree below treats those two cases differently.
 
 ### Debugging demonstration: "my query is stuck"
 
 A procedure, not a guess:
 
-1. **Find the waiting query.** `SELECT pid, wait_event_type, wait_event, state, query FROM pg_stat_activity WHERE wait_event_type = 'Lock';`
-2. **Find who blocks it.** `SELECT pg_blocking_pids(<waiting pid>);` The function returns the process IDs of the sessions it waits behind, including those ahead in the lock queue.
+1. **Find the waiting query.** Look in `pg_stat_activity` for `wait_event_type = 'Lock'`.
+2. **Find who blocks it.** `SELECT pg_blocking_pids(<waiting pid>);` The function returns the process IDs of the sessions it waits behind, including those ahead in the lock queue. The first query under "In practice" does steps 1 and 2 in one go.
 3. **Look at the blocker.** `SELECT pid, state, xact_start, query FROM pg_stat_activity WHERE pid = <blocking pid>;` A `state` of `idle in transaction` is the classic culprit: someone ran `BEGIN` and a statement, then did nothing.
 4. **Decide.** Ask the owner to commit or roll back. If you must, `SELECT pg_cancel_backend(<pid>)` cancels the current query, and `pg_terminate_backend(<pid>)` closes the connection (and rolls back its transaction).
 5. **Prevent it.** Set `lock_timeout`, `idle_in_transaction_session_timeout`, and keep transactions short.
@@ -572,6 +676,12 @@ This is a simplification in two places. First, locks are not only "table" and "r
 
 **How does B wait for a row, then?** When B wants a row that A has locked, B looks at `xmax`, learns A's transaction ID, and takes a heavyweight lock on that transaction ID, which A already holds in exclusive mode. That is the `transactionid` lock you saw in `pg_locks`. When A ends, the lock is released and B wakes. This is why the manual says a process waiting for a row lock "will usually appear in the view as waiting for the permanent transaction ID of the current holder."
 
+**Several waiters on one row.** If B and C both want a row that A has locked, they must not both pile onto A's transaction ID in a random order. So the first waiter, B, takes a heavyweight lock of type `tuple` on that row, then waits on A's transaction ID. C finds B holding the `tuple` lock and waits for that. This orders the waiters. When A ends, B wakes first, finishes, and releases the `tuple` lock, then C follows. In `pg_locks` you see B with a granted `tuple` lock and a waiting `transactionid` lock, and C with a waiting `tuple` lock. We saw exactly this on PostgreSQL 16.14.
+
+**Many shared lockers on one row.** `xmax` has room for one transaction ID. When two transactions hold `FOR SHARE` or `FOR KEY SHARE` on the same row, PostgreSQL stores a **MultiXact** ID in `xmax` instead. A MultiXact is a small record, kept in its own storage, that lists the member transactions and their lock modes. That is what the `multi` column of `pgrowlocks` means. With two `FOR SHARE` sessions on one row, `pgrowlocks` showed `multi = t` and `modes = {Share,Share}`.
+
+**No lock escalation.** Some engines, for example SQL Server, turn many row locks into one table lock when a transaction locks too many rows ("lock escalation"). PostgreSQL never does this. A transaction that locks a million rows still holds a million row locks, and none of them blocks a reader or a writer of another row.
+
 **Why the queue behaves the way it does.** If PostgreSQL granted every compatible request at once, a steady stream of readers could starve an `ACCESS EXCLUSIVE` request forever. So a waiting strong request makes later requests queue behind it. That is fair, and it is also the cause of the "one `ALTER TABLE` freezes everything" incident.
 
 <Callout type="deeper" title="Which statements take row locks without saying so?">
@@ -626,6 +736,12 @@ Two statements wait for each other only if what one needs to keep still is what 
 - **Keep transactions short.** A transaction that waits for a human, a network call or a file upload while holding locks is the usual root cause. `idle_in_transaction_session_timeout` ends such sessions on the server.
 - **Do arithmetic in SQL.** `SET balance = balance - 20` needs no explicit lock and no read round trip.
 - **Lock what you read only when you will write it.** `FOR UPDATE` on a row you will not change slows other writers for nothing.
+
+- **Log slow lock waits.** Set `log_lock_waits = on`. PostgreSQL then writes a log line whenever a statement waits for a lock longer than `deadlock_timeout` (one second by default). You get a record of lock trouble that already ended.
+- **Know what `lock_timeout` covers.** It applies to each lock acquisition attempt separately, not to the statement as a whole. A statement that needs several locks can wait up to `lock_timeout` for each of them. Use `statement_timeout` as well if you need a cap on the total time.
+- **`CREATE INDEX CONCURRENTLY` still waits.** It does not block writers, but it waits for existing transactions before it can finish. A 20-minute report that holds an older snapshot makes the index build wait for those 20 minutes. We saw `wait_event = virtualxid` while it waited. During that wait, writes continue normally.
+
+All settings and outputs in this lesson were checked on PostgreSQL 16.14.
 
 The commands to look at lock trouble on a live server:
 
@@ -721,7 +837,10 @@ Work through them in order: they climb from recall to design. Hints appear one a
 - **Lock queue**: the line of waiting requests on one object. A waiting request blocks later ones that conflict with it.
 - **Read-modify-write**: reading a value, computing in the application, writing back. Needs a lock or an atomic statement.
 - **`lock_timeout`**: the longest a statement waits for a lock before it fails.
-- **`NOWAIT`**: do not wait for the lock; fail at once.
+- **`NOWAIT`**: a modifier of `SELECT ... FOR ...` and `LOCK TABLE`. Fail at once instead of waiting for the row locks (or the table lock) it names. Not the same as `lock_timeout = 0`, which means no limit.
+- **`ACCESS EXCLUSIVE`**: the strongest table lock mode. It conflicts with every mode, including plain reads.
+- **`pg_blocking_pids(pid)`**: a function that returns the process IDs a given session is waiting behind.
+- **`idle in transaction`**: a session state: the client ran `BEGIN` and has sent nothing since. It still holds all its locks.
 
 ### Syntax reference
 
@@ -729,7 +848,7 @@ Work through them in order: they climb from recall to design. Hints appear one a
 |---|---|
 | `SELECT ... FOR UPDATE` | Locks the rows read, mode `FOR UPDATE` |
 | `SELECT ... FOR SHARE` | Locks the rows read, shared mode |
-| `... FOR UPDATE NOWAIT` | Same, but error at once if a row is locked |
+| `... FOR UPDATE NOWAIT` | Same, but error at once if a row is locked (the `ROW SHARE` table lock is still taken the ordinary way) |
 | `LOCK TABLE t IN <mode> MODE [NOWAIT]` | Takes a table lock explicitly; default mode is `ACCESS EXCLUSIVE` |
 | `SET lock_timeout = '2s'` | Fail a statement that waits longer than 2 seconds for a lock |
 | `SELECT pg_blocking_pids(pid)` | Process IDs that a waiting process is blocked behind |
@@ -738,12 +857,11 @@ Work through them in order: they climb from recall to design. Hints appear one a
 
 ### Rules and pitfalls
 
-- Plain `SELECT` takes no row lock and never waits for one.
-- Row and table locks are held until the transaction ends.
 - `ACCESS EXCLUSIVE` is the only table mode that blocks plain reads; a waiting request for it blocks later readers too.
 - Before DDL on a busy table, set `lock_timeout` and be ready to retry.
 - Use `CREATE INDEX CONCURRENTLY` and plain `VACUUM` on live tables.
-- Do not leave transactions open while waiting for something slow.
+
+(The other rules, such as "plain `SELECT` never waits for a row lock" and "locks last until the transaction ends", are in the Misconceptions section.)
 
 ### Interview questions
 
@@ -759,7 +877,7 @@ Next you will use these row locks on purpose: [`FOR UPDATE`, `SKIP LOCKED` and a
 
 ### Other engines, in brief
 
-MySQL's InnoDB engine also locks at the row level (on index records) and uses table-level "intention" locks to coordinate with table locks; consult its manual for the exact rules (we could not fetch that page when checking this lesson, so treat it as a pointer, not a citation). SQLite locks the whole database file for writing, as the code laboratory showed.
+MySQL's InnoDB engine also locks at the row level (on index records) and uses table-level "intention" locks to coordinate with table locks; see the "InnoDB Locking" page of the MySQL 8.4 manual in the references for the exact rules. SQLite locks the whole database file for writing, as the code laboratory showed.
 
 <KeyPoints />
 

@@ -1,0 +1,814 @@
+---
+id: s6/patterns-beyond-gof/lazy-initialization-and-object-pool
+code: "6.09.11"
+title: "Lazy Initialization and Object Pool"
+description: "Choose when to create a resource, implement safe borrowing and return, and diagnose initialization races, exhausted pools, and leaked state."
+stage: 6
+module: patterns-beyond-gof
+slug: lazy-initialization-and-object-pool
+order: 11
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-07
+syllabusItems: [S6-M01-I152, S6-M01-I151]
+prerequisites:
+  - s6/patterns-beyond-gof/service-layer
+related:
+  - s6/patterns-beyond-gof/inversion-of-control
+  - s1/basics/mutability-and-aliasing
+usedLater:
+  - s6/patterns-beyond-gof/event-aggregator
+  - s6/patterns-beyond-gof/resilience-patterns
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [design-patterns, lazy-initialization, object-pool, lifecycle, resource-ownership]
+objectives:
+  - "Distinguish postponing creation from reusing resources across borrowers."
+  - "Implement lazy access that caches empty results and retries after a failed attempt."
+  - "Trace a bounded pool through acquisition, exhaustion, reset, and return."
+  - "Diagnose duplicate initialization and resource leaks on exceptional paths."
+  - "Choose initialization timing, capacity, and cleanup rules for a service."
+mastery:
+  recognize:
+    - "Identify lazy initialization, pooling, or both in a resource lifecycle."
+  explain:
+    - "Explain why a cached value, an idle resource, and a borrowed resource need different rules."
+  implement:
+    - "Implement a lazy getter and a context manager that returns a borrowed object on failure."
+  debug:
+    - "Expose a truthiness-based initialization bug and a missing-return bug with failing tests."
+  design:
+    - "Specify the owner, maximum capacity, exhaustion behavior, reset policy, and shutdown of a pool."
+  evaluate:
+    - "Compare eager construction, lazy construction, and pooling using startup, first-use, memory, and cleanup costs."
+references:
+  - title: "functools — Higher-order functions and operations on callable objects"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/functools.html#functools.cached_property
+    section: "cached_property; comparison with cache and lru_cache"
+    version: "Python 3.13; locking change introduced in 3.12"
+    why: "Documents per-instance cached attributes, deletion, and the absence of an exactly-once concurrency guarantee."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "contextlib — Utilities for with-statement contexts"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/contextlib.html#contextlib.contextmanager
+    section: "contextmanager: yield, exception propagation, and cleanup"
+    version: "Python 3.13"
+    why: "Explains how a generator can surround a with block with acquisition and cleanup."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "threading — Thread-based parallelism"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/threading.html#lock-objects
+    section: "Lock objects; Barrier objects; using locks as context managers"
+    version: "Python 3.13"
+    why: "Defines the lock that protects initialization and the barrier used to reproduce duplicate creation."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "Connection Pooling"
+    author: SQLAlchemy authors
+    type: docs
+    url: https://docs.sqlalchemy.org/en/20/core/pooling.html
+    section: "Connection Pool Configuration; Reset On Return; QueuePool"
+    version: "SQLAlchemy 2.0.59 documentation; API behavior checked against documentation"
+    why: "Shows a production pool combining creation on demand, bounded capacity, and resource-specific reset."
+    free: true
+    offline: true
+    license: "MIT; retain the copyright and permission notice"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "dataclasses — Data Classes"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/dataclasses.html
+    section: "dataclass: eq and __hash__; field: default_factory"
+    version: "Python 3.13"
+    why: "Explains identity-based membership and separate mutable buffers in the renderer example."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-07"
+---
+
+## Why this matters
+
+A reporting service loads a large template before anyone asks for a report. The template is a **resource**: a value or object the service needs to do its work. Waiting until the first request avoids unused setup, but that customer must wait for loading and may encounter a failure. Reusing report workers saves repeated setup, but a forgotten return can leave no worker available, and leftover data can reach the next customer.
+
+## Where it fits
+
+The preceding [Service Layer](/learn/6-design/patterns-beyond-gof/service-layer/) lesson groups application operations behind a common interface. Here we manage the resources those operations need. [Inversion of Control](/learn/6-design/patterns-beyond-gof/inversion-of-control/) introduced ownership of a **lifecycle**, the steps from setup through use to cleanup. We decide when each resource is created and who cleans it up.
+
+Next, an [Event Aggregator](/learn/6-design/patterns-beyond-gof/event-aggregator/) routes events from publishers to interested handlers. Those handlers may also borrow resources. Later, [resilience patterns](/learn/6-design/patterns-beyond-gof/resilience-patterns/) control behavior during failures and overload; a pool's capacity limit is one place that pressure becomes visible.
+
+<Figure caption="Resource lifecycles inside application operations" alt="Service operations lead to resource creation and borrowing, which lead to decisions about overload and failure.">
+```mermaid alt="Service Layer leads to creation timing and borrowing rules, then to handling overload."
+flowchart TB
+  S["Service operation"] -->|needs a resource| L["When is it created?"]
+  L -->|once it exists| P["Who may use it now?"]
+  P -->|demand exceeds supply| R["How does overload behave?"]
+```
+<Fragment slot="guide">
+**Components:** boxes are lifecycle questions inside a service operation. **How information moves:** read downward from demand to overload. **What each step means:** decide creation, borrowing, then excess-demand behavior. **Why it is drawn this way:** a fast constructor alone cannot solve exhaustion. **Simplification:** failure can occur at every step.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a workshop with an expensive engraving machine. Installing it when the first engraving order arrives avoids setup for a workshop that never engraves anything. Keeping the installed machine for later orders avoids repeating that setup. The first customer still waits for installation.
+
+Now imagine the workshop has two machines. A worker checks one out, uses it alone, cleans it, and returns it. A third worker must wait or be turned away while both machines are occupied. Installation on the first order describes **lazy initialization**. Managing the machines for repeated borrowing describes an **object pool**. The workshop could use either policy or both.
+
+In this small example, a report's template is loaded only when its attribute is first read:
+
+```python run title="lazy_template.py"
+from functools import cached_property
+
+class Report:
+    @cached_property
+    def template(self) -> str:
+        print("load template")
+        return "Invoice: {name}"
+
+report = Report()
+print("report created")
+print(report.template.format(name="Ada"))
+print(report.template.format(name="Lin"))
+```
+
+```output
+report created
+load template
+Invoice: Ada
+Invoice: Lin
+```
+
+The first line proves construction did not load the template. The `@cached_property` **decorator** changes how Python uses the method: reading the attribute runs the method and stores its result. The second read uses that saved string. Python's [`cached_property`](https://docs.python.org/3.13/library/functools.html#functools.cached_property) stores this value on each instance; deleting the attribute allows a later read to compute it again.
+
+There is no borrowing or return here. Both report operations read an **immutable** string, a value they cannot change. A **renderer**, an object that produces a report, may instead hold a **mutable** buffer: stored output that its methods can change. Sharing that renderer needs rules about who may change its buffer.
+
+## Core explanation
+
+### Lazy Initialization: defer work, then remember success
+
+Loading the report template at startup is **eager initialization**. Loading it on the first request and keeping the result is **lazy initialization**. The template is a **dependency**, something the report needs to work. A **factory** is a function or other callable that creates or loads a value. Store the factory to defer work; call it to start that work.
+
+Create two `Report` instances and each can load its own template. Each instance owns its saved value. This is the value's **scope**: which instance or part of the application shares it. Lazy creation alone does not make one value shared by the whole program. The first caller waits for loading in this example.
+
+The basic algorithm is:
+
+1. Check whether a successful value has already been stored.
+2. If not, call the factory.
+3. Store the result only after the factory succeeds.
+4. Mark the holder ready and return the stored result.
+
+Suppose loading succeeds but returns an empty string. Testing `if not value` still treats that value as false. This is **truthiness**, Python's rule for interpreting values in conditions. Use a separate readiness flag, or a unique **sentinel** value meaning “not initialized.” Use `None` as that sentinel only when `None` cannot be a valid result.
+
+Our holder leaves readiness false when loading raises an exception. The caller sees the failure, and the next call tries again. This is its failure policy. Set readiness only after the factory returns successfully.
+
+<Callout type="deeper" title="Deeper dive: failure and partial setup">
+Repeated failures mean repeated work. Another policy can remember the failure and reject later calls until an explicit retry. If a factory opens a file and then fails, it must close that file before raising. The holder cannot clean up a resource it never received.
+</Callout>
+
+Suppose the template file changes after the first report. The saved template stays unchanged. **Invalidation** means declaring a saved value unusable so a later access can replace it. For `cached_property`, deleting the saved attribute makes the next read load again. Laziness alone does not detect file changes.
+
+### Object Pool: reuse under a borrowing contract
+
+With two renderers, Ada's report can borrow one while Lin's report uses the other. An **object pool** owns these reusable objects and lends them to callers. Each borrower gets a **lease**, temporary permission to use a resource. In our exclusive pool, only one borrower may use each renderer at a time.
+
+An **idle** resource is available. A **checked-out** resource is currently borrowed. A **bounded pool** sets a maximum number of resources. **Reset** means removing the previous borrower's data and restoring a safe state for reuse.
+
+The pool remains responsible for its renderers. A borrower must return its renderer when work finishes or raises an exception. One renderer cannot be idle and checked out at the same time.
+
+The ordinary lifecycle is:
+
+1. Acquire: remove an idle resource, or create one if the pool's policy allows growth.
+2. Use: let one borrower work with that resource.
+3. Reset: remove state belonging to that borrower and check whether reuse is safe.
+4. Release: make the resource idle again, or discard it if it is broken.
+
+Returning a renderer without clearing its buffer lets the next report read old customer data. Reset clears that data; release makes the renderer available. A broken connection needs replacement instead. Choose cleanup that fits the resource.
+
+If both renderers are borrowed, a third job has no renderer available. This is **pool exhaustion** when the pool has also reached its size limit. Choose whether that job fails immediately or waits up to a deadline. Some pools allow **overflow**, extra resources above their usual size; set a limit on those too. Unlimited extra creation defeats the resource budget.
+
+### Two independent choices
+
+| Design | Creation time | Reuse rule |
+|---|---|---|
+| Eager dependency | During setup | Owner keeps the instance |
+| Lazy dependency | On first access | Owner keeps the successful result |
+| Eager pool | Populate during setup | Borrow, reset, return |
+| Lazy pool | Grow on demand up to a limit | Borrow, reset, return |
+
+A **cache** retains results for later lookup, usually by a key. A pool tracks permission to use reusable resources. A cached immutable template can be read by many callers. A checked-out renderer is unavailable to other borrowers until returned. Neither pattern automatically provides the other's contract.
+
+> Publish a value only after successful creation; lend a resource only when clean and idle, and end every lease with return or discard.
+
+A **context manager** runs entry and exit behavior around a Python `with` block. Our examples use one to acquire a resource on entry and return it on exit. A `finally` clause puts cleanup on both the successful path and the path taken when work raises.
+
+| Intent | Wrong way | Right way |
+|---|---|---|
+| Accept an empty loaded result | Test `if not value` | Track initialization separately |
+| Publish success | Set ready before calling the factory | Set ready after successful construction |
+| Return on failure | Put release after work | Use `finally` or a context manager |
+| Keep a fixed bound | Create an extra object whenever empty | Apply the documented exhaustion policy |
+| Isolate customers | Reuse all previous state | Reset before making the resource idle |
+
+## Diagrams and flows
+
+Trace these states alongside `LazyText.get()` and `RendererPool.borrow()` below. Arrows mark lifecycle transitions, not elapsed time.
+
+<Figure caption="Lazy state: remember success, retry failure" alt="An uninitialized holder starts creation on get. Failure leaves it uninitialized; success stores the value and marks it ready. Later calls reuse the ready value.">
+```mermaid alt="Uninitialized moves to creating, then either back on failure or to ready on success. Ready reuses its value."
+flowchart TB
+  U["Uninitialized: ready = false"] -->|get| C["Creating: call factory"]
+  C -->|failure propagates| U
+  C -->|success, even None| R["Store value; ready = true"]
+  R -->|later get| V["Return saved value"]
+```
+<Fragment slot="guide">
+**Components:** boxes show holder states and operations. **How information moves:** follow `get` through the factory. **What each step means:** failure preserves unreadiness; success records a value independently of truthiness. **Why it is drawn this way:** only successful construction reaches the reuse path. **Simplification:** overlapping calls need the lock shown later; invalidation is omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="Pool state: both job outcomes need cleanup" alt="An idle renderer is acquired exclusively. Whether work succeeds or raises, cleanup resets it before making it idle. Failed reset leads to discard instead.">
+```mermaid alt="Idle leads to leased, then successful or failed work, then reset. Successful reset returns to idle; failed reset requires discard."
+flowchart TB
+  I["Idle: available"] -->|acquire| L["Leased: unavailable"]
+  L --> S["Job succeeds"]
+  L --> E["Job raises"]
+  S --> R["Reset in cleanup"]
+  E --> R
+  R -->|reset succeeds| I
+  R -->|reset fails| D["Discard; report failure"]
+```
+<Fragment slot="guide">
+**Components:** boxes track one pool-owned renderer. **How information moves:** acquisition grants permission; both job outcomes converge on cleanup. **What each step means:** reset precedes availability; failed reset forbids reuse. **Why it is drawn this way:** job success and resource health are separate. **Simplification:** the teaching pool below implements only a non-failing buffer reset, not discard or replacement.
+</Fragment>
+</Figure>
+
+Predict the available count before advancing each step. This fixed pool contains one renderer and fails immediately when empty.
+
+<Stepper title="One resource, one current borrower">
+<Step title="1. Ready to lend">
+
+| Idle | Checked out | Available |
+|---|---|---|
+| Renderer A | None | 1 |
+
+Construction has finished. The pool owns A, but no job has permission to use it yet.
+</Step>
+<Step title="2. First job acquires A">
+
+| Idle | Checked out | Available |
+|---|---|---|
+| None | Renderer A, job 1 | 0 |
+
+Moving A out of the idle collection records the lease. A still exists; it is simply unavailable.
+</Step>
+<Step title="3. Another acquisition fails">
+
+| Idle | Checked out | Available |
+|---|---|---|
+| None | Renderer A, job 1 | 0 |
+
+Job 2 gets `PoolExhausted`. No resource was created or transferred, so the state stays unchanged.
+</Step>
+<Step title="4. First job fails, cleanup returns A">
+
+| Idle | Checked out | Available |
+|---|---|---|
+| Renderer A, reset | None | 1 |
+
+The `finally` path clears A's buffer and ends the lease. The job still failed; cleanup restored capacity, not its result.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All outputs were produced with **CPython 3.13.1**; the four runnable cells also matched on **Pyodide (Python 3.14.2)** in Node. Each block is a complete, independent standard-library program. Thread examples need a local interpreter. Examples and exercise solutions pass **mypy 2.4.1** with `--strict`; passing type checks does not make the deliberately buggy examples correct.
+
+{/* Reviewed 2026-12-07 against docs/review-rubric.md. Seven Python programs, one
+terminal command, two quiz snippets, and the code-reading exercise have matching output.
+Both exercise solutions pass all five tests; each starter fails two tests. The four
+runnable cells also match on Pyodide in Node. Four Mermaid graphs pass grammar parsing
+(DOM label sanitization bypassed; no rendering). Reference URLs and anchors checked.
+SQLAlchemy claims checked against 2.0.59 docs, not a live database. Browser layout,
+interactive controls, site builds, and repository-wide gates were not run under the
+review's resource and edit-scope restrictions. */}
+
+### 1. Minimal: readiness is separate from the value
+
+This loader deliberately fails once, then successfully returns `None`. Predict the number of factory attempts before running it.
+
+```python run title="lazy_text.py"
+from collections.abc import Callable
+
+class LazyText:
+    def __init__(self, factory: Callable[[], str | None]) -> None:
+        self._factory = factory
+        self._ready = False
+        self._value: str | None = None
+
+    def get(self) -> str | None:
+        if not self._ready:
+            value = self._factory()
+            self._value = value
+            self._ready = True
+        return self._value
+
+attempts = 0
+
+def load_optional_text() -> str | None:
+    global attempts
+    attempts += 1
+    if attempts == 1:
+        raise OSError("temporary load failure")
+    return None
+
+text = LazyText(load_optional_text)
+print("before:", attempts)
+try:
+    text.get()
+except OSError:
+    print("first attempt failed")
+print(text.get(), text.get())
+print("attempts:", attempts)
+```
+
+```output
+before: 0
+first attempt failed
+None None
+attempts: 2
+```
+
+**Execution flow.** The exception skips both assignments after the factory call. The next call retries and records success even though its value is `None`. The third call reuses it. Calls here run one after another.
+
+<Callout type="deeper" title="Deeper dive: calls during initialization">
+This holder does not coordinate overlapping calls. Its factory must also avoid calling this holder's `get()` again before returning. Readiness is still false during loading, so such a call would start loading again. The locked version below addresses overlapping calls from different threads.
+</Callout>
+
+**Alternative implementation.** Use `cached_property` for a simple derived attribute, as in the template example. Use an explicit holder when readiness, refresh, or failure behavior needs its own API. Neither version provides resource closing merely by retaining a value.
+
+### 2. Intermediate debugging: find the missing return
+
+A pool seems to lose capacity after a job fails. The strings here are resource labels, which lets us isolate checkout bookkeeping from real resource behavior.
+
+```python run title="missing_return.py"
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+def broken_job(idle: list[str]) -> None:
+    worker = idle.pop()
+    raise ValueError(f"job failed on {worker}")
+    idle.append(worker)  # Deliberate bug: unreachable cleanup.
+
+@contextmanager
+def borrow(idle: list[str]) -> Iterator[str]:
+    worker = idle.pop()
+    try:
+        yield worker
+    finally:
+        idle.append(worker)
+
+broken_idle = ["worker-A"]
+try:
+    broken_job(broken_idle)
+except ValueError:
+    print("broken available:", len(broken_idle))
+
+fixed_idle = ["worker-A"]
+try:
+    with borrow(fixed_idle) as worker:
+        raise ValueError(f"job failed on {worker}")
+except ValueError:
+    print("fixed available:", len(fixed_idle))
+```
+
+```output
+broken available: 0
+fixed available: 1
+```
+
+Debug this in four steps: reproduce one failing job, count resources before and after it, locate every exit between checkout and return, then rerun the failure through the fixed path. A success-only test would miss the leak. Exercise 3 adds a regression test that requires the original exception to remain visible.
+
+The [`contextmanager`](https://docs.python.org/3.13/library/contextlib.html#contextlib.contextmanager) decorator turns a generator function into a context-manager factory. A **generator** can pause at `yield` and resume later. Here, `yield` supplies the worker and pauses while the `with` block runs. A block exception is raised back at that paused point, so `finally` executes. The next pool also clears mutable state before return.
+
+### 3. Advanced: serialize concurrent initialization
+
+Two report requests can both see “not ready” before either finishes loading. This is a **race condition**: the outcome depends on the order in which overlapping operations run. A **process** is a running program; its **threads** are separate instruction sequences sharing that program's memory. A **lock** lets only one cooperating thread at a time enter a protected region. Protect checking, creation, and storing the result together.
+
+A **barrier** makes participating threads wait until all have arrived. This diagnostic factory uses a two-thread barrier to force duplicate creation in a broken holder. Each arrival gets a different number; sorting removes scheduling order from the output. The timeout prevents a broken experiment from waiting forever.
+
+`ThreadPoolExecutor` runs calls in worker threads. Its `map` sends each integer to `read_template`; `list` collects every returned result before printing.
+
+```python title="initialization_race.py"
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+class RacyText:
+    def __init__(self, factory: Callable[[], str]) -> None:
+        self._factory = factory
+        self._ready = False
+        self._value = ""
+
+    def get(self) -> str:
+        if not self._ready:
+            value = self._factory()
+            self._value = value
+            self._ready = True
+            return value
+        return self._value
+
+both_loading = Barrier(2, timeout=5)
+
+def load_template() -> str:
+    arrival = both_loading.wait()  # Neither factory can finish alone.
+    return f"template-{arrival}"
+
+lazy = RacyText(load_template)
+
+def read_template(_: int) -> str:
+    return lazy.get()
+
+with ThreadPoolExecutor(max_workers=2) as executor:
+    results = list(executor.map(read_template, range(2)))
+print(sorted(results))
+```
+
+```output
+['template-0', 'template-1']
+```
+
+**Debugging procedure.** Force the overlap, observe two factory results, then protect the entire readiness decision. Remove the diagnostic barrier for the fix: a correctly serialized factory cannot admit two threads to that barrier. See the [Barrier contract](https://docs.python.org/3.13/library/threading.html#barrier-objects).
+
+Save the fixed program as `locked_lazy.py`. It counts actual construction across eight accesses:
+
+```python title="locked_lazy.py"
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
+
+class LockedLazyText:
+    def __init__(self, factory: Callable[[], str]) -> None:
+        self._factory = factory
+        self._lock = Lock()
+        self._ready = False
+        self._value = ""
+
+    def get(self) -> str:
+        with self._lock:
+            if not self._ready:
+                value = self._factory()
+                self._value = value
+                self._ready = True
+            return self._value
+
+calls = 0
+
+def load_template() -> str:
+    global calls
+    calls += 1
+    return "invoice"
+
+lazy = LockedLazyText(load_template)
+
+def read_template(_: int) -> str:
+    return lazy.get()
+
+with ThreadPoolExecutor(max_workers=4) as executor:
+    results = list(executor.map(read_template, range(8)))
+print("factory calls:", calls)
+print("all equal:", results == ["invoice"] * 8)
+```
+
+```output
+factory calls: 1
+all equal: True
+```
+
+**Execution flow.** Every reader takes the same lock, even after initialization. The first successful call stores the result and marks it ready before releasing the lock. Waiting readers then reuse it. This uses the documented blocking behavior of [`Lock`](https://docs.python.org/3.13/library/threading.html#lock-objects).
+
+<Callout type="deeper" title="Deeper dive: what this lock guarantees">
+Without resets, one successful initialization is retained per holder. Failed attempts can be retried. The lock covers `get()`; it does not protect later changes to a returned object. If the factory calls the same holder's `get()`, it waits on the lock it already holds and cannot finish. Slow loading also delays waiting readers.
+</Callout>
+
+### 4. Real world: a bounded report-worker simulation
+
+An actual renderer may load fonts or start another process. This small renderer uses a list as its working buffer so the lifecycle is observable without external software. The pool eagerly creates its resources, supports sequential callers, rejects extra acquisitions, and clears each buffer before reuse.
+
+```python run title="renderer_pool.py"
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+class PoolExhausted(RuntimeError):
+    pass
+
+@dataclass(eq=False)
+class Renderer:
+    number: int
+    buffer: list[str] = field(default_factory=list)
+
+    def render(self, customer: str) -> str:
+        self.buffer.append(customer)
+        return "report:" + ",".join(self.buffer)
+
+class RendererPool:
+    def __init__(self, size: int) -> None:
+        if size < 1:
+            raise ValueError("size must be positive")
+        self._idle = [Renderer(i) for i in range(1, size + 1)]
+        self._leased: set[Renderer] = set()
+
+    @property
+    def available(self) -> int:
+        return len(self._idle)
+
+    def acquire(self) -> Renderer:
+        if not self._idle:
+            raise PoolExhausted("no renderer available")
+        renderer = self._idle.pop()
+        self._leased.add(renderer)
+        return renderer
+
+    def release(self, renderer: Renderer) -> None:
+        if renderer not in self._leased:
+            raise ValueError("renderer is not checked out here")
+        renderer.buffer.clear()
+        self._leased.remove(renderer)
+        self._idle.append(renderer)
+
+    @contextmanager
+    def borrow(self) -> Iterator[Renderer]:
+        renderer = self.acquire()
+        try:
+            yield renderer
+        finally:
+            self.release(renderer)
+
+pool = RendererPool(1)
+try:
+    with pool.borrow() as first:
+        print("first:", first.render("Ada"))
+        try:
+            pool.acquire()
+        except PoolExhausted:
+            print("extra acquisition: rejected")
+        raise ValueError("report delivery failed")
+except ValueError:
+    print("after failure:", pool.available)
+
+with pool.borrow() as second:
+    print("same renderer:", second is first)
+    print("next:", second.render("Lin"))
+
+try:
+    pool.release(second)
+except ValueError:
+    print("duplicate return: rejected")
+print("final available:", pool.available)
+```
+
+```output
+first: report:Ada
+extra acquisition: rejected
+after failure: 1
+same renderer: True
+next: report:Lin
+duplicate return: rejected
+final available: 1
+```
+
+**Execution flow.** `@dataclass` generates the initializer from the fields. Here, `eq=False` leaves comparison and hashing based on object identity, so the leased set tracks distinct renderer objects. `default_factory=list` gives each renderer its own buffer. These options are documented in [dataclasses](https://docs.python.org/3.13/library/dataclasses.html). The second report contains only Lin because return cleared Ada's state. The delivery failure still reaches the caller.
+
+Use the renderer only inside its borrowing block. Let that block return it. The later identity comparison shows reuse without doing more work on the renderer.
+
+<Callout type="deeper" title="Deeper dive: limits of this teaching pool">
+A raw Python reference can outlive a lease. The membership check rejects foreign and duplicate returns, but an old borrower could still return a resource currently leased to someone else. A stronger API needs a distinct token or wrapper for each lease.
+
+This pool supports sequential callers and a simple buffer reset. It does not implement waiting, thread coordination, or shutdown. If real cleanup fails, discard the resource and record the failure. A new exception in [`finally`](https://docs.python.org/3.13/reference/compound_stmts.html#finally-clause) becomes the exception the caller receives, with the original retained as context. Define how both failures will be reported. Use a maintained pool for database connections.
+</Callout>
+
+## Mental model
+
+**Lazy initialization asks “does it exist yet?” A pool asks “who may use it now?”**
+
+Keep two records: “template loaded?” and “renderer borrowed by whom?” The first tracks successful creation. The second tracks permission to use a resource. This picture simplifies the full lifecycle.
+
+<Callout type="deeper" title="Deeper dive: resources between states">
+A production pool may also track creation, reset, health checks, and closing. A resource in one of those states is unavailable to borrowers, but it still consumes its reserved slot or physical resource budget. Do not count it as spare capacity.
+</Callout>
+
+## How it works underneath
+
+Laziness stores ordinary Python references: a reference to a factory before use, then a reference to its result. Keeping the result reachable keeps it alive. It does not arrange timely closing of external files, connections, or processes. Their owner still needs an explicit shutdown path, including the case where lazy creation never happened.
+
+Inspect the instance with `vars()`, which exposes its attribute dictionary. `cached_property` saves the result under the attribute's name; the next read finds that entry. Deletion removes the entry, not the method on the class.
+
+```python title="inspect_lazy.py"
+from functools import cached_property
+
+class Report:
+    @cached_property
+    def template(self) -> str:
+        print("load")
+        return ""
+
+report = Report()
+print("before:", vars(report))
+report.template
+print("after:", vars(report))
+del report.template
+print("deleted:", vars(report))
+print("reloaded:", repr(report.template))
+```
+
+```text title="Attribute inspection output, CPython 3.13.1"
+before: {}
+load
+after: {'template': ''}
+deleted: {}
+load
+reloaded: ''
+```
+
+**Execution flow.** Even an empty string occupies the attribute entry. This storage behavior is documented; synchronization differs by Python version, as described next.
+
+In an unsynchronized getter, thread A can check “not ready” and begin loading. While A waits for input, thread B can also check “not ready” and load another object. Assigning one result afterwards does not undo the duplicate construction or its side effects. The protected region in `LockedLazyText` covers the whole decision. In Python 3.13, `cached_property` supplies no such exactly-once locking; the old internal lock was removed in 3.12. [`cached_property` documentation](https://docs.python.org/3.13/library/functools.html#functools.cached_property) describes this limitation.
+
+The pool's idle list stores references, not copies of resources. Checkout removes one reference from the available collection and records it in the leased set. Return performs the reverse transfer after reset. In our fixed pool, `idle count + leased count = configured size` at every completed public operation. That equality is an **invariant**, a property the implementation must preserve.
+
+For a growing pool, count resources being created too. With one connection and a limit of two, two callers might both decide to create the last connection. Reserve a slot under the lock before starting creation. On failure, finish cleaning up partial resources before freeing that slot. Exercise 5 traces this mistake.
+
+## Misconceptions
+
+<Callout type="misconception" title="Lazy means the work happens in the background">
+The first caller usually performs or waits for creation. You moved the cost from setup to first use. Background loading is a separate scheduling choice.
+</Callout>
+
+<Callout type="misconception" title="A false value means it has not loaded yet">
+An empty result can be successful. Store readiness separately, or use a sentinel that cannot be a legitimate result. Exercise 2 tests both empty strings and `None`.
+</Callout>
+
+<Callout type="misconception" title="One shared instance is automatically a pool">
+A shared object has no inherent checkout policy. A pool manages reuse and capacity; our exclusive pool also guarantees one current borrower per resource.
+</Callout>
+
+<Callout type="misconception" title="Returning it means the next user gets clean state">
+Return restores availability. Reset removes prior state. The implementation must connect these steps in the correct order, and reject reuse if reset fails.
+</Callout>
+
+<Callout type="misconception" title="More pooled objects always make requests faster">
+More resources consume memory and can overload the downstream service. Shorter borrowing periods or less demand may help more than a larger limit.
+</Callout>
+
+<Callout type="still-confused" title="Keep two small ledgers">
+Write `created? no` beside a lazy holder. After a successful first call, change it to `yes`; subsequent calls keep that entry. A failed attempt leaves it `no` under our retry policy.
+
+For a pool, write each resource in exactly one of two columns: idle or borrowed. Acquisition moves an entry right. Reset and return move it left. Check a pool of one: `(idle, borrowed)` goes `(1, 0) → (0, 1) → (1, 0)` even when work fails. If nothing can move right and growth is forbidden, reject or wait.
+</Callout>
+
+## In practice
+
+Measure **cold access**, the first use requiring setup, separately from **warm access**, reuse after setup. Also record construction failures, acquisition wait time, active leases, and lease duration. A quick startup says little about whether the first real operation will meet its deadline. Record counts and timings, not customer data or credentials.
+
+Size pools across the whole deployment. Four worker processes with a limit of five connections each can hold twenty connections, before any other applications are counted. A per-process limit is not a global budget. Leave capacity for administrative work and failure recovery rather than assigning the entire downstream limit to normal traffic.
+
+Keep leases short. Format request data before borrowing a database connection when possible. Return it before unrelated slow work. Nested acquisition is especially risky: if every caller holds one resource while waiting for a second, nobody may be able to release. This is a **deadlock**, a cycle of waiting that prevents progress.
+
+Before another customer borrows a resource, clear customer identifiers, temporary credentials, and request buffers. On shutdown, stop new acquisitions and close idle resources. Give existing jobs a deadline to finish. Close their returned resources instead of making them available again.
+
+For a local check, save the advanced example under its displayed filename:
+
+```bash title="Terminal: run the local thread example"
+python3 locked_lazy.py
+```
+
+```output
+factory calls: 1
+all equal: True
+```
+
+The command was run on CPython 3.13.1 and uses Python's documented [script invocation](https://docs.python.org/3.13/using/cmdline.html#interface-options). Count actual factory calls and resource returns in tests; timing alone cannot prove lifecycle correctness.
+
+Asynchronous tasks pause at `await` so other tasks can run. Use [task-aware locks](https://docs.python.org/3.13/library/asyncio-sync.html#lock) and pools for them; a blocking thread lock can stall their shared thread. Separate processes also need [separate connection ownership](https://docs.sqlalchemy.org/en/20/core/pooling.html#using-connection-pools-with-multiprocessing-or-os-fork); a Python thread lock cannot coordinate all deployed workers.
+
+Do not pool cheap lists or small data objects without evidence that creation is a problem. The pool adds reset, ownership, and failure paths. Prefer ordinary construction when it is cheap. Prefer eager initialization when a mandatory dependency must be validated before the service accepts work.
+
+## Design perspective
+
+| Choice | Main benefit | Cost or failure moved elsewhere | Suitable situation |
+|---|---|---|---|
+| Fresh object per operation | Simple ownership and disposal | Repeated setup | Cheap, isolated objects |
+| Eager shared dependency | Predictable first use; earlier failure | Startup work and retained memory | Required, safely shareable dependency |
+| Lazy shared dependency | Avoid unused setup | First-use delay and deferred failure | Optional, safely shareable dependency |
+| Bounded pool | Spread setup cost across uses; limit resource use | Waiting or rejection; reset and shutdown | Expensive or scarce reusable resources |
+
+<Figure caption="Choose creation timing and reuse independently" alt="Check setup cost or resource scarcity, then safe reuse and controlled borrowing. Finally choose when creation happens.">
+```mermaid alt="Decision flow selects ordinary creation, safe sharing, or a bounded pool, then eager or lazy setup."
+flowchart TB
+  A{"Costly setup or scarce resource?"} -->|no| B["Create normally"]
+  A -->|yes| C{"Reuse is safe after reset?"}
+  C -->|no| J["Fresh; bound scarce usage"]
+  C -->|yes| D{"Needs exclusive borrowing?"}
+  D -->|yes| E["Consider bounded pool"]
+  D -->|no| F["Consider shared dependency"]
+  E -->|choose timing| G{"Needed before accepting work?"}
+  F -->|choose timing| G
+  G -->|yes| H["Initialize eagerly"]
+  G -->|no| I["Consider lazy creation"]
+```
+<Fragment slot="guide">
+**Components:** diamonds ask questions; rectangles suggest policies. **How information moves:** follow cost, safe reuse, ownership, then timing. **What each step means:** unsafe reuse requires fresh resources while scarcity still requires a limit. **Why it is drawn this way:** timing and borrowing are independent. **Simplification:** measure before choosing capacity.
+</Fragment>
+</Figure>
+
+For the leaves: [ownership and sharing](/learn/1-python/basics/mutability-and-aliasing/) explain fresh versus shared objects; [Inversion of Control](/learn/6-design/patterns-beyond-gof/inversion-of-control/) places creation and cleanup; [resilience patterns](/learn/6-design/patterns-beyond-gof/resilience-patterns/) develop demand limits and rejection. If reuse is unsafe, bound simultaneous operations and close each resource after use instead of pooling it.
+
+### A production example: SQLAlchemy
+
+Set SQLAlchemy 2.0's `QueuePool` to `pool_size=5` and `max_overflow=0`. It opens connections on demand and allows at most five at once in that pool. It starts with none. Here, `pool_size` limits retained connections, and `max_overflow` permits extra connections when all retained ones are borrowed. [Connection Pool Configuration](https://docs.sqlalchemy.org/en/20/core/pooling.html#connection-pool-configuration)
+
+A **transaction** groups database changes so they can be saved together or canceled. On return, the connection and pool normally coordinate **rollback**, which cancels unfinished transaction work. This illustrates both patterns: demand triggers creation, and return prepares the connection for reuse. [Reset On Return](https://docs.sqlalchemy.org/en/20/core/pooling.html#reset-on-return)
+
+<Callout type="deeper" title="Deeper dive: SQLAlchemy limits and reset">
+For positive `pool_size` and nonnegative `max_overflow`, add them to get the pool's simultaneous connection limit. `pool_size=0` and `max_overflow=-1` remove limits; neither means “allow no connections.” Extra connections are closed on return once retained capacity is full. Rollback may leave temporary tables or session state. Such resources need custom reset behavior. [QueuePool](https://docs.sqlalchemy.org/en/20/core/pooling.html#sqlalchemy.pool.QueuePool.__init__)
+</Callout>
+
+At the application boundary, supply a resource provider to the service instead of making every request create its own pool. This centralizes capacity and lifecycle policy. Tests can supply a small deterministic provider that records acquisitions and returns.
+
+<Callout type="design" title="The review question">
+“Who pays for first creation, who has permission to use the object, and what restores a safe state after every exit?” Require explicit answers for failure, exhaustion, and shutdown before adding the pattern.
+</Callout>
+
+## Exercises
+
+Start with classification, then implement and break the lifecycle rules. The last exercise asks for a resource budget and an operating policy, not just a pattern name.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+| Term or operation | Meaning here |
+|---|---|
+| Lazy initialization | Defer creation until need, then retain success |
+| Factory | Callable that constructs or loads a value |
+| Lease | Temporary permission to use a pooled resource |
+| `with pool.borrow() as resource` | Surround use with acquisition and return |
+| `try` / `finally` | Run cleanup when control leaves protected work |
+| Reset | Remove borrower-specific state before reuse |
+| Invalidation | Declare a saved value or resource unusable |
+| Exhaustion | No available resource and no permitted growth |
+
+### Review rules and interview questions
+
+Keep readiness separate from value. Publish only successful construction. Pair every successful acquisition with one return or discard. Reset before making a resource available. Document whether waiting is possible and whether returned references may escape.
+
+1. Why can a lazy getter call its factory twice? Two unsynchronized callers can both see an uninitialized holder; a documented retry after failure is another reason.
+2. Why can a pool of one still leak data? Exclusive borrowing prevents simultaneous use, but omitted reset exposes earlier state to the next borrower.
+3. Does cleanup undo the job? No. Returning a renderer restores capacity; it cannot retract a report already delivered elsewhere.
+
+The earlier [aliasing lesson](/learn/1-python/basics/mutability-and-aliasing/) explains why a retained reference can still mutate a returned resource. The later resilience lesson develops what to do when demand or failure exceeds available capacity.
+
+<KeyPoints />
+
+## Go deeper
+
+The Python references specify the mechanisms used in the code. The SQLAlchemy reference shows why a production pool needs policies beyond a list of idle objects.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Implement a lazy holder that accepts empty results and has an explicit failure policy.
+- Trace successful work, failed work, exhaustion, and reset through one pool without losing or duplicating a resource.
+- Justify creation timing, total capacity, and ownership rules for a concrete service.
+</Checkpoint>
+
+<MasteryChecklist />

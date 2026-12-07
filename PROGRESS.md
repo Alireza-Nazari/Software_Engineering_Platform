@@ -568,3 +568,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 21:18 merged 4 lesson(s): 5-backend/integration-testing/real-database-tests, 5-backend/integration-testing/testcontainers-and-compose, 5-backend/testing-strategy/naming-organization-isolation, 5-backend/testing-strategy/flaky-tests
 
 - 2026-12-07 21:39 merged 2 lesson(s): 6-design/anti-patterns/neglect-anti-patterns, 6-design/anti-patterns/golden-hammer-and-cargo-cult · build ok
+
+- 2026-12-07 23:16 merged 5 lesson(s): 3-systems/network-tools/tcpdump-and-wireshark, 3-systems/http/content-negotiation, 3-systems/network-tools/devtools-and-api-clients, 3-systems/socket-programming/udp-sockets, 3-systems/socket-programming/threaded-server · build FAILED

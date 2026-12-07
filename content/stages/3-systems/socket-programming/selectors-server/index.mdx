@@ -1,0 +1,975 @@
+---
+id: s3/socket-programming/selectors-server
+code: "3.26.04"
+title: "A single-threaded multi-client server with selectors"
+description: "Build a selector-driven TCP server that keeps clients independent, preserves partial writes, bounds output queues, and closes connections correctly."
+stage: 3
+module: socket-programming
+slug: selectors-server
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-08
+syllabusItems: [S3-M04-I079-02]
+prerequisites:
+  - s3/socket-programming/threaded-server
+  - s3/async-io/io-multiplexing
+related: [s3/socket-programming/tcp-client-and-server]
+usedLater:
+  - s3/socket-programming/asyncio-streams-server
+  - s3/socket-programming/http-server-by-hand
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [python, sockets, selectors, event-loop, backpressure, partial-writes]
+objectives:
+  - "Trace how one thread accepts and serves several independent TCP connections."
+  - "Implement per-client state and change selector interests as output queues change."
+  - "Preserve unsent bytes and distinguish would-block, end of stream, and connection errors."
+  - "Bound queued output and drain replies after a client ends its sending direction."
+  - "Evaluate selectors against blocking servers, threads, and asyncio streams."
+mastery:
+  recognize:
+    - "Identify the listener, connected sockets, interest masks, and per-client output queues in the server."
+  explain:
+    - "Explain why read readiness is neither a complete request nor a promise that recv returns data."
+  implement:
+    - "Run the three-client demo and preserve each client's byte stream across partial sends."
+  debug:
+    - "Repair lost output and an idle write-event spin using queue lengths and interest masks."
+  design:
+    - "Specify a queue bound, a read-pause rule, and an EOF cleanup rule for each connection."
+  evaluate:
+    - "Choose a concurrency approach using handler behavior, connection count, and operational complexity."
+references:
+  - title: "selectors — High-level I/O multiplexing"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/selectors.html#classes
+    section: "Classes: SelectorKey, BaseSelector, DefaultSelector"
+    version: "Python 3.13"
+    why: "The API contract for registration, attached state, ready event masks, and unregistering before close."
+    free: true
+    offline: true
+    license: "PSF License Version 2"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "socket — Low-level networking interface"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/socket.html#socket-objects
+    section: "Socket objects: accept, recv, send, sendall, setblocking, shutdown; Notes on socket timeouts"
+    version: "Python 3.13"
+    why: "Checks the exact return values and mode changes on which the connection handler depends."
+    free: true
+    offline: true
+    license: "PSF License Version 2"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Socket Programming HOWTO"
+    author: Gordon McMillan / Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/howto/sockets.html#using-a-socket
+    section: "Using a Socket; Disconnecting; Non-blocking Sockets"
+    version: "Python 3.13 documentation"
+    why: "A second explanation of byte streams, message boundaries, and separate sending and receiving directions."
+    free: true
+    offline: true
+    license: "PSF License Version 2"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "RFC 9293: Transmission Control Protocol (TCP)"
+    author: "Wesley Eddy, editor / IETF"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9293.html#section-3.6.1
+    section: "3.1 Header Format; 3.6.1 Half-Closed Connections"
+    version: "August 2022, STD 7"
+    why: "Separates the kernel's TCP header and connection machinery from the application's byte queues."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions (BCP 78); retain notices when storing the RFC"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "ssl — TLS/SSL wrapper for socket objects"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/ssl.html#notes-on-non-blocking-sockets
+    section: "Notes on non-blocking sockets"
+    version: "Python 3.13"
+    why: "Explains why encrypted connections need more event handling than this plain TCP echo server."
+    free: true
+    offline: true
+    license: "PSF License Version 2"
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+Client A connects and says nothing; client B sends `birch` and expects it back. If a server waits inside A's `recv()`, the operation that reads incoming bytes, B waits too. A **selector** watches many sockets, or communication endpoints, and reports when they are ready for input or output. The server must remember each client's unsent bytes; losing that record can lose replies or waste memory.
+
+## Where it fits
+
+The [threaded server](/learn/3-systems/socket-programming/threaded-server/) keeps each conversation in its own **thread**, a sequence of instructions the operating system schedules. [I/O multiplexing](/learn/3-systems/async-io/io-multiplexing/) means watching several input or output resources in one wait. Here you use that shared wait to build a complete server. Each connection keeps its own unfinished work between turns.
+
+The next lesson uses [asyncio streams](/learn/3-systems/socket-programming/asyncio-streams-server/): reader and writer objects that let a conversation pause while it waits. Later, [HTTP by hand](/learn/3-systems/socket-programming/http-server-by-hand/) adds HTTP, the request-and-response protocol used by the web, on top of **TCP**, Transmission Control Protocol, which carries an ordered stream of bytes.
+
+<Figure caption="From independent threads to explicit connection state" alt="The threaded server and I/O multiplexing feed a selectors server, which leads to asyncio streams and HTTP parsing.">
+
+```mermaid alt="The threaded server and I/O multiplexing feed a selectors server, which leads to asyncio streams and HTTP parsing."
+flowchart TB
+  T["Threaded server"] -->|private state| S["Selectors server"]
+  M["I/O multiplexing"] -->|shared wait| S
+  S -->|manage waiting| A["asyncio streams"]
+  S -->|parse bytes| H["HTTP parsing"]
+```
+
+<Fragment slot="guide">
+
+**Components:** boxes are lessons. **How information moves:** arrows carry prerequisite ideas downward. **What each step means:** combine waiting with private state, then add higher-level tools. **Why it is drawn this way:** selectors bridge thread-based conversations and explicit socket scheduling.
+
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine one clerk helping several customers. Each customer has a tray for unfinished work. A bell panel tells the clerk which customer needs attention. The clerk performs a short piece of work, leaves anything unfinished in that customer's tray, and returns to the panel.
+
+The panel says “check this customer,” not “the whole request is ready.” The clerk is our single thread. The selector is the panel. **Registering** a socket adds it to the panel's watch list. A tray is **per-client state**: data that belongs to one connection and survives between visits. A **handler** is the function that performs one visit when an event reports work to try.
+
+Suppose B sends five bytes, but our next write accepts only two. B's tray is an output **queue**, bytes waiting to be sent in order. It retains the three unsent bytes. The clerk can help C before returning to B. No second clerk is needed because waiting clients do not require continuous attention.
+
+Try removing two bytes from B's tray. A `bytearray` is a changeable sequence of bytes; the slice `[:accepted]` selects its first two bytes. This model needs no network connection:
+
+```python run title="Two private trays"
+pending = {"B": bytearray(b"birch"), "C": bytearray(b"cedar")}
+accepted = 2
+del pending["B"][:accepted]
+print(bytes(pending["B"]))
+print(bytes(pending["C"]))
+```
+
+```output
+b'rch'
+b'cedar'
+```
+
+The deleted bytes are exactly the accepted beginning of B's reply. C's state does not change. The server will apply the same operation using the actual count returned by `send()`.
+
+## Core explanation
+
+### Readiness chooses a turn; state remembers the conversation
+
+When B connects, the server calls `accept()` and receives a new socket just for B. C gets a different socket. The **listening socket** accepts new connections. Each **connected socket** carries one client's bytes. The listener itself never carries the echo, the reply that repeats what the client sent.
+
+If B has sent bytes, the selector can report B as readable. This is **readiness**: a report that an input or output operation can be attempted now. Put the socket in **nonblocking mode** too. While B is silent and has not ended its stream, a read raises `BlockingIOError` instead of waiting. That exception means **would-block**: try again on a later turn.
+
+An **event loop** repeats three jobs: wait for events, call their handlers, then wait again. Our loop has five steps:
+
+1. Register the nonblocking listener for read events.
+2. Ask the selector to wait for registered events.
+3. If the listener is ready, accept a client, explicitly make it nonblocking, and register it with fresh state.
+4. For a connected socket, attempt the indicated reads and writes, then save unfinished work.
+5. Update its interests or remove it, and wait again.
+
+> Try only the reported operations; preserve unfinished work; request only events that can help it progress.
+
+The selector's own wait may block. That is deliberate: the server sleeps when no watched connection needs work. Socket operations inside handlers must not introduce their own waits.
+
+### Interest is different from the returned event
+
+Suppose B has unsent output and can still send input. Request `EVENT_READ | EVENT_WRITE` to watch both directions. This integer is an **interest mask**: each bit, a binary flag, requests one kind of event. `|` combines flags.
+
+The `mask` returned by `select()` lists what is ready on this visit. `mask & EVENT_READ` tests whether its read bit is set. Testing `mask == EVENT_READ` would miss a result containing both bits.
+
+| API | Job in this server |
+|---|---|
+| `DefaultSelector()` | Choose an available platform implementation |
+| `register(sock, events, data=state)` | Watch a new socket and attach its state |
+| `select(timeout)` | Return `(key, mask)` pairs for ready sockets |
+| `key.fileobj`, `key.data` | Recover the socket and its state |
+| `modify(sock, events, data=state)` | Replace interests while retaining the attached state explicitly |
+| `unregister(sock)` | Stop watching before closing the socket |
+
+Use `mask` to choose this visit's operations. Use `key.events` to inspect the registered interests. When calling `modify()`, pass `data=client` again: omitting it replaces the attached state with `None`. [Python's selector API](https://docs.python.org/3.13/library/selectors.html#selectors.BaseSelector)
+
+### Three read outcomes and a fourth failure path
+
+Call `recv(n)` with a positive `n`. It asks for **up to** that many bytes.
+
+| Result | Meaning | State change |
+|---|---|---|
+| Nonempty bytes | Some stream data arrived | Append those bytes to this client's echo queue |
+| `BlockingIOError` | The operation would have to wait now | Keep state and return to the loop |
+| `b""` | **EOF**, end of the incoming stream | Stop reading; finish already queued output |
+| Another connection-related `OSError` | The connection cannot continue under our policy | Unregister and close this client |
+
+EOF is different from temporary silence. A client can **half-close**, ending its sending direction while continuing to receive. In our protocol, the client can send all its input, call `shutdown(SHUT_WR)`, and still collect its echo. An immediate server close at EOF could discard bytes still in the application's queue. [Socket operations](https://docs.python.org/3.13/library/socket.html#socket.socket.recv)
+
+B might send `bi` and then `rch`, while the server reads `birch` in one call. TCP delivers an ordered byte stream. It does not preserve the boundaries between send calls. One send can also require several reads.
+
+Our echo protocol returns the bytes unchanged. For a command protocol, you need **framing**, a rule for finding messages in the stream. For example, end each command with a newline. A **parser** collects bytes and applies that rule to recognize complete commands. [Socket Programming HOWTO](https://docs.python.org/3.13/howto/sockets.html#using-a-socket)
+
+### Output is a debt until send accepts it
+
+Offer `b"birch"` to `send()`. If it returns `2`, keep `b"rch"` for later. Sending all five again would duplicate `bi`. Clearing all five would lose `rch`.
+
+This is a **partial write**: `send()` accepts only a beginning, or **prefix**, of the offered bytes. Delete that prefix. Keep the remaining ending, or **suffix**, in the output queue. If `send()` raises `BlockingIOError`, keep the entire queue. [Python's send contract](https://docs.python.org/3.13/library/socket.html#socket.socket.send)
+
+Watch for write readiness only while output exists. Healthy connections are often writable even when your program has nothing to send. Permanent write interest can therefore make `select()` return continuously: a **busy loop**, which spends CPU repeating work that accomplishes nothing.
+
+| Goal | Common wrong way | Correct rule |
+|---|---|---|
+| Send a reply | Assume one `send()` consumes everything | Remove only the reported prefix |
+| Handle both events | Use `if READ ... elif WRITE` | Test read and write bits independently |
+| Keep clients independent | Share one output buffer | Allocate one buffer per accepted connection |
+| Survive temporary silence | Treat would-block as disconnect | Preserve state and wait again |
+| Finish after EOF | Close immediately | Drain queued output, then close |
+| Sleep when idle | Watch WRITE permanently | Watch WRITE only with queued output |
+
+### Bound what you promise to remember
+
+If B sends quickly but reads replies slowly, B's pending output grows. **Backpressure** means slowing upstream work when downstream work cannot keep up. Here we stop reading B when B's output queue reaches a fixed limit. Once sending creates room, we resume reading.
+
+The example caps each queue at 16 KiB, where one KiB is 1,024 bytes. Each read asks for the smaller of 1,024 bytes and the remaining room. This makes the bound hold even when the queue is almost full. Never call `recv(0)` to enforce the limit: it returns empty bytes without proving peer EOF.
+
+These are the four active states and the final cleanup case:
+
+| Incoming direction | Pending output | Interest |
+|---|---|---|
+| Open | Empty | READ |
+| Open | Nonempty, below limit | READ and WRITE |
+| Open | At limit | WRITE; pause reads |
+| EOF | Nonempty | WRITE; drain |
+| EOF | Empty | None; unregister and close |
+
+The final row is a cleanup action. Do not register an event mask of zero. Keeping the interest calculation in one function makes this rule reviewable and testable.
+
+Backpressure can also expose a protocol deadlock: each side waits for the other to make progress. A client that sends a huge stream before reading any echo can fill both directions’ buffers. The server pauses reads while the client waits to finish sending. Large echo clients must send and receive concurrently, or exchange bounded pieces. The five-byte demo avoids this capacity problem; it is not a template for bulk transfer.
+
+## Diagrams and flows
+
+### One event loop, independent conversations
+
+B sends `birch` while A stays silent. The **kernel**, the part of the operating system that manages sockets, reports B's work to our event loop.
+
+<Figure caption="B makes progress while A remains silent" alt="The loop waits for readiness, finds B, performs one bounded handler visit, stores B's unfinished work, updates interests, and waits again. A has a separate empty queue.">
+
+```mermaid alt="The loop waits for readiness, finds B, performs one bounded handler visit, stores B's unfinished work, updates interests, and waits again. A has a separate empty queue."
+flowchart TB
+  A["A: silent; empty queue"] -.->|READ interest| W["Wait for any ready socket"]
+  B["B: incoming bytes"] -->|readiness| W
+  W -->|ready batch| E["Dispatch B's returned mask"]
+  E -->|call handler| H["Try indicated I/O"]
+  H -->|actual result| Q["Keep B's unsent bytes"]
+  Q -->|derive next work| U["Update interests or close B"]
+  U -->|next turn| W
+```
+
+<Fragment slot="guide">
+
+**Components:** A and B have separate sockets and queues. **How information moves:** the selector returns B’s mask to its handler. **What each step means:** try operations, save their actual results, then update interests. **Why it is drawn this way:** the return arrow makes each visit finite. **Simplification:** READ-only events skip sending; errors close B. A has no event while silent and open.
+
+</Fragment>
+</Figure>
+
+<Figure caption="Application states for one connection" alt="A connection starts reading. Queued bytes add write interest. A full queue pauses reading. EOF drains output before closing. Fatal-error arrows are omitted.">
+
+```mermaid alt="A connection starts reading. Queued bytes add write interest. A full queue pauses reading. EOF drains output before closing. Fatal-error arrows are omitted."
+stateDiagram-v2
+  direction TB
+  [*] --> Reading: accept
+  Reading --> Buffered: read data
+  Buffered --> Reading: queue empty
+  Buffered --> Paused: queue full
+  Paused --> Buffered: sent prefix
+  Paused --> Reading: sent all
+  Reading --> Closed: read EOF
+  Buffered --> Draining: read EOF
+  Draining --> Closed: queue empty
+  Closed --> [*]: unregister and close
+```
+
+<Fragment slot="guide">
+
+**Components:** boxes are application states, not TCP states. **How information moves:** arrows follow receive and send results. **What each step means:** full queues pause reads; sends create room; EOF leaves only draining work. **Why it is drawn this way:** buffered output survives the EOF transition. **Simplification:** a fatal I/O error leads from any active state to cleanup; those arrows are omitted for legibility.
+
+</Fragment>
+</Figure>
+
+Before pressing Next, predict the changed queue and interests. Each table records the state **after** its event.
+
+<Stepper title="Keep the debt visible after every event">
+<Step title="Accept B">
+
+| Client | Pending | EOF | Interest |
+|---|---|---|---|
+| B | empty | false | READ |
+
+Fresh state starts empty. A separate client would get a separate row and buffer.
+</Step>
+<Step title="Read five bytes">
+
+| Client | Pending | EOF | Interest |
+|---|---|---|---|
+| B | `birch` | false | READ + WRITE |
+
+Receiving creates five bytes of output debt. We have not sent a reply yet.
+</Step>
+<Step title="Send accepts two bytes">
+
+| Client | Pending | EOF | Interest |
+|---|---|---|---|
+| B | `rch` | false | READ + WRITE |
+
+Only `bi` leaves the application queue. Another client's event may run next.
+</Step>
+<Step title="Read reports EOF">
+
+| Client | Pending | EOF | Interest |
+|---|---|---|---|
+| B | `rch` | true | WRITE |
+
+Incoming work is over. Three reply bytes are still owed.
+</Step>
+<Step title="Send accepts the remaining three bytes">
+
+| Client | Pending | EOF | Action |
+|---|---|---|---|
+| B | empty | true | unregister, then close |
+
+The application has handed all its output to the socket. Normal TCP close handles the remaining transport work.
+</Step>
+</Stepper>
+
+**Trace caption and reading guide:** each step shows B's state after one event; compare the queue with its interests to see exactly what work remains before advancing.
+
+### Where network headers stop and your state begins
+
+On an Ethernet network, the bytes `birch` travel inside a TCP **segment**, a unit with a header and optional application data. A **header** carries control information before the data. The segment goes inside an **IP** (Internet Protocol) **packet**, which supplies network addresses. That packet goes inside an Ethernet **frame**, which carries it over one link. This wrapping is **encapsulation**.
+
+<Figure caption="The selector watches sockets above the packet layers" alt="Application bytes become TCP segments, IP packets, and link frames. The receiver unwraps these layers into a socket receive queue, which generates readiness for the handler.">
+
+```mermaid alt="Application bytes become TCP segments, IP packets, and link frames. The receiver unwraps these layers into a socket receive queue, which generates readiness for the handler."
+flowchart TB
+  A["Application bytes: birch"] -->|add TCP header| T["TCP segment"]
+  T -->|add IP header| I["IP packet"]
+  I -->|add link header/trailer| F["Ethernet frame"]
+  F -->|receiver unwraps layers| K["Socket receive queue"]
+  K -->|readiness notification| S["Selector"]
+  S -->|dispatch socket| H["Handler calls recv"]
+  K -->|stream bytes| H
+```
+
+<Fragment slot="guide">
+
+**Components:** protocol layers, receive storage, and a handler. **How information moves:** follow encapsulation down to the frame, then delivery into the socket. **What each step means:** the kernel handles headers; the selector reports readiness; `recv()` obtains application **payload** bytes. **Why it is drawn this way:** notification and byte transfer are separate arrows. **Simplification:** segmentation, retransmission, and reassembly are omitted.
+
+</Fragment>
+</Figure>
+
+<Figure caption="A TCP segment's byte ranges, with optional fields grouped" alt="TCP header byte offsets zero through nineteen, optional header bytes, and payload. The application sees payload bytes and does not parse the TCP header.">
+<svg viewBox="0 0 360 425" role="img" aria-label="TCP byte layout" xmlns="http://www.w3.org/2000/svg">
+  <g fill="none" stroke="currentColor">
+    <rect x="10" y="5" width="340" height="415" rx="8" />
+    <path d="M10 65H350 M10 125H350 M10 185H350 M10 245H350 M10 305H350 M10 365H350" />
+  </g>
+  <g fill="currentColor" font-family="sans-serif" font-size="17">
+    <text x="24" y="28">Bytes 0–3</text><text x="24" y="52">Source port | Destination port</text>
+    <text x="24" y="88">Bytes 4–7</text><text x="24" y="112">Sequence number</text>
+    <text x="24" y="148">Bytes 8–11</text><text x="24" y="172">Acknowledgment number</text>
+    <text x="24" y="208">Bytes 12–15</text><text x="24" y="232">Length, reserved, flags, window</text>
+    <text x="24" y="268">Bytes 16–19</text><text x="24" y="292">Checksum | Urgent pointer</text>
+    <text x="24" y="328">Optional: 0–40 bytes</text><text x="24" y="352">Options and padding</text>
+    <text x="24" y="388">Payload</text><text x="24" y="412">Part of the application byte stream</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+
+**Components:** rows group header fields by byte offset. **How information moves:** the receiver reads the header length to locate payload. **What each step means:** read downward from offset zero. **Ports** identify the endpoints within their hosts. Sequence and acknowledgment numbers track byte positions. Flags control the connection; the window advertises receive capacity. The checksum detects corruption, and the urgent pointer marks urgent data when enabled. Optional settings and padding can extend the header. **Why it is drawn this way:** byte ranges separate transport metadata from application data. **Simplification:** rows group fields rather than showing every bit. Our handler never edits these fields. [RFC 9293, Header Format](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.1)
+
+</Fragment>
+</Figure>
+
+For an HTTPS request using HTTP/1.1 or HTTP/2 over TCP, the server's event loop handles one step on the way to a page. **DNS**, the Domain Name System, looks up the server's address. **TLS**, Transport Layer Security, protects the connection with encryption. HTTPS carries HTTP over TLS. **HTML**, HyperText Markup Language, describes the returned document.
+
+<Figure caption="From a URL to painted pixels: where this lesson fits" alt="A URL leads to DNS lookup, a TCP connection, TLS, an HTTP request, server event dispatch, a response, HTML parsing, layout, and painting pixels.">
+
+```mermaid alt="A URL leads to DNS lookup, a TCP connection, TLS, an HTTP request, server event dispatch, a response, HTML parsing, layout, and painting pixels."
+flowchart TB
+  U["Enter URL"] -->|look up hostname| D["DNS address lookup"]
+  D -->|connect to address| T["TCP connection"]
+  T -->|negotiate encryption| E["TLS handshake"]
+  E -->|send encrypted request| Q["HTTP request bytes"]
+  Q -->|socket becomes ready| S["Server event loop and TLS library"]
+  S -->|parse request and generate reply| R["HTTP response bytes"]
+  R -->|browser decrypts and reads HTML| P["Document parsing"]
+  P -->|calculate sizes and positions| L["Layout"]
+  L -->|draw visible content| X["Painted pixels"]
+```
+
+<Fragment slot="guide">
+
+**Components:** connection setup, server work, and browser rendering. **How information moves:** follow one request and response. **What each step means:** resolve an address, establish transport and encryption, exchange HTTP, then render HTML. **Why it is drawn this way:** dispatch is only one part of page loading. **Simplification:** this is one uncached TCP connection; HTTP/3 uses a different transport. Our lab implements only socket waiting and echoing.
+
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="Deeper dive">
+These network diagrams show context, not one packet per send call. The loopback demo stays on this machine and uses no Ethernet cable. A browser may reuse connections, follow redirects, or fetch more resources. The byte-queue rules here apply to our plain TCP server.
+</Callout>
+
+## Code laboratory
+
+The examples target **CPython 3.13**. Native examples, displayed outputs, quiz snippets, and exercise solutions and starters were checked on **CPython 3.13.1 on macOS** using `KqueueSelector` on **2026-12-08**. The displayed outputs come from those runs. Browser Run cells model queues; native sockets require a terminal. Verification covers native CPython; browser execution and other operating systems remain unverified. Running the examples needs only the standard library.
+
+Commands below assume the repository root. The three Python files live beside this lesson. `-B` prevents Python from creating bytecode cache files. The demos terminate automatically and bind only to loopback, the local-machine address `127.0.0.1`; port `0` asks the OS to choose an available port.
+
+### 1. Minimal: register, wait, read, unregister
+
+`socketpair()` supplies two already-connected local sockets. Sending one byte makes the other end readable. Using one byte avoids assuming that a stream read collects a whole multi-byte send. The zero-timeout calls are deliberate before-and-after probes, not the idle strategy of a server.
+
+```python title="ready_once.py — native Python"
+"""One readiness notification, using native Python 3.13."""
+
+import selectors
+import socket
+
+
+def main() -> None:
+    reader, writer = socket.socketpair()
+    with reader, writer, selectors.DefaultSelector() as selector:
+        reader.setblocking(False)
+        selector.register(reader, selectors.EVENT_READ, data="reader")
+        print("before:", len(selector.select(timeout=0)))
+        writer.sendall(b"h")
+        events = selector.select(timeout=1)
+        assert len(events) == 1
+        key, mask = events[0]
+        print("ready:", key.data, bool(mask & selectors.EVENT_READ))
+        print("received:", reader.recv(1))
+        print("after:", len(selector.select(timeout=0)))
+        selector.unregister(reader)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+python3 -B content/stages/3-systems/socket-programming/selectors-server/ready_once.py
+```
+
+```output
+before: 0
+ready: reader True
+received: b'h'
+after: 0
+```
+
+**Execution flow.** Registering records interest; the writer then queues bytes; `select()` identifies the reader; `recv()` consumes the bytes. Removing the registration before the sockets close keeps their lifetimes explicit. The tiny blocking writer is a test fixture, outside any server handler.
+
+### 2. Intermediate: calculate the next interests
+
+Use a small limit of four bytes to make every case visible. This model uses symbolic flags so it also runs without native sockets.
+
+```python run title="Interest follows unfinished work"
+READ, WRITE = 1, 2
+
+def wanted(pending: bytes, eof: bool, limit: int) -> int:
+    mask = 0
+    if not eof and len(pending) < limit:
+        mask |= READ
+    if pending:
+        mask |= WRITE
+    return mask
+
+for pending, eof in [(b"", False), (b"hi", False), (b"full", False),
+                     (b"hi", True), (b"", True)]:
+    print(wanted(pending, eof, 4))
+```
+
+```output
+1
+3
+2
+2
+0
+```
+
+**Execution flow.** The outputs correspond to idle, buffered, full, draining, and finished. `3` combines the two flags. A zero result tells the caller to close; it is not passed to `register()` or `modify()`.
+
+Before opening the full server, predict the mask after removing one byte from the full queue. It becomes `3`: space permits reading again while output still requires writing. This is the complete backpressure policy expressed in a small function.
+
+### 3. Advanced: a complete server with bounded state
+
+Read `Client` first, then `interest()`, `flush_once()`, `service()`, and `step()`. `Client` is a **dataclass**: Python generates its initialization method from its fields. `field(default_factory=bytearray)` creates a fresh buffer for every client. B and C must never share the same mutable queue.
+
+`EchoServer` owns all accepted sockets. `step()` performs one wait and dispatches its returned events. The final `demo()` drives that server and three clients in one thread, so running this file starts a finite experiment rather than leaving a process running.
+
+```python title="selectors_echo.py — native Python"
+"""Bounded byte echo server and finite, single-threaded loopback demonstration."""
+
+import selectors
+import socket
+import time
+from dataclasses import dataclass, field
+
+READ = selectors.EVENT_READ
+WRITE = selectors.EVENT_WRITE
+CHUNK = 1024
+LIMIT = 16 * 1024
+MAX_CLIENTS = 32
+
+
+@dataclass
+class Client:
+    pending: bytearray = field(default_factory=bytearray)
+    eof: bool = False
+
+
+def interest(client: Client) -> int:
+    mask = 0
+    if not client.eof and len(client.pending) < LIMIT:
+        mask |= READ
+    if client.pending:
+        mask |= WRITE
+    return mask
+
+
+def flush_once(sock: socket.socket, pending: bytearray) -> int:
+    if not pending:
+        return 0
+    try:
+        sent = sock.send(pending)
+    except BlockingIOError:
+        return 0
+    if sent == 0:
+        raise ConnectionError("send made no progress")
+    del pending[:sent]
+    return sent
+
+
+class EchoServer:
+    def __init__(self) -> None:
+        self.selector = selectors.DefaultSelector()
+        try:
+            self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            self.selector.close()
+            raise
+        self.clients: dict[socket.socket, Client] = {}
+        self.closed = False
+        try:
+            self.listener.bind(("127.0.0.1", 0))
+            self.listener.listen(32)
+            self.listener.setblocking(False)
+            self.selector.register(self.listener, READ, data=None)
+        except BaseException:
+            self.listener.close()
+            self.selector.close()
+            raise
+
+    @property
+    def address(self) -> tuple[str, int]:
+        host, port = self.listener.getsockname()
+        return str(host), int(port)
+
+    def accept_one(self) -> None:
+        try:
+            sock, _ = self.listener.accept()
+        except (BlockingIOError, ConnectionAbortedError):
+            return
+        if len(self.clients) >= MAX_CLIENTS:
+            sock.close()
+            return
+        try:
+            sock.setblocking(False)
+            client = Client()
+            self.selector.register(sock, READ, data=client)
+            self.clients[sock] = client
+        except BaseException:
+            sock.close()
+            raise
+
+    def drop(self, sock: socket.socket) -> None:
+        try:
+            self.selector.unregister(sock)
+        finally:
+            self.clients.pop(sock)
+            sock.close()
+
+    def service(self, sock: socket.socket, client: Client, mask: int) -> None:
+        try:
+            if mask & READ and not client.eof and len(client.pending) < LIMIT:
+                room = min(CHUNK, LIMIT - len(client.pending))
+                try:
+                    chunk = sock.recv(room)
+                except BlockingIOError:
+                    pass
+                else:
+                    if chunk:
+                        client.pending.extend(chunk)
+                    else:
+                        client.eof = True
+            if mask & WRITE and client.pending:
+                flush_once(sock, client.pending)
+        except OSError:
+            # A failed connection must not stop other clients.
+            self.drop(sock)
+            return
+        wanted = interest(client)
+        if wanted:
+            self.selector.modify(sock, wanted, data=client)
+        else:
+            self.drop(sock)
+
+    def step(self, timeout: float = 0.1) -> None:
+        for key, mask in self.selector.select(timeout):
+            sock = key.fileobj
+            assert isinstance(sock, socket.socket)
+            if key.data is None:
+                self.accept_one()
+            else:
+                assert isinstance(key.data, Client)
+                self.service(sock, key.data, mask)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        for sock in list(self.clients):
+            self.drop(sock)
+        self.selector.unregister(self.listener)
+        self.listener.close()
+        self.selector.close()
+        self.closed = True
+
+
+def demo() -> None:
+    server = EchoServer()
+    peers: list[socket.socket] = []
+    try:
+        for _ in range(3):
+            peers.append(socket.create_connection(server.address, timeout=2))
+        deadline = time.monotonic() + 5
+        while len(server.clients) < 3:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("accept deadline")
+            server.step()
+
+        # A stays silent while B and C both exchange bytes.
+        for peer, payload in zip(peers[1:], (b"birch", b"cedar"), strict=True):
+            peer.sendall(payload)
+            peer.shutdown(socket.SHUT_WR)
+            peer.setblocking(False)
+        received = [bytearray(), bytearray()]
+        done: set[int] = set()
+        while len(done) < 2:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("echo deadline")
+            server.step()
+            for index, peer in enumerate(peers[1:]):
+                if index in done:
+                    continue
+                try:
+                    chunk = peer.recv(CHUNK)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    received[index].extend(chunk)
+                else:
+                    done.add(index)
+        assert received == [b"birch", b"cedar"]
+        assert len(server.clients) == 1
+        print("B:", received[0].decode("ascii"))
+        print("C:", received[1].decode("ascii"))
+        print("A stayed connected while B and C finished")
+
+        peers[0].shutdown(socket.SHUT_WR)
+        while server.clients:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("cleanup deadline")
+            server.step()
+        print("remaining clients:", len(server.clients))
+    finally:
+        for peer in peers:
+            peer.close()
+        server.close()
+
+
+if __name__ == "__main__":
+    demo()
+```
+
+**Execution flow.** The listener uses `data=None` as its identifying marker. Each connected socket uses its own `Client`. A handler attempts at most one bounded read and one write on each visit, then recalculates interest. Accepting one client per listener event similarly limits work per visit.
+
+Suppose an event contains only READ. Receiving bytes adds output, but it does not change this event's mask. The handler enables WRITE and sends on a later visit. When an event contains both bits, two independent `if` statements handle both directions.
+
+`service()` closes one client after an `OSError`, such as `BrokenPipeError` when sending to a broken connection. The loop can then serve the other clients.
+
+<Callout type="deeper" title="Deeper dive">
+The error policy belongs to this example. Unexpected listener or accept failures stop the demo; a service needs a policy for resource exhaustion too. Programming errors still escape. The caller's `finally` closes resources when the demo exits. Do not hide every exception and continue with state you no longer trust.
+</Callout>
+
+**Common mistake.** Replacing `flush_once()` with `sendall()` loses the explicit progress count. On a nonblocking socket, `sendall()` may raise after sending some data without telling you how much succeeded. The server needs `send()` so it can retain the correct suffix. [sendall documentation](https://docs.python.org/3.13/library/socket.html#socket.socket.sendall)
+
+### 4. Real world: prove a silent client cannot hold up others
+
+Run the complete experiment:
+
+```bash
+python3 -B content/stages/3-systems/socket-programming/selectors-server/selectors_echo.py
+```
+
+```output
+B: birch
+C: cedar
+A stayed connected while B and C finished
+remaining clients: 0
+```
+
+B and C send distinct payloads and half-close. A remains connected without sending until both finish. The client harness accumulates bytes across reads and recognizes completion only at EOF. It prints results in a fixed order, independent of which client becomes ready first.
+
+The **harness**, the code driving the experiment, uses one five-second deadline for all dispatch phases. Connection setup and the tiny setup sends have two-second timeouts. Server handlers use nonblocking sockets. `close()` removes registrations and releases both sockets and selector resources.
+
+### 5. Debugging demonstration: the missing suffix
+
+Short sends are difficult to force with tiny local traffic. Model a sender that accepts exactly two bytes to reproduce the bookkeeping bug every time. The first implementation below is intentionally wrong.
+
+```python run title="Reproduce and repair a short-send bug"
+def simulated_send(data: bytearray) -> int:
+    return min(2, len(data))
+
+broken = bytearray(b"birch")
+sent = simulated_send(broken)
+broken.clear()  # BUG: forgets bytes the sender did not accept.
+print("broken:", bytes(broken))
+
+fixed = bytearray(b"birch")
+sent = simulated_send(fixed)
+del fixed[:sent]
+print("fixed:", bytes(fixed))
+```
+
+```output
+broken: b''
+fixed: b'rch'
+```
+
+Diagnose a missing reply in three steps:
+
+1. Record queue length before sending, the accepted count, and queue length afterward. Five minus two must leave three.
+2. Force a short send in a test. Fix the code until it retains exactly the unsent suffix.
+3. Force `BlockingIOError`. Verify that every byte remains queued.
+
+Counts are enough for this diagnosis; you do not need to log message contents.
+
+For an idle CPU spin, inspect interests and queue lengths together. If a connection repeatedly returns writable with zero pending bytes, remove WRITE interest there. If READ repeats and `recv()` returns empty bytes, check that EOF removes READ interest. Sleeping briefly inside either loop hides the faulty state transition.
+
+**Alternative implementations.** Handlers can live in per-connection objects instead of this central method, or callbacks can be stored in `key.data`. Both still need private buffers, partial-write accounting, interest changes, and cleanup. The representation changes; the obligations do not.
+
+## Mental model
+
+> Readiness gives a connection a turn. Its state tells you what you still owe it.
+
+Keep a queue of unsent bytes and a flag saying whether incoming work is finished. Change interests whenever those facts change.
+
+If the server still owes B three bytes when its handler returns, those bytes must be in B's queue. Otherwise, the next visit cannot finish the reply. The tray model simplifies a real protocol: its state may also need a partial request and a deadline.
+
+## How it works underneath
+
+After `send()` accepts `bi`, those two bytes leave `Client.pending`. They enter the kernel's networking buffers, storage used to hold bytes during transport. The remaining `rch` stays in Python memory. In the other direction, `recv()` takes incoming bytes from the kernel into Python. Readiness tells us when to try these transfers.
+
+On Unix, a **file descriptor** is an integer identifying an open resource in a process. The selector associates descriptors with Python sockets and their attached state. `DefaultSelector` chose kqueue on the verified macOS machine; Linux commonly uses epoll. These are operating-system event notification interfaces, hidden behind the shared selector API. The prerequisite covers their differences. [DefaultSelector](https://docs.python.org/3.13/library/selectors.html#selectors.DefaultSelector)
+
+If a handler reads only 1,024 bytes and more input remains, a later wait can report that socket again. The standard selector implementations use **level-triggered readiness**: an interest remains reportable while its condition holds. This lets our handler stop after one bounded read and return for another turn. The [CPython 3.13.1 implementation](https://raw.githubusercontent.com/python/cpython/v3.13.1/Lib/selectors.py) registers epoll and kqueue without edge-trigger flags. Here is a native probe; it intentionally leaves the byte unread between two waits.
+
+
+```python title="Observe persistent readiness — native Python"
+import selectors
+import socket
+
+reader, writer = socket.socketpair()
+with reader, writer, selectors.DefaultSelector() as selector:
+    reader.setblocking(False)
+    selector.register(reader, selectors.EVENT_READ)
+    writer.sendall(b"x")
+    print("backend:", type(selector).__name__)
+    print("first wait:", len(selector.select(timeout=1)))
+    print("still unread:", len(selector.select(timeout=1)))
+    print("consumed:", reader.recv(1))
+    print("after read:", len(selector.select(timeout=0)))
+    selector.modify(reader, selectors.EVENT_WRITE)
+    print("writable, no reply queued:", len(selector.select(timeout=1)))
+    selector.unregister(reader)
+```
+
+```text title="Observed readiness, CPython 3.13.1 on macOS"
+backend: KqueueSelector
+first wait: 1
+still unread: 1
+consumed: b'x'
+after read: 0
+writable, no reply queued: 1
+```
+
+**Execution flow.** Waiting does not consume input; reading does. Writability says nothing about whether our application has output ready. Backend names vary by OS; this is observed behavior on the stated version, not a promise of a particular event order across clients.
+
+<Callout type="deeper" title="Deeper dive">
+A custom **edge-triggered** interface reports changes in readiness instead of continually reporting a ready condition. Such an interface may require reading until would-block, or explicitly arranging another turn. This server uses `DefaultSelector` without custom edge-trigger settings. Do not transfer its stopping rule to a different notification API without checking that API's contract.
+</Callout>
+
+There is no thread secretly created for every registered socket. While the loop waits, the kernel can schedule other processes. When it returns, Python runs our handlers one after another. This supports **concurrency**, overlapping progress among conversations, but does not execute their Python handlers in parallel.
+
+When B stops reading replies, our output queue can fill. Pausing reads then lets the server's kernel receive buffer fill too. TCP can advertise less room to B, which slows B's sending. Bytes already buffered or traveling still take space. The 16 KiB limit counts only pending application payload.
+
+An empty `pending` queue means TCP accepted our output. It does not prove that B read or saved it. For example, a file-transfer application needs a separate reply confirming that the receiver saved the file. A half-closed TCP connection can still carry that reply in its open direction. [RFC 9293, Half-Closed Connections](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.6.1)
+
+## Misconceptions
+
+<Callout type="misconception" title="A readable socket contains a complete request">
+It may contain one byte, several requests' bytes, EOF, or an error. Readiness chooses when to try an operation; your framing rule decides when a request is complete.
+</Callout>
+
+<Callout type="misconception" title="A writable socket will accept my entire reply">
+It may accept only a prefix. Preserve the suffix and retry on another visit. Write readiness does not replace checking the return count.
+</Callout>
+
+<Callout type="misconception" title="Nonblocking means I should keep retrying immediately">
+Immediate retries can waste an entire CPU. Would-block means return to the shared wait with the relevant interest still enabled.
+</Callout>
+
+<Callout type="misconception" title="EOF means I cannot send anything back">
+EOF ends incoming bytes. The peer may still be receiving, so finish the queued response unless an error or your protocol's policy requires an abort.
+</Callout>
+
+<Callout type="misconception" title="One thread makes all handlers safe and fast">
+An expensive calculation or blocking database call still stops every connection's progress. One owner simplifies state changes, but handlers need limits on work and memory.
+</Callout>
+
+<Callout type="still-confused" title="Use a debt ledger">
+Write two columns: incoming work finished, and reply bytes owed. Start with `false` and zero. Receiving three bytes adds three to the debt. Sending two subtracts two. EOF changes the flag to `true`, but the debt remains one. Close only after that final byte is accepted. A would-block event changes neither column. This ledger gives the same answer regardless of how packets or events are grouped.
+</Callout>
+
+## In practice
+
+Run the supplied checks after changing the example:
+
+```bash
+python3 -B content/stages/3-systems/socket-programming/selectors-server/test_echo.py
+```
+
+```output
+18 checks passed
+```
+
+The checks cover short writes, would-block, combined events, a full queue, EOF draining, connection failures, admission limits, and cleanup. They also run the three-client experiment and a 64 KiB exchange whose client interleaves sends and reads. Different send/read chunk sizes check stream reconstruction without assuming message boundaries. Startup allocation failure must also release the selector. Forced outcomes exercise paths that tiny local messages might never trigger. Test peers use timeouts or monotonic deadlines so a missing reply fails instead of hanging.
+
+Optional type check, verified with **mypy 2.4.1** installed: `--strict` enables its additional checks; `--cache-dir=/dev/null` disables disk caching on macOS and Unix. This checks the three native files. The queue models and exercise code were checked separately too; the debugging starter is intentionally wrong in behavior.
+
+```bash
+python3 -B -m mypy --strict --cache-dir=/dev/null content/stages/3-systems/socket-programming/selectors-server
+```
+
+```output
+Success: no issues found in 3 source files
+```
+
+**Performance.** Bound the time spent in each handler. With 100 ready clients and one millisecond of work per handler, a pass already needs about 100 milliseconds of handler work before waiting again. This arithmetic explains why a single slow handler increases everyone else's latency, even with an efficient selector.
+
+**Memory.** The server admits at most 32 clients. At 16 KiB each, pending payloads total at most 512 KiB. Python objects and socket buffers use extra memory. Set a budget for each client and the whole service. The **listen backlog** holds connections waiting to be accepted; `MAX_CLIENTS` separately limits admitted clients.
+
+**Operations.** `step(0.1)` asks the selector to wait up to 0.1 seconds for events, letting the demo check its deadline while idle. Scheduling and handler work can add delay. A service can wait until its nearest deadline or indefinitely with an explicit wakeup socket. A silent client can hold a slot forever in this server. Add an idle deadline and a deadline for sending queued output. The demo's overall deadline is only a test limit. Use a **monotonic clock**, one that does not go backward or jump when the wall clock changes, to measure elapsed time. Track connections, queued bytes, rejections, and time spent away from the event loop.
+
+**Security.** This local echo protocol does not authenticate callers or encrypt bytes. Before exposing a service, define who can connect, how much input it accepts, and what happens when capacity runs out. Use an established TLS networking stack for encrypted traffic.
+
+<Callout type="deeper" title="Deeper dive">
+A nonblocking TLS write may need to read protocol data before it can continue. A TLS read may need to write. Simply wrapping this server's sockets in TLS would require different event handling. [Python's nonblocking TLS notes](https://docs.python.org/3.13/library/ssl.html#notes-on-non-blocking-sockets) explain the additional states.
+</Callout>
+
+**When not to bother.** A sequential blocking client is simpler for a one-off exchange. A modest server built around blocking libraries may fit a bounded thread pool better. Use raw selectors when you need to understand or control socket scheduling, or when integrating a small protocol where its explicit state remains manageable.
+
+## Design perspective
+
+| Approach | Waiting and state | Strength | Cost to account for |
+|---|---|---|---|
+| Sequential blocking server | One conversation on the call stack | Smallest implementation | A slow client delays later clients |
+| Thread per connection | Separate stack per conversation | Straight-line handlers and blocking libraries | Thread resources, shared-state coordination, admission limits |
+| Selectors | One wait; explicit state per socket | Direct control and many mostly idle connections | Manual buffers, deadlines, lifecycle handling |
+| asyncio streams | Conversations pause around reader/writer operations | Less manual socket bookkeeping | Blocking work still stalls the loop; limits still matter |
+
+<Figure caption="Choose using handler behavior before connection count" alt="For one exchange use blocking I/O. For several clients with blocking dependencies consider bounded threads. Otherwise choose asyncio streams unless direct socket event control is needed, in which case use selectors.">
+
+```mermaid alt="For one exchange use blocking I/O. For several clients with blocking dependencies consider bounded threads. Otherwise choose asyncio streams unless direct socket event control is needed, in which case use selectors."
+flowchart TB
+  A{"Only one exchange at a time?"} -->|yes| B["Blocking I/O"]
+  A -->|no| C{"Handlers require blocking libraries?"}
+  C -->|yes| D["Bounded threads; measure capacity"]
+  C -->|no| E{"Need direct event control?"}
+  E -->|yes| F["Selectors and explicit state"]
+  E -->|no| G["asyncio streams"]
+```
+
+<Fragment slot="guide">
+
+**Components:** questions lead to concurrency choices. **How information moves:** follow yes/no arrows. **What each step means:** choose a starting design from dependency behavior and control needs. **Why it is drawn this way:** connection count alone cannot decide. **Simplification:** measure capacity before committing. Leaves: [blocking I/O](/learn/3-systems/socket-programming/tcp-client-and-server/), [threads](/learn/3-systems/socket-programming/threaded-server/), [selectors](#code-laboratory), or [asyncio streams](/learn/3-systems/socket-programming/asyncio-streams-server/).
+
+</Fragment>
+</Figure>
+
+Suppose a worker saves B's command to a database. Have it return the result to the event loop, which appends B's reply. The worker must not edit B's queue or selector registration itself. One thread then owns all connection changes, making their order easier to follow.
+
+<Callout type="deeper" title="Deeper dive">
+A busier service might pause reads at 16 KiB and resume only below 8 KiB. This is **hysteresis**: different pause and resume thresholds prevent repeated switching near one boundary. It needs a remembered paused flag as well as a hard queue cap. Add that state when measurements show frequent interest changes. Our single threshold keeps the first policy small.
+</Callout>
+
+<Callout type="design" title="The review question">
+For every return from a handler, where is unfinished work stored, what event will resume it, and what bounds its memory and lifetime? Apply this question to ordinary output, EOF, backpressure, and failures separately.
+</Callout>
+
+## Exercises
+
+Start with the event classification, then write the interest calculation and repair partial-write accounting. The final design exercise adds operating limits that the learning server deliberately leaves for you to specify.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain.** A selector reports readiness. An interest mask requests events. Per-client state survives between handlers. A partial write leaves an unsent suffix. EOF ends incoming data. Backpressure limits incoming work when outgoing work cannot keep up. An invariant is a condition the program must keep true, such as a queue staying within its limit.
+
+| Operation or rule | Recall cue |
+|---|---|
+| `sock.setblocking(False)` | Set on the listener and every accepted socket |
+| `mask & EVENT_READ` | Test one bit, including combined events |
+| `modify(sock, wanted, data=client)` | Preserve the state attachment explicitly |
+| `del pending[:sent]` | Retain exactly the unsent suffix |
+| `select(timeout=None)` | Wait until an event; plan how shutdown wakes it |
+| `unregister()` then `close()` | End the registration before releasing its resource |
+
+For review, keep three invariants together: every live client has its own queue; WRITE interest matches nonempty output; and EOF plus an empty queue leads to removal. A fourth, independent bound limits how large each queue can become.
+
+**Interview practice.** Why can a selector server spin with zero requests? Explain permanent write interest. Why can a reply disappear only under load? Explain partial sends. Why is receiving EOF not an instruction to erase output? Explain the independent directions of a TCP connection.
+
+**Connections.** The [TCP client and server](/learn/3-systems/socket-programming/tcp-client-and-server/) supplied the stream operations. This lesson makes their unfinished work explicit. [asyncio streams](/learn/3-systems/socket-programming/asyncio-streams-server/) will package much of the waiting, while preserving the need for backpressure, framing, and intentional cleanup.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Run the finite demo and explain why silent client A does not delay B or C.
+- Trace a partial send followed by EOF, preserving every queued byte and selecting the right interests.
+- Propose queue and lifetime limits, and justify selectors or a simpler concurrency approach for a concrete service.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,853 @@
+---
+id: s4/indexing/covering-indexes
+code: "4.11.06"
+title: "Covering indexes with INCLUDE and index-only scans"
+description: "Answer a query from the index alone, with no table visits, by adding the right columns with INCLUDE, and learn what the visibility map and the write cost do to that trick."
+stage: 4
+module: indexing
+slug: covering-indexes
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I054]
+prerequisites: [s4/indexing/composite-indexes]
+related:
+  - s4/indexing/btree-indexes
+  - s4/indexing/explain-and-explain-analyze
+usedLater:
+  - s4/indexing/when-indexes-hurt
+  - s4/transactions/vacuum-and-bloat
+forwardRefs:
+  - s4/query-performance/select-star-and-n-plus-one
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [postgresql, sqlite, index, covering-index, include, index-only-scan, visibility-map, vacuum, performance]
+objectives:
+  - "Explain why an ordinary index lookup still visits the table, and what a covering index removes."
+  - "Create a covering index with INCLUDE and tell key columns from included columns."
+  - "Read Index Only Scan and Heap Fetches in a plan and say whether the table was touched."
+  - "Explain how the visibility map and VACUUM decide whether an index-only scan stays index-only."
+  - "Decide when a covering index is worth its extra size and write cost."
+mastery:
+  recognize:
+    - "Pick out, from a list of queries, the ones a given covering index can answer without the table."
+  explain:
+    - "Explain why an included column cannot narrow a search or return rows in order."
+  implement:
+    - "Write a function that splits a query's columns into key columns and included columns."
+  debug:
+    - "Find why an Index Only Scan reports thousands of heap fetches, and fix it."
+  design:
+    - "Design one covering index for a hot query and say what it costs on writes."
+  evaluate:
+    - "Compare a plain index and a covering index for the same query by counting buffers and heap fetches."
+references:
+  - title: "Index-Only Scans and Covering Indexes (11.9)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/indexes-index-only-scans.html
+    section: "11.9 Index-Only Scans and Covering Indexes"
+    version: "PostgreSQL 16"
+    why: "The official explanation of index-only scans, the visibility map, the INCLUDE clause and the advice to include payload columns only on slowly changing tables."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "CREATE INDEX"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/sql-createindex.html
+    section: "INCLUDE clause"
+    version: "PostgreSQL 16"
+    why: "States the exact rules for non-key columns: B-tree, GiST and SP-GiST only, no use in search conditions, ignored by uniqueness checks."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Visibility Map (73.4)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/storage-vm.html
+    section: "73.4 Visibility Map"
+    version: "PostgreSQL 16"
+    why: "Says who sets and clears the all-visible bit: only VACUUM sets it, and any data change on the page clears it."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Query Planning, section 1.7 Covering Indexes"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/queryplanner.html
+    section: "1.7 Covering Indexes"
+    version: "Living documentation"
+    why: "Shows the same idea in SQLite, which has no INCLUDE: you append the output columns to the end of the index instead."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+A shop has 200,000 orders. The page "my orders" runs one query all day: the date and total of every order of one customer. A plain index on `customer_id` finds the 40 matching rows fast. Then the database makes 40 more jumps into the table, one per row, to read the date and the total. In the lab below, that is 42 buffers for 40 rows.
+
+A covering index holds the date and total inside the index itself. The database reads the index and never opens the table. The same query reads 4 buffers. That is the whole idea of this lesson, plus the conditions that make it work and the price you pay for it.
+
+## Where it fits
+
+[B-tree indexes](/learn/4-databases/indexing/btree-indexes/) showed how an index finds rows. [Composite indexes](/learn/4-databases/indexing/composite-indexes/) showed how several columns are sorted together. This lesson adds columns to an index for a different reason: not to search by them, but to return them.
+
+[When indexes hurt](/learn/4-databases/indexing/when-indexes-hurt/) counts the cost of every extra index. [VACUUM and bloat](/learn/4-databases/transactions/vacuum-and-bloat/) explains the cleanup job that this lesson depends on.
+
+The lab uses PostgreSQL 16.14. The Python blocks run in your browser. The PostgreSQL blocks need `psql`.
+
+## Intuitive explanation
+
+Think of a library card drawer. Each card holds a title and a shelf number. You look up "Gardening", read the shelf number, walk to the shelf and open the book to read the author's name.
+
+Now suppose the card also printed the author. You read the card and you are done. No walk to the shelf.
+
+An index works the same way. The table, which PostgreSQL calls the **heap**, is the shelves. The index is the card drawer. A normal lookup finds the card, then walks to the shelf. That walk is a **heap fetch**, and it is often the most expensive part.
+
+A **covering index** is an index whose cards hold every column the query needs. The query is answered from the index alone. PostgreSQL calls this an **index-only scan**.
+
+You can see the effect in a small simulation. The "heap" has eight rows on two pages. The index holds the key `customer`, plus the date and total as payload. The code counts how many heap pages each query has to read.
+
+```python run
+from bisect import bisect_left, bisect_right
+
+ROWS_PER_PAGE = 4
+# heap: row i lives on page i // 4. Columns: customer, placed_on, total_cents, status
+heap = [
+    (1, "2025-01-05", 900, "ok"), (2, "2025-01-06", 450, "ok"),
+    (1, "2025-02-10", 1200, "ok"), (3, "2025-02-11", 300, "ok"),
+    (2, "2025-03-01", 700, "ok"), (1, "2025-03-15", 650, "ok"),
+    (3, "2025-03-20", 880, "ok"), (1, "2025-04-02", 520, "ok"),
+]
+
+# index on (customer) INCLUDE (placed_on, total_cents): entry = (key, row_id, included values)
+index = sorted((row[0], rid, row[1], row[2]) for rid, row in enumerate(heap))
+
+
+def lookup(customer, wanted, all_visible):
+    """wanted: 'covered' (index has every column) or 'all' (needs the heap row)."""
+    lo = bisect_left(index, customer, key=lambda e: e[0])
+    hi = bisect_right(index, customer, key=lambda e: e[0])
+    heap_pages = set()
+    results = []
+    for key, rid, placed_on, total in index[lo:hi]:
+        page = rid // ROWS_PER_PAGE
+        if wanted == "all":
+            heap_pages.add(page)
+            results.append(heap[rid])
+        elif page in all_visible:
+            results.append((key, placed_on, total))   # answered from the index alone
+        else:
+            heap_pages.add(page)                      # must check the heap row is visible
+            results.append((key, placed_on, total))
+    return results, sorted(heap_pages)
+
+
+cases = [
+    ("covered, pages 0 and 1 all-visible", "covered", {0, 1}),
+    ("covered, only page 0 all-visible  ", "covered", {0}),
+    ("covered, no page all-visible      ", "covered", set()),
+    ("SELECT * (needs status)           ", "all", {0, 1}),
+]
+for label, wanted, visible in cases:
+    rows, pages = lookup(1, wanted, visible)
+    print(f"{label} -> rows {len(rows)}, heap pages read: {pages}")
+```
+
+```output
+covered, pages 0 and 1 all-visible -> rows 4, heap pages read: []
+covered, only page 0 all-visible   -> rows 4, heap pages read: [1]
+covered, no page all-visible       -> rows 4, heap pages read: [0, 1]
+SELECT * (needs status)            -> rows 4, heap pages read: [0, 1]
+```
+
+Look at the four lines. The first query reads no heap page. The second reads one, and the third reads both. The fourth asks for `status`, which the index does not hold, so it must read the heap no matter what.
+
+The "all-visible" sets are the surprise. A covering index is not enough on its own. The database must also know that a heap page is safe to skip. The Core explanation says why.
+
+## Core explanation
+
+### Definitions
+
+- **Heap**: the table's own storage, where full rows live.
+- **Heap fetch**: a jump from an index entry to the table row it points to.
+- **Covering index**: an index that holds every column a given query needs, so the query never needs the heap. "Covering" describes an index for a query, not an index in general.
+- **Key column**: a column that is part of the index's sort order. Searches and sorting can use it.
+- **Included column** (or payload column): a column stored in the index entry but not part of the sort order. Added with `INCLUDE`.
+- **Index-only scan**: a plan that reads results from the index and skips the heap where it can.
+- **Visibility map**: a small bitmap with entries per heap page. A set "all-visible" bit means every row on that page is visible to every transaction.
+
+### Two ways to cover a query
+
+The first way is to put every column into the key:
+
+```sql
+CREATE INDEX orders_cust_key3_idx ON orders (customer_id, placed_on, total_cents);
+```
+
+This works in every database. But now `placed_on` and `total_cents` are part of the sort order, and the index must be able to compare them.
+
+The second way is `INCLUDE`, available in PostgreSQL since version 11:
+
+```sql
+CREATE INDEX orders_cust_cov_idx ON orders (customer_id) INCLUDE (placed_on, total_cents);
+```
+
+The key is just `customer_id`. The other two columns ride along as payload. Use `INCLUDE` when you want to return a column but never search or sort by it.
+
+### What an included column cannot do
+
+Included columns are stored only in the leaf pages, the bottom level of the B-tree. The upper pages that guide a search do not hold them. So:
+
+- A search cannot narrow by an included column. The PostgreSQL docs say a non-key column "cannot be used in an index scan search qualification." It can still be tested on each entry after the search.
+- A sort cannot use an included column. Rows come out in key order only.
+- A unique index checks only the key columns. `UNIQUE (email) INCLUDE (name)` allows two rows with the same name.
+- Included columns can have any type, even one the index cannot compare. They are only stored.
+
+### Why the heap is still visited: visibility
+
+PostgreSQL keeps several versions of a row while transactions overlap (see [MVCC](/learn/4-databases/transactions/mvcc/)). An index entry does not say whether its row version is visible to your transaction. Only the heap row knows.
+
+So for every index entry, the scan checks the visibility map. If the page's all-visible bit is set, the heap is skipped. If not, the scan visits the heap row to check. The plan counts these visits as `Heap Fetches`.
+
+Two rules decide those bits:
+
+1. Only `VACUUM` sets the all-visible bit.
+2. Any insert, update or delete on a page clears its bit.
+
+So after heavy writes, an "index-only" scan can still do many heap fetches until the next vacuum. Autovacuum usually handles this, but a table with constant churn may never be fully clean.
+
+### When a query can be index-only
+
+An index-only scan needs three things:
+
+1. Every column the query reads is in the index, as key or included column. That covers `SELECT`, `WHERE`, `ORDER BY` and `JOIN`. One missing column, such as one hidden in `SELECT *`, breaks it.
+2. The index type can return its column values. B-tree can.
+3. Most heap pages the scan touches have the all-visible bit set. Otherwise the scan stays correct but loses its speed advantage.
+
+### The price
+
+Included columns copy table data into the index. The index gets wider, so it has more pages, takes more memory and slows every insert and delete.
+
+Updating an included column also counts as updating an indexed column. That blocks a cheap shortcut called a **HOT update** (heap-only tuple), where PostgreSQL writes a new row version without touching any index. The lab measures it: with an included column, 0 of 5,000 updates were HOT, against 3,541 without.
+
+The PostgreSQL docs give the rule: payload columns are worth it only if the table changes slowly enough that the scan rarely needs the heap. They also warn about wide columns, because an index entry that is too large makes inserts fail.
+
+## Diagrams and flows
+
+<Figure caption="One lookup, two plans: with and without a covering index" alt="Two side-by-side lanes. In the left lane, an index entry for customer 42 points to a table page, and the query reads the date and total from the table. In the right lane, the index entry already holds the date and total, so the query stops at the index.">
+
+```text
+PLAIN INDEX on (customer_id)            COVERING INDEX ... INCLUDE (placed_on, total_cents)
+
+ index leaf entry                        index leaf entry
+ +---------------+                       +-------------------------------------+
+ | 42 -> row 17  |                       | 42 | 2025-03-01 | 7.00 | -> row 17   |
+ +-------+-------+                       +------------------+------------------+
+         | heap fetch (one per row)                         |
+         v                                                  v
+ table page: row 17                      answer returned from the index
+ | 42 | 2025-03-01 | 7.00 | delivered |  (table page not opened)
+         |
+         v
+ answer returned
+```
+
+<Fragment slot="guide">
+**Components.** Left: an index entry and a table page. Right: a wider index entry.
+
+**How information moves.** Read each lane from top to bottom. The last line marks where the answer is read.
+
+**What each step means.** On the left, the index holds only the key and a pointer, so each row costs an extra heap fetch. On the right, the entry already holds the answer.
+
+**Why it is drawn this way.** It puts the extra table visit next to its absence.
+
+**Simplification.** A real entry also has header bytes, and the right-hand scan still checks the visibility map, as the next figure shows.
+</Fragment>
+</Figure>
+
+<Figure caption="How an index-only scan decides whether to touch the heap" alt="Flowchart. For each index entry, check the visibility map bit for its heap page. If the bit is set, return the value from the index. If not, fetch the heap row, check it is visible, then return it.">
+
+```mermaid alt="Flowchart: for each index entry, check the visibility map; set means answer from the index, not set means a heap fetch."
+flowchart TB
+  E["Next index entry<br/>matching the search"] --> V{"Visibility map bit<br/>set for its heap page?"}
+  V -->|"yes: page is all-visible"| I["Return the value<br/>from the index entry"]
+  V -->|"no"| H["Heap fetch:<br/>read the row, check it is visible"]
+  H --> I
+  I --> N{"More entries?"}
+  N -->|"yes"| E
+  N -->|"no"| D["Done"]
+```
+
+<Fragment slot="guide">
+**Components.** One loop with a question and two paths.
+
+**How information moves.** Follow the arrows for each matching entry. Both paths meet before the next entry.
+
+**What each step means.** The "yes" path costs nothing extra. The "no" path costs one heap fetch, which the plan counts.
+
+**Why it is drawn this way.** It shows that the decision is made entry by entry, so a plan can be only partly index-only.
+
+**Simplification.** The scan also reads the visibility map page, but that page is small and nearly always cached.
+</Fragment>
+</Figure>
+
+<Figure caption="How the visibility map goes stale and is repaired" alt="Four steps: after a vacuum the page is all-visible; an update clears the bit on the page; the next scan has heap fetches; vacuum sets the bit again." download={false}>
+<Stepper title="Lifecycle of the all-visible bit on one heap page">
+<Step title="Clean page after VACUUM">
+
+```text
+heap page 7: all-visible bit = SET
+index-only scan on rows of page 7 -> Heap Fetches: 0
+```
+
+Every row on the page is old enough to be seen by everyone, so the scan skips it.
+
+**Predict before you press Next:** what happens to the bit when you update one row on this page?
+
+</Step>
+<Step title="An UPDATE hits the page">
+
+```text
+UPDATE ... one row on page 7
+heap page 7: all-visible bit = CLEARED
+```
+
+The update made a new row version. Not everyone can see it yet, so the bit is cleared at once.
+
+**Predict before you press Next:** what does the next index-only scan do for entries pointing to page 7?
+
+</Step>
+<Step title="The scan pays for it">
+
+```text
+index-only scan on rows of page 7 -> Heap Fetches: more than 0
+```
+
+For each entry on page 7, the scan must read the heap row to check visibility. The query is still correct, only slower. The plan shows it in `Heap Fetches`.
+
+</Step>
+<Step title="VACUUM repairs it">
+
+```text
+VACUUM
+heap page 7: all-visible bit = SET
+index-only scan on rows of page 7 -> Heap Fetches: 0
+```
+
+Vacuum sees that every row is now visible to everyone and sets the bit. Autovacuum does this on its own schedule.
+
+</Step>
+</Stepper>
+
+<Fragment slot="guide">
+**Components.** Four steps for one heap page.
+
+**How information moves.** The bit goes from set, to cleared by a write, to set again by vacuum.
+
+**What each step means.** Writes cost you the index-only benefit until the next vacuum.
+
+**Why it is drawn this way.** It shows that index-only speed depends on both the index and the table's recent history.
+
+**Simplification.** Real vacuum works per table and has thresholds. It sets the bit only when no row on the page is still waiting to become visible to all.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Every PostgreSQL output below was produced on PostgreSQL 16.14 (macOS, Homebrew). Each `EXPLAIN` was run twice and I show the second run, so every page came from memory (`shared hit`). I removed the `Planning:` lines. `COSTS OFF` hides the cost numbers so the output is the same on every run. Buffer counts are exact for this data. Plan shapes can change with other versions or settings.
+
+### 1. Setup: 200,000 orders
+
+```sql
+CREATE TABLE orders (
+  id           bigint PRIMARY KEY,
+  customer_id  int  NOT NULL,
+  status       text NOT NULL,
+  placed_on    date NOT NULL,
+  total_cents  int  NOT NULL
+);
+INSERT INTO orders
+SELECT i,
+       1 + (i * 7919) % 5000,
+       CASE WHEN i % 100 < 90 THEN 'delivered' WHEN i % 100 < 97 THEN 'shipped' ELSE 'pending' END,
+       DATE '2024-01-01' + (i * 37) % 730,
+       500 + (i * 131) % 20000
+FROM generate_series(1, 200000) AS i;
+VACUUM ANALYZE orders;
+```
+
+The numbers use no randomness, so you get the same table. There are 5,000 customers with 40 orders each. The table has 1,471 pages. The `VACUUM` matters: it sets the all-visible bits.
+
+### 2. Baseline: no index on customer_id
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42;
+```
+
+```text title="Sequential scan, PostgreSQL 16.14"
+Seq Scan on orders (actual rows=40 loops=1)
+  Filter: (customer_id = 42)
+  Rows Removed by Filter: 199960
+  Buffers: shared hit=1471
+```
+
+1,471 buffers to find 40 rows. This is the number to beat.
+
+### 3. A plain index
+
+```sql
+CREATE INDEX orders_cust_idx ON orders (customer_id);
+VACUUM ANALYZE orders;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42;
+```
+
+```text title="Plain index: index pages plus table pages"
+Bitmap Heap Scan on orders (actual rows=40 loops=1)
+  Recheck Cond: (customer_id = 42)
+  Heap Blocks: exact=40
+  Buffers: shared hit=42
+  ->  Bitmap Index Scan on orders_cust_idx (actual rows=40 loops=1)
+        Index Cond: (customer_id = 42)
+        Buffers: shared hit=2
+```
+
+The index read costs 2 buffers. The other 40 are table pages: the 40 orders of this customer sit on 40 different pages, so each row needs its own page. The index is fast, but the heap fetches are most of the bill.
+
+### 4. When the query only needs the key column
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT customer_id FROM orders WHERE customer_id = 42;
+```
+
+```text title="The index already holds customer_id"
+Index Only Scan using orders_cust_idx on orders (actual rows=40 loops=1)
+  Index Cond: (customer_id = 42)
+  Heap Fetches: 0
+  Buffers: shared hit=3
+```
+
+Asking only for the indexed column gives an `Index Only Scan` with `Heap Fetches: 0`. Real queries rarely ask for just the key. That is where `INCLUDE` comes in.
+
+### 5. The covering index
+
+```sql
+CREATE INDEX orders_cust_cov_idx ON orders (customer_id) INCLUDE (placed_on, total_cents);
+DROP INDEX orders_cust_idx;
+VACUUM ANALYZE orders;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42;
+```
+
+```text title="Covering index: no table pages"
+Index Only Scan using orders_cust_cov_idx on orders (actual rows=40 loops=1)
+  Index Cond: (customer_id = 42)
+  Heap Fetches: 0
+  Buffers: shared hit=4
+```
+
+4 buffers, against 42 and 1,471. `Heap Fetches: 0` says the table was not opened.
+
+### 6. One extra column breaks it
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 42;
+```
+
+```text title="SELECT * needs id and status; the index lacks status"
+Bitmap Heap Scan on orders (actual rows=40 loops=1)
+  Recheck Cond: (customer_id = 42)
+  Heap Blocks: exact=40
+  Buffers: shared hit=43
+  ->  Bitmap Index Scan on orders_cust_cov_idx (actual rows=40 loops=1)
+        Index Cond: (customer_id = 42)
+        Buffers: shared hit=3
+```
+
+`SELECT *` asks for `status`, which the index does not hold. The plan goes back to the heap, and the index read is now 3 pages instead of 2, because the index is wider. Listing only the columns you need is what makes covering possible.
+
+### 7. What an included column cannot do
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders
+WHERE customer_id = 42 AND placed_on >= DATE '2025-01-01';
+```
+
+```text title="The range is a Filter, not an Index Cond"
+Index Only Scan using orders_cust_cov_idx on orders (actual rows=20 loops=1)
+  Index Cond: (customer_id = 42)
+  Filter: (placed_on >= '2025-01-01'::date)
+  Rows Removed by Filter: 20
+  Heap Fetches: 0
+  Buffers: shared hit=4
+```
+
+Only `customer_id` narrows the search. The date test runs on each entry afterward (`Filter`, 20 rows removed). That is cheap here, because one customer has only 40 entries. It would be costly if a condition on an included column had to discard most of many entries.
+
+Now sort by the included column:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42 ORDER BY placed_on;
+```
+
+```text title="Included columns give no order: a Sort node appears"
+Sort (actual rows=40 loops=1)
+  Sort Key: placed_on
+  Sort Method: quicksort  Memory: 26kB
+  Buffers: shared hit=4
+  ->  Index Only Scan using orders_cust_cov_idx on orders (actual rows=40 loops=1)
+        Index Cond: (customer_id = 42)
+        Heap Fetches: 0
+        Buffers: shared hit=4
+```
+
+The scan is still index-only, but a `Sort` node was added. A condition on `placed_on` alone, with no `customer_id`, cannot use this index at all: in my run, a query for one day did a full table scan (1,471 buffers). Compare the all-key version:
+
+```sql
+CREATE INDEX orders_cust_key3_idx ON orders (customer_id, placed_on, total_cents);
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42 ORDER BY placed_on;
+```
+
+```text title="With placed_on as a key column: no Sort node (warm run)"
+Index Only Scan using orders_cust_key3_idx on orders (actual rows=40 loops=1)
+  Index Cond: (customer_id = 42)
+  Heap Fetches: 0
+  Buffers: shared hit=4
+```
+
+The two indexes are nearly the same size, 773 and 772 pages, but they do different jobs. Put a column in the key if you search or sort by it. Use `INCLUDE` if you only return it. (Drop `orders_cust_key3_idx` before the next steps.)
+
+### 8. The visibility map goes stale
+
+```sql
+DROP INDEX orders_cust_key3_idx;
+UPDATE orders SET status = 'shipped' WHERE customer_id BETWEEN 40 AND 50;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42;
+```
+
+```text title="After the update: heap fetches come back (second run)"
+Index Only Scan using orders_cust_cov_idx on orders (actual rows=40 loops=1)
+  Index Cond: (customer_id = 42)
+  Heap Fetches: 40
+  Buffers: shared hit=8
+```
+
+The update changed `status`, a column that is not even in the index. It still cleared the all-visible bit on every page it touched, and all 40 rows now cost a heap fetch. `Heap Fetches` is the number to read here. The first run right after the update showed 80, because it also checked old row versions, so run the query twice before you trust a number. Now repair it:
+
+```sql
+VACUUM orders;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT placed_on, total_cents FROM orders WHERE customer_id = 42;
+```
+
+```text title="After VACUUM"
+Index Only Scan using orders_cust_cov_idx on orders (actual rows=40 loops=1)
+  Index Cond: (customer_id = 42)
+  Heap Fetches: 0
+  Buffers: shared hit=4
+```
+
+Back to 0 heap fetches. In production, autovacuum does this for you on its own schedule.
+
+### 9. Unique index with INCLUDE
+
+```sql
+CREATE TABLE users (id bigint PRIMARY KEY, email text NOT NULL, display_name text NOT NULL);
+INSERT INTO users SELECT i, 'user' || i || '@example.com', 'Name ' || i FROM generate_series(1, 100000) i;
+CREATE UNIQUE INDEX users_email_idx ON users (email) INCLUDE (display_name);
+VACUUM ANALYZE users;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT display_name FROM users WHERE email = 'user777@example.com';
+INSERT INTO users VALUES (100001, 'user777@example.com', 'Someone Else');
+INSERT INTO users VALUES (100002, 'new@example.com', 'Name 777');
+```
+
+```text title="Login lookup, answered from the index"
+Index Only Scan using users_email_idx on users (actual rows=1 loops=1)
+  Index Cond: (email = 'user777@example.com'::text)
+  Heap Fetches: 0
+  Buffers: shared hit=4
+```
+
+```text title="The first insert fails; the second succeeds"
+ERROR:  duplicate key value violates unique constraint "users_email_idx"
+DETAIL:  Key (email)=(user777@example.com) already exists.
+```
+
+The first insert fails because the email repeats. The second succeeds even though it repeats `display_name`, which is only payload. The unique index enforces the rule on `email` alone and also serves the login query without the table.
+
+### 10. The write cost: HOT updates
+
+```sql
+CREATE TABLE o2 (id bigint PRIMARY KEY, customer_id int NOT NULL, total_cents int NOT NULL, note text)
+  WITH (fillfactor = 70);
+INSERT INTO o2 SELECT i, i % 1000, 500, 'x' FROM generate_series(1, 50000) i;
+CREATE INDEX o2_cust ON o2 (customer_id);
+VACUUM o2;
+SELECT pg_stat_reset_single_table_counters('o2'::regclass);
+UPDATE o2 SET total_cents = total_cents + 1 WHERE customer_id < 100;   -- 5,000 rows
+SELECT pg_stat_force_next_flush();
+SELECT n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'o2';
+```
+
+```text title="Plain index on customer_id"
+ n_tup_upd | n_tup_hot_upd
+-----------+---------------
+      5000 |          3541
+```
+
+Then the same test after `DROP INDEX o2_cust; CREATE INDEX o2_cov ON o2 (customer_id) INCLUDE (total_cents); VACUUM o2;` with the counters reset again:
+
+```text title="total_cents is now stored in an index"
+ n_tup_upd | n_tup_hot_upd
+-----------+---------------
+      5000 |             0
+```
+
+With a plain index, 3,541 of the 5,000 updates were HOT: PostgreSQL wrote the new row version without touching any index. Once `total_cents` is stored in an index, no update can be HOT, because the index entry must change. The exact HOT count depends on free space on each page. The drop to 0 does not.
+
+### 11. Alternative: SQLite
+
+SQLite has no `INCLUDE`. You cover a query by adding the extra columns to the end of the key. It also stores the row id in every index, so `id` is always covered. The plan text says `COVERING INDEX` when the table is skipped. I ran this with Python's `sqlite3` module (SQLite 3.45.3) on a 20,000-row version of the table.
+
+```sql
+CREATE INDEX orders_cust_idx ON orders (customer_id);
+EXPLAIN QUERY PLAN SELECT placed_on, total_cents FROM orders WHERE customer_id = 7;
+EXPLAIN QUERY PLAN SELECT id FROM orders WHERE customer_id = 7;
+-- then, after: DROP INDEX orders_cust_idx; CREATE INDEX orders_cust_cov_idx ON orders (customer_id, placed_on, total_cents);
+EXPLAIN QUERY PLAN SELECT placed_on, total_cents FROM orders WHERE customer_id = 7;
+```
+
+```text title="SQLite 3.45.3, detail column of each plan"
+SEARCH orders USING INDEX orders_cust_idx (customer_id=?)
+SEARCH orders USING COVERING INDEX orders_cust_idx (customer_id=?)
+SEARCH orders USING COVERING INDEX orders_cust_cov_idx (customer_id=?)
+```
+
+Plan 1 reads the table. Plan 2 does not, because `id` is in the index for free. Plan 3 does not, because the new index holds every column the query reads. SQLite has no visibility map, so there is no vacuum step to wait for.
+
+### 12. Split the columns of a query in code
+
+```python run
+def design_index(equality, range_or_sort, selected):
+    """Key = equality columns, then range/sort columns. Include = selected columns not in the key."""
+    key = list(equality) + [c for c in range_or_sort if c not in equality]
+    include = sorted(c for c in selected if c not in key)
+    return key, include
+
+
+print(design_index(["customer_id"], [], ["placed_on", "total_cents"]))
+print(design_index(["customer_id"], ["placed_on"], ["placed_on", "total_cents"]))
+print(design_index(["email"], [], ["email", "display_name"]))
+```
+
+```output
+(['customer_id'], ['placed_on', 'total_cents'])
+(['customer_id', 'placed_on'], ['total_cents'])
+(['email'], ['display_name'])
+```
+
+**Execution flow.** The key gets the columns you search or sort by, equality first. Everything else the query returns goes into `INCLUDE`. A selected column already in the key is not repeated. Case 2 shows `placed_on` moving into the key because the query sorts by it.
+
+## Mental model
+
+> A covering index is a lookup card that already carries the answer. It saves the trip to the shelf only if the card can be trusted, and a stale visibility map means the database must walk to the shelf anyway to check.
+
+Ask three questions about any query. Does the index hold every column it reads? Does it search and sort with key columns only? Was the table vacuumed recently enough that most pages are all-visible?
+
+*Simplification:* the planner also compares costs. It may choose a different plan even when an index-only scan is possible, for example when the query returns most of the table.
+
+## How it works underneath
+
+**Leaf and internal pages.** A B-tree has leaf pages at the bottom and internal pages above them. Key columns appear in both. Included columns appear only in leaf entries. That is why they cannot guide a search: the pages that guide it do not hold them.
+
+**Entry size.** Each leaf entry holds the key, the payload and a pointer to the heap row. A wider entry means fewer entries per 8 KB page, so more pages. In the lab, the covering index took 773 pages, against 551 for the primary key on one `bigint` column. PostgreSQL also turns off B-tree deduplication for indexes with included columns, so repeated keys no longer share space.
+
+**What the scan reads.** For each matching entry, the scan checks the visibility map, a separate small file with two bits per heap page. If the all-visible bit is set, it returns the payload straight from the leaf. If not, it fetches the heap row and checks visibility there.
+
+**Who sets the bit.** Only `VACUUM` sets the all-visible bit. Any write to the page clears it. Autovacuum triggers by how many rows changed, so a table with many updates can stay partly dirty for a while.
+
+**Limits.** Included columns must be plain column names, not expressions. They work only with B-tree, GiST and SP-GiST indexes.
+
+**Version differences.** Plans here are from PostgreSQL 16.14. `INCLUDE` exists since PostgreSQL 11. Other databases, such as SQL Server, have an `INCLUDE` clause with a similar meaning, but their plan names and cost rules differ.
+
+<Callout type="deeper" title="Why not just INCLUDE every column?">
+
+Because the entry grows with each column, and every extra byte makes the index larger in memory, slower to scan and slower to write. Once the index holds the whole row, it is a second copy of the table. Any update to an included column also writes to the index and turns off HOT updates for that row. And a wide value, such as long text, can make an index entry too large to insert. Include the few small columns that a hot query returns, and nothing else.
+
+</Callout>
+
+## Misconceptions
+
+**"A covering index means the table is never read."**
+Not quite. The scan checks the visibility map for each page. If the bit is not set, it reads the heap row. The lab showed 40 heap fetches after one update, and 0 again after `VACUUM`.
+
+**"`Index Only Scan` in the plan means it is fast."**
+The name only says the scan is allowed to skip the table. Read `Heap Fetches`. An index-only scan with thousands of heap fetches is a regular index scan with extra steps.
+
+**"I will add INCLUDE columns to all my indexes, just in case."**
+Each one makes the index bigger and every write slower, and it only helps queries that read exactly those columns. Add them for a query you can name.
+
+**"An included column works like a key column, but at the end of the index."**
+It does not. A key column can narrow the search and give sorted output. An included column can do neither. The lab showed a `Filter` and an extra `Sort` node.
+
+**"SELECT * is fine because the index covers my query."**
+Not unless the index holds every column of the table. One missing column, such as `status`, sends the plan back to the heap.
+
+<Callout type="still-confused" title="Still confused about why the table is read at all?">
+
+Picture a shared bank balance that two people are changing at the same moment. The index card says "balance: 100". But one change is not finished yet, and whether you should see 100 or the new value depends on when your own transaction started. The card cannot say. Only the original record knows which version you may see. The visibility map is a shortcut: after a cleanup pass, whole pages are marked "nobody is mid-change here". For those pages the card can be trusted.
+
+</Callout>
+
+## In practice
+
+**What teams do.** They find a hot query with a short list of selected columns, check with `EXPLAIN (ANALYZE, BUFFERS)` that it spends most of its reads on heap fetches, and then extend one existing index with `INCLUDE` instead of adding a new one. They then recheck `Heap Fetches` and buffers.
+
+**Tools.**
+
+```sql
+CREATE INDEX CONCURRENTLY orders_cust_cov_idx ON orders (customer_id) INCLUDE (placed_on, total_cents);
+SELECT relname, n_dead_tup, last_autovacuum FROM pg_stat_user_tables WHERE relname = 'orders';
+SELECT relname, relpages, relallvisible FROM pg_class WHERE relname = 'orders';
+```
+
+The first builds the index without blocking writes. The second shows whether autovacuum has run lately. In the third, `relallvisible / relpages` is roughly the share of pages with the all-visible bit set. The planner uses this ratio when it estimates whether an index-only scan will pay off.
+
+**Performance.** Covering helps most for read-heavy queries on slowly changing tables, with narrow columns and small results. It helps least on churning tables, where the bits are often cleared.
+
+**Security.** Included columns copy data into the index and into its backups. Do not include sensitive columns for convenience.
+
+**When not to bother.** On a small table, the table is already cheap to read. For a query that returns many columns or most of the table, covering is rarely possible or worth it.
+
+## Design perspective
+
+<Comparison
+  caption="Three designs for the same query: dates and totals of one customer"
+  columns={['Plain index (customer_id)', 'INCLUDE (placed_on, total_cents)', 'Key (customer_id, placed_on, total_cents)']}
+  rows={[
+    { label: 'Buffers for one customer (lab)', cells: ['42', '4', '4'] },
+    { label: 'Sorted by placed_on without a Sort node', cells: ['No', 'No', 'Yes'] },
+    { label: 'A condition on placed_on narrows the search', cells: ['No', 'No', 'Yes'] },
+    { label: 'Index size (lab)', cells: ['Smallest', '773 pages', '772 pages'] },
+  ]}
+/>
+
+The two covering designs read the same here, so pick by what else the query does. If it also sorts or filters by `placed_on`, make that a key column. If `placed_on` is only displayed, `INCLUDE` states that intent and keeps the key short. For a unique index, `INCLUDE` is the only choice, because extra key columns would change what must be unique.
+
+<DecisionTree
+  title="Should I cover this query?"
+  root={{
+    question: 'Is the query hot, and does it return only a few narrow columns?',
+    options: [
+      {
+        label: 'Yes',
+        next: {
+          question: 'Does the table change slowly, or is autovacuum keeping up?',
+          options: [
+            { label: 'Yes', next: { answer: 'Add the columns: INCLUDE to return them, key columns to search or sort by', why: 'Most heap pages stay all-visible, so the scan really skips the table. Check Heap Fetches after you build it.' } },
+            { label: 'No, rows churn constantly', next: { answer: 'Skip it, or fix the vacuum first', why: 'Constant writes clear the visibility bits. The scan keeps visiting the heap, and you pay the index size and write cost for nothing.' } },
+          ],
+        },
+      },
+      {
+        label: 'No: wide rows, many columns, or a rare query',
+        next: { answer: 'Use a plain index and accept the table visits', why: 'Copying many columns into the index makes it large and slow to write, for a query that does not need it.', lesson: 's4/indexing/when-indexes-hurt' },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs.** You trade index size and write speed for faster reads. Covering is a targeted tool for one hot query, not a default for every index.
+
+<Callout type="design" title="The design-review question">
+
+For each included column ask: "Which named query returns this column, how often does it run, and how often is this column updated?" If there is no good answer to the first question, drop the column. If the answer to the third is "often", the index will make updates slower.
+
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Covering index**: an index that holds every column a query reads.
+- **Index-only scan**: a plan that answers from the index and skips table visits where it can.
+- **Heap fetch**: a visit to the table row for an index entry.
+- **Included (payload) column**: a column in the index entry that is not part of the sort order.
+- **Visibility map**: per-page bits telling whether all rows on a heap page are visible to everyone.
+- **HOT update**: an update that changes no indexed column and so needs no index change.
+
+### Syntax reference
+
+| Task | PostgreSQL |
+|---|---|
+| Covering index | `CREATE INDEX name ON t (a) INCLUDE (b, c);` |
+| Unique with payload | `CREATE UNIQUE INDEX name ON t (a) INCLUDE (b);` |
+| Check heap fetches | `EXPLAIN (ANALYZE, BUFFERS) SELECT b FROM t WHERE a = 1;` |
+| Refresh the visibility map | `VACUUM t;` |
+| SQLite equivalent | `CREATE INDEX name ON t (a, b, c);` |
+
+### Rules and pitfalls
+
+- List only the columns you need. `SELECT *` almost never gets an index-only scan.
+- Key columns search and sort. Included columns only return values.
+- Read `Heap Fetches`, not just the node name.
+- Writes clear the visibility bits, and only `VACUUM` sets them again.
+- Each included column makes the index larger and blocks HOT updates for changes to that column.
+
+### Interview questions
+
+1. What is a covering index, and why do we say it covers a query and not "is covering"?
+2. What is the difference between a key column and an included column?
+3. Why can an index-only scan still do heap fetches?
+4. When would you put a column in the key instead of `INCLUDE`?
+5. What does a covering index cost?
+
+### Connections
+
+This lesson builds on [composite indexes](/learn/4-databases/indexing/composite-indexes/), where key column order was the whole story. It leads to [when indexes hurt](/learn/4-databases/indexing/when-indexes-hurt/), where write cost decides how many indexes to keep, and to [VACUUM and bloat](/learn/4-databases/transactions/vacuum-and-bloat/), which covers the cleanup job behind the visibility map. The rule "list only the columns you need" returns in the `SELECT *` lesson of the query-performance module.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain why a plain index lookup still visits the table, and how a covering index avoids it.
+- Say what `Heap Fetches: 40` means in an `Index Only Scan` plan and how you would fix it.
+- Choose between a key column and an included column for a column that is only returned, and for one that is sorted by.
+</Checkpoint>
+
+<MasteryChecklist />

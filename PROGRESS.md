@@ -498,3 +498,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 13:54 merged 4 lesson(s): 7-infrastructure/compose/healthchecks-and-startup-order, 7-infrastructure/compose/networks-profiles-overrides, 7-infrastructure/compose/local-dev-environment, 7-infrastructure/compose/compose-config-and-volumes
 
 - 2026-12-07 14:24 merged 3 lesson(s): 5-backend/nextjs/server-and-client-components, 5-backend/nextjs/rendering-strategies, 5-backend/nextjs/api-routes-and-middleware
+
+- 2026-12-07 14:25 merged 6 lesson(s): 3-systems/internet-layer/nat-and-port-forwarding, 3-systems/internet-layer/icmp-and-ttl, 3-systems/transport-layer/nagle-head-of-line-keep-alive, 3-systems/transport-layer/udp, 3-systems/internet-layer/private-ranges-and-loopback, 3-systems/dns/dns-ttl-caching-propagation

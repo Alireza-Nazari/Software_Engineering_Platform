@@ -294,9 +294,17 @@ next: [44]
 
 The companion `poll_model.py` wakes a waiting reader, discards the reply, then recovers it on retry.
 
-`async def` defines a **coroutine function**, whose work can pause and resume. `create_task` schedules that work as a **task**. An **event loop** runs ready tasks; `await` can let it run other tasks while this one waits. `sleep(0)` explicitly yields so the poll can start. **Cancellation** asks pending work to stop; `pending.cancel()` demonstrates it below.
+Three ideas come first. `async def` defines a **coroutine function**, whose work can pause and resume. `create_task` schedules that work as a **task**, and an **event loop** runs ready tasks. The `await` keyword lets the loop run other tasks while this one waits.
 
-A **lock** allows one task at a time into a protected block. A **condition** combines that lock with waiting and notification. Its **predicate** is a true-or-false test: “are there events after this cursor?” `Condition.wait_for` rechecks it after waking. [Python's Condition documentation](https://docs.python.org/3.13/library/asyncio-sync.html#asyncio.Condition) explains the lock behavior.
+Two small tools appear in the demonstration. `sleep(0)` explicitly yields so the poll can start. `pending.cancel()` demonstrates **cancellation**, which asks pending work to stop.
+
+The waiting logic uses three more terms; "How it works underneath" shows how they prevent a lost wakeup:
+
+- **Lock:** allows one task at a time into a protected block.
+- **Condition:** combines a lock with waiting and notification.
+- **Predicate:** a true-or-false test, here "are there events after this cursor?"; `Condition.wait_for` rechecks it after waking.
+
+[Python's Condition documentation](https://docs.python.org/3.13/library/asyncio-sync.html#asyncio.Condition) explains the lock behavior.
 
 `async with self._changed` acquires the condition's lock and releases it on exit. The enclosing timeout covers lock acquisition and waiting for events. When it expires, the model catches `TimeoutError` outside that block and returns an empty list. [Python 3.13 timeouts](https://docs.python.org/3.13/library/asyncio-task.html#asyncio.timeout) documents this exception boundary.
 
@@ -386,11 +394,46 @@ cancelled: True
 
 **Execution flow.** Retry from zero recovers event 1. Event 2 arrives between polls and remains readable. An idle wait returns empty; cancellation stops a pending task. Elapsed time varies, but these printed values are deterministic.
 
+<Stepper title="Follow the cursor through a lost reply">
+<Step title="1. The poll is waiting">
+
+| Request state | Client's saved cursor | Feed log |
+|---|---|---|
+| `after=0` outstanding | `0` | empty |
+
+The task started and reached its wait. Nothing has been published.
+</Step>
+<Step title="2. Event 1 wakes the poll, but the reply is lost">
+
+| Request state | Client's saved cursor | Feed log |
+|---|---|---|
+| reply returned, never applied | `0` | `1: ready` |
+
+The server replied with event 1, yet the client never processed it, so it must not save cursor 1.
+</Step>
+<Step title="3. The retry asks from the old cursor">
+
+| Request state | Client's saved cursor | Feed log |
+|---|---|---|
+| `after=0` returns event 1 | `0`, then `1` after applying | `1: ready` |
+
+The log retained event 1, so the retry recovers it. The cursor advances only after the apply succeeds.
+</Step>
+<Step title="4. Event 2 arrives between polls">
+
+| Request state | Client's saved cursor | Feed log |
+|---|---|---|
+| `after=1` returns event 2 | `1`, then `2` | `1: ready`, `2: collected` |
+
+No poll was waiting at publication time, but retained history means the next request still sees event 2.
+</Step>
+</Stepper>
+
 <Callout type="deeper" title="Model limits">
 This model trusts inputs and keeps all events in memory. A real HTTP handler also needs input checks, authentication, batch limits, a storage limit, and disconnect handling. `asyncio` timeouts use cooperative cancellation: blocked event-loop work or lock cleanup can delay completion. They are not hard wall-clock guarantees. A notification at the timeout boundary can be read by the next poll because the log retains it.
 </Callout>
 
-### 4. Real world and debugging: the cursor moved too soon
+### 4. Debugging: the cursor moved too soon
 
 The client receives 42 but fails before applying it. Compare the next-request contents under two cursor policies. The first branch is deliberately buggy.
 
@@ -415,7 +458,13 @@ early cursor: [43]
 preserved cursor: [42, 43]
 ```
 
-Debug this by recording the requested cursor, received IDs, successfully applied IDs, and saved cursor separately. Inject a failure before processing, then retry. If 42 disappears, move cursor advancement after the successful operation; the debugging exercise makes that fix executable.
+Use this reusable procedure for any skipped-update bug:
+
+1. Log the requested cursor, received IDs, applied IDs, and saved cursor as separate fields.
+2. Inject a failure before processing.
+3. Retry, then diff received IDs against applied IDs. Here 42 was received but never applied.
+4. Move the cursor write after the successful effect.
+5. Add a regression test so the bug cannot return; the debugging exercise makes this fix executable.
 
 **Alternative implementations.** An order page may need only the latest status. The server could return that status and its version number instead of every past change. Keep an event log when readers need the changes themselves.
 
@@ -544,7 +593,7 @@ Classify responses before parsing event data:
 | Result | Next action |
 |---|---|
 | `200`, including empty events | Process, then renew |
-| Network failure or temporary `503` | Preserve cursor; back off |
+| Network failure or temporary `503` | Preserve cursor; honor `Retry-After` if present, otherwise back off with jitter |
 | `429` rate limit | Respect any `Retry-After` instruction |
 | `401` / `403` | Repair credentials / permission; avoid blind retries |
 | Explicit expired-cursor result | Recover a snapshot |
@@ -584,24 +633,24 @@ The tests cover retained reads, independent readers, harmless notifications, dea
 
 <Figure caption="Choose by freshness and message direction" alt="Refresh tolerance, direction, and frequency suggest a starting transport, subject to deployment support.">
 
-```mermaid alt="If delayed refresh is acceptable, choose short polling. Otherwise, frequent two-way traffic suggests WebSockets, frequent server text events suggest SSE, and sparse updates suggest long polling."
+```mermaid alt="If delayed refresh is acceptable, choose short polling. Otherwise, frequent two-way traffic suggests WebSockets; if not, a path that streams promptly suggests SSE and one that cannot stream suggests long polling."
 flowchart TB
   F{"Can updates wait for a refresh?"} -->|yes| P(["Short polling"])
   F -->|no| B{"Frequent messages both ways?"}
   B -->|yes| W(["Evaluate WebSockets"])
-  B -->|no| E{"Frequent server text events?"}
-  E -->|yes| S(["Evaluate SSE"])
-  E -->|no| L(["Evaluate long polling"])
+  B -->|no| T{"Can the deployed path stream responses promptly?"}
+  T -->|yes| S(["Evaluate SSE"])
+  T -->|no| L(["Evaluate long polling"])
 ```
 
 <Fragment slot="guide">
-**Components:** questions and candidate transports. **How information moves:** follow yes/no edges downward. **What each step means:** assess freshness, direction, then frequency. **Why this layout:** expose trade-offs before choosing. **Simplification:** these are starting points; SSE also suits sparse feeds. Leaves: [polling](#core-explanation), [SSE](/learn/3-systems/real-time/server-sent-events/), [WebSockets](/learn/3-systems/real-time/websockets/).
+**Components:** questions and candidate transports. **How information moves:** follow yes/no edges downward. **What each step means:** assess freshness, direction, then streaming support. **Why this layout:** expose trade-offs before choosing. **Simplification:** these are starting points, and SSE also suits sparse feeds. Leaves: [polling](#core-explanation), [SSE](/learn/3-systems/real-time/server-sent-events/), [WebSockets](/learn/3-systems/real-time/websockets/).
 </Fragment>
 </Figure>
 
 Amazon SQS, a service that holds messages for worker programs, offers long polling with a maximum wait of 20 seconds. Waiting reduces empty receive responses. The pattern serves background workers as well as web pages. SQS has its own message-delivery rules; it does not use this lesson's cursor contract. [Amazon SQS documentation](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html)
 
-Long polling trades repeated response overhead for ordinary bounded requests. SSE trades those renewals for stream management. Both need compatible intermediaries, capacity for waiting readers, and an independent retention/replay design.
+Long polling is often the fallback when streaming is blocked by proxies, old clients, or connection limits. It trades repeated response overhead for ordinary bounded requests. SSE trades those renewals for stream management. Both need compatible intermediaries, capacity for waiting readers, and an independent retention/replay design.
 
 <Callout type="design" title="The review question">
 “If this response disappears, what will the next request ask for, and how long can the server still supply it?” Require a concrete cursor, retention, and recovery answer.

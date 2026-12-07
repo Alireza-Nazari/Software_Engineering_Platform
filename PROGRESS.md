@@ -546,3 +546,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 18:32 merged 4 lesson(s): 5-backend/browser-fundamentals/how-browsers-render, 5-backend/build-tooling/source-maps-and-browser-env, 5-backend/build-tooling/eslint-and-prettier, 5-backend/browser-fundamentals/critical-rendering-path · build FAILED
 
 - 2026-12-07 19:11 merged 4 lesson(s): 5-backend/frontend-security/xss, 5-backend/frontend-security/content-security-policy, 5-backend/frontend-security/csrf-and-clickjacking, 5-backend/frontend-security/cookies-and-token-storage
+
+- 2026-12-07 19:11 merged 1 lesson(s): 3-systems/other-protocols/mqtt-and-grpc

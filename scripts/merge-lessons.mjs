@@ -106,7 +106,11 @@ try {
     const path = /^worktree (.*)$/m.exec(block)?.[1];
     const br = /^branch refs\/heads\/(.*)$/m.exec(block)?.[1];
     if (!path || !br || path === REPO) continue;
-    if (git('merge-base', '--is-ancestor', br, 'master').status === 0) git('worktree', 'remove', path);
+    // A branch just created from master (a draft that is still being written) is also an ancestor
+    // of master, so require a real merge commit for the branch before removing its worktree.
+    if (git('merge-base', '--is-ancestor', br, 'master').status !== 0) continue;
+    if (!git('log', 'master', '--merges', '-1', '--format=%H', `--grep=^Merge branch '${br}'`).stdout.trim()) continue;
+    git('worktree', 'remove', path);
   }
   git('worktree', 'prune');
 } catch (e) {

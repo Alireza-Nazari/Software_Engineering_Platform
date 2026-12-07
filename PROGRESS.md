@@ -534,3 +534,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 16:56 merged 1 lesson(s): 6-design/patterns-beyond-gof/inversion-of-control
 
 - 2026-12-07 16:57 merged 1 lesson(s): 5-backend/frontend-security/same-origin-and-cors
+
+- 2026-12-07 17:40 merged 1 lesson(s): 7-infrastructure/container-operations/image-scanning-and-sboms · build ok

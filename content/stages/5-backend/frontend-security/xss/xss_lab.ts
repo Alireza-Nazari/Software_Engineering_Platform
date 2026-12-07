@@ -33,9 +33,11 @@ const server = http.createServer((req, res) => {
       res.end(page(comments.map((c) => `<li>${escapeHtml(c)}</li>`).join("")));
     } else if (url.pathname === "/greeting") {
       // DOM-based: the server sends fixed HTML. The bug is in this script.
+      // The browser percent-encodes < and > in location.hash, so the bug needs the
+      // decodeURIComponent step: that call turns the text back into markup.
       res.end(
         page(
-          `<div id="out"></div><script>document.getElementById("out").innerHTML = location.hash.slice(1);</script>`,
+          `<div id="out"></div><script>document.getElementById("out").innerHTML = decodeURIComponent(location.hash.slice(1));</script>`,
         ),
       );
     } else {
@@ -70,6 +72,9 @@ for (const route of ["/comments", "/comments-safe"]) {
 console.log("-- DOM-based --");
 const html = await get(`/greeting#${payload}`);
 console.log("page contains payload:", payloadIsLive(html, payload));
+const hash = new URL(`http://lab.test/greeting#${payload}`).hash;
+console.log("location.hash is:", hash);
+console.log("after decodeURIComponent:", decodeURIComponent(hash.slice(1)));
 console.log("server saw:", log[log.length - 1]);
 
 console.log("-- escaping is per context --");

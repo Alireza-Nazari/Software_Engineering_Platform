@@ -8,7 +8,7 @@ export function escapeHtml(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+    .replaceAll("'", "&#x27;");
 }
 
 // A crude test: did the attacker's text reach the page as live markup?

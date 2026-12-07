@@ -1,0 +1,758 @@
+---
+id: s4/indexing/composite-indexes
+code: "4.11.05"
+title: "Composite indexes and column order (the leftmost prefix rule)"
+description: "Build an index on several columns, predict which queries it can seek into, and choose the column order from the queries you actually run."
+stage: 4
+module: indexing
+slug: composite-indexes
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I053]
+prerequisites: [s4/indexing/selectivity-and-cardinality]
+related:
+  - s4/indexing/btree-indexes
+  - s4/indexing/explain-and-explain-analyze
+usedLater:
+  - s4/indexing/covering-indexes
+  - s4/indexing/when-indexes-hurt
+forwardRefs:
+  - s4/query-performance/scan-nodes
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [postgresql, sqlite, index, composite-index, multicolumn, leftmost-prefix, column-order, performance]
+objectives:
+  - "Create a composite index and describe how its entries are sorted."
+  - "Apply the leftmost prefix rule to say which conditions let the database seek into an index."
+  - "Order index columns: equality columns first, then one range or sort column."
+  - "Read a plan and tell a seek from a full index scan by the buffer count."
+  - "Choose one composite index that serves several queries, and spot indexes that have become redundant."
+mastery:
+  recognize:
+    - "Pick out, from a list of queries, the ones a given composite index can seek into."
+  explain:
+    - "Explain why an index on (a, b) helps a condition on a but not, in practice, a condition on b alone."
+  implement:
+    - "Write a function that returns how many leading index columns a set of conditions can use."
+  debug:
+    - "Find why a query with an equality and a range condition reads far more index pages than it returns rows, and reorder the columns."
+  design:
+    - "Choose the column order of one index for three queries on the same table."
+  evaluate:
+    - "Compare two column orders for the same query by counting buffers."
+references:
+  - title: "Multicolumn Indexes (11.3)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/indexes-multicolumn.html
+    section: "11.3 Multicolumn Indexes"
+    version: "PostgreSQL 16"
+    why: "States the exact rule this lesson teaches: equality on leading columns plus one inequality limit the part of the index that is scanned."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Indexes and ORDER BY (11.4)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/indexes-ordering.html
+    section: "11.4 Indexes and ORDER BY"
+    version: "PostgreSQL 16"
+    why: "Shows when an index returns rows already sorted, forward or backward, and why mixed ASC/DESC orders need a matching index."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Multicolumn Indexes (11.3), PostgreSQL 18 edition"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/indexes-multicolumn.html
+    section: "11.3 Multicolumn Indexes"
+    version: "PostgreSQL 18"
+    why: "Describes B-tree skip scan, the newer feature that can use an index when its leading column has no condition and has few distinct values."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "The SQLite Query Optimizer Overview"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/optoverview.html
+    section: "2. The WHERE clause analysis, and 6. The Skip-Scan Optimization"
+    version: "Living documentation"
+    why: "Gives SQLite's version of the rule (no gaps, inequality only on the right-most used column) and its skip-scan threshold of about 18 duplicates."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+A shop has 200,000 orders. The page "my orders" runs this query all day: all orders of one customer, placed in the last three months. Someone adds one index on `placed_on` and another on `customer_id`. The page is faster, but still reads more than it should. Someone else adds an index on `(placed_on, customer_id)`. It looks smarter and is worse. It returns 5 rows and reads 76 buffers. The same two columns in the other order read 8.
+
+The only difference is the order of the columns. This lesson shows why order matters, how to predict it without running anything, and how to pick the order for your own queries.
+
+## Where it fits
+
+[B-tree indexes](/learn/4-databases/indexing/btree-indexes/) showed that an index is a sorted structure the database can search. [Selectivity and cardinality](/learn/4-databases/indexing/selectivity-and-cardinality/) showed when an index is worth having. Here the index grows from one column to several.
+
+Later, [covering indexes](/learn/4-databases/indexing/covering-indexes/) add columns so a query never touches the table. [When indexes hurt](/learn/4-databases/indexing/when-indexes-hurt/) counts the cost of each extra index.
+
+The lab uses PostgreSQL 16.14. The SQLite and Python blocks run in your browser. The PostgreSQL blocks need `psql`.
+
+## Intuitive explanation
+
+Think of a phone book. It is sorted by last name, and inside one last name by first name.
+
+Find "Smith, Anna". You open at S, then Sm, then Smith, and Anna is right there. Find "every Smith". Same: the Smiths sit together. Now find "every Anna". The book cannot help. Anna Adams is near the front, Anna Zhou near the back. You read every page.
+
+A **composite index** (also called a multicolumn index) is that phone book. It sorts rows by the first column, and rows with the same first value by the second column, and so on. Two things follow:
+
+- A search that fixes the first column, or the first and second, jumps straight to one place.
+- A search that skips the first column cannot jump. Matching rows are spread all over.
+
+That second point is the **leftmost prefix rule**: an index on `(a, b, c)` helps most with conditions on `a`, on `a, b`, and on `a, b, c`. These are the "prefixes" of the column list, counted from the left.
+
+You can run a tiny version. This Python code builds the sorted entries and counts how many entries each search has to read:
+
+```python run
+from bisect import bisect_left, bisect_right
+
+rows = [
+    (1, "Ada", "delivered"), (2, "Ben", "pending"), (3, "Ada", "pending"),
+    (4, "Cy", "delivered"), (5, "Ben", "delivered"), (6, "Ada", "delivered"),
+    (7, "Cy", "pending"), (8, "Ben", "pending"), (9, "Ada", "shipped"),
+]
+
+
+def build_index(columns):
+    """columns: positions in the row tuple, in index order."""
+    return sorted(tuple(row[c] for c in columns) + (row[0],) for row in rows)
+
+
+def seek(index, eq_prefix):
+    """Entries that start with eq_prefix. Binary search finds both ends."""
+    n = len(eq_prefix)
+    lo = bisect_left(index, eq_prefix, key=lambda e: e[:n])
+    hi = bisect_right(index, eq_prefix, key=lambda e: e[:n])
+    return index[lo:hi]
+
+
+def full_scan_filter(index, position, value):
+    """No seek possible: read every entry and test one column."""
+    return [e for e in index if e[position] == value], len(index)
+
+
+by_name_state = build_index([1, 2])    # (name, state)
+by_state_name = build_index([2, 1])    # (state, name)
+
+print("index (name, state):")
+for entry in by_name_state:
+    print("  ", entry)
+
+hits = seek(by_name_state, ("Ada",))
+print("\nname = 'Ada'      -> seek, entries read:", len(hits))
+hits = seek(by_name_state, ("Ada", "delivered"))
+print("name+state        -> seek, entries read:", len(hits))
+found, read = full_scan_filter(by_name_state, 1, "pending")
+print("state = 'pending' -> no seek, entries read:", read, "to find", len(found))
+hits = seek(by_state_name, ("pending",))
+print("(state, name) index, state = 'pending' -> seek, entries read:", len(hits))
+```
+
+```output
+index (name, state):
+   ('Ada', 'delivered', 1)
+   ('Ada', 'delivered', 6)
+   ('Ada', 'pending', 3)
+   ('Ada', 'shipped', 9)
+   ('Ben', 'delivered', 5)
+   ('Ben', 'pending', 2)
+   ('Ben', 'pending', 8)
+   ('Cy', 'delivered', 4)
+   ('Cy', 'pending', 7)
+
+name = 'Ada'      -> seek, entries read: 4
+name+state        -> seek, entries read: 2
+state = 'pending' -> no seek, entries read: 9 to find 4
+(state, name) index, state = 'pending' -> seek, entries read: 4
+```
+
+Each entry is the key columns plus the row id. The same nine rows sit in a different order in the two indexes, and the order decides which question is cheap. The index on `(name, state)` answers "Ada" in 4 reads and "Ada and delivered" in 2. For `state = 'pending'` it reads all 9 entries to find 4. The index on `(state, name)` answers that last question in 4.
+
+## Core explanation
+
+### Definitions
+
+- **Composite index**: an index on two or more columns, such as `CREATE INDEX ON orders (customer_id, placed_on)`. The order you write the columns in is part of the index.
+- **Leading column**: the first column of the index. Columns after it are the trailing columns.
+- **Leftmost prefix**: the first one, two, or more columns, counted from the left, with no gaps.
+- **Seek**: jump to a place in the index by comparing keys, as a binary search does. Cost grows slowly with table size.
+- **Index scan** (as opposed to a seek): read many index entries one after another, and test each one.
+- **Equality condition**: `col = value` (and `IN`, which is several equalities). **Range condition**: `<`, `>`, `BETWEEN`.
+- **Buffer**: one 8 KB page read from the cache or from disk. Buffer counts are the honest measure of how much work a plan did.
+
+### The rule, stated exactly
+
+PostgreSQL's documentation gives the rule in one sentence. Equality conditions on the leading columns, plus an inequality on the first column that has no equality, limit the part of the index that is scanned. Conditions on columns further right are still checked inside the index, but they do not shrink the part you read.
+
+SQLite says the same thing in its own words: the first columns must use `=`, `IN` or `IS`, the right-most used column may use inequalities, and there can be no gaps.
+
+Three examples on an index `(a, b, c)`:
+
+| Condition | What limits the scan |
+|---|---|
+| `a = 1 AND b = 2` | Both. Seek to one spot. |
+| `a = 1 AND b >= 5 AND c = 9` | `a` and the `b` range. The `c` test is made on each entry in that range, but does not narrow it. |
+| `b = 2 AND c = 9` | Nothing. No seek is possible, because `a` is missing. |
+
+### Why the first column rules
+
+The entries are sorted by `a` first. Inside one value of `a`, they are sorted by `b`. So all entries with `a = 1 AND b = 2` are in one run, and a seek finds the start of that run. But entries with `b = 2` alone are scattered: some inside `a = 1`, some inside `a = 2`, and so on. There is no single place to jump to.
+
+The same reason explains the range rule. After `b >= 5` the entries are sorted by `b`, but inside that range the values of `c` restart in every group of equal `b`. The `c` values are not in one run, so `c` can only be tested, not sought.
+
+### What "cannot seek" costs
+
+An index that cannot seek is not always unused. A database may read the **whole index** and test one column on every entry. That is cheaper than reading the table, because the index is narrower than the table, but it is far more work than a seek. The lab measures it: a seek read 3 pages, and the same index read as a whole read 589.
+
+Newer systems can sometimes avoid the full read. This is called a **skip scan**: if the leading column has only a few distinct values, the database can seek once for each value. SQLite has done this for years, but only after you run `ANALYZE`, and only when the leading column has about 18 or more duplicates per value. PostgreSQL added it in version 18. Do not design for it: it only helps when the leading column has very few values, and the lab server here is PostgreSQL 16, which does not have it.
+
+### Choosing the order
+
+Work from the queries, not from the columns.
+
+1. **List the queries** that must be fast. Write each `WHERE` and `ORDER BY`.
+2. **Put equality columns first.** Every equality keeps the scan to a single run.
+3. **Put the one range column, or the sort column, next.** After a range, later columns cannot narrow the scan.
+4. **Put the rest last**, only if they help (for example, they cut down table visits or enable covering later).
+5. **Among equality columns, put first the one that more queries use alone.** The index then serves those queries as well.
+
+A common myth says "put the most selective column first." For queries that use all the columns with equality, the order does not change how many entries match, so selectivity does not decide. What decides is which prefixes your other queries need.
+
+### Order by and sorting
+
+A B-tree returns entries in sorted order. With an index on `(customer_id, placed_on)`, the query "orders of customer 42, newest first, top 3" seeks to customer 42 and reads backward. No sort step, and the scan can stop after 3 rows. PostgreSQL's docs add one more rule: the index serves `ORDER BY x, y` forward and `ORDER BY x DESC, y DESC` backward. A mix such as `x ASC, y DESC` needs an index declared with that mix.
+
+### One index serves several queries
+
+An index on `(customer_id, placed_on)` serves "orders of customer 42" (prefix), "orders of customer 42 in a date range" (prefix and range), and "latest 3 orders of customer 42" (prefix and order). It makes a separate index on `(customer_id)` redundant. The longer index can do everything the shorter one did, at the price of being wider. Drop the shorter one after you check that the plans still look good.
+
+## Diagrams and flows
+
+<Figure caption="An index on (customer, status) as a sorted list" alt="A list of eight index entries sorted by customer and then by status. Three arrows show a seek on customer B, a seek on customer B and status shipped, and a search on status shipped alone that has to visit entries under every customer.">
+
+```text
+index on (customer, status)         entry order = sorted by customer, then status
+
+  A  delivered    row 4
+  A  shipped      row 1       <- status = 'shipped' appears under A ...
+  B  delivered    row 7   <-+
+  B  delivered    row 2     |  customer = 'B'                   one run, one seek
+  B  shipped      row 5   <-+- customer = 'B' AND status = 'shipped'   a smaller run
+  B  shipped      row 8
+  C  delivered    row 3
+  C  shipped      row 6       <- ... under B and under C: scattered, no run
+```
+
+<Fragment slot="guide">
+**Components.** One sorted list of index entries. Each line is an entry: customer, status, and the row it points to.
+
+**How information moves.** Read the list top to bottom, as the index is stored. Look for the lines a condition matches.
+
+**What each step means.** Customer B is one block of lines. Customer B with status shipped is a smaller block inside it. Status shipped alone is a line here and a line there.
+
+**Why it is drawn this way.** A condition is cheap when its matches form one block. The order of the sort decides which blocks exist.
+
+**Simplification.** A real index is a tree of pages, not a flat list. The tree lets a seek reach the start of a block in a few page reads.
+</Fragment>
+</Figure>
+
+<Figure caption="Which conditions can use an index on (a, b, c)" alt="Flowchart. Start at the leading column a. If a has no equality condition, a range on a limits the scan if present, and nothing else does. If a has equality, move to b, and repeat. A range column ends the chain; columns after it are only tested.">
+
+```mermaid alt="Flowchart that walks the index columns left to right, continuing past equality conditions and stopping at the first range or missing column."
+flowchart TB
+  S["Start at the first index column"] --> Q{"Equality condition<br/>on this column?"}
+  Q -->|"yes"| N["Narrow the scan to one run<br/>move to the next column"]
+  N --> Q
+  Q -->|"no"| R{"Range condition<br/>on this column?"}
+  R -->|"yes"| L["Narrow to the range, then stop.<br/>Later columns are only tested"]
+  R -->|"no"| X["Stop. Later columns<br/>cannot narrow the scan"]
+```
+
+<Fragment slot="guide">
+**Components.** A start, two questions and three outcomes.
+
+**How information moves.** You enter at the leftmost column and follow the arrows. The loop on the left repeats for each column that has an equality.
+
+**What each step means.** Each equality shrinks the run of matching entries. A range shrinks it once more and ends the chain. A missing condition ends the chain at once.
+
+**Why it is drawn this way.** It turns the rule into a procedure you can run by hand on any index and any query.
+
+**Simplification.** `IN (1, 2, 3)` counts as several equalities at once. The database seeks once per value.
+</Fragment>
+</Figure>
+
+<Figure caption="Counting the usable columns for one query, step by step" alt="Four steps for an index on customer_id, placed_on, status and the query customer_id equals 42 and placed_on at least a date and status equals delivered. The scan is limited by customer_id, then by the placed_on range, and status is only tested." download={false}>
+<Stepper title="Index (customer_id, placed_on, status), query: customer_id = 42 AND placed_on >= '2025-01-01' AND status = 'delivered'">
+<Step title="First column: customer_id">
+
+```text
+customer_id = 42   -> equality, so the scan is limited to the entries for customer 42
+```
+
+The first column has an equality. Keep going.
+
+**Predict before you press Next:** what does the second column's condition do?
+
+</Step>
+<Step title="Second column: placed_on">
+
+```text
+placed_on >= '2025-01-01'   -> range, so the scan starts at the first 2025 entry of customer 42
+                               and runs to the last entry of customer 42
+```
+
+A range narrows the scan one more time. Then the chain stops.
+
+**Predict before you press Next:** is `status` used to narrow the scan?
+
+</Step>
+<Step title="Third column: status">
+
+```text
+status = 'delivered'   -> tested on each entry in the range, does not narrow it
+```
+
+Inside the 2025 entries, `status` values appear in every order, because the entries are sorted by `placed_on` first. The database reads each entry in the range and checks the status. It still avoids a table visit for entries that fail.
+
+</Step>
+</Stepper>
+
+<Fragment slot="guide">
+**Components.** Three steps, one per index column, with the condition and its effect.
+
+**How information moves.** The chain runs left to right and stops at the range.
+
+**What each step means.** Equality narrows, a range narrows once and ends the chain, and anything after the range is only a test.
+
+**Why it is drawn this way.** It shows that the same three conditions can behave differently depending on the column order.
+
+**Simplification.** The status test happens inside the index only when the type and operator allow it. PostgreSQL does this for plain comparisons.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Every PostgreSQL output below was produced on PostgreSQL 16.14 (macOS, Homebrew). I ran each `EXPLAIN` twice and show the second run, so all pages came from memory (`shared hit`). I removed the `Planning:` lines. `COSTS OFF` hides the cost numbers, so the output is the same on every run. Buffer counts are exact for this data. Plan shapes can change with other versions or settings.
+
+### 1. Setup: 200,000 orders
+
+```sql
+CREATE TABLE orders (
+  id           bigint PRIMARY KEY,
+  customer_id  int  NOT NULL,
+  status       text NOT NULL,
+  placed_on    date NOT NULL,
+  total_cents  int  NOT NULL
+);
+INSERT INTO orders
+SELECT i,
+       1 + (i * 7919) % 5000,
+       CASE WHEN i % 100 < 90 THEN 'delivered' WHEN i % 100 < 97 THEN 'shipped' ELSE 'pending' END,
+       DATE '2024-01-01' + (i * 37) % 730,
+       500 + (i * 131) % 20000
+FROM generate_series(1, 200000) AS i;
+VACUUM ANALYZE orders;
+```
+
+The numbers use no randomness, so you get the same table. There are 5,000 customers with 40 orders each, spread over two years (2024-01-01 to 2025-12-30). The table has 1,471 pages.
+
+### 2. Baseline: no index on customer_id
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 42;
+```
+
+```text title="Sequential scan, PostgreSQL 16.14"
+Seq Scan on orders (actual rows=40 loops=1)
+  Filter: (customer_id = 42)
+  Rows Removed by Filter: 199960
+  Buffers: shared hit=1471
+```
+
+40 rows found, 199,960 thrown away, 1,471 buffers. This is the number to beat.
+
+### 3. Equality, then range: the good order
+
+```sql
+CREATE INDEX orders_cust_date_idx ON orders (customer_id, placed_on);
+VACUUM orders;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders
+WHERE customer_id = 42 AND placed_on >= DATE '2025-01-01' AND placed_on < DATE '2025-04-01';
+```
+
+```text title="Seek on both columns"
+Bitmap Heap Scan on orders (actual rows=5 loops=1)
+  Recheck Cond: ((customer_id = 42) AND (placed_on >= '2025-01-01'::date) AND (placed_on < '2025-04-01'::date))
+  Heap Blocks: exact=5
+  Buffers: shared hit=8
+  ->  Bitmap Index Scan on orders_cust_date_idx (actual rows=5 loops=1)
+        Index Cond: ((customer_id = 42) AND (placed_on >= '2025-01-01'::date) AND (placed_on < '2025-04-01'::date))
+        Buffers: shared hit=3
+```
+
+Both conditions appear in `Index Cond`. Buffers: 3 index pages and 5 table pages, 8 in all, against 1,471. The index is 551 pages, and this query read 3 of them.
+
+### 4. The prefix alone
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 42;
+```
+
+```text title="Leftmost prefix only"
+Bitmap Heap Scan on orders (actual rows=40 loops=1)
+  Recheck Cond: (customer_id = 42)
+  Heap Blocks: exact=40
+  Buffers: shared hit=43
+  ->  Bitmap Index Scan on orders_cust_date_idx (actual rows=40 loops=1)
+        Index Cond: (customer_id = 42)
+        Buffers: shared hit=3
+```
+
+The same index serves the shorter question. Index work: still 3 pages. The 40 table pages are the cost of fetching 40 rows that sit in 40 different places. A separate index on `customer_id` alone would add nothing here.
+
+### 5. The second column alone
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE placed_on = DATE '2025-03-15';
+```
+
+```text title="No seek is possible"
+Seq Scan on orders (actual rows=274 loops=1)
+  Filter: (placed_on = '2025-03-15'::date)
+  Rows Removed by Filter: 199726
+  Buffers: shared hit=1471
+```
+
+The index exists, and the planner ignores it. The 274 matches are spread over the whole index, one in every few hundred entries, so an index plan would read all 551 index pages and then fetch 274 scattered table pages. The planner prices that above one straight read of 1,471 pages and picks the table scan. This index did nothing for this query. (In a forced `count(*)` the lab did read the whole index: 550 buffers.)
+
+### 6. Order by and limit
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 42 ORDER BY placed_on DESC LIMIT 3;
+```
+
+```text title="No Sort node, and the scan stops after 3 rows"
+Limit (actual rows=3 loops=1)
+  Buffers: shared hit=6
+  ->  Index Scan Backward using orders_cust_date_idx on orders (actual rows=3 loops=1)
+        Index Cond: (customer_id = 42)
+        Buffers: shared hit=6
+```
+
+The index entries for customer 42 are already sorted by `placed_on`. The scan starts at the last one and walks backward. 6 buffers, with no sort. Without this index, the database would have to find all 40 rows and sort them first.
+
+### 7. The wrong order
+
+```sql
+DROP INDEX orders_cust_date_idx;
+CREATE INDEX orders_date_cust_idx ON orders (placed_on, customer_id);
+VACUUM orders;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders
+WHERE customer_id = 42 AND placed_on >= DATE '2025-01-01' AND placed_on < DATE '2025-04-01';
+```
+
+```text title="Same columns, range first"
+Index Scan using orders_date_cust_idx on orders (actual rows=5 loops=1)
+  Index Cond: ((placed_on >= '2025-01-01'::date) AND (placed_on < '2025-04-01'::date) AND (customer_id = 42))
+  Buffers: shared hit=76
+```
+
+Same result and the same 5 rows, but 76 buffers instead of 8. The range comes first, so the index scan covers every entry from the first January 2025 entry to the last March 2025 entry (about an eighth of the index). Inside that stretch, `customer_id` is only tested. The query for the customer alone is worse still:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 42;
+```
+
+```text title="Leading column missing: the whole index is read"
+Index Scan using orders_date_cust_idx on orders (actual rows=40 loops=1)
+  Index Cond: (customer_id = 42)
+  Buffers: shared hit=589
+```
+
+589 buffers for 40 rows, against 43 with the good order. The `Index Cond` line looks the same as before. Only the buffer count shows that this scan read the whole index. Do not trust the `Index Cond` line alone to tell a seek from a scan.
+
+### 8. Alternative: SQLite
+
+SQLite follows the same rule. Its plan text shows which columns narrow the search, as `customer_id=? AND placed_on>?`. The cell builds a smaller table and runs in the browser.
+
+```sql run
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, placed_on TEXT NOT NULL, status TEXT NOT NULL);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+INSERT INTO orders SELECT i, 1 + (i * 7919) % 500,
+  date('2024-01-01', '+' || ((i * 37) % 730) || ' days'),
+  CASE WHEN i % 100 < 90 THEN 'delivered' WHEN i % 100 < 97 THEN 'shipped' ELSE 'pending' END FROM n;
+CREATE INDEX orders_cust_date_idx ON orders (customer_id, placed_on);
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 7;
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 7 AND placed_on >= '2025-01-01' AND placed_on < '2025-04-01';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE placed_on = '2025-03-15';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id > 7 AND placed_on = '2025-03-15';
+```
+
+```output
+id | parent | notused | detail
+---+--------+---------+---------------------------------------------------------------
+3  | 0      | 62      | SEARCH orders USING INDEX orders_cust_date_idx (customer_id=?)
+
+id | parent | notused | detail
+---+--------+---------+-----------------------------------------------------------------------------------------------
+3  | 0      | 49      | SEARCH orders USING INDEX orders_cust_date_idx (customer_id=? AND placed_on>? AND placed_on<?)
+
+id | parent | notused | detail
+---+--------+---------+------------
+2  | 0      | 216     | SCAN orders
+
+id | parent | notused | detail
+---+--------+---------+---------------------------------------------------------------
+3  | 0      | 205     | SEARCH orders USING INDEX orders_cust_date_idx (customer_id>?)
+```
+
+The first two plans say `SEARCH` and name the columns used. The third says `SCAN orders`, which means the whole table. The fourth shows the range rule: only `customer_id>?` narrows the search, because it is a range, and the `placed_on` test is made on the entries in that range.
+
+### 9. Count the usable columns in code
+
+This Python function applies the rule from the Core explanation. It walks the index columns left to right, and stops at the first range or the first missing condition.
+
+```python run
+def usable_columns(index_columns, equality, range_cols):
+    """How many leading index columns narrow the scan?"""
+    used = 0
+    for col in index_columns:
+        if col in equality:
+            used += 1
+        elif col in range_cols:
+            return used + 1
+        else:
+            break
+    return used
+
+
+index = ["customer_id", "placed_on", "status"]
+cases = [
+    ("customer_id = 42", {"customer_id"}, set()),
+    ("customer_id = 42 AND placed_on >= d", {"customer_id"}, {"placed_on"}),
+    ("customer_id = 42 AND placed_on >= d AND status = 'x'", {"customer_id", "status"}, {"placed_on"}),
+    ("customer_id = 42 AND status = 'x'", {"customer_id", "status"}, set()),
+    ("placed_on = d", {"placed_on"}, set()),
+]
+for text, eq, rng in cases:
+    print(f"{usable_columns(index, eq, rng)} of 3  {text}")
+```
+
+```output
+1 of 3  customer_id = 42
+2 of 3  customer_id = 42 AND placed_on >= d
+2 of 3  customer_id = 42 AND placed_on >= d AND status = 'x'
+1 of 3  customer_id = 42 AND status = 'x'
+0 of 3  placed_on = d
+```
+
+**Execution flow.** The loop visits the columns in index order. An equality adds one and moves on. A range adds one and ends the walk. Anything else ends the walk without adding. Case 3 shows `status` ignored because it sits after the range. Case 4 shows `status` ignored because `placed_on` has no condition (a gap). Case 5 gets 0: `placed_on` is not the leading column.
+
+## Mental model
+
+> A composite index is one sorted list. A condition is cheap when the entries it matches sit together in that list.
+
+Work left to right. Each equality on the next column keeps the matches together. The first range keeps them together once more. After that, or after a gap, the matches are scattered and the index can only test them.
+
+*Simplification:* the planner also weighs selectivity and table size. A usable prefix is necessary for a fast seek, but the planner may still prefer a table scan if the prefix matches most rows.
+
+## How it works underneath
+
+**Entry layout.** A B-tree entry holds the key values of all index columns, in order, plus a pointer to the table row. Comparing two entries compares column 1, and column 2 only if column 1 ties, and so on. This is why the sort order is lexicographic, like words in a dictionary.
+
+**What a seek does.** The database descends the tree from the root, comparing the search key to the keys on each page, until it reaches the leaf page holding the first match. The key it searches for is built from the equality values and the lower bound of the range. Then it reads leaf pages forward until it passes the upper bound. The lab index has 551 pages, and the seek read 3.
+
+**Conditions on later columns.** PostgreSQL can test a condition on a column after the range column against the entry it has already read. This saves table visits for entries that fail, but it does not save index reads.
+
+**Why `INCLUDE` is different.** The covering-index lesson adds `INCLUDE` columns, which are stored in the entry but not part of the sort order. They never narrow a scan. Only key columns do.
+
+**Size and limit.** More columns make wider entries, so the index has more pages and each write does more work. PostgreSQL allows up to 32 columns in an index. In practice, three or four is already a lot.
+
+**Version differences.** Plans here are from PostgreSQL 16.14. PostgreSQL 18 can apply a skip scan to a B-tree when the leading column has few distinct values, which can make a missing prefix much cheaper in that special case. SQLite has its own skip-scan rule, described above.
+
+<Callout type="deeper" title="Why the 'most selective column first' advice is half true">
+
+Most selective first does help in one case: a query that uses only the first column. A very selective first column narrows that single-column search the most. But if your queries always use all the columns with equality, the order cannot change the matching entries. Then the better order is the one that lets other queries use a prefix. When the advice and the "equality before range" rule disagree, the range rule wins, because it changes how many index pages you read.
+
+</Callout>
+
+## Misconceptions
+
+**"An index on (a, b) is the same as two indexes, one on a and one on b."**
+No. It is one sorted list. It serves `a`, and `a` with `b`. It does not serve `b` alone. Two separate indexes can be combined by the planner with a bitmap AND, but that is a different plan with its own cost.
+
+**"Column order does not matter, since the index has all the columns."**
+The lab says otherwise: 8 buffers for `(customer_id, placed_on)` and 76 for `(placed_on, customer_id)`, same query, same rows.
+
+**"The planner reorders my WHERE conditions, so I can write the index in any order."**
+The planner can reorder the conditions in the query. It cannot reorder the index. The index order is fixed when you create it.
+
+**"If the Index Cond line shows my column, the index is working well."**
+Not necessarily. In the lab, `customer_id = 42` showed `Index Cond` in both orders: 3 buffers in one, 589 in the other. Compare the buffer count with the rows returned.
+
+**"A longer index is always better, because it covers more queries."**
+Each extra column makes the index bigger and makes every write slower, and it only helps queries that use a prefix of it. Add columns for a query you have, not for one you might have.
+
+<Callout type="still-confused" title="Still confused about why b alone is not enough?">
+
+Picture the phone book again, sorted by last name and then first name. You want every person whose first name is "Anna". You open the book at a random page. Is Anna Adams here? Is Anna Zhou? Annas are on every page, in every letter. The book is sorted by last name first, so Annas are not together. Now flip the book: sort by first name, then last name. All the Annas are in one place, and "Anna Smith" is a few lines down. Same people, different sort, and so different questions are cheap.
+
+</Callout>
+
+## In practice
+
+**What teams do.** They start from the slow query. They write down its `WHERE` and `ORDER BY`, build one index with equality columns first and one range or sort column last, and compare `EXPLAIN (ANALYZE, BUFFERS)` before and after. Buffers matter more than time, because time depends on the cache.
+
+**Tools.**
+
+```sql
+CREATE INDEX CONCURRENTLY orders_cust_date_idx ON orders (customer_id, placed_on);
+DROP INDEX CONCURRENTLY orders_cust_idx;
+SELECT indexrelname, idx_scan, pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes WHERE relname = 'orders';
+```
+
+The first builds an index without blocking writes on a busy table (it takes longer and cannot run inside a transaction). The second removes the old single-column index after you confirm the new one covers it. The third lists each index with the number of times it was used and its size, which is how you find the ones nobody uses.
+
+**Performance.** Every index must be updated on each insert and delete, and on any update that changes an indexed column. A wide composite index costs more per write than a narrow one. Do not add a composite index for each query: design a few that serve many.
+
+**Security.** An index copies column values. If a column holds sensitive data, the copies live in the index file and in backups too.
+
+**When not to bother.** On a small table a sequential scan is already fast. And a composite index does not help a query that has no condition on its leading column (see the lab), unless your database can skip scan.
+
+## Design perspective
+
+<Comparison
+  caption="Three queries on orders, and how two index designs serve them"
+  columns={['Index (customer_id, placed_on)', 'Index (placed_on, customer_id)']}
+  rows={[
+    { label: 'Orders of one customer', cells: ['Seek: 43 buffers in the lab', 'Whole index read: 589 buffers'] },
+    { label: 'One customer, a date range', cells: ['Seek on both: 8 buffers', 'Scan of the date range: 76 buffers'] },
+    { label: 'Everything on one day', cells: ['No seek: the planner scans the table', 'Seek on the first column: about 280 buffers'] },
+  ]}
+/>
+
+The second index wins only the third query. If the app runs "everything on one day" rarely, the first index is the better design. If it runs that report often, build a second index on `(placed_on)` instead of reordering the first one.
+
+<DecisionTree
+  title="How do I order the columns of a new composite index?"
+  root={{
+    question: 'Which columns do the queries test with equality?',
+    options: [
+      {
+        label: 'One or more',
+        next: {
+          question: 'Is there also a range or an ORDER BY column?',
+          options: [
+            { label: 'Yes', next: { answer: 'Equality columns first, then the range or sort column', why: 'Each equality keeps one run of entries. The range or sort then works inside that run.' } },
+            { label: 'No', next: { answer: 'Put first the column other queries also use alone', why: 'With all equalities the match set is the same in any order. Pick the order that gives other queries a useful prefix.' } },
+          ],
+        },
+      },
+      {
+        label: 'None, only a range',
+        next: { answer: 'Index the range column first', why: 'There is no equality to narrow with. A range on the leading column is the only seek available.', lesson: 's4/indexing/btree-indexes' },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs.** A composite index serves the queries that use its prefixes and is wasted on the rest. It replaces shorter indexes, so you pay for fewer, wider structures. The wider the index, the more it costs per write, and the less likely it is to stay in memory.
+
+<Callout type="design" title="The design-review question">
+
+For each new index: "Write the queries it is for. For each, which columns have equality, which has the range or sort, and does the column order put them in that sequence?" For each existing index: "Which prefix does a real query use, and is a shorter index now redundant?"
+
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Composite (multicolumn) index**: an index on several columns, sorted by the first, then the second, and so on.
+- **Leftmost prefix**: the first k columns of the index, with no gaps.
+- **Seek**: jumping straight to the start of the matching entries by key comparison.
+- **Skip scan**: seeking once per distinct value of an unconstrained leading column. PostgreSQL 18 and SQLite have it, in limited cases.
+- **Equality-then-range rule**: equality columns first, then one range or sort column.
+
+### Syntax reference
+
+| Task | PostgreSQL |
+|---|---|
+| Create | `CREATE INDEX name ON t (a, b);` |
+| Create without blocking writes | `CREATE INDEX CONCURRENTLY name ON t (a, b);` |
+| Mixed sort order | `CREATE INDEX name ON t (a ASC, b DESC);` |
+| Size of an index | `SELECT pg_size_pretty(pg_relation_size('name'));` |
+| Index usage | `SELECT * FROM pg_stat_user_indexes WHERE relname = 't';` |
+
+### Rules and pitfalls
+
+- Equality columns first, then one range or sort column.
+- A gap ends the usable prefix.
+- Measure with buffers, not with the shape of the `Index Cond` line.
+- An index on `(a, b)` makes an index on `(a)` redundant. Check before you drop it.
+- Order the columns from the queries you run, not from guesses about selectivity.
+
+### Interview questions
+
+1. What is the leftmost prefix rule, and why does it exist?
+2. An index is on `(a, b, c)`. Which of `WHERE b = 1`, `WHERE a = 1 AND c = 3` and `WHERE a = 1 AND b > 2 AND c = 3` can seek, and on which columns?
+3. A query filters on `status = 'open'` and `created_at > now() - interval '7 days'`. Which order do you choose and why?
+4. When is an index on `(a)` redundant given an index on `(a, b)`?
+5. What does a skip scan do, and when does it help?
+
+### Connections
+
+This lesson builds on [selectivity and cardinality](/learn/4-databases/indexing/selectivity-and-cardinality/), which explained when the planner prefers an index. It leads to [covering indexes](/learn/4-databases/indexing/covering-indexes/), where extra columns let a query skip the table, and to [when indexes hurt](/learn/4-databases/indexing/when-indexes-hurt/), where the write cost of wide indexes is counted. Reading the buffers lines is practiced in [EXPLAIN and EXPLAIN ANALYZE](/learn/4-databases/indexing/explain-and-explain-analyze/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- State the leftmost prefix rule and apply it to an index on three columns.
+- Choose the column order for a query with two equalities and one range, and justify it.
+- Explain why the same two columns in the other order read 76 buffers instead of 8.
+</Checkpoint>
+
+<MasteryChecklist />

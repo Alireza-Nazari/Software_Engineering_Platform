@@ -1,0 +1,959 @@
+---
+id: s4/locking/for-update-skip-locked-advisory
+code: "4.10.02"
+title: "SELECT ... FOR UPDATE, SKIP LOCKED (a job queue in Postgres) and advisory locks"
+description: "Build a job queue in PostgreSQL where many workers claim different jobs without waiting or double-processing, and use advisory locks to let only one process run a task."
+stage: 4
+module: locking
+slug: for-update-skip-locked-advisory
+order: 2
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-07
+syllabusItems: [S4-M02-I047, S4-M02-I047-03, S4-M02-I047-04]
+prerequisites: [s4/locking/row-and-table-locks]
+related: [s4/transactions/mvcc, s4/transactions/begin-commit-rollback-savepoints]
+usedLater:
+  - s4/locking/long-transactions
+  - s4/locking/idempotent-writes
+forwardRefs:
+  - s4/locking/deadlocks
+  - s4/locking/optimistic-locking
+  - s4/locking/long-transactions
+  - s4/locking/idempotent-writes
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [postgresql, locks, for-update, skip-locked, nowait, advisory-locks, job-queue, concurrency]
+objectives:
+  - "Explain why several workers running `SELECT ... FOR UPDATE` on one queue table end up waiting in a line."
+  - "Write a claim query with `FOR UPDATE SKIP LOCKED` that lets each worker take a different job, and say what `NOWAIT` does instead."
+  - "Choose between holding a row lock while working and marking a job `running` with a lease, and describe how each recovers from a crash."
+  - "Use session-level, transaction-level and `try` advisory locks, and read them in `pg_locks`."
+  - "Decide when a problem needs a row lock, an advisory lock, or neither."
+mastery:
+  recognize:
+    - "Recognize that `SKIP LOCKED` skips rows locked by other transactions and returns the rest, and that `NOWAIT` raises an error instead."
+  explain:
+    - "Explain why `SKIP LOCKED` gives an inconsistent view of a table, and why that is acceptable for a queue but not for a report."
+    - "Explain why a session-level advisory lock survives `COMMIT` and `ROLLBACK`, and a transaction-level one does not."
+  implement:
+    - "Write a claim query that returns one pending job per worker, and a reaper that returns stale `running` jobs to `pending`."
+  debug:
+    - "Given a queue where a crashed worker leaves jobs stuck in `running`, find the missing lease and fix the claim and reaper."
+  design:
+    - "Design a singleton scheduled task guarded by an advisory lock that is safe against crashes and connection poolers."
+  evaluate:
+    - "Judge whether a Postgres table is enough as a job queue for a given load, or whether a dedicated broker is needed."
+references:
+  - title: "PostgreSQL 16 documentation: SELECT, the locking clause"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/sql-select.html#SQL-FOR-UPDATE-SHARE
+    section: "The Locking Clause (NOWAIT, SKIP LOCKED, and the note on queue-like tables)"
+    version: "PostgreSQL 16"
+    why: "The exact syntax and rules for NOWAIT and SKIP LOCKED, including the sentence that SKIP LOCKED gives an inconsistent view but suits queue-like tables."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "PostgreSQL 16 documentation: Explicit Locking, Advisory Locks"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS
+    section: "13.3.5 Advisory Locks"
+    version: "PostgreSQL 16"
+    why: "Explains session-level versus transaction-level advisory locks, how they appear in pg_locks, and the shared-memory limit on how many can exist."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "PostgreSQL 16 documentation: Advisory Lock Functions"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS
+    section: "9.27.10 Advisory Lock Functions"
+    version: "PostgreSQL 16"
+    why: "The full list of pg_advisory_lock, pg_try_advisory_lock, pg_advisory_xact_lock and unlock functions with their argument forms and return values."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "PgBouncer: Features, SQL feature map for pooling modes"
+    author: PgBouncer project
+    type: docs
+    url: https://www.pgbouncer.org/features.html#sql-feature-map-for-pooling-modes
+    section: "SQL feature map for pooling modes (row: Session-level advisory locks)"
+    version: "Checked on the pgbouncer.org site, December 2026"
+    why: "States that session-level advisory locks work in session pooling and never in transaction pooling, which is the main way an advisory-lock design breaks in production."
+    free: true
+    offline: true
+    license: "ISC"
+    verified: true
+    verifiedAt: "2026-12-07"
+---
+
+## Why this matters
+
+Many applications need a queue: send this email, resize this image, charge this card. The easy answer is a table of jobs and a few worker processes that each pick the next job. The first version usually fails in one of two ways. Two workers pick the same job and the customer gets two emails. Or a lock is added to stop that, and now the workers stand in a line behind each other, so ten workers are no faster than one.
+
+A related problem is "only one copy of this task may run": a nightly report, a billing run, a schema migration. Start two copies by mistake and you get double charges or a corrupted table. PostgreSQL has a small tool for each problem, and both are built on locks you met in [the row and table locks lesson](/learn/4-databases/locking/row-and-table-locks/).
+
+## Where it fits
+
+In the previous lesson you saw that `SELECT ... FOR UPDATE` locks the rows it reads, and that other writers of those rows wait. This lesson turns that wait into a choice: wait, fail at once, or walk past the locked row. It then adds locks that are not tied to any row at all.
+
+```mermaid caption="Where FOR UPDATE, SKIP LOCKED and advisory locks sit in the course" alt="Flowchart, top to bottom. Row and table locks lead to this lesson on FOR UPDATE, SKIP LOCKED and advisory locks. This lesson leads to three later lessons: deadlocks, optimistic locking, and long transactions. Idempotent writes follows from long transactions."
+flowchart TB
+  RT["Row and table locks · 4.10.01"] --> THIS["FOR UPDATE, SKIP LOCKED, advisory · 4.10.02"]
+  THIS --> DL["Deadlocks · 4.10.03"]
+  THIS --> OPT["Optimistic locking · 4.10.04"]
+  THIS --> LT["Long transactions · 4.10.05"]
+  LT --> IDEM["Idempotent writes · 4.10.06"]
+```
+
+Later lessons build on this one. [Deadlocks](/learn/4-databases/locking/deadlocks/) are two sessions that each wait for a lock the other holds. [Optimistic locking](/learn/4-databases/locking/optimistic-locking/) avoids locks with a version number. [Long transactions](/learn/4-databases/locking/long-transactions/) explain why holding a lock for minutes hurts. [Idempotent writes](/learn/4-databases/locking/idempotent-writes/) make a job safe to run twice, which a queue sometimes needs.
+
+All examples use PostgreSQL 16.14 and `psql`.
+
+## Intuitive explanation
+
+Picture a bakery counter with a stack of order slips. Four bakers each take the top slip and start baking.
+
+- **Plain `FOR UPDATE`:** every baker wants the top slip. One gets it. The other three stand and stare at that slip until the first baker is done. Four bakers, one working.
+- **`NOWAIT`:** a baker who finds the top slip taken shouts "taken!" and walks off. That is honest, but useless: the next order is right there.
+- **`SKIP LOCKED`:** a baker who finds the top slip taken takes the next slip down. All four work at once, each on a different order.
+
+The mapping is exact. A slip is a row. A baker holding a slip is a transaction holding a row lock. The three behaviors are the three ways a query can treat a row that someone else has locked.
+
+Here is the smallest real version. We use a table of four jobs.
+
+```sql
+CREATE TABLE jobs (
+  id      integer PRIMARY KEY,
+  payload text    NOT NULL,
+  status  text    NOT NULL DEFAULT 'pending'
+);
+INSERT INTO jobs (id, payload)
+VALUES (1, 'email Ana'), (2, 'email Ben'), (3, 'email Chi'), (4, 'email Dev');
+```
+
+Session A claims the first pending job and stays open, as a busy worker would. Then session B asks for the next pending job in three different ways (run on PostgreSQL 16.14). B sets `lock_timeout` so that a waiting query gives up after half a second instead of hanging.
+
+```text title="Session B while session A holds job 1"
+A> BEGIN;
+A> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE;
+ id
+----
+  1
+
+B> SET lock_timeout = '500ms';
+B> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE;
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while locking tuple (0,1) in relation "jobs"
+
+B> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "jobs"
+
+B> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+ id
+----
+  2
+```
+
+Plain `FOR UPDATE` waited, and gave up only because of the timeout. `NOWAIT` failed at once. `SKIP LOCKED` quietly returned job 2.
+
+## Core explanation
+
+### Three ways to meet a locked row
+
+A **locking clause** is the `FOR UPDATE` (or `FOR SHARE`, and so on) at the end of a `SELECT`. It takes a row lock on every row the query returns. What happens when one of those rows is already locked by someone else depends on an optional word after the clause.
+
+| Clause | When a row is locked by another transaction | Use it for |
+|---|---|---|
+| `FOR UPDATE` | Wait until the other transaction ends | Read-modify-write on one known row |
+| `FOR UPDATE NOWAIT` | Raise an error at once | "Fail fast if someone else is editing this" |
+| `FOR UPDATE SKIP LOCKED` | Leave that row out and continue with the others | Queue-like tables with many consumers |
+
+`NOWAIT` and `SKIP LOCKED` apply only to the row locks. The `ROW SHARE` table lock that the statement also takes is requested in the ordinary way and still waits if another session holds a conflicting table lock. In our tests, a `SKIP LOCKED` query waited for a table locked in `ACCESS EXCLUSIVE` mode and failed with `lock timeout`.
+
+### Why a queue needs `SKIP LOCKED`
+
+A **job queue** is a table where producers insert rows and **workers** (separate processes) take rows one at a time and process them. Each job must be processed **exactly once** in the best case, and **at least once** if a worker can crash. The hard part is the claim: two workers must never take the same job.
+
+The three obvious claim queries behave like this:
+
+| Claim method | Duplicates? | Workers run in parallel? |
+|---|---|---|
+| `SELECT ... LIMIT 1`, then `UPDATE` (no lock) | Yes: several workers read the same row | Yes, but the work repeats |
+| `SELECT ... LIMIT 1 FOR UPDATE` | No | No: all workers wait on the first row, one after the other |
+| `SELECT ... LIMIT 1 FOR UPDATE SKIP LOCKED` | No | Yes: each worker gets a different row |
+
+The code laboratory measures all three.
+
+### The claim, step by step
+
+A worker's life is a loop:
+
+1. `BEGIN`.
+2. Claim: `SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`. This locks one job that nobody else holds.
+3. Do the work.
+4. `UPDATE jobs SET status = 'done' WHERE id = ...`.
+5. `COMMIT`. The lock is released, and the job is now done.
+
+If there are no pending, unlocked rows, the query returns zero rows and the worker sleeps for a moment before asking again.
+
+### Two designs for the claim
+
+The loop above keeps the transaction open while the work runs. That is **Design A: hold the lock while working.** It is simple and it recovers from crashes by itself, as you will see. Its cost is that every in-flight job holds a connection and a transaction open.
+
+**Design B: mark the job and let go.** The worker claims the job and changes its status to `running` in one short transaction, then does the work with no transaction open, then marks it `done` in a second short transaction. A crashed worker leaves the job `running` forever, so Design B needs a **lease**: the claim records `locked_at = now()`, and a **reaper** periodically moves jobs that have been `running` for longer than the lease back to `pending`.
+
+| | Design A: hold the lock | Design B: status plus lease |
+|---|---|---|
+| Transaction during the work | Open the whole time | Closed |
+| Worker crash | The connection drops, PostgreSQL releases the lock, the job is `pending` again | The job stays `running` until the reaper resets it |
+| Extra parts | None | `locked_at` column, a reaper, a lease length to choose |
+| Good for | Short jobs (milliseconds to seconds) | Long jobs, or jobs that call other systems |
+
+### Advisory locks
+
+Row locks protect rows. An **advisory lock** protects a number that your application invents. PostgreSQL does not look at your data for it. It keeps a lock on the number, and any session that asks for the same number has to wait (or be told no). The word "advisory" means the database enforces nothing about what the number means: all code that cares must agree to ask for the lock first.
+
+A lock **key** is one 64-bit integer (`bigint`) or a pair of 32-bit integers. The two forms live in separate key spaces, so they never collide.
+
+There are two lifetimes:
+
+| Kind | Functions | Released when |
+|---|---|---|
+| Session-level | `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock` | You call unlock, or the session ends (even if the client disconnects badly). Not at `COMMIT` or `ROLLBACK`. |
+| Transaction-level | `pg_advisory_xact_lock`, `pg_try_advisory_xact_lock` | The transaction ends. There is no unlock function. |
+
+And two ways to ask:
+
+| Style | Behavior | Returns |
+|---|---|---|
+| `pg_advisory_lock(key)` | Waits until the lock is free | nothing (`void`) |
+| `pg_try_advisory_lock(key)` | Never waits | `true` if you got it, `false` if not |
+
+The `try` form is the right one for "run only if nobody else is running." Each function also has a `_shared` form for shared locks, which several sessions can hold together; this lesson uses only exclusive locks.
+
+Advisory locks are for coordination that has no natural row: "only one nightly report," "only one migration," "only one process rebuilds this cache."
+
+## Diagrams and flows
+
+```mermaid caption="Two workers claiming from one queue with SKIP LOCKED" alt="Sequence diagram with two workers, W1 and W2, and the jobs table. W1 begins and claims job 1 with SKIP LOCKED, so job 1 is locked. W2 begins and claims with SKIP LOCKED, skips the locked job 1 and receives job 2. W1 finishes job 1 and commits. W2 finishes job 2 and commits."
+sequenceDiagram
+  participant W1 as Worker 1
+  participant T as jobs table
+  participant W2 as Worker 2
+  W1->>T: BEGIN, claim (SKIP LOCKED)
+  T-->>W1: job 1 (row now locked)
+  W2->>T: BEGIN, claim (SKIP LOCKED)
+  Note over T,W2: job 1 is locked, so it is skipped
+  T-->>W2: job 2 (row now locked)
+  W1->>T: UPDATE job 1 to done, COMMIT
+  W2->>T: UPDATE job 2 to done, COMMIT
+```
+
+<Stepper title="What each clause returns while three jobs are in flight">
+<Step title="1. Start: four pending jobs, nothing locked">
+
+Jobs 1 to 4 are `pending`. Three workers are about to claim. Predict: with `SKIP LOCKED`, which job does each worker get?
+
+```text
+job 1  pending  free
+job 2  pending  free
+job 3  pending  free
+job 4  pending  free
+```
+
+</Step>
+<Step title="2. Worker 1 claims job 1">
+
+The query scans in `ORDER BY id` order, finds job 1 free, locks it, and stops because `LIMIT 1` is satisfied.
+
+```text
+job 1  pending  LOCKED by W1
+job 2  pending  free
+job 3  pending  free
+job 4  pending  free
+```
+
+</Step>
+<Step title="3. Worker 2 claims, skipping job 1">
+
+Worker 2 reaches job 1, finds it locked, and moves on. With plain `FOR UPDATE` it would wait here. With `NOWAIT` it would raise an error. With `SKIP LOCKED` it takes job 2.
+
+```text
+job 1  pending  LOCKED by W1
+job 2  pending  LOCKED by W2
+job 3  pending  free
+job 4  pending  free
+```
+
+</Step>
+<Step title="4. Worker 1 crashes, and the row comes back">
+
+Worker 1 loses its connection. PostgreSQL rolls back its transaction, which releases the lock on job 1. The job is still `pending`, so the next claim takes it. A job can therefore run again after a crash. Order is not strict: job 1 is now claimed after job 2.
+
+```text
+job 1  pending  free      (lock released by the rollback)
+job 2  pending  LOCKED by W2
+job 3  pending  free
+job 4  pending  free
+```
+
+</Step>
+</Stepper>
+
+<Figure caption="Three queue designs compared on the questions that matter" alt="Comparison table with three columns: no lock, plain FOR UPDATE, and FOR UPDATE SKIP LOCKED. Rows: can two workers take the same job, do workers run in parallel, and what a crash does. No lock allows duplicates and runs in parallel. Plain FOR UPDATE prevents duplicates but serializes workers. SKIP LOCKED prevents duplicates and runs in parallel.">
+<Comparison
+  columns={['No lock', 'Plain FOR UPDATE', 'FOR UPDATE SKIP LOCKED']}
+  rows={[
+    { label: 'Two workers take the same job?', cells: ['**Yes**', 'No', 'No'] },
+    { label: 'Workers run in parallel?', cells: ['Yes', '**No**: they queue on one row', 'Yes'] },
+    { label: 'Job order', cells: ['By id, but repeated', 'Strict', 'Approximate'] },
+  ]}
+/>
+<Fragment slot="guide">
+Read each column top to bottom. Only the last column is both safe and parallel. Its price is the bottom row: a skipped job can be claimed later than a job after it.
+</Fragment>
+</Figure>
+
+```mermaid caption="Life of a job in Design B (status plus lease)" alt="State diagram. A job starts as pending. A worker claim moves it to running. A successful finish moves it to done. If the worker crashes, the job stays running until the reaper finds it older than the lease and moves it back to pending."
+stateDiagram-v2
+  [*] --> pending
+  pending --> running: claim (SKIP LOCKED, set locked_at)
+  running --> done: worker finishes
+  running --> pending: reaper (older than lease)
+  done --> [*]
+```
+
+## Code laboratory
+
+Everything below was run on PostgreSQL 16.14 (Homebrew build, macOS) and Python 3.13. The Python scripts start one `psql` process for each client, because one `psql` process is one database connection. A real application would use a driver such as psycopg. The scripts keep the dependency to `psql` so that you can run them as they are. Process IDs and timings differ on every run.
+
+### Minimal: compare the three claim clauses
+
+The intuitive section claimed one job at a time. A worker can also claim a batch with a larger `LIMIT`. Session A holds job 1. Sessions B and C each ask for two pending jobs:
+
+```text title="Two workers, each claiming up to two jobs (PostgreSQL 16.14)"
+A> BEGIN;
+A> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE;
+ id
+----
+  1
+
+B> BEGIN;
+B> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED;
+ id
+----
+  2
+  3
+
+C> SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED;
+ id
+----
+  4
+```
+
+B skipped job 1 and took 2 and 3. C skipped 1, 2 and 3 and found only job 4, so it got one row although it asked for two. A claim query may return fewer rows than its `LIMIT`. That is correct behavior and your worker must handle it.
+
+### Intermediate: what `SKIP LOCKED` hides
+
+`SKIP LOCKED` works on rows, so what you see depends on who else is working. With job 1 locked by another session:
+
+```text title="Session B (PostgreSQL 16.14), job 1 locked by session A"
+B> SELECT id FROM jobs ORDER BY id FOR UPDATE SKIP LOCKED;
+ id
+----
+  2
+  3
+  4
+(3 rows)
+
+B> SELECT count(*) FROM jobs;
+ count
+-------
+     4
+
+B> SELECT count(*) FROM (SELECT id FROM jobs FOR UPDATE SKIP LOCKED) s;
+ count
+-------
+     3
+
+B> SELECT count(*) FROM jobs FOR UPDATE SKIP LOCKED;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+```
+
+The table has four rows, but the `SKIP LOCKED` query sees three. Two identical queries run at different moments can return different rows. The PostgreSQL manual says this directly: skipping locked rows "provides an inconsistent view of the data, so this is not suitable for general purpose work, but can be used to avoid lock contention with multiple consumers accessing a queue-like table." Never use it for a report or a balance. A locking clause also cannot be combined with an aggregate such as `count(*)` in the same query, as the last statement shows.
+
+### Advanced: a worker pool that measures all three designs
+
+The script below runs four workers against 20 jobs, three times: with no lock, with plain `FOR UPDATE`, and with `FOR UPDATE SKIP LOCKED`. Each job "takes" 50 milliseconds. Each worker writes a row to `done_log` when it processes a job, so we can count how many times work ran.
+
+First the setup, in `queue_setup.sql`. The extra `locked_at` column is for Design B later.
+
+```sql title="queue_setup.sql"
+DROP TABLE IF EXISTS jobs, done_log;
+CREATE TABLE jobs (
+  id          integer PRIMARY KEY,
+  payload     text        NOT NULL,
+  status      text        NOT NULL DEFAULT 'pending',
+  locked_at   timestamptz
+);
+CREATE TABLE done_log (job_id integer NOT NULL, worker text NOT NULL);
+INSERT INTO jobs (id, payload)
+SELECT n, 'job ' || n FROM generate_series(1, 20) AS n;
+```
+
+Then the script. Run it with `python3 queue_workers.py` in a folder with `queue_setup.sql`, with `PGDATABASE` set if you do not use the default database.
+
+```python title="queue_workers.py"
+import subprocess
+import threading
+import time
+
+WORK_SECONDS = 0.05  # pretend each job takes 50 ms
+
+
+class Session:
+    """One psql process: one database connection."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(
+            ["psql", "-X", "-q", "-A", "-t"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+
+    def run(self, sql):
+        self.proc.stdin.write(sql + "\n\\echo __END__\n")
+        self.proc.stdin.flush()
+        lines = []
+        while (line := self.proc.stdout.readline().rstrip("\n")) != "__END__":
+            lines.append(line)
+        return lines
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait()
+
+
+def first_value(lines):
+    # a result line looks like "7"; skip command tags such as "UPDATE 1"
+    for line in lines:
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+def naive_worker(name):
+    s = Session()
+    while True:
+        job = first_value(s.run(
+            "SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1;"))
+        if job is None:
+            break
+        time.sleep(WORK_SECONDS)
+        s.run(f"INSERT INTO done_log VALUES ({job}, '{name}');")
+        s.run(f"UPDATE jobs SET status = 'done' WHERE id = {job};")
+    s.close()
+
+
+def locking_worker(name, clause):
+    s = Session()
+    while True:
+        s.run("BEGIN;")
+        job = first_value(s.run(
+            f"SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 {clause};"))
+        if job is None:
+            s.run("COMMIT;")
+            break
+        time.sleep(WORK_SECONDS)
+        s.run(f"INSERT INTO done_log VALUES ({job}, '{name}');")
+        s.run(f"UPDATE jobs SET status = 'done' WHERE id = {job};")
+        s.run("COMMIT;")
+    s.close()
+
+
+def run_pool(label, target, *extra):
+    subprocess.run(["psql", "-X", "-q", "-f", "queue_setup.sql"], check=True,
+                   stderr=subprocess.DEVNULL)
+    start = time.time()
+    threads = [threading.Thread(target=target, args=(f"w{i}", *extra)) for i in range(1, 5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    seconds = time.time() - start
+    out = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-c",
+        "SELECT count(*), count(DISTINCT job_id) FROM done_log"],
+        capture_output=True, text=True).stdout.strip()
+    runs, distinct = out.split("|")
+    print(f"{label:<28} runs={runs:>2} distinct jobs={distinct:>2} elapsed={seconds:.1f}s")
+
+
+if __name__ == "__main__":
+    run_pool("no lock", naive_worker)
+    run_pool("FOR UPDATE", locking_worker, "FOR UPDATE")
+    run_pool("FOR UPDATE SKIP LOCKED", locking_worker, "FOR UPDATE SKIP LOCKED")
+```
+
+```text title="Output (PostgreSQL 16.14, Python 3.13; elapsed time varies)"
+no lock                      runs=80 distinct jobs=20 elapsed=1.1s
+FOR UPDATE                   runs=20 distinct jobs=20 elapsed=1.1s
+FOR UPDATE SKIP LOCKED       runs=20 distinct jobs=20 elapsed=0.3s
+```
+
+Read the three lines as three stories. With no lock, every worker read the same top job, so the work ran 80 times for 20 jobs: each job was done four times. With plain `FOR UPDATE`, each job ran once, but the run took 1.1 seconds: 20 jobs at 50 ms each, one at a time, so four workers gave no speedup. With `SKIP LOCKED`, each job ran once and the run took about a quarter of the time. (Run it again and the elapsed times move a little.)
+
+**Execution flow for the `SKIP LOCKED` pass.** Each worker opens a transaction, claims, sleeps 50 ms, logs, marks the row `done`, and commits. While worker 1 sleeps, worker 2's claim passes over worker 1's row. The four workers always hold four different rows.
+
+### Real world 1: crash recovery with Design A
+
+Worker A claims a job inside an open transaction and then dies. We simulate the death with `pg_terminate_backend`, which closes a connection from the server side. The worker sets `application_name` first so the observer can find it.
+
+```text title="Design A: a crash puts the job back (PostgreSQL 16.14)"
+A> SET application_name = 'worker_a';
+A> BEGIN;
+A> SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+ id | payload
+----+---------
+  1 | job 1
+
+B> SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+ id | payload
+----+---------
+  2 | job 2
+
+B> SELECT pg_terminate_backend(pid) AS killed FROM pg_stat_activity WHERE application_name = 'worker_a';
+ killed
+--------
+ t
+
+B> SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+ id | payload
+----+---------
+  1 | job 1
+```
+
+While worker A lived, B got job 2. After A died, PostgreSQL rolled back A's transaction, the lock vanished, and job 1 was claimable again. No cleanup code was needed. That is the strength of Design A: **the lock's lifetime is the worker's lifetime.**
+
+**Common mistake.** If the worker did its side effect (sent the email) and then crashed before `COMMIT`, the job is claimed again and the email goes out twice. A queue built this way gives **at-least-once** delivery. To get the effect of exactly-once, make the handler safe to repeat, which is the subject of [idempotent writes](/learn/4-databases/locking/idempotent-writes/).
+
+### Real world 2: Design B, a short claim and a lease
+
+For long jobs, claim in one statement and let go. This single statement finds a job, locks it, marks it and returns it:
+
+```sql title="claim.sql"
+UPDATE jobs
+SET status = 'running', locked_at = now()
+WHERE id = (
+  SELECT id FROM jobs
+  WHERE status = 'pending'
+  ORDER BY id
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING id, payload;
+```
+
+The subquery with `FOR UPDATE SKIP LOCKED` picks a free pending job. The outer `UPDATE` marks it `running` and stamps `locked_at`. The transaction is over when the statement ends (autocommit), so the row lock lasts for milliseconds, not for the whole job. Three workers claiming one after another:
+
+```text title="Three claims (PostgreSQL 16.14)"
+ id | payload
+----+---------
+  1 | job 1
+
+ id | payload
+----+---------
+  2 | job 2
+
+ id | payload
+----+---------
+  3 | job 3
+```
+
+Now suppose all three workers crash. Nothing holds a lock, so nothing is released: the three jobs stay `running` forever. The reaper query fixes that. It returns every `running` job older than the lease to `pending`:
+
+```sql title="reaper.sql"
+UPDATE jobs
+SET status = 'pending', locked_at = NULL
+WHERE status = 'running'
+  AND locked_at < now() - interval '10 minutes'
+RETURNING id;
+```
+
+In this run we used a lease of zero seconds so that the three just-claimed jobs counted as stale. A real lease must be longer than your longest normal job:
+
+```text title="Reaper output with a zero-second lease (PostgreSQL 16.14)"
+ id
+----
+  1
+  2
+  3
+```
+
+**Common mistake.** A lease that is too short. If the reaper runs while a slow but healthy worker is still busy, the job goes back to `pending` and a second worker starts it. Now two workers run the same job. Choose a lease well above the longest normal job, and make the handler safe to repeat.
+
+### Real world 3: only one copy of a task, with an advisory lock
+
+A nightly report must never run twice at once. Every scheduler instance tries to take the same advisory lock first, and only the winner runs the report. Here is the script. Note the key: any number will do, but it must be the same in every process, so keep it in one shared place.
+
+```python title="singleton_job.py"
+import subprocess
+import sys
+import time
+
+LOCK_KEY = 20260101  # any number, chosen once per job and kept in one shared place
+name = sys.argv[1]
+
+# One psql process is one connection. The lock belongs to this connection.
+conn = subprocess.Popen(
+    ["psql", "-X", "-q", "-A", "-t"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+)
+conn.stdin.write(f"SELECT pg_try_advisory_lock({LOCK_KEY});\n")
+conn.stdin.flush()
+got = conn.stdout.readline().strip() == "t"
+
+if got:
+    print(f"{name}: got the lock, running the nightly report", flush=True)
+    time.sleep(1.0)  # the report takes a while
+    print(f"{name}: report finished", flush=True)
+else:
+    print(f"{name}: another instance holds the lock, skipping", flush=True)
+
+conn.stdin.close()  # closing the connection releases the lock
+conn.wait()
+```
+
+Start two schedulers 0.4 seconds apart so that the second arrives while the first is working, then a third after both have ended:
+
+```text title="Output of: python3 singleton_job.py scheduler_1 & sleep 0.4; python3 singleton_job.py scheduler_2; wait; python3 singleton_job.py scheduler_3"
+scheduler_1: got the lock, running the nightly report
+scheduler_2: another instance holds the lock, skipping
+scheduler_1: report finished
+scheduler_3: got the lock, running the nightly report
+scheduler_3: report finished
+```
+
+Scheduler 2 saw `false` from `pg_try_advisory_lock`, skipped the run and exited. When scheduler 1 closed its connection, the lock was released with no unlock call, so scheduler 3 got it. **If a scheduler crashes in the middle of the report, the server drops its connection and the lock goes away too.** There is no lock file to clean up, which is the main advantage over a flag stored in a table.
+
+### Advisory lock details you must know
+
+The session-level and transaction-level locks differ in lifetime. Session A takes a transaction-level lock inside a transaction. Session B, with `try`, is refused until A commits:
+
+```text title="Transaction-level lock (PostgreSQL 16.14)"
+A> BEGIN;
+A> SELECT pg_try_advisory_xact_lock(7) AS got;
+ got
+-----
+ t
+
+B> SELECT pg_try_advisory_lock(7) AS got;
+ got
+-----
+ f
+
+A> COMMIT;
+B> SELECT pg_try_advisory_lock(7) AS got;
+ got
+-----
+ t
+```
+
+A session-level lock ignores the transaction. A takes it twice inside a transaction and then rolls back. The lock is still held, and it was counted twice, so it needs two unlocks:
+
+```text title="Session-level lock survives ROLLBACK and stacks (PostgreSQL 16.14)"
+A> BEGIN;
+A> SELECT pg_advisory_lock(7), pg_advisory_lock(7);
+A> ROLLBACK;
+A> SELECT pg_advisory_unlock(7) AS first_unlock;
+ first_unlock
+--------------
+ t
+
+B> SELECT pg_try_advisory_lock(7) AS got;
+ got
+-----
+ f
+
+A> SELECT pg_advisory_unlock(7) AS second_unlock;
+ second_unlock
+---------------
+ t
+
+B> SELECT pg_try_advisory_lock(7) AS got;
+ got
+-----
+ t
+```
+
+The first unlock returned `true` and still left B locked out. Only the second unlock freed the key.
+
+Advisory locks show up in `pg_locks`, with `locktype = 'advisory'`. A waiting `pg_advisory_lock` shows `wait_event = advisory`. Here session A holds key 8 and session B waits for it, seen from a third session:
+
+```text title="Seen from an observer session (PostgreSQL 16.14)"
+  session  | wait_event_type | wait_event | granted | objid
+-----------+-----------------+------------+---------+-------
+ session_a | Client          | ClientRead | t       |     8
+ session_b | Lock            | advisory   | f       |     8
+```
+
+For a pair of integer keys, `pg_advisory_lock(1, 42)` appears with `classid = 1`, `objid = 42` and `objsubid = 2`. The single-`bigint` form appears with `objsubid = 1` (our `pg_advisory_lock(42)` showed `classid = 0`, `objid = 42`, `objsubid = 1`), which is how the two key spaces stay apart. When session A, which held `(1, 42)`, disconnected, the lock count in `pg_locks` fell to zero.
+
+### Debugging demonstration: "two workers did the same job"
+
+A procedure, not a guess:
+
+1. **Find the claim query.** Open the worker code and look at the `SELECT` that picks a job. A claim with no locking clause is the usual cause.
+2. **Check that locking and updating happen in the same transaction.** `SELECT ... FOR UPDATE` in one autocommit statement releases the lock at once, before the `UPDATE` runs. The lock must be held until the status change commits.
+3. **Look for a lease that is too short.** Compare the reaper's interval with the 99th-percentile job duration. A reaper that fires during a healthy job creates the duplicate.
+4. **Reproduce it.** Run the worker-pool script above with your claim query. If `runs` is larger than the number of jobs, the claim is not exclusive.
+5. **Prevent it.** Use `FOR UPDATE SKIP LOCKED` in the claim, keep the lease above the longest job, and make the handler safe to repeat.
+
+### Alternative: a table queue, a broker, or `LISTEN`
+
+For modest job rates a table with `SKIP LOCKED` is often enough, and it gives you something a broker does not: the job and your data change in one transaction. Insert an order and its "send receipt" job together, and either both exist or neither does. A dedicated broker (RabbitMQ, SQS and others) scales further and has built-in retry and delay features, but then "order saved" and "job queued" are two systems that can disagree.
+
+## Mental model
+
+**Row locks are slips on rows. `SKIP LOCKED` means "give me the next free one." Advisory locks are slips on numbers that you invent. Session-level slips stay until you tear them up or leave the building; transaction-level slips tear themselves up at `COMMIT`.**
+
+Before you write a claim query, ask: *Who else claims from this table, and what must happen to the job if I crash halfway?* Before you write an advisory lock, ask: *Which number means this task, and who releases it if I crash?*
+
+This is a simplification in two places. `SKIP LOCKED` does not sort jobs fairly: a skipped job can run after a later one. And an advisory lock protects nothing by itself. If one piece of code forgets to ask for it, the database will not stop that code.
+
+## How it works underneath
+
+**The scan, then the lock.** A `SELECT ... FOR UPDATE` plan has a `LockRows` node on top of the scan. For our queue query:
+
+```text title="EXPLAIN (COSTS OFF) of the claim query, PostgreSQL 16.14"
+ Limit
+   ->  LockRows
+         ->  Index Scan using jobs_pkey on jobs
+               Filter: (status = 'pending'::text)
+```
+
+The scan reads one row that matches the `WHERE`. `LockRows` then tries to lock it. With plain `FOR UPDATE` it waits if the row is locked. With `NOWAIT` it raises an error. With `SKIP LOCKED` it drops the row and asks the scan for the next one. `Limit` stops the process when it has enough rows. This is why the manual says that with a `LIMIT`, "locking stops once enough rows have been returned." Rows after the first `LIMIT` rows are not locked at all, so workers do not interfere with them.
+
+**The `WHERE` is checked before the lock.** A row that matched at scan time is locked, and then, if you had to wait for it, PostgreSQL re-reads the newest version and checks the `WHERE` again (this happens in `READ COMMITTED`, the default). We tested it. Session B's plain `FOR UPDATE` waited on job 1. Session A then set job 1 to `done` and committed, and B's query moved on to the next row and returned job 2. Under `REPEATABLE READ` that wait would end in a serialization error instead. A queue worker therefore normally runs in `READ COMMITTED`.
+
+**Where the row lock lives.** As the previous lesson showed, a row lock is written into the row header (`xmax`), not into the shared-memory lock table. Claiming a job therefore writes to the table. A busy queue is a write-heavy table: it creates many dead row versions that `VACUUM` has to clean up.
+
+**Where an advisory lock lives.** The opposite. An advisory lock is an entry in the shared-memory lock table, the same one used for table locks. That is why it appears in `pg_locks`, and why it is fast and creates no table bloat. It is also a limited resource: the manual says that advisory and regular locks share a memory pool sized by `max_locks_per_transaction` and `max_connections`, and that the limit is "typically in the tens to hundreds of thousands." One lock per job for a million jobs would not fit, so take an advisory lock per task, not per row.
+
+**Why a session lock survives rollback.** Row locks and transaction-level advisory locks belong to a transaction, so the end of the transaction releases them. A session-level advisory lock belongs to the connection. PostgreSQL treats it as outside the transaction rules, on purpose, so that a lock can protect work that spans several transactions.
+
+**Other engines.** MySQL 8.0 and later (InnoDB) accepts `NOWAIT` and `SKIP LOCKED` in its locking reads. SQL Server has a table hint, `READPAST`, for a similar effect. SQLite has no row locks, so it has neither. Check your engine's manual before you rely on the details.
+
+<Callout type="deeper" title="Locking order and the LIMIT trap for advisory locks">
+
+A function in the `SELECT` list runs when the row is produced, not after `LIMIT`. The manual warns about this: `SELECT pg_advisory_lock(id) FROM foo WHERE id > 12345 LIMIT 100` can take more locks than 100, because the planner may call the function on rows it later discards. The safe form puts `LIMIT` in a subquery, so the function runs only on rows that survived it: `SELECT pg_advisory_lock(q.id) FROM (SELECT id FROM foo WHERE id > 12345 LIMIT 100) q`. If you lock several keys at once, always lock them in one fixed order. Two sessions that lock keys 1 and 2 in opposite orders can deadlock, which the [deadlocks lesson](/learn/4-databases/locking/deadlocks/) explains.
+
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="SKIP LOCKED makes my queue exactly-once">
+It makes the claim exclusive, which is only half of exactly-once. If a worker crashes after doing the work and before committing, the job returns to `pending` and runs again. A table queue is **at-least-once**. Make the handler safe to repeat, for example with an idempotency key.
+</Callout>
+
+<Callout type="misconception" title="FOR UPDATE already protects my queue, so I don't need SKIP LOCKED">
+Plain `FOR UPDATE` is correct but slow: every worker waits for the one row at the head of the queue. In our run, four workers took 1.1 seconds for 20 jobs, the same as one worker. `SKIP LOCKED` took about 0.3 seconds. The lock kept the answer right and the speed was lost.
+</Callout>
+
+<Callout type="misconception" title="An advisory lock is released when I COMMIT, like other locks">
+Only the transaction-level kind is. A session-level advisory lock is held until you unlock it or the connection closes. A `ROLLBACK` does not release it, and taking it twice means unlocking it twice. If you want the lock to end with the transaction, use `pg_advisory_xact_lock`.
+</Callout>
+
+<Callout type="misconception" title="Advisory locks lock the rows that have that id">
+The number means nothing to PostgreSQL. `pg_advisory_lock(42)` does not lock row 42 of any table, and an `UPDATE` of that row never notices it. Advisory locks stop only code that also asks for the same number.
+</Callout>
+
+<Callout type="misconception" title="SKIP LOCKED is safe to use anywhere I want to avoid waiting">
+It silently hides rows. A report that uses `SKIP LOCKED` to avoid waiting would leave out whatever is being updated that second, and no error would tell you. Use it only where "give me any free row" is the real question, which is a queue.
+</Callout>
+
+<Callout type="still-confused" title="Trace it with a pencil: two workers, three jobs">
+
+If `SKIP LOCKED` still feels like magic, draw a table with one row per job and a column for each worker. Start with every job `pending` and unlocked. Then play the claim for each worker in turn, following one rule: **"Walk the jobs in order. Take the first one that is pending and not locked. Lock it. Stop."**
+
+- Worker 1 walks: job 1 is free. Takes job 1. Mark it locked by W1.
+- Worker 2 walks: job 1 is locked, skip. Job 2 is free. Takes job 2.
+- Worker 1 commits job 1 as `done`. Its lock is gone, and `status` is no longer `pending`.
+- Worker 1 walks again: job 1 is not pending, job 2 is locked, job 3 is free. Takes job 3.
+
+Check yourself: at every step, no two workers hold the same job. That is all the guarantee `SKIP LOCKED` gives you.
+
+</Callout>
+
+## In practice
+
+**Where you will see this.** Postgres-backed job libraries in several languages are built on these two tools, `SKIP LOCKED` for claiming and advisory locks for coordination. Read a library's own documentation for its current design before you depend on a detail. Cron-like schedulers use advisory locks so that running three copies of a service does not run the nightly job three times.
+
+**How teams keep a table queue healthy.**
+
+- **Index the pending rows only.** A partial index such as `CREATE INDEX jobs_pending_idx ON jobs (id) WHERE status = 'pending'` keeps the claim fast as `done` rows pile up. We checked on a 100,000-row table with 100 pending jobs that the claim query used it.
+- **Delete or archive finished jobs.** Otherwise the table grows forever, and a claim that scans past dead rows slows down.
+- **Keep the claim transaction short.** In Design A, keep jobs short too. A job that runs for twenty minutes holds a transaction open for twenty minutes, which can hold back cleanup of old row versions across the database. Use Design B for long jobs. See [long transactions](/learn/4-databases/locking/long-transactions/).
+- **Add retry limits.** A job that always crashes its worker would be claimed forever. Count attempts, and move the job to a `failed` status after a limit.
+- **Poll with a pause, or use `LISTEN/NOTIFY`.** When the claim returns zero rows, sleep for a second or so. A worker that spins on an empty queue wastes the database.
+- **Use `ORDER BY` for priority, knowing it is approximate.** Skipped jobs make strict order impossible. If you truly need strict order, `SKIP LOCKED` is the wrong tool.
+
+**Advisory lock habits.**
+
+- **Prefer `pg_try_advisory_lock` for "run only if free."** The waiting form `pg_advisory_lock` can hold a connection for hours.
+- **Prefer transaction-level locks when the work fits in one transaction.** They cannot leak.
+- **Keep keys in one place.** Define each key once, as a named constant. Two tasks that accidentally use the same number block each other.
+- **Turn a name into a key with your own stable hash.** Python's built-in `hash()` of a string changes between runs, so do not use it. A fixed digest such as BLAKE2b with an 8-byte output fits a `bigint`, and the first exercise in this lesson has you write it.
+- **Mind the connection pooler.** A session-level lock belongs to one server connection. PgBouncer's feature table lists session-level advisory locks as supported in session pooling and "Never" in transaction pooling, because in transaction mode your next statement may run on a different server connection. Use transaction-level locks there, or a session-pooled connection.
+
+All commands and outputs in this lesson were run on PostgreSQL 16.14.
+
+**Performance.** `SKIP LOCKED` scales with the number of workers until the table itself becomes the limit: every claim is a write, and every finished job is another write. The cost is mostly row churn and `VACUUM`. We did not benchmark throughput here, so measure your own workload before you promise a number.
+
+**Security and safety.** Any role that can connect can take any advisory lock, because they are not tied to a table or to table privileges. A careless or hostile session can hold the key your scheduler needs. Do not rely on advisory locks as an access-control tool.
+
+**When not to bother.** If you have one worker, you need no `SKIP LOCKED`. If a few jobs per hour run on a single server, a `cron` entry is simpler than any queue. If you need delays, fan-out, dead-letter queues and tens of thousands of jobs per second, use a real broker.
+
+## Design perspective
+
+<Comparison
+  caption="Ways to make sure one worker handles one job"
+  columns={['Who waits?', 'Crash behavior', 'Cost']}
+  rows={[
+    { label: 'No lock, check status in the `UPDATE`', cells: ['Nobody, but losers retry', 'Job may be lost or repeated', 'Retry loops and wasted reads'] },
+    { label: '`FOR UPDATE`', cells: ['Every worker behind the first', 'Lock released, job reappears', 'No parallelism'] },
+    { label: '`FOR UPDATE SKIP LOCKED` (Design A)', cells: ['Nobody', 'Lock released, job reappears', 'One open transaction per running job'] },
+    { label: '`SKIP LOCKED` plus status and lease (Design B)', cells: ['Nobody', 'Job stuck until the reaper runs', 'Extra column, reaper, lease to tune'] },
+    { label: 'Advisory lock per task', cells: ['Nobody (with `try`)', 'Lock released when the connection drops', 'Not tied to rows; pooler caveats'] },
+    { label: 'Dedicated broker', cells: ['Nobody', 'Built-in retry and timeouts', 'A second system; no shared transaction with your data'] },
+  ]}
+/>
+
+For most applications that already use PostgreSQL, start with a jobs table and `SKIP LOCKED`. It adds no new system and keeps jobs and data in one transaction. Move to a broker when throughput or features demand it.
+
+<DecisionTree
+  title="I need to stop two things happening at once. Which lock?"
+  root={{
+    question: 'Is the thing to protect a row in a table?',
+    options: [
+      {
+        label: 'Yes, one known row (read, decide, write)',
+        next: { answer: 'SELECT ... FOR UPDATE', why: 'Lock exactly that row. Keep the transaction short. Even better, do the arithmetic in one UPDATE.', lesson: 's4/locking/row-and-table-locks' },
+      },
+      {
+        label: 'Yes, but "any free row" will do (a queue)',
+        next: {
+          question: 'How long does one job run?',
+          options: [
+            { label: 'Seconds or less', next: { answer: 'FOR UPDATE SKIP LOCKED, hold the lock (Design A)', why: 'The lock is released by a crash, so you need no reaper. Keep each job short.' } },
+            { label: 'Minutes or more, or it calls other systems', next: { answer: 'SKIP LOCKED claim, status and lease (Design B)', why: 'Do not hold a transaction open for minutes. Mark the job running, add a lease and a reaper, and make the handler safe to repeat.', lesson: 's4/locking/long-transactions' } },
+          ],
+        },
+      },
+      {
+        label: 'No, it is a task or a resource with no row',
+        next: {
+          question: 'Does the whole task fit in one transaction?',
+          options: [
+            { label: 'Yes', next: { answer: 'pg_try_advisory_xact_lock', why: 'It releases itself at COMMIT or ROLLBACK, so it cannot leak, and it also works behind a transaction-mode pooler.' } },
+            { label: 'No, it spans several transactions', next: { answer: 'pg_try_advisory_lock on a session-pooled connection', why: 'Hold the same connection for the whole task, release it explicitly, and remember that a pooler in transaction mode breaks this.' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs worth naming.** Design A trades a transaction held open for crash safety you get for free. Design B trades extra moving parts (a lease, a reaper) for short transactions. Advisory locks trade safety nets (no row, no table, no `VACUUM` visible) for flexibility. Optimistic [locking](/learn/4-databases/locking/optimistic-locking/) avoids locks entirely when conflicts are rare, and a queue is the case where conflicts are certain, so a lock is the right tool.
+
+**Architectural impact.** A table queue ties your job system to the availability and load of your main database. A burst of jobs competes with user queries for the same CPU, I/O and connections, so give workers their own small connection pool. Choosing at-least-once delivery means every handler must be safe to run twice, and that rule spreads to every team that writes a job.
+
+<Callout type="design" title="The design-review question">
+"If this worker dies halfway, what state is the job in, who notices, and what happens when it runs again?" Ask it of every queue, every scheduled task, and every advisory lock.
+</Callout>
+
+## Exercises
+
+Work through them in order: they climb from recall to design. Hints appear one at a time, and the solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Locking clause**: `FOR UPDATE`, `FOR SHARE` and similar words at the end of a `SELECT` that lock the rows it returns.
+- **`NOWAIT`**: raise an error at once if a row to lock is already locked.
+- **`SKIP LOCKED`**: leave out rows that are locked by other transactions and return the rest.
+- **Job queue**: a table whose rows are jobs, with producers inserting and workers claiming.
+- **Claim**: the step where one worker takes one job so that no other worker takes it.
+- **At-least-once**: every job runs one or more times; crashes can cause repeats.
+- **Lease**: the time a claimed job is allowed to stay `running` before it is considered abandoned.
+- **Reaper**: a periodic statement that returns expired `running` jobs to `pending`.
+- **Advisory lock**: an application-defined lock on a number. PostgreSQL stores it but does not enforce its meaning.
+- **Session-level / transaction-level**: the two advisory-lock lifetimes: until unlock or disconnect, or until the transaction ends.
+
+### Syntax reference
+
+| Statement | What it does |
+|---|---|
+| `SELECT ... FOR UPDATE NOWAIT` | Lock rows or fail at once with an error |
+| `SELECT ... FOR UPDATE SKIP LOCKED` | Lock the free rows and skip the locked ones |
+| `... LIMIT 1 FOR UPDATE SKIP LOCKED` | Claim one free job |
+| `pg_try_advisory_lock(key)` | Take a session-level lock if free; return `true` or `false` |
+| `pg_advisory_lock(key)` | Take it, waiting if needed |
+| `pg_advisory_unlock(key)` | Release one hold; `false` and a warning if you did not hold it |
+| `pg_advisory_unlock_all()` | Release every session-level advisory lock of this session |
+| `pg_try_advisory_xact_lock(key)` | Take a transaction-level lock if free; no unlock needed |
+| `SELECT * FROM pg_locks WHERE locktype = 'advisory'` | List advisory locks that are held or awaited |
+
+### Rules and pitfalls
+
+- A queue claim must use `SKIP LOCKED`, keep the lock until the status changes, and handle zero rows.
+- A job queue on a table is at-least-once: make handlers safe to repeat.
+- Never use `SKIP LOCKED` for reads whose answer must be complete.
+- Session-level advisory locks ignore `COMMIT` and `ROLLBACK` and stack; transaction-level ones do not.
+- Do not take session-level advisory locks through a transaction-mode pooler.
+- Take advisory locks per task, not per row.
+
+### Interview questions
+
+1. Why does `SELECT ... FOR UPDATE LIMIT 1` serialize your workers? *(All of them wait on the same first row.)*
+2. What does `SKIP LOCKED` do that `NOWAIT` does not? *(It continues with other rows instead of erroring.)*
+3. What happens to a claimed job when its worker crashes in Design A? In Design B? *(A: lock released, job pending again. B: stays running until the reaper.)*
+4. Why is `SKIP LOCKED` unsuitable for a report? *(Its view of the table depends on who is locking, so rows go missing silently.)*
+5. When does a session-level advisory lock end, and what breaks that under PgBouncer? *(Unlock or disconnect; transaction pooling hands your statements different connections.)*
+
+### Connections
+
+The [previous lesson](/learn/4-databases/locking/row-and-table-locks/) explained row and table locks, which this lesson uses on purpose. Next, [deadlocks](/learn/4-databases/locking/deadlocks/) show what happens when sessions lock in opposite orders (including advisory locks), [optimistic locking](/learn/4-databases/locking/optimistic-locking/) avoids holding locks, [long transactions](/learn/4-databases/locking/long-transactions/) explain the cost of Design A for slow jobs, and [idempotent writes](/learn/4-databases/locking/idempotent-writes/) make repeated jobs harmless.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain why plain `FOR UPDATE` makes workers wait in a line, and show the one-word change that fixes it.
+- Write a claim query and describe what a crash does to the job in both designs.
+- Use `pg_try_advisory_lock` to keep a task to one running copy, and say when the lock is released.
+</Checkpoint>
+
+<MasteryChecklist />

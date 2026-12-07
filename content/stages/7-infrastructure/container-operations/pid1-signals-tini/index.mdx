@@ -1,0 +1,557 @@
+---
+id: s7/container-operations/pid1-signals-tini
+code: "7.04.03"
+title: "PID 1, signal handling, tini and zombie processes"
+description: "Explain why a container's first process gets special signal and child-handling duties, and fix slow stops and zombie buildup with exec form, an init such as tini, or `docker run --init`."
+stage: 7
+module: container-operations
+slug: pid1-signals-tini
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-07
+syllabusItems: [S7-M01-I081, S7-M01-I082]
+prerequisites: [s7/container-operations/exit-codes-oom-limits, s1/standard-library/subprocess-signal-atexit]
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [containers, docker, pid1, signals, tini, zombie-processes, init]
+objectives:
+  - "Explain why `docker stop` can take ten seconds and end with exit code 137, using signals and PID 1 rules."
+  - "Tell shell form from exec form in a Dockerfile and predict which process receives SIGTERM."
+  - "Describe what a zombie process is, why it cannot be killed, and what reaps it."
+  - "Add tini (or `--init`) to a container and say what it does and does not fix."
+  - "Write the core loop of a minimal init: forward signals, reap children, return the right exit code."
+mastery:
+  recognize:
+    - "Spot a shell-form `CMD` or `ENTRYPOINT`, or a wrapper script without `exec`, as a place where signals get lost."
+  explain:
+    - "Explain why a process that works fine on your laptop ignores Ctrl+C or SIGTERM when it runs as PID 1 in a container."
+  implement:
+    - "Implement `reap_all()` and a status decoder that maps a signal death to exit code 128 + signal."
+  debug:
+    - "Given a container that takes 10 seconds to stop or shows `<defunct>` entries in `ps`, find the cause and apply the smallest fix."
+  design:
+    - "Choose between exec form, `--init`, tini, and an application-level handler for a service that spawns children."
+  evaluate:
+    - "Judge whether a Dockerfile's start-up command shuts down gracefully and whether it needs an init process."
+references:
+  - title: "tini: A tiny but valid init for containers"
+    author: Thomas Orozco (krallin) and contributors
+    type: docs
+    url: https://github.com/krallin/tini
+    section: "README: usage with Docker, flags, subreaping"
+    version: "README examples use v0.19.0; check the Releases page for the current version"
+    why: "The primary source for what tini does, its flags (-g, -s, -e, -v) and how to put it in an image."
+    free: true
+    offline: true
+    license: "MIT"
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "docker container run: --init, --stop-signal, --stop-timeout"
+    author: Docker Inc.
+    type: docs
+    url: https://docs.docker.com/reference/cli/docker/container/run/
+    section: "Options: --init, --stop-signal, --stop-timeout; the note on PID 1"
+    version: "Docker Engine docs, checked 2026-12-07"
+    why: "The official description of --init (backed by tini), the default SIGTERM stop signal and the 10-second grace period."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "Dockerfile reference: ENTRYPOINT (shell and exec form)"
+    author: Docker Inc.
+    type: docs
+    url: https://docs.docker.com/reference/dockerfile/#entrypoint
+    section: "ENTRYPOINT, shell and exec form"
+    version: "Docker Engine docs, checked 2026-12-07"
+    why: "States that shell form runs under `/bin/sh -c`, which does not pass signals, and shows the `exec` fix."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-07"
+  - title: "pid_namespaces(7): Linux manual page"
+    author: Linux man-pages project
+    type: docs
+    url: https://man7.org/linux/man-pages/man7/pid_namespaces.7.html
+    section: "The namespace init process"
+    version: "Linux man-pages (current online edition)"
+    why: "The normative description of why the first process in a PID namespace only receives signals it has handlers for, and adopts orphans."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-07"
+---
+
+## Why this matters
+
+You run `docker stop web`. The command hangs for ten seconds, and then the container dies with exit code 137. Nothing in your code was slow. The container never heard the polite "please stop" message, so Docker waited and then killed it.
+
+A second symptom shows up on long-lived containers. `ps` fills with rows marked `<defunct>`, and the process table slowly fills up until new processes cannot start. Both problems come from one fact: the first process in a container is PID 1, and PID 1 has special duties that ordinary programs do not know about.
+
+## Where it fits
+
+The previous lesson on [exit codes, OOM kills and limits](/learn/7-infrastructure/container-operations/exit-codes-oom-limits/) explained why code 137 means "killed by SIGKILL". Here you learn one common reason a container gets that SIGKILL. The Python lesson on [subprocess, signals and atexit](/learn/1-python/standard-library/subprocess-signal-atexit/) taught you `signal.signal` and child processes; this lesson reuses both ideas inside a container.
+
+```mermaid caption="Where PID 1 handling sits in container debugging" alt="Flowchart, top to bottom. Two earlier lessons, exit codes and OOM limits, and Python subprocess and signals, both lead into this lesson on PID 1, signals and tini. This lesson leads to later container topics: graceful shutdown in orchestrators and hardening and debugging."
+flowchart TB
+  A["Exit codes and OOM limits"] --> THIS
+  B["Python subprocess and signals"] --> THIS
+  THIS["PID 1, signals, tini<br/>and zombies"]
+  THIS --> C["Graceful shutdown"]
+  THIS --> D["Hardening and debugging"]
+```
+
+Reading guide: arrows point from what you should know to what this lesson adds, then to what uses it.
+
+## Intuitive explanation
+
+Picture a restaurant kitchen with one head chef. When the owner wants to close early, the owner tells the head chef, and the head chef tells everyone else to stop. Now suppose the head chef is replaced by a new cook who has never heard of the closing routine. The owner shouts "close up", and the cook just keeps chopping. After a while the owner loses patience and cuts the power.
+
+The head chef is PID 1. The owner is `docker stop`. The "close up" message is SIGTERM. The power cut is SIGKILL.
+
+There is a second duty. When a cook leaves, someone must clear their station, or dirty stations pile up. In Linux, a finished child process leaves a small record behind until its parent reads it. If the parent never reads it, the record stays. That leftover record is a **zombie**.
+
+Here is the zombie in real code. The parent forks a child, the child exits at once, and the parent never calls `wait`:
+
+```python title="zombie.py"
+import os
+import subprocess
+import time
+
+pid = os.fork()
+if pid == 0:
+    os._exit(0)           # child exits immediately
+
+time.sleep(0.5)           # parent is busy and never calls wait()
+state = subprocess.run(["ps", "-o", "pid,ppid,stat,comm", "-p", str(pid)],
+                       capture_output=True, text=True).stdout
+print(state, end="")
+
+os.waitpid(pid, 0)        # reap: the kernel can now drop the entry
+after = subprocess.run(["ps", "-o", "pid,ppid,stat,comm", "-p", str(pid)],
+                       capture_output=True, text=True).stdout
+print(after, end="")
+```
+
+```text title="zombie.py output (macOS 26.6.2, Python 3.13.1; the PIDs vary)"
+  PID  PPID STAT COMM
+28040 28039 Z    <defunct>
+  PID  PPID STAT COMM
+```
+
+The `Z` in the `STAT` column means zombie. After `waitpid`, the row is gone. Reading the record is called **reaping**.
+
+## Core explanation
+
+### What PID 1 is
+
+Every process has a number, its **PID**. On a normal Linux machine, PID 1 is the init system (such as systemd). A container gets its own **PID namespace**, which is a private numbering of processes. The first process started inside it gets PID 1, even though the host sees it under a different number.
+
+The kernel gives that first process two special duties.
+
+1. **Signal rule.** For other processes, a signal with no handler triggers a default action, and for SIGTERM the default is "terminate". For PID 1 in a PID namespace, the kernel only delivers a signal if the process installed a handler for it. SIGKILL and SIGSTOP sent from outside the namespace still work. The Docker docs say the same thing in one line: PID 1 "ignores any signal with the default action", so it does not stop on SIGINT or SIGTERM unless the program handles them.
+2. **Orphan rule.** When a process exits while its children are still running, those children are **orphans**. The kernel hands them to PID 1. When an orphan later exits, PID 1 must reap it.
+
+If PID 1 is your web server, neither duty is handled unless you wrote the code. Most programs never needed to.
+
+### What `docker stop` does
+
+`docker stop` sends the stop signal (SIGTERM by default) to the container's PID 1. If the container is still running after the timeout (10 seconds by default on Linux), Docker sends SIGKILL. A SIGKILL death shows as exit code 137, which is 128 + 9.
+
+```mermaid caption="docker stop when PID 1 ignores SIGTERM" alt="Sequence diagram with three participants: you, the Docker daemon and PID 1 in the container. You run docker stop. The daemon sends SIGTERM to PID 1. PID 1 does nothing because it has no handler. After a 10 second timeout the daemon sends SIGKILL, and the container exits with code 137."
+sequenceDiagram
+  participant U as You
+  participant D as Docker daemon
+  participant P as PID 1 (your app)
+  U->>D: docker stop web
+  D->>P: SIGTERM
+  Note over P: no handler, so the kernel drops it
+  D-->>D: wait 10 s
+  D->>P: SIGKILL
+  P-->>D: exit code 137
+```
+
+Reading guide: read top to bottom; the long gap in the middle is the ten-second delay you see.
+
+### Shell form versus exec form
+
+How you write `CMD` or `ENTRYPOINT` decides who becomes PID 1.
+
+| Form | Dockerfile line | PID 1 is | Gets SIGTERM from `docker stop`? |
+|---|---|---|---|
+| Exec form | `CMD ["python", "app.py"]` | `python` | Yes (and must handle it) |
+| Shell form | `CMD python app.py` | `/bin/sh -c ...` | The shell does; your app does not |
+| Shell form plus `exec` | `CMD exec python app.py` | `python` (the shell replaced itself) | Yes |
+
+The Dockerfile reference says shell form "starts your `ENTRYPOINT` as a subcommand of `/bin/sh -c`, which does not pass signals". You can reproduce the effect without Docker. The script below starts `sh -c 'sleep 30; echo done'`, which keeps `sleep` as a child of the shell, and sends SIGTERM to the shell:
+
+```python title="shellform.py"
+import os, signal, subprocess, time
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)               # signal 0 only checks that the process exists
+        return True
+    except ProcessLookupError:
+        return False
+
+shell = subprocess.Popen(["sh", "-c", "sleep 30; echo done"])
+time.sleep(0.5)
+kids = subprocess.run(["pgrep", "-P", str(shell.pid)], capture_output=True, text=True).stdout.split()
+sleeper = int(kids[0])
+
+shell.send_signal(signal.SIGTERM)     # what `docker stop` sends to the top process
+shell.wait()
+print("shell exited with", shell.returncode)
+print("sleep still running:", alive(sleeper))
+
+os.kill(sleeper, signal.SIGKILL)      # clean up
+```
+
+```text title="shellform.py output (macOS, Python 3.13.1)"
+shell exited with -15
+sleep still running: True
+```
+
+The shell died, but the real worker kept running. In a container, the container would stay up until SIGKILL. Compare with exec form, where the program itself is the top process:
+
+```python title="execform.py"
+import signal, subprocess, time
+
+proc = subprocess.Popen(["sleep", "30"])   # exec form: no shell in between
+time.sleep(0.5)
+proc.send_signal(signal.SIGTERM)
+proc.wait()
+print("sleep exited with", proc.returncode)
+```
+
+```text title="execform.py output (macOS, Python 3.13.1)"
+sleep exited with -15
+```
+
+Python reports `-15` for "killed by signal 15". Shells report the same event as 143.
+
+Note what this demo does not show. On macOS a plain process always dies from SIGTERM. A real PID 1 on Linux would ignore SIGTERM unless the program has a handler. That rule is Linux kernel behavior, taken from the `pid_namespaces(7)` manual page. It was not run on this machine.
+
+### Zombies, and who reaps them
+
+A **zombie** is a process that has exited but whose parent has not yet called `wait`. It uses no CPU and almost no memory, but it holds a PID and a process-table slot. You cannot kill a zombie, because it is already dead. Only its parent reading the exit status (or the parent dying) removes it.
+
+Two cases matter.
+
+1. **The parent is alive and never waits.** The zombie stays. Adding an init does not help, because the parent is still the zombie's parent.
+2. **The parent died first.** The child is adopted by PID 1. If PID 1 never calls `wait`, the zombie stays forever.
+
+The second case is why an init matters. The first case needs a fix in the application. The demos below make this concrete.
+
+## Diagrams and flows
+
+The tiny init below does the two jobs: forward signals, and reap children. It is about twenty lines.
+
+```python title="mini_init.py"
+import os
+import signal
+import sys
+
+
+def decode_status(status: int) -> int:
+    """Turn a waitpid() status into a shell-style exit code."""
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 128 + os.WTERMSIG(status)
+
+
+def main(argv: list[str]) -> int:
+    child = os.fork()
+    if child == 0:
+        os.execvp(argv[0], argv)        # the real program replaces this copy
+
+    def forward(signum: int, frame: object) -> None:
+        os.kill(child, signum)          # pass the signal on instead of dying
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, forward)
+
+    while True:
+        pid, status = os.waitpid(-1, 0)  # reap ANY child, zombie or not
+        if pid == child:
+            return decode_status(status)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+```
+
+```mermaid caption="What an init process does for one container" alt="Flowchart, top to bottom. The docker stop command sends SIGTERM to the init process, which is PID 1. The init forwards the signal to the app. The app exits and the init learns of it. Separately, orphaned grandchildren are adopted by the init, which reaps them with waitpid. The init returns the app's exit code to docker."
+flowchart TB
+  DD["docker stop"] -->|SIGTERM| INIT["init (PID 1)"]
+  INIT -->|forwards SIGTERM| APP["your app"]
+  APP -->|exits| INIT
+  ORPH["orphaned grandchildren"] -->|adopted by| INIT
+  INIT -->|waitpid reaps| ORPH
+  INIT -->|app's exit code| DD
+```
+
+Reading guide: the init sits in the middle; signals flow down through it, exit codes flow back up, and orphans attach to it from the side.
+
+## Code laboratory
+
+All commands below were run on macOS 26.6.2 with Python 3.13.1, in a scratch folder. This machine has no Docker, so the Docker lines are shown as commands only, with no output claimed. Everything that prints output was really run.
+
+### 1. Minimal: the init returns the right exit code
+
+Run two programs under `mini_init.py` and watch the code it returns:
+
+```sh title="codes.sh"
+python3 mini_init.py sh -c 'exit 7'; echo "exit 7  -> init returned $?"
+python3 mini_init.py sh -c 'kill -TERM $$'; echo "SIGTERM -> init returned $?"
+```
+
+```text title="codes.sh output (macOS)"
+exit 7  -> init returned 7
+SIGTERM -> init returned 143
+```
+
+**Execution flow.** The first child exits normally with 7, so `WIFEXITED` is true. The second child kills itself with SIGTERM, so the init returns 128 + 15 = 143. This is the same convention `docker stop` reports.
+
+### 2. Intermediate: forward SIGTERM to a worker
+
+`worker.py` installs a SIGTERM handler. It also forks three children that exit at once and are never waited on.
+
+```python title="worker.py"
+import os, signal, sys, time
+
+def on_term(signum, frame):
+    print("worker: got SIGTERM, flushing and exiting", flush=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+print("worker: started", flush=True)
+for _ in range(3):                      # leave three exited children unreaped
+    if os.fork() == 0:
+        os._exit(0)
+time.sleep(30)
+```
+
+```sh title="run_demo.sh"
+python3 mini_init.py python3 worker.py &
+INIT=$!
+sleep 1
+echo "--- children of the worker (ps):"
+ps -o pid,ppid,stat,comm -A | awk -v p="$(pgrep -P $INIT)" '$2==p || $1==p'
+kill -TERM $INIT
+wait $INIT
+echo "init exit code: $?"
+```
+
+```text title="run_demo.sh output (macOS; PIDs and the Python path vary)"
+worker: started
+--- children of the worker (ps):
+28295 28251 S    /Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python
+28302 28295 Z    <defunct>
+28303 28295 Z    <defunct>
+28304 28295 Z    <defunct>
+worker: got SIGTERM, flushing and exiting
+init exit code: 0
+```
+
+**What happened.** SIGTERM went to `mini_init.py`, which forwarded it. The worker ran its handler and exited with 0, and the init returned 0. That is a graceful stop.
+
+**Common mistake.** Look at the three `Z` rows. Their parent (PPID 28295) is the live worker, not the init. The init cannot reap them, because the kernel only gives it orphans. Fixing these zombies means fixing the worker so it calls `wait`, for example by using `subprocess.run` or `Popen.wait()`.
+
+### 3. Real world: the Dockerfile and run commands
+
+These are the standard fixes. They are Linux-container commands, not run on this machine.
+
+```dockerfile title="Dockerfile (exec form)"
+FROM python:3.13-slim
+COPY app.py /app/app.py
+CMD ["python", "/app/app.py"]
+```
+
+```sh title="Docker injects docker-init, which is backed by tini (not run here)"
+docker run --init myimage
+```
+
+```yaml title="compose.yaml"
+services:
+  web:
+    image: myimage
+    init: true
+```
+
+```dockerfile title="Dockerfile (tini inside the image)"
+FROM python:3.13-slim
+RUN apt-get update && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+ENTRYPOINT ["tini", "--"]
+CMD ["python", "/app/app.py"]
+```
+
+The `--` ends tini's own options, so tini does not try to read flags meant for your program. Whether your distribution's `tini` package puts `tini` on the `PATH` depends on the distribution, so check with `which tini` in the image. The tini README also shows downloading a release binary to `/tini`.
+
+### Debugging demonstration
+
+A procedure, in order:
+
+1. Time the stop: `time docker stop web`. About 10 seconds means SIGTERM was ignored.
+2. Check the exit code: `docker inspect -f '{{.State.ExitCode}}' web`. 137 confirms the SIGKILL fallback.
+3. See who is PID 1: `docker top web` (or `docker exec web ps -o pid,ppid,stat,args`). If PID 1 is `/bin/sh -c ...`, you have shell form.
+4. Look for zombies: `docker exec web ps -eo pid,ppid,stat,comm` and search for `Z`. Check the PPID of each. A PPID of 1 means the init is not reaping; any other PPID points at an application bug.
+
+### Alternative implementations
+
+| Option | How | Trade-off |
+|---|---|---|
+| Exec form only | `CMD ["app"]` | Free. App must handle SIGTERM itself and must not leave zombies. |
+| `exec` in wrapper scripts | last line `exec "$@"` | Free. Easy to forget. |
+| `docker run --init` / `init: true` | flag | No image change. Depends on the runtime config, so it can be forgotten. |
+| tini in the image | `ENTRYPOINT ["tini", "--"]` | Travels with the image. Adds one small binary. |
+| App-level signal handler | `signal.signal(SIGTERM, ...)` | Needed anyway for graceful shutdown (flush, close connections). |
+
+## Mental model
+
+PID 1 is the **night manager**. It must pass the "close up" message on to the staff, and it must sign off the paperwork of everyone who leaves. If you hire a manager who only knows how to cook, put a tiny dedicated manager (an init) in front.
+
+This is a simplification: tini does not replace graceful shutdown. It passes SIGTERM to your app, but your app still has to decide what to do with it.
+
+## How it works underneath
+
+**Signals and the PID namespace.** The kernel checks whether the receiving process is the init of its PID namespace. If it is, and the sender is inside the namespace, signals without a handler are dropped. SIGKILL or SIGSTOP sent from an ancestor namespace (the host, where `docker stop` runs) are forced through, because init cannot catch them. This is described in `pid_namespaces(7)`.
+
+**Exit of init.** If PID 1 exits, the kernel kills every other process in the namespace with SIGKILL, so the container ends. That is why the init must wait for your app and return its code.
+
+**Reaping.** A finished child stays in the process table with its exit status until the parent calls `wait` or `waitpid`. `waitpid(-1, ...)` means "any child". `WNOHANG` means "do not block if nothing has exited".
+
+**What tini does.** The README says tini starts one child, waits for it to exit, reaps zombies and forwards signals. It has a few options:
+
+| Flag | Meaning |
+|---|---|
+| `-g` | Send signals to the child's whole process group, not just the child. |
+| `-s` | Register as a child subreaper when tini cannot be PID 1 (Linux 3.4 or later). |
+| `-e CODE` | Remap an exit code to 0, for example `-e 143` for apps that exit 143 after SIGTERM. |
+| `-v` | Verbose output; repeat up to three times. |
+
+<Callout type="deeper" title="Subreaper">
+A **subreaper** is a process that adopts orphans of its descendants in place of PID 1. It is set with the Linux `prctl` option `PR_SET_CHILD_SUBREAPER`. Tini's `-s` uses it so tini can still reap even when something else is PID 1.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="My app is PID 1, so it handles SIGTERM by default">
+For PID 1 the kernel drops signals that have no handler. The same code that dies on Ctrl+C on your laptop can ignore it in a container. Install a handler, or run an init.
+</Callout>
+
+<Callout type="misconception" title="Shell form and exec form are only different styles">
+They start different processes. Shell form makes `/bin/sh -c` the PID 1, and it does not pass signals to your program. Exec form makes your program PID 1.
+</Callout>
+
+<Callout type="misconception" title="A zombie is a runaway process eating CPU, so I should kill -9 it">
+A zombie has already exited. It uses no CPU. `kill -9` does nothing because there is nothing left to kill. The fix is for the parent to call `wait`, or for the parent to exit so PID 1 adopts and reaps it.
+</Callout>
+
+<Callout type="misconception" title="Adding tini fixes every zombie">
+Tini only reaps zombies whose parent is tini or whose parent died. Zombies of a live, buggy parent stay, as the second demo showed.
+</Callout>
+
+<Callout type="misconception" title="I only need an init if I run several programs in one container">
+A single-program container can still need one if that program spawns subprocesses (build tools, shell scripts, headless browsers) and does not wait on them.
+</Callout>
+
+<Callout type="still-confused" title="Try the numbered-ticket method">
+Forget signals for a moment and think about numbered tickets. Every exited child leaves a ticket with its number. The parent must hand the ticket back (`wait`). If the parent exits, the tickets go to PID 1, and PID 1 must hand them back. A zombie is just an unclaimed ticket. Now the signal rule: PID 1 is protected from signals it did not ask for. That is a safety feature for real init systems, but it surprises people running a web app.
+</Callout>
+
+## In practice
+
+- **Default choice.** Use exec form for `CMD` and `ENTRYPOINT`. Add `init: true` in Compose or `--init` on `docker run` for services that spawn subprocesses.
+- **Wrapper scripts.** End with `exec "$@"` so the real program replaces the shell and becomes the process that receives signals.
+- **Grace period.** If your app needs more than 10 seconds to shut down, raise `--stop-timeout` (or `stop_grace_period` in Compose). Do not rely on SIGKILL for cleanup.
+- **Other stop signals.** Some programs expect a different signal, such as SIGQUIT. Set it with `STOPSIGNAL` or `--stop-signal`.
+- **Orchestrators.** Kubernetes also sends SIGTERM and waits before SIGKILL, so the same PID 1 rules apply there.
+- **Exit codes.** If a clean stop ends in exit code 143, the app died from SIGTERM without a handler. Tini's `-e 143` can map it to 0 when that is acceptable.
+- **When not to bother.** A single-process program in exec form that handles SIGTERM and never spawns children does not need an init.
+
+## Design perspective
+
+| Option | Fixes signals | Fixes orphan reaping | Cost |
+|---|---|---|---|
+| Exec form only | Only if the app has its own handler | No | None |
+| `--init` / `init: true` | Yes | Yes | One flag per deployment |
+| tini in image | Yes | Yes | One binary, one `ENTRYPOINT` line |
+| Process manager (supervisor) | Yes | Yes | Heavy; encourages many processes per container |
+
+**Trade-offs.** `--init` is easy but lives outside the image, so another team can run the image without it. Tini in the image is self-contained. A full supervisor is justified only when you truly need several long-lived processes.
+
+**Reviewer question.** "When `docker stop` runs, which process receives SIGTERM, what does it do with it, and who reaps the children it spawns?"
+
+## Exercises
+
+Work through them in order. Hints appear one at a time.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **PID 1**: the first process in a PID namespace; the init of a container.
+- **PID namespace**: a private numbering of processes.
+- **SIGTERM / SIGKILL**: the polite stop request (can be handled) and the forced kill (cannot be caught).
+- **Zombie**: an exited process whose parent has not called `wait`.
+- **Reaping**: calling `wait` or `waitpid` to collect an exit status.
+- **Orphan**: a running process whose parent exited; adopted by PID 1 or a subreaper.
+- **Init process**: a tiny PID 1 that forwards signals and reaps (tini, docker-init).
+
+### Syntax reference
+
+| Command | Meaning |
+|---|---|
+| `CMD ["app", "arg"]` | Exec form; the app is PID 1 |
+| `CMD app arg` | Shell form; `/bin/sh -c` is PID 1 |
+| `docker run --init` | Run docker-init (tini) as PID 1 |
+| `init: true` | Same, in Compose |
+| `ENTRYPOINT ["tini", "--"]` | tini in the image |
+| `docker stop -t 30 web` | Change the grace period for one stop |
+| `ps -eo pid,ppid,stat,comm` | List processes; `Z` in `STAT` means zombie |
+
+### Rules and pitfalls
+
+- PID 1 receives only signals it has handlers for (except forced SIGKILL and SIGSTOP from outside).
+- `docker stop` is SIGTERM, a grace period (10 s by default), then SIGKILL.
+- Exit code 137 is 128 + 9, SIGKILL. Exit code 143 is 128 + 15, SIGTERM.
+- You cannot kill a zombie. Fix its parent.
+- Shell scripts must `exec` the final command.
+
+### Interview questions
+
+1. Why does a process ignore SIGTERM only inside a container? *(It is PID 1 of its namespace and has no handler.)*
+2. Shell form or exec form: which one passes SIGTERM to the app? *(Exec form.)*
+3. What is a zombie, and how do you get rid of one? *(An unreaped exited child; make the parent wait or exit.)*
+4. What does tini do that your app probably does not? *(Forwards signals, reaps adopted orphans, returns the child's exit code.)*
+
+### Connections
+
+The next container topics build on this: graceful shutdown in orchestrators, and hardening images, where a small init is a common baseline.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain from memory why `docker stop` took ten seconds and ended with exit code 137.
+- Look at a Dockerfile and say which process is PID 1 and whether it will receive SIGTERM.
+- Choose between exec form, `--init`, tini or an app fix for a container that shows `<defunct>` rows.
+</Checkpoint>
+
+<MasteryChecklist />

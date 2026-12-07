@@ -528,3 +528,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 16:07 merged 2 lesson(s): 3-systems/real-time/websockets, 3-systems/other-protocols/how-email-works
 
 - 2026-12-07 16:09 merged 4 lesson(s): 6-design/behavioral-patterns/visitor, 6-design/behavioral-patterns/functions-in-place-of-patterns, 6-design/behavioral-patterns/template-method, 6-design/behavioral-patterns/patterns-as-over-engineering
+
+- 2026-12-07 16:55 merged 4 lesson(s): 4-databases/joins-and-aggregation/offsets-running-totals-frames, 4-databases/modeling-patterns/trees-in-sql, 4-databases/modeling-patterns/soft-deletes-and-audit-columns, 4-databases/modeling-patterns/polymorphic-associations · build FAILED

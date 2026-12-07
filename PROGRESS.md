@@ -512,3 +512,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 14:59 merged 4 lesson(s): 4-databases/joins-and-aggregation/subqueries, 4-databases/joins-and-aggregation/ctes, 4-databases/joins-and-aggregation/lateral-joins, 4-databases/joins-and-aggregation/ranking-window-functions
 
 - 2026-12-07 15:00 merged 2 lesson(s): 7-infrastructure/container-operations/entering-and-logs, 7-infrastructure/container-operations/time-zones-and-locales
+
+- 2026-12-07 15:01 merged 3 lesson(s): 6-design/structural-patterns/adapter, 6-design/structural-patterns/decorator-pattern, 6-design/creational-patterns/prototype

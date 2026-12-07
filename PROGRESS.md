@@ -532,3 +532,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 16:55 merged 4 lesson(s): 4-databases/joins-and-aggregation/offsets-running-totals-frames, 4-databases/modeling-patterns/trees-in-sql, 4-databases/modeling-patterns/soft-deletes-and-audit-columns, 4-databases/modeling-patterns/polymorphic-associations · build FAILED
 
 - 2026-12-07 16:56 merged 1 lesson(s): 6-design/patterns-beyond-gof/inversion-of-control
+
+- 2026-12-07 16:57 merged 1 lesson(s): 5-backend/frontend-security/same-origin-and-cors

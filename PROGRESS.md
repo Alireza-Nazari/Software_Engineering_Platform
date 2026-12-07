@@ -564,3 +564,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 20:55 merged 5 lesson(s): 6-design/patterns-beyond-gof/resilience-patterns, 6-design/patterns-beyond-gof/event-aggregator, 6-design/patterns-beyond-gof/saga-and-outbox-preview, 6-design/anti-patterns/spaghetti-code-and-big-ball-of-mud, 6-design/anti-patterns/accidental-complexity
 
 - 2026-12-07 20:59 merged 4 lesson(s): 7-infrastructure/github-actions/variables-secrets-environments, 7-infrastructure/github-actions/permissions-and-oidc, 7-infrastructure/github-actions/building-images-in-ci, 7-infrastructure/github-actions/reusable-workflows-and-concurrency
+
+- 2026-12-07 21:18 merged 4 lesson(s): 5-backend/integration-testing/real-database-tests, 5-backend/integration-testing/testcontainers-and-compose, 5-backend/testing-strategy/naming-organization-isolation, 5-backend/testing-strategy/flaky-tests

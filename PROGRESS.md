@@ -560,3 +560,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 20:33 merged 4 lesson(s): 6-design/patterns-beyond-gof/repository, 6-design/patterns-beyond-gof/unit-of-work-and-identity-map, 6-design/patterns-beyond-gof/service-layer, 6-design/patterns-beyond-gof/lazy-initialization-and-object-pool
 
 - 2026-12-07 20:43 merged 3 lesson(s): 3-systems/network-tools/ping-traceroute-mtr, 3-systems/network-tools/dig-and-nslookup, 3-systems/network-tools/ss-netstat-and-netcat
+
+- 2026-12-07 20:55 merged 5 lesson(s): 6-design/patterns-beyond-gof/resilience-patterns, 6-design/patterns-beyond-gof/event-aggregator, 6-design/patterns-beyond-gof/saga-and-outbox-preview, 6-design/anti-patterns/spaghetti-code-and-big-ball-of-mud, 6-design/anti-patterns/accidental-complexity

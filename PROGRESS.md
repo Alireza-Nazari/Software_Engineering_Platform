@@ -494,3 +494,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-01 01:17 merged 4 lesson(s): 7-infrastructure/dockerfiles/base-images, 7-infrastructure/compose/compose-fundamentals, 7-infrastructure/dockerfiles/pinning-and-reproducible-builds, 7-infrastructure/dockerfiles/buildkit-and-build-secrets
 
 - 2026-12-07 13:51 merged 4 lesson(s): 4-databases/joins-and-aggregation/outer-cross-self-joins, 4-databases/joins-and-aggregation/aggregates-and-group-by, 4-databases/joins-and-aggregation/having-and-collecting-aggregates, 4-databases/joins-and-aggregation/set-operations
+
+- 2026-12-07 13:54 merged 4 lesson(s): 7-infrastructure/compose/healthchecks-and-startup-order, 7-infrastructure/compose/networks-profiles-overrides, 7-infrastructure/compose/local-dev-environment, 7-infrastructure/compose/compose-config-and-volumes

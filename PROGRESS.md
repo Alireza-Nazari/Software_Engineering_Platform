@@ -556,3 +556,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 20:31 merged 2 lesson(s): 4-databases/indexing/explain-and-explain-analyze, 4-databases/indexing/btree-indexes · build ok
 
 - 2026-12-07 20:32 merged 5 lesson(s): 3-systems/network-infrastructure/load-balancers, 3-systems/network-infrastructure/cdns-and-anycast, 3-systems/network-tools/curl-and-wget, 3-systems/network-infrastructure/network-firewalls, 3-systems/network-infrastructure/api-gateways-preview
+
+- 2026-12-07 20:33 merged 4 lesson(s): 6-design/patterns-beyond-gof/repository, 6-design/patterns-beyond-gof/unit-of-work-and-identity-map, 6-design/patterns-beyond-gof/service-layer, 6-design/patterns-beyond-gof/lazy-initialization-and-object-pool

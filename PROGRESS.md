@@ -552,3 +552,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 20:06 merged 1 lesson(s): 7-infrastructure/github-actions/matrix-and-service-containers · build ok
 
 - 2026-12-07 20:19 merged 2 lesson(s): 5-backend/testing-strategy/when-mocking-hurts, 5-backend/testing-strategy/time-randomness-edge-cases · build ok
+
+- 2026-12-07 20:31 merged 2 lesson(s): 4-databases/indexing/explain-and-explain-analyze, 4-databases/indexing/btree-indexes · build ok

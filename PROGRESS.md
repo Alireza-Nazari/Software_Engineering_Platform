@@ -506,3 +506,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 14:31 merged 6 lesson(s): 6-design/principles/dependency-direction-and-stable-abstractions, 6-design/principles/dry-and-the-wrong-abstraction, 6-design/managing-complexity/information-leakage, 6-design/principles/kiss-and-yagni, 6-design/principles/idempotency-as-design-property, 6-design/managing-complexity/general-vs-special-purpose-modules
 
 - 2026-12-07 14:53 merged 3 lesson(s): 3-systems/http/http-messages, 3-systems/secure-channels/https, 3-systems/secure-channels/mtls-and-certificate-pinning
+
+- 2026-12-07 14:57 merged 2 lesson(s): 7-infrastructure/container-operations/exit-codes-oom-limits, 7-infrastructure/container-operations/pid1-signals-tini

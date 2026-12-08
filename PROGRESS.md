@@ -574,3 +574,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 01:45 merged 3 lesson(s): 4-databases/modeling-patterns/temporal-and-history-tables, 4-databases/modeling-patterns/multi-tenancy, 4-databases/normalization/functional-dependencies
 
 - 2026-12-08 01:48 merged 6 lesson(s): 5-backend/browser-fundamentals/core-web-vitals, 5-backend/browser-fundamentals/lazy-loading-and-browser-caching, 5-backend/frontend-security/dependency-vulnerabilities, 5-backend/testing-strategy/kinds-of-tests, 5-backend/testing-strategy/pytest-fixtures-and-factories, 5-backend/testing-strategy/pyramid-and-trophy
+
+- 2026-12-08 01:50 merged 1 lesson(s): 5-backend/browser-fundamentals/devtools

@@ -38,13 +38,21 @@ class Session:
             self.close()
             raise
 
-    def run(self, sql: str) -> list[str]:
+    def send(self, sql: str) -> str:
         assert self.proc.stdin is not None
-        assert self.proc.stdout is not None
         self.counter += 1
         marker = f"__lesson_done_{self.counter}__"
         self.proc.stdin.write(f"{sql}\n\\echo {marker}\n".encode())
         self.proc.stdin.flush()
+        return marker
+
+    def is_blocked(self, wait: float = 0.5) -> bool:
+        """True if psql has produced no output yet, as when waiting for a row lock."""
+        assert self.proc.stdout is not None
+        return b"\n" not in self.buffer and not select.select([self.proc.stdout], [], [], wait)[0]
+
+    def receive(self, marker: str) -> list[str]:
+        assert self.proc.stdout is not None
         rows: list[str] = []
         deadline = time.monotonic() + 10
         while True:
@@ -56,11 +64,14 @@ class Session:
                 rows.append(line)
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.proc.stdout], [], [], remaining)[0]:
-                raise TimeoutError(f"psql did not finish: {sql}")
+                raise TimeoutError(f"psql did not finish: {marker}")
             chunk = os.read(self.proc.stdout.fileno(), 65536)
             if not chunk:
                 raise RuntimeError("psql exited: " + "\n".join(rows))
             self.buffer += chunk
+
+    def run(self, sql: str) -> list[str]:
+        return self.receive(self.send(sql))
 
     def close(self) -> None:
         if self.proc.stdin is not None:
@@ -180,6 +191,76 @@ def main(socket_dir: Path) -> None:
         expect(b, "level", "SHOW transaction_isolation;", ["repeatable read"])
         expect(b, "read only", "SHOW transaction_read_only;", ["on"])
         b.run("COMMIT;")
+
+        print("\n9. Pessimistic locking: SELECT ... FOR UPDATE at read committed")
+        a.run("UPDATE accounts SET balance = 100 WHERE id = 1;")
+        lock1 = "SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;"
+        a.run("BEGIN ISOLATION LEVEL READ COMMITTED;")
+        b.run("BEGIN ISOLATION LEVEL READ COMMITTED;")
+        expect(a, "A locks the row and reads", lock1, ["100"])
+        waiting = b.send(lock1)
+        assert b.is_blocked(), "B should wait for A's row lock"
+        print("B asks for the lock: waiting")
+        a.run("UPDATE accounts SET balance = 90 WHERE id = 1; COMMIT;")
+        got = b.receive(waiting)
+        assert got == ["90"], got
+        print("B gets the lock after A commits and reads:", got[0])
+        expect(b, "B writes 90 - 10", "UPDATE accounts SET balance = 80 WHERE id = 1 RETURNING balance;", ["80"])
+        b.run("COMMIT;")
+        expect(a, "final balance after two debits of 10", read1, ["80"])
+
+        print("\n9b. FOR UPDATE at repeatable read")
+        a.run("UPDATE accounts SET balance = 100 WHERE id = 1;")
+        b.run("BEGIN ISOLATION LEVEL REPEATABLE READ;")
+        expect(b, "B reads", read1, ["100"])
+        a.run("UPDATE accounts SET balance = 90 WHERE id = 1;")
+        expect(b, "B locks the row", lock1, [SERIAL_ERROR])
+        b.run("ROLLBACK;")
+
+        print("\n10. A conditional relative update")
+        debit = "UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10 RETURNING balance;"
+        a.run("UPDATE accounts SET balance = 5 WHERE id = 1;")
+        expect(a, "balance 5, debit 10", debit, [])
+        a.run("UPDATE accounts SET balance = 25 WHERE id = 1;")
+        expect(a, "balance 25, debit 10", debit, ["15"])
+
+        print("\n11. Row versions: xmin, xmax and the snapshot")
+        a.run("UPDATE accounts SET balance = 100 WHERE id = 1;")
+        peek = "SELECT xmin, xmax, balance FROM accounts WHERE id = 1;"
+        b.run("BEGIN ISOLATION LEVEL REPEATABLE READ;")
+        print("B before:", b.run(peek)[0])
+        print("B snapshot:", b.run("SELECT pg_current_snapshot();")[0])
+        a.run("UPDATE accounts SET balance = 80 WHERE id = 1;")
+        b_after = b.run(peek)[0]
+        a_after = a.run(peek)[0]
+        print("B after A's commit:", b_after)
+        print("A (new version):", a_after)
+        b_xmin, b_xmax, b_balance = b_after.split("|")
+        a_xmin, a_xmax, a_balance = a_after.split("|")
+        assert (b_balance, a_balance) == ("100", "80")
+        assert b_xmax == a_xmin and a_xmax == "0"
+        b.run("COMMIT;")
+
+        print("\n12. What psql itself prints for the READ ONLY report")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
+        report = subprocess.run(
+            ["psql", "-X", "-h", str(socket_dir), "-p", "55439",
+             "-U", pwd.getpwuid(os.getuid()).pw_name, "-d", "postgres"],
+            input="BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                  "SHOW transaction_isolation;\nSHOW transaction_read_only;\nCOMMIT;\n",
+            capture_output=True, text=True, env=env, check=True,
+        ).stdout
+        print("\n".join(line.rstrip() for line in report.splitlines()))
+
+        print("\n13. Debugging a 40001: check the level, then read the SQLSTATE")
+        a.run("UPDATE accounts SET balance = 100 WHERE id = 1;")
+        b.run("\\set VERBOSITY sqlstate")
+        b.run("BEGIN ISOLATION LEVEL REPEATABLE READ;")
+        expect(b, "B level", "SHOW transaction_isolation;", ["repeatable read"])
+        expect(b, "B reads", read1, ["100"])
+        a.run("UPDATE accounts SET balance = 90 WHERE id = 1;")
+        expect(b, "B writes", "UPDATE accounts SET balance = 90 WHERE id = 1;", ["ERROR:  40001"])
+        b.run("ROLLBACK;")
         print("All database assertions passed.")
     finally:
         for session in reversed(sessions):

@@ -590,3 +590,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 03:38 merged 7 lesson(s): 7-infrastructure/quality-gates/security-and-license-scanning, 7-infrastructure/releases/versioning-tags-releases, 7-infrastructure/github-actions/artifacts-reports-badges, 7-infrastructure/github-actions/other-ci-systems, 7-infrastructure/releases/changelogs-and-release-notes, 7-infrastructure/releases/build-once-deploy-many, 7-infrastructure/releases/versioning-apis-and-images · build ok
 
 - 2026-12-08 03:39 merged 5 lesson(s): 3-systems/http/cookies, 3-systems/http/http-versions, 3-systems/socket-programming/tcp-client-and-server, 3-systems/http/compression-and-chunked-transfer, 3-systems/network-tools/openssl-s-client
+
+- 2026-12-08 03:39 merged 2 lesson(s): 4-databases/transactions/serializable-and-write-skew, 4-databases/transactions/mvcc

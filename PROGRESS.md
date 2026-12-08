@@ -578,3 +578,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 01:50 merged 1 lesson(s): 5-backend/browser-fundamentals/devtools
 
 - 2026-12-08 01:57 merged 9 lesson(s): 7-infrastructure/ci-concepts/pipelines-as-code, 7-infrastructure/ci-concepts/environments-approvals-secrets, 7-infrastructure/ci-concepts/reproducible-fast-reliable-pipelines, 7-infrastructure/ci-concepts/branching-strategies, 7-infrastructure/container-operations/testcontainers, 7-infrastructure/ci-concepts/protection-release-branches-hotfixes, 7-infrastructure/github-actions/first-workflow, 7-infrastructure/github-actions/python-ci-with-marketplace-actions, 7-infrastructure/github-actions/triggers
+
+- 2026-12-08 02:01 merged 4 lesson(s): 4-databases/normalization/first-second-third-normal-form, 4-databases/normalization/bcnf, 4-databases/normalization/denormalization, 4-databases/normalization/star-and-snowflake

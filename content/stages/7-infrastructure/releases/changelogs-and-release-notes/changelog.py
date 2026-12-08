@@ -1,10 +1,19 @@
-"""Turn Conventional Commit messages into a Markdown changelog section."""
+"""Turn Conventional Commit messages into a Markdown changelog section.
+
+Needs Python 3.10 or newer.
+"""
 import re
 import subprocess
 import sys
+from typing import TypedDict
 
-# type, optional (scope), optional "!", colon, space, description
-HEADER = re.compile(r"^(?P<type>[a-z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?: (?P<desc>.+)$")
+# type, optional (scope), optional "!", colon, space, description.
+# The spec says types are case-insensitive, so Fix: and fix: both match.
+HEADER = re.compile(
+    r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?: (?P<desc>.+)$"
+)
+# Footer token: BREAKING CHANGE and BREAKING-CHANGE mean the same (always uppercase).
+FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
 
 SECTIONS = [
     ("breaking", "Breaking changes"),
@@ -13,21 +22,28 @@ SECTIONS = [
 ]
 
 
-def parse(subject: str, body: str = "") -> dict | None:
+class Commit(TypedDict):
+    type: str
+    scope: str | None
+    desc: str
+    breaking: bool
+
+
+def parse(subject: str, body: str = "") -> Commit | None:
     """Return a parsed commit, or None if the subject is not a Conventional Commit."""
     match = HEADER.match(subject)
     if match is None:
         return None
-    breaking = match["bang"] is not None or "BREAKING CHANGE:" in body
+    breaking = match["bang"] is not None or FOOTER.search(body) is not None
     return {
-        "type": match["type"],
+        "type": match["type"].lower(),
         "scope": match["scope"],
         "desc": match["desc"],
         "breaking": breaking,
     }
 
 
-def render(version: str, date: str, commits: list[dict]) -> str:
+def render(version: str, date: str, commits: list[Commit]) -> str:
     lines = [f"## {version} ({date})", ""]
     for key, title in SECTIONS:
         if key == "breaking":
@@ -44,12 +60,12 @@ def render(version: str, date: str, commits: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def read_commits(rev_range: str) -> list[dict]:
+def read_commits(rev_range: str) -> list[Commit]:
     out = subprocess.run(
         ["git", "log", "--format=%s%x1f%b%x1e", rev_range],
         check=True, capture_output=True, text=True,
     ).stdout
-    commits = []
+    commits: list[Commit] = []
     for record in out.split("\x1e"):
         if not record.strip():
             continue

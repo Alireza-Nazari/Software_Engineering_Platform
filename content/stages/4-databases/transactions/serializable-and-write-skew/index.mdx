@@ -1,0 +1,774 @@
+---
+id: s4/transactions/serializable-and-write-skew
+code: "4.09.05"
+title: "Isolation levels III: serializable and write skew"
+description: "See write skew break a rule that repeatable read cannot protect, then fix it with PostgreSQL serializable isolation, row locks or a constraint."
+stage: 4
+module: transactions
+slug: serializable-and-write-skew
+order: 5
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I045, S4-M02-I045-04]
+prerequisites: [s4/transactions/repeatable-read]
+related: [s4/transactions/read-uncommitted-and-read-committed, s4/transactions/acid]
+usedLater:
+  - s4/transactions/mvcc
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [postgresql, transactions, isolation, serializable, write-skew, ssi, retry]
+objectives:
+  - "Recognize write skew from an event order: two transactions read the same rows, then write different rows."
+  - "Predict which PostgreSQL 16 isolation levels allow write skew and which stop it."
+  - "Explain what serializable guarantees and how PostgreSQL enforces it without blocking."
+  - "Write a retry wrapper that handles SQLSTATE 40001 at any statement, including COMMIT."
+  - "Choose between serializable with retry, explicit row locks and a constraint for a stated rule."
+mastery:
+  recognize: ["Label a timeline as write skew, lost update, phantom or non-repeatable read."]
+  explain: ["Explain why two writes to different rows can still break a rule that spans both rows."]
+  implement: ["Run the two-session on-call and booking schedules at three levels and verify each result."]
+  debug: ["Fix a retry loop that ignores a failure raised by COMMIT."]
+  design: ["Pick the cheapest tool that protects a multi-row rule, and say what it costs."]
+  evaluate: ["Reject the claim that serializable means transactions run one at a time."]
+references:
+  - title: "Transaction Isolation"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/transaction-iso.html
+    section: "13.2, Table 13.1 and 13.2.3 Serializable Isolation Level"
+    version: "PostgreSQL 16"
+    why: "States what serializable guarantees, how predicate locks work, why false positives happen and that every failure carries SQLSTATE 40001."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Serializable Snapshot Isolation in PostgreSQL"
+    author: "Dan R. K. Ports and Kevin Grittner"
+    type: paper
+    url: https://arxiv.org/abs/1208.4179
+    section: "Abstract and Section 2 (snapshot isolation anomalies)"
+    version: "VLDB 2012"
+    why: "The paper behind PostgreSQL's serializable level. It explains write skew and how the database detects dangerous dependency patterns."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL Error Codes"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/errcodes-appendix.html
+    section: "Appendix A, Class 40 - Transaction Rollback"
+    version: "PostgreSQL 16"
+    why: "Lists 40001 (serialization_failure), the code your retry logic checks."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Explicit Locking"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/explicit-locking.html
+    section: "13.3.2 Row-Level Locks"
+    version: "PostgreSQL 16"
+    why: "Describes SELECT ... FOR UPDATE, the pessimistic alternative to serializable."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+{/* All SQL results below come from postgres_lab.py run against PostgreSQL 16.14. Python outputs were run with CPython 3.13.1. */}
+
+## Why this matters
+
+A team has a rule: at least one engineer must be on call. Ana checks the roster, sees two people on call, and takes herself off. At the same moment Ben does the same. Each checked the rule. Each wrote only their own row. Both commits succeed, and nobody is on call.
+
+Repeatable read does not stop this. This lesson shows why, and shows the level that does: **serializable**.
+
+## Where it fits
+
+[Repeatable read](/learn/4-databases/transactions/repeatable-read/) gave each transaction one stable snapshot and failed a write to a row that changed after that snapshot. Its last warning was that the check looks only at the rows you write. This lesson starts from that gap.
+
+<Figure caption="From a stable snapshot to a safe rule" alt="Repeatable read leads to write skew, which leads to serializable, locks and constraints as fixes, and then to MVCC.">
+
+```mermaid alt="Repeatable read leaves a gap called write skew; serializable, row locks and constraints close it."
+flowchart LR
+  RR["Repeatable read"] -->|"writes to different rows slip through"| WS["Write skew"]
+  WS --> SER["Serializable"]
+  WS --> LK["Row locks"]
+  WS --> CON["Constraint"]
+  SER -->|"how are conflicts found?"| M["MVCC"]
+```
+
+<Fragment slot="guide">
+**Components.** Six boxes: repeatable read, write skew, three fixes (serializable, row locks, constraint) and MVCC.
+
+**How information moves.** Nothing flows at run time. Arrows are steps in your learning, and labels give the reason for each step.
+
+**What each step means.** Repeatable read leaves one gap, write skew. Three tools close it. The MVCC lesson explains the row versions that serializable checks rely on.
+
+**Why it is drawn this way.** One problem fans out to three tools, so you compare tools instead of memorizing one. **Simplification:** real designs combine the tools.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Two cashiers share one rule: "the till must never hold less than 100 dollars". The till holds 150. Each cashier looks at the till, sees 150, and takes out 60 for the bank run. Each checked the rule against a till that was still full. Together they leave 30.
+
+Neither cashier touched the other's money. They took different bills. No single bill was fought over, so nothing looked like a conflict. The rule, though, covers the whole till. That is **write skew**: two transactions read the same data, then write different rows, and together they break a rule that no single write breaks.
+
+Here is the on-call story as a small Python model. Each transaction gets the same snapshot, checks the rule against it, and writes only its own row.
+
+```python run title="Write skew in a few lines"
+# Each transaction reads a snapshot, decides, then writes only its own row.
+committed = {"Ana": True, "Ben": True}
+
+def go_off_call(me, snapshot):
+    others_on_call = sum(on for name, on in snapshot.items() if name != me)
+    if others_on_call >= 1:          # rule: someone else must stay on call
+        return {me: False}           # the write: only my own row
+    return None
+
+ana_snapshot = dict(committed)       # both transactions start from the same photo
+ben_snapshot = dict(committed)
+ana_write = go_off_call("Ana", ana_snapshot)
+ben_write = go_off_call("Ben", ben_snapshot)
+print("Ana decides:", ana_write)
+print("Ben decides:", ben_write)
+for write in (ana_write, ben_write):   # the writes touch different keys, so neither conflicts
+    if write:
+        committed.update(write)
+print("on call at the end:", sum(committed.values()))
+```
+
+```output
+Ana decides: {'Ana': False}
+Ben decides: {'Ben': False}
+on call at the end: 0
+```
+
+Each decision was correct for the snapshot it saw. The two writes landed on different keys, so a "did this key change?" check finds nothing. The rule broke anyway.
+
+## Core explanation
+
+### The anomalies, once more
+
+An **anomaly** is a surprising result that comes from how transactions interleave. You have met four. This lesson adds the fifth.
+
+- **Dirty read**: you read data another transaction has not committed yet.
+- **Non-repeatable read**: you read a row twice and get different committed values.
+- **Phantom read**: you run a query twice and get a different set of rows.
+- **Lost update**: two transactions write values computed from the same stale read.
+- **Write skew**: two transactions read overlapping data, each writes a different row, and a rule across the rows breaks.
+
+The PostgreSQL manual groups write skew and its relatives under the name **serialization anomaly**: a result that no one-at-a-time order of the same transactions could produce. [PostgreSQL transaction isolation](https://www.postgresql.org/docs/16/transaction-iso.html)
+
+| Level (PostgreSQL 16) | Dirty read | Non-repeatable read | Phantom read | Serialization anomaly (write skew) |
+|---|---|---|---|---|
+| Read uncommitted | No (runs as read committed) | Possible | Possible | Possible |
+| Read committed | No | Possible | Possible | Possible |
+| Repeatable read | No | No | No (the standard allows it) | **Possible** |
+| Serializable | No | No | No | No |
+
+Lost update needs a note. It is not a column in the standard's table. In PostgreSQL, read committed allows it when the application computes the new value. Repeatable read and serializable turn it into a failed write.
+
+### What serializable promises
+
+**Serializable** means this: the result of running a set of concurrent transactions is the same as running them one at a time, in some order. The database may overlap them for speed. It may not give an answer that no one-at-a-time order could give.
+
+Test it on the on-call story. Run Ana first: she sees two on call and leaves. Run Ben second: he sees one on call and must stay. The only legal results leave one person on call. "Nobody on call" has no legal order, so serializable forbids it.
+
+Serializable does not mean the transactions really run one at a time. PostgreSQL still runs them in parallel. It watches for overlaps that could not be reordered, and when it finds one, it fails one transaction.
+
+### How the failure shows up
+
+A serializable transaction can fail with SQLSTATE `40001`, the same code you saw at repeatable read. The message text differs: `could not serialize access due to read/write dependencies among transactions`. The manual states that these failures always carry `40001`, and that applications must be ready to retry. [PostgreSQL serializable isolation](https://www.postgresql.org/docs/16/transaction-iso.html)
+
+The failure can strike at any statement, including `COMMIT`. This is the biggest practical difference from lock-based fixes. Your code cannot assume that "the commit ran" means "the commit worked".
+
+## Diagrams and flows
+
+Our lab uses two tables. `engineers` holds the on-call roster. `bookings` holds room reservations, and we use it to show write skew with inserts.
+
+<Figure caption="The two tables used in the lab" alt="engineers has id, name and on_call. bookings has id, room and hour.">
+
+```mermaid alt="Two unrelated tables: engineers with id, name and on_call, bookings with id, room and hour."
+erDiagram
+  ENGINEERS {
+    integer id PK
+    text name
+    boolean on_call
+  }
+  BOOKINGS {
+    integer id PK
+    integer room
+    integer hour
+  }
+```
+
+<Fragment slot="guide">
+**Components.** `engineers` has a key, a name and an `on_call` flag. `bookings` has a key, a room number and an hour.
+
+**How information moves.** It does not. The tables are unrelated.
+
+**What each step means.** `PK` marks the primary key. Engineers show a rule across existing rows. Bookings show a rule about rows that do not exist yet.
+
+**Why it is drawn this way.** Both schemas up front let you read every schedule without guessing columns. **Simplification:** `NOT NULL` constraints and the `serial` default are left out.
+</Fragment>
+</Figure>
+
+<Figure caption="Write skew, in event order" alt="Ana and Ben both read count 2, each updates a different row, both commit, and zero engineers remain on call.">
+
+```mermaid alt="Time flows downward; both transactions read 2, write different rows and commit, leaving 0 on call."
+sequenceDiagram
+  participant A as Ana
+  participant D as Database
+  participant B as Ben
+  A->>D: BEGIN; count on call
+  D-->>A: 2
+  B->>D: BEGIN; count on call
+  D-->>B: 2
+  A->>D: UPDATE own row, on_call = false
+  B->>D: UPDATE own row, on_call = false
+  A->>D: COMMIT
+  D-->>A: ok
+  B->>D: COMMIT
+  alt Repeatable read
+    D-->>B: ok, nobody on call
+  else Serializable
+    D-->>B: ERROR 40001, retry
+  end
+```
+
+<Fragment slot="guide">
+**Components.** Three participants: Ana, the database and Ben. Time runs downward.
+
+**How information moves.** Solid arrows are statements. Dashed arrows are replies. Both reads happen before either write.
+
+**What each step means.** Both reads return 2, so both decisions pass. The updates hit different rows, so neither waits. Ana commits first. At Ben's commit the `alt` block splits: repeatable read accepts it, serializable refuses.
+
+**Why it is drawn this way.** The two commit outcomes sit side by side, so the single difference between the levels is visible. **Simplification:** PostgreSQL can also raise the serializable error earlier than `COMMIT`, which the lab shows.
+</Fragment>
+</Figure>
+
+Now step through the state of the data.
+
+<Figure caption="The skew, one step at a time" alt="The committed on-call count and what each transaction believes, over four steps.">
+<Stepper title="Two people leave, one rule breaks">
+<Step title="1. Both read">
+
+| Committed on call | Ana believes | Ben believes |
+|---|---|---|
+| 2 | 2 | 2 |
+
+Both transactions hold the same picture.
+</Step>
+<Step title="2. Ana writes and commits">
+
+| Committed on call | Ana believes | Ben believes |
+|---|---|---|
+| 1 | 2 | 2 |
+
+Ana's write changes her own row. Ben's belief is now stale, but he cannot see that.
+</Step>
+<Step title="3. Ben writes">
+
+| Committed on call | Ana believes | Ben believes |
+|---|---|---|
+| 1 | 2 | 2 |
+
+Ben's write touches a row Ana never changed. Repeatable read has nothing to object to.
+</Step>
+<Step title="4. Ben commits">
+
+| Committed on call | Ana believes | Ben believes |
+|---|---|---|
+| 0 | 2 | 2 |
+
+The rule is broken. At serializable, PostgreSQL stops this commit instead.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** A table per step with three columns: the committed count, Ana's belief and Ben's belief.
+
+**How information moves.** Beliefs are copied from the database in step 1 and never refreshed. Writes change the committed column only.
+
+**What each step means.** Step 2 makes Ben's belief stale. Step 3 shows no conflict because the rows differ. Step 4 breaks the rule.
+
+**Why it is drawn this way.** Columns make the gap between belief and truth visible. **Simplification:** locks and errors are left out.
+</Fragment>
+</Figure>
+
+<Figure caption="Explore write skew at each level" alt="Interactive timeline showing write skew at repeatable read and serializable.">
+<Explorer id="isolation-levels" anomaly="write-skew" level="RR" />
+<Fragment slot="guide">
+**Components.** A selector for the anomaly and the level, and a timeline of two transactions.
+
+**How information moves.** You pick a level and step forward. Each step shows what both transactions read and write.
+
+**What each step means.** At repeatable read the skew happens and both commits succeed. At serializable one transaction is aborted. Switch the level and compare the last step.
+
+**Why it is drawn this way.** Changing one setting while the events stay fixed shows that the level, not the data, decides the outcome. **Simplification:** the serializable check here is simpler than PostgreSQL's real one. The lab below is the real behavior.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The Python cells ran on **CPython 3.13.1**. The SQL ran on **PostgreSQL 16.14** through `postgres_lab.py` in this lesson's folder. The script starts a temporary cluster, opens three `psql` connections (A, B and an observer C), runs each schedule in a fixed order, checks every result with assertions and deletes the cluster. It needs `initdb`, `pg_ctl` and `psql` on your path.
+
+```bash title="Run every PostgreSQL example in a disposable local cluster"
+python3 -B content/stages/4-databases/transactions/serializable-and-write-skew/postgres_lab.py
+```
+
+The script runs `psql -qAt` (quiet, unaligned, tuples only), so it prints `label: value` lines, not `psql`'s tables. `-q` also hides command tags such as `COMMIT`. In the labs, "Ana" is session A and "Ben" is session B. To follow by hand, open two `psql` sessions and run this once:
+
+```sql title="Setup"
+CREATE TABLE engineers (id integer PRIMARY KEY, name text NOT NULL, on_call boolean NOT NULL);
+INSERT INTO engineers VALUES (1, 'Ana', true), (2, 'Ben', true);
+```
+
+### Minimal: write skew at two levels
+
+Reset the roster before each run. Replace `<level>` with `READ COMMITTED` and then `REPEATABLE READ`.
+
+| Turn | Session | SQL |
+|---|---|---|
+| 1 | Ana | `BEGIN ISOLATION LEVEL <level>;` |
+| 2 | Ben | `BEGIN ISOLATION LEVEL <level>;` |
+| 3 | Ana | `SELECT count(*) FROM engineers WHERE on_call;` |
+| 4 | Ben | `SELECT count(*) FROM engineers WHERE on_call;` |
+| 5 | Ana | `UPDATE engineers SET on_call = false WHERE id = 1;` |
+| 6 | Ben | `UPDATE engineers SET on_call = false WHERE id = 2;` |
+| 7 | Ana | `COMMIT;` |
+| 8 | Ben | `COMMIT;` |
+| 9 | any | `SELECT count(*) FROM engineers WHERE on_call;` |
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+1. Write skew at READ COMMITTED
+Ana checks how many are on call: 2
+Ben checks how many are on call: 2
+engineers on call at the end: 0
+
+1. Write skew at REPEATABLE READ
+Ana checks how many are on call: 2
+Ben checks how many are on call: 2
+engineers on call at the end: 0
+```
+
+Both levels end with 0 on call. Repeatable read did not help, because Ana and Ben wrote different rows.
+
+### Minimal: the same schedule at serializable
+
+Use `BEGIN ISOLATION LEVEL SERIALIZABLE;` in both sessions and run the same nine turns.
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+2. The same schedule at SERIALIZABLE
+Ana checks how many are on call: 2
+Ben checks how many are on call: 2
+Ana updates her own row: ok
+Ben updates his own row: ok
+Ana commits: ok
+Ben commits: ERROR:  could not serialize access due to read/write dependencies among transactions
+engineers on call after Ben's failure: 1
+```
+
+Ben's `COMMIT` failed, so his update never took effect. One person is still on call. Ben must now retry from the start:
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+3. Ben retries in a new transaction
+Ben checks again: 1
+Ben sees 1 on call, so he must not leave. His code rolls back.
+```
+
+The retry is not a repeat of the same writes. It re-reads, sees 1, and the rule check now says no. That is the whole point: a retry reruns the decision on fresh data.
+
+### Intermediate: the full error and who fails
+
+Plain `psql` prints more than one line for this error. The script switched to `\set VERBOSITY default` to show it:
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+4. The full error message, with detail and hint
+ERROR:  could not serialize access due to read/write dependencies among transactions
+DETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt.
+HINT:  The transaction might succeed if retried.
+```
+
+The hint says the transaction might succeed if retried. Treat it as a prompt to retry, not as a promise. Now swap the order: Ben commits first and Ana second.
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+5. Whoever commits second is the one that fails
+Ana commits second: ERROR:  could not serialize access due to read/write dependencies among transactions
+on call: 1
+```
+
+The database does not favor Ana or Ben. In this schedule the transaction that commits second is the one canceled. You cannot predict which transaction will fail in general. Your code must handle failure in every one.
+
+### Advanced: write skew with inserts
+
+The on-call rule was about existing rows. Here the rule is "one booking per room per hour", and each transaction checks that no row exists yet, then inserts one.
+
+| Turn | Session | SQL |
+|---|---|---|
+| 1 | Ana, Ben | `BEGIN ISOLATION LEVEL <level>;` |
+| 2 | Ana, Ben | `SELECT count(*) FROM bookings WHERE room = 1 AND hour = 9;` (both read 0) |
+| 3 | Ana, Ben | `INSERT INTO bookings (room, hour) VALUES (1, 9);` |
+| 4 | Ana, then Ben | `COMMIT;` |
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+8. Write skew with inserts: two bookings for one room
+REPEATABLE READ: Ana looks for a booking: 0
+REPEATABLE READ: Ben looks for a booking: 0
+REPEATABLE READ: Ben commits: ok
+REPEATABLE READ: bookings for room 1 at 9:00: 2
+SERIALIZABLE: Ana looks for a booking: 0
+SERIALIZABLE: Ben looks for a booking: 0
+SERIALIZABLE: Ben commits: ERROR:  could not serialize access due to read/write dependencies among transactions
+SERIALIZABLE: bookings for room 1 at 9:00: 1
+```
+
+At repeatable read the room is double-booked. This is the phantom shape: each transaction's query would have matched a row that the other inserted. Repeatable read hides the new row from the snapshot, so the check passes in both. Serializable catches it.
+
+### Real world: three ways to protect the rule
+
+There are three fixes. Each moves the cost somewhere else.
+
+**Fix 1, serializable plus retry.** The runs above. Nobody waits. The loser retries. Your code needs no knowledge of which rows are involved.
+
+**Fix 2, lock the rows you read.** At read committed, `SELECT ... FOR UPDATE` locks the rows it returns, and another transaction asking for them waits. Ana locks both on-call rows when she counts, and Ben has to wait:
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+7. Pessimistic fix: lock the rows you read, at read committed
+Ana locks the on-call rows and counts: 2
+Ben asks for the same locks: waiting
+Ben gets his answer after Ana commits: 1
+engineers on call at the end: 1
+```
+
+The schedule: Ana and Ben `BEGIN ISOLATION LEVEL READ COMMITTED;`. Ana runs `SELECT count(*) FROM (SELECT 1 FROM engineers WHERE on_call FOR UPDATE) s;`. Ben runs the same query and waits. Ana runs her `UPDATE` and `COMMIT`. Ben's query then returns 1. The subquery is needed because PostgreSQL does not allow `FOR UPDATE` together with an aggregate such as `count(*)` in the same query level. The price is waiting, and deadlock risk if two transactions lock the same rows in different orders. This fix works only when the rows to lock already exist. It cannot lock a row that nobody has inserted yet, so it does not fix the booking example.
+
+**Fix 3, a constraint.** When the rule can be written as a constraint, the database enforces it at any isolation level. Add `UNIQUE (room, hour)` to `bookings`:
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+9. A constraint beats any isolation level for this rule
+Ben's insert: waiting
+Ben's insert after Ana commits: ERROR:  duplicate key value violates unique constraint "one_booking"
+bookings for room 1 at 9:00: 1
+```
+
+Here Ben did not wait for a retry loop. His insert waited for Ana, then failed with a clear error. Use a constraint whenever the rule fits one. The on-call rule ("at least one true") does not fit a simple constraint, which is why it needs the other two fixes.
+
+The retry wrapper below is the piece every serializable user needs. It treats a failure at any step, including commit, as a reason to roll back and start over.
+
+```python run title="A retry wrapper that covers COMMIT"
+import random
+import time
+
+
+class SerializationFailure(Exception):
+    """Stands in for a driver error whose SQLSTATE is 40001."""
+
+
+class FakeTx:
+    def __init__(self, fail_commit):
+        self.fail_commit = fail_commit
+        self.log = []
+
+    def commit(self):
+        if self.fail_commit:
+            raise SerializationFailure()
+        self.log.append("commit")
+
+    def rollback(self):
+        self.log.append("rollback")
+
+
+def run_serializable(begin, work, limit=5):
+    for attempt in range(1, limit + 1):
+        tx = begin()                    # every attempt is a NEW transaction
+        try:
+            result = work(tx)
+            tx.commit()                 # COMMIT can raise 40001 too, so it is inside the try
+            return result
+        except SerializationFailure:
+            tx.rollback()
+            if attempt == limit:
+                raise
+            time.sleep(random.uniform(0, 0.01 * 2**attempt))   # jittered backoff
+
+
+attempts = []
+
+def begin():
+    tx = FakeTx(fail_commit=len(attempts) < 2)   # the first two commits fail
+    attempts.append(tx)
+    return tx
+
+print("result:", run_serializable(begin, lambda tx: "done"))
+print("attempts:", len(attempts))
+print("logs:", [tx.log for tx in attempts])
+```
+
+```output
+result: done
+attempts: 3
+logs: [['rollback'], ['rollback'], ['commit']]
+```
+
+The first two attempts fail at `commit()` and roll back. The third succeeds. If `commit()` sat outside the `try`, the first failure would escape and the work would be lost. Driver details come in later lessons.
+
+### Debugging: a skew you cannot reproduce
+
+Symptom: once a week the roster is empty, and no test fails. Work through it in order.
+
+1. **Name the rule.** Write the rule as one sentence that spans rows: "at least one engineer on call".
+2. **Find the check-then-write.** Search the code for a read that checks the rule followed by a write. Two transactions doing this at once is the recipe.
+3. **Check the level.** Run `SHOW transaction_isolation;` in the real session. A pool or driver may set a different level from the one you assume.
+4. **Reproduce with two sessions.** Turn the schedule into a turn table, as above. Run it at repeatable read and see the rule break.
+5. **Pick a fix.** A constraint if the rule fits one. `FOR UPDATE` on the rows you read if they exist and waiting is fine. Serializable plus a retry wrapper otherwise.
+6. **Add a regression test.** Use two real connections with a fixed order of events, like `postgres_lab.py`. Never use sleeps to order events.
+
+### What PostgreSQL watches
+
+You can see what PostgreSQL tracks for a serializable transaction. After Ana counts the on-call rows, a third session looks in `pg_locks`:
+
+```sql title="Run in a third session while Ana's serializable transaction is open"
+SELECT locktype, relation::regclass, mode FROM pg_locks WHERE mode = 'SIReadLock' ORDER BY 1, 2;
+```
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+6. Predicate locks that PostgreSQL keeps (SIReadLock)
+relation|engineers|SIReadLock
+```
+
+PostgreSQL recorded that Ana read the `engineers` table. Here the lock covers the whole table because the query scanned it sequentially. The manual says a sequential scan always takes a relation-level predicate lock. An index scan would take finer ones. This lock does not block anyone.
+
+Two last checks. A read-only serializable transaction can be made `DEFERRABLE`, and the default level is still read committed:
+
+```text title="output from postgres_lab.py (PostgreSQL 16.14)"
+10. Diagnostics
+level: serializable
+deferrable: on
+default level: read committed
+```
+
+## Mental model
+
+> Serializable means "the same as some one-at-a-time order". PostgreSQL gets there by letting everyone run on a snapshot, noting who read what and who wrote what, and canceling a transaction when no one-at-a-time order could explain the result. A canceled transaction fails with `40001` and must be retried from the start.
+
+This is a simplification. PostgreSQL cancels on a pattern that signals a possible cycle, not only on a proven cycle. So it sometimes cancels a transaction that a real serial order would have allowed.
+
+## How it works underneath
+
+PostgreSQL's serializable level is called **SSI**, for Serializable Snapshot Isolation. It works exactly like repeatable read, and then adds a monitor on top. [PostgreSQL serializable isolation](https://www.postgresql.org/docs/16/transaction-iso.html)
+
+The monitor builds a graph. Each transaction is a node. A **read/write dependency** from R to W means: R read something that W later changed (or would have changed). In write skew, Ana read both rows, and Ben changed one of them. Ben read both rows, and Ana changed one of them. The two arrows point at each other. That is a cycle. A cycle means no one-at-a-time order can explain the result.
+
+```python run title="Find the cycle in the on-call schedule"
+# A read/write edge R -> W means "R read something that W overwrote".
+# Two edges pointing at each other form a cycle: no one-at-a-time order explains the result.
+reads = {"Ana": {"Ana", "Ben"}, "Ben": {"Ana", "Ben"}}   # both read both rows
+writes = {"Ana": {"Ana"}, "Ben": {"Ben"}}                # each wrote one row
+
+edges = {(r, w) for r in reads for w in writes if r != w and reads[r] & writes[w]}
+print("read/write edges:", sorted(edges))
+cycle = ("Ana", "Ben") in edges and ("Ben", "Ana") in edges
+print("cycle, so no serial order exists:", cycle)
+```
+
+```output
+read/write edges: [('Ana', 'Ben'), ('Ben', 'Ana')]
+cycle, so no serial order exists: True
+```
+
+<Figure caption="The dependency cycle behind write skew" alt="Ana and Ben each point to the other with a read/write dependency, forming a cycle.">
+
+```mermaid alt="Two nodes, Ana and Ben, with an arrow each way labeled with what was read and then overwritten."
+flowchart LR
+  A["Ana"] -->|"Ana read Ben's row, Ben wrote it"| B["Ben"]
+  B -->|"Ben read Ana's row, Ana wrote it"| A
+```
+
+<Fragment slot="guide">
+**Components.** Two nodes, one per transaction.
+
+**How information moves.** Each arrow says "the source read something the target overwrote".
+
+**What each step means.** Ana ran before Ben would require Ben to see Ana's write. Ben ran before Ana would require Ana to see Ben's. Both orders are impossible, so no order works.
+
+**Why it is drawn this way.** A cycle is the shortest way to say "no one-at-a-time order exists". **Simplification:** PostgreSQL records these arrows from predicate locks and row versions, not from named rows.
+</Fragment>
+</Figure>
+
+To find the arrows, PostgreSQL takes **predicate locks** (the `SIReadLock` in the lab). A predicate lock records "this transaction read data matching this condition". If a later write would have changed that read, the monitor adds an arrow. These locks block nothing, so they cannot cause a deadlock. [PostgreSQL serializable isolation](https://www.postgresql.org/docs/16/transaction-iso.html)
+
+<Figure caption="Life of a serializable transaction" alt="State diagram: begin, running with predicate locks, then commit, or canceled with 40001 and retry.">
+
+```mermaid alt="Running transactions either commit or are canceled with 40001, after which the application rolls back and retries."
+stateDiagram-v2
+  [*] --> Running: BEGIN, first query takes a snapshot
+  Running --> Running: reads add predicate locks, writes add arrows
+  Running --> Committed: COMMIT, no dangerous pattern
+  Running --> Canceled: dangerous pattern found, 40001
+  Canceled --> [*]: ROLLBACK, then retry as a new transaction
+  Committed --> [*]
+```
+
+<Fragment slot="guide">
+**Components.** Four states: Running, Committed, Canceled and the end marker.
+
+**How information moves.** Arrows are events. Reads and writes keep the transaction Running. A check at commit time, or earlier, moves it to Committed or Canceled.
+
+**What each step means.** Canceled can happen at any statement. Only `ROLLBACK` is accepted afterward, then the application starts over.
+
+**Why it is drawn this way.** It shows the failure as a normal exit, not an exception to ignore. **Simplification:** savepoints are left out.
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="False positives and the cost of serializable">
+PostgreSQL cancels when it sees a risky pattern, not only when it proves a cycle. The manual says serializable does not always prevent errors that would not occur in a true serial run. A cancel can also come from coarse predicate locks, such as the whole-table lock above. Three habits reduce cancels: declare transactions `READ ONLY` when possible, keep transactions short, and make sure the key queries can use an index. The manual lists these in its performance advice. The one case where serializable blocks and repeatable read does not is `SERIALIZABLE READ ONLY DEFERRABLE`, which waits until it can prove it is safe to run without any monitoring.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Repeatable read is safe because it stopped my lost update">
+It stops a write to a row that changed after your snapshot. Ana and Ben wrote different rows, so nothing changed under them. The lab ended with 0 on call at repeatable read.
+</Callout>
+
+<Callout type="misconception" title="Serializable means transactions run one at a time">
+They run in parallel. The guarantee is about the result: it must match some one-at-a-time order. PostgreSQL enforces it by canceling a transaction, not by making everyone queue.
+</Callout>
+
+<Callout type="misconception" title="A COMMIT that returns means my data is saved">
+At serializable, `COMMIT` itself can fail with `40001`. The lab showed it. Check the result of `COMMIT` and retry on that error.
+</Callout>
+
+<Callout type="misconception" title="Serializable fixes everything, so I can drop my locks and constraints">
+A constraint is cheaper and clearer when the rule fits one. Serializable also gives false positives, so your code needs a retry path anyway. Use the smallest tool that protects the rule.
+</Callout>
+
+<Callout type="misconception" title="Phantoms and write skew are the same thing">
+A phantom is a changed query result. Write skew is a broken rule that comes from two writes. The booking example has both: each query would have matched the other's insert. At repeatable read PostgreSQL has no phantom reads, yet the booking still double-books.
+</Callout>
+
+<Callout type="still-confused" title="Ask: could I put these in an order?">
+Write the two transactions on cards. Try "Ana then Ben". Ben would have to see Ana's write, but he read before it. Try "Ben then Ana". Ana would have to see Ben's write, but she read before it. Neither order explains the result. That impossibility is what serializable looks for.
+</Callout>
+
+## In practice
+
+Pick serializable per transaction, in `BEGIN`:
+
+```sql title="A transaction that protects a multi-row rule"
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT count(*) FROM engineers WHERE on_call;
+-- the application decides here
+UPDATE engineers SET on_call = false WHERE id = 1;
+COMMIT;
+```
+
+You can also set a default with `default_transaction_isolation`, but a per-transaction choice is easier to review. Check what is active with `SHOW transaction_isolation;`.
+
+**Retry rules.** Retry only on `40001`. Roll back first. Start a new transaction. Redo every read and every decision. Cap the attempts and add jittered backoff, as the wrapper above does. Cover `COMMIT` as well. [Error codes](https://www.postgresql.org/docs/16/errcodes-appendix.html)
+
+**Side effects.** Do not send an email or call an API inside a transaction that might be retried. The retry would do it twice. Do side effects after a successful commit.
+
+**Keep transactions short.** A long serializable transaction overlaps with more others, so it collides more often and holds old row versions longer.
+
+**Use read-only where you can.** `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY;` lets PostgreSQL skip some tracking. A report that must also be safe from anomalies can use `READ ONLY DEFERRABLE`, and accepts a wait at the start.
+
+**Connection pools.** If you set the level as a session default, check it applies to every borrowed connection. Setting it in `BEGIN` avoids the question.
+
+**Security.** An attacker who can trigger two concurrent requests can exploit write skew just as a bug can. A rule like "an account may have at most one pending transfer" or "a coupon can be used once" is a security rule too. Protect it with a constraint, a lock or serializable, and test it with two real connections. A single-threaded test will never find it.
+
+**Other engines.** Isolation names are not portable. Other databases can implement serializable with locks instead, and their repeatable read can differ from PostgreSQL's. Read the manual of the engine you use before you rely on a level.
+
+## Design perspective
+
+| Rule | Starting point | Cost or limit |
+|---|---|---|
+| A value in one row stays within a bound | Conditional `UPDATE ... WHERE balance >= n` | Writers on one row take turns |
+| A key must be unique, or a slot booked once | `UNIQUE` or exclusion constraint | Violating writers get an error |
+| A count or sum across existing rows | `SELECT ... FOR UPDATE` on those rows, or serializable | Locks make writers wait; serializable makes losers retry |
+| A rule about rows that may not exist yet | Constraint if possible, otherwise serializable | Row locks cannot lock a missing row |
+| A report that must be consistent | Repeatable read, `READ ONLY` | Old snapshot; keep it short |
+
+<Figure caption="Choosing a tool for a multi-row rule" alt="Decision flow from whether a constraint fits, to whether the rows exist, to waiting or retrying.">
+
+```mermaid alt="Try a constraint first; if none fits, lock existing rows if waiting is fine; otherwise use serializable with retry."
+flowchart TB
+  Q{"Can a constraint state the rule?"} -->|"yes"| C["Constraint"]
+  Q -->|"no"| R{"Do all rows involved already exist?"}
+  R -->|"no"| S["Serializable plus retry"]
+  R -->|"yes"| W{"Can writers wait for each other?"}
+  W -->|"yes"| FU["FOR UPDATE on the rows you read"]
+  W -->|"no"| S
+```
+
+<Fragment slot="guide">
+**Components.** Three questions in diamonds and three outcomes in boxes.
+
+**How information moves.** You answer about your rule. Each arrow sends you to the next question or to a tool.
+
+**What each step means.** Constraints are cheapest and clearest. Row locks need rows that exist. Serializable handles the rest, at the cost of retries.
+
+**Why it is drawn this way.** Starting from the cheapest tool keeps you from reaching for serializable by reflex. **Simplification:** real designs often combine two tools, and each outcome is a starting point to test.
+</Fragment>
+</Figure>
+
+The design question is who pays. A constraint makes the loser fail. A lock makes the loser wait. Serializable makes the loser retry and sometimes cancels transactions that were safe. Pick the cost your system can afford.
+
+<Callout type="design" title="The review question">
+"Does my write depend on rows I only read? If another transaction changes those rows after my read, what stops the rule from breaking?"
+</Callout>
+
+## Exercises
+
+The coding exercises test small Python models. They do not replace the two-connection PostgreSQL lab.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep distinct.** A lost update overwrites a change to the same row. Write skew breaks a rule by writing different rows. A phantom changes a query's result set. A serialization failure is the error `40001`. Serializable is the guarantee, SSI is PostgreSQL's way of delivering it.
+
+| Syntax | Purpose |
+|---|---|
+| `BEGIN ISOLATION LEVEL SERIALIZABLE` | Start a transaction monitored for anomalies |
+| `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE` | Wait for a safe snapshot, then run with no monitoring |
+| `SHOW transaction_isolation` | Check the active level |
+| `SELECT ... FOR UPDATE` | Lock the rows you read so others wait |
+| `SQLSTATE 40001` | The signal to roll back and retry |
+| `SELECT ... FROM pg_locks WHERE mode = 'SIReadLock'` | See predicate locks |
+
+**Review rules.** Look for check-then-write code. Ask whether each rule is a constraint. Make sure every serializable transaction sits inside a retry wrapper that covers `COMMIT`. Keep side effects after the commit.
+
+**Interview checks.** Does repeatable read prevent write skew in PostgreSQL? No. Can `COMMIT` fail at serializable? Yes, with `40001`. Does serializable block? Mostly not; it cancels. Which is better, `FOR UPDATE` or serializable? It depends on whether rows exist and whether waiting is acceptable.
+
+**Connections.** The last lesson gave you stable snapshots. This lesson adds protection for multi-row rules. The MVCC lesson explains the row versions that make snapshots and the dependency checks possible.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Run the on-call schedule at read committed, repeatable read and serializable, and explain each result.
+- Draw the dependency cycle for any write skew you can think of.
+- Write a retry wrapper that handles `40001` at `COMMIT` and gives up after a limit.
+</Checkpoint>
+
+<MasteryChecklist />

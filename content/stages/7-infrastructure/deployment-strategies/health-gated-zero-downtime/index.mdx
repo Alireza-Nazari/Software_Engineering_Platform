@@ -1,0 +1,725 @@
+---
+id: s7/deployment-strategies/health-gated-zero-downtime
+code: "7.09.02"
+title: "Health checks gating traffic and zero-downtime deployments"
+description: "Why a started instance is not a ready instance, how readiness checks and draining keep users away from instances that cannot serve them, and how a rolling update uses both to avoid downtime."
+stage: 7
+module: deployment-strategies
+slug: health-gated-zero-downtime
+order: 2
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S7-M02-I053, S7-M02-I054]
+prerequisites: [s7/deployment-strategies/recreate-and-rolling]
+related: [s7/compose/healthchecks-and-startup-order]
+usedLater:
+  - s7/deployment-strategies/blue-green-and-canary
+  - s7/deployment-strategies/rollback-and-smoke-tests
+  - s7/deployment-strategies/migrations-in-deployments
+forwardRefs:
+  - s7/deployment-strategies/blue-green-and-canary
+  - s7/deployment-strategies/rollback-and-smoke-tests
+  - s7/deployment-strategies/migrations-in-deployments
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [deployment, readiness, liveness, health-checks, zero-downtime, draining, rolling-update, kubernetes]
+objectives:
+  - "Explain why a started instance is not necessarily ready, and name what a readiness check decides."
+  - "Predict how many requests fail during a rolling update with and without a readiness gate."
+  - "Tell liveness, readiness and startup checks apart, and say what the platform does when each one fails."
+  - "Describe the shutdown sequence (stop new traffic, drain in-flight requests, exit) and size a grace period."
+  - "Review a deployment configuration and list the settings that decide whether it is zero-downtime."
+mastery:
+  recognize:
+    - "Spot a deployment where the new version receives traffic as soon as its process starts."
+    - "Recognize a readiness check that depends on a shared database as a cascade risk."
+  explain:
+    - "Explain why the old instance must keep serving until the new one reports ready."
+    - "Explain why draining needs both a failing readiness check and a wait for in-flight requests."
+  implement:
+    - "Write an HTTP service with separate liveness and readiness endpoints and a SIGTERM handler that drains."
+  debug:
+    - "Diagnose request errors during a deploy by comparing the instance start time, ready time and traffic start time."
+  design:
+    - "Choose readiness probe, surge, unavailable limit and grace period for a service with a slow start."
+  evaluate:
+    - "Judge whether a rollout configuration can drop traffic, and name the missing setting."
+references:
+  - title: "Configure Liveness, Readiness and Startup Probes"
+    author: The Kubernetes Authors
+    type: docs
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+    section: "Define a liveness command; Define readiness probes; Define startup probes"
+    version: "Kubernetes documentation (current release when checked)"
+    why: "Shows the three probe types with working configuration, and states that a failing liveness probe restarts the container."
+    free: true
+    offline: true
+    license: "CC BY 4.0 (Kubernetes documentation)"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Deployments: Rolling Update Deployment"
+    author: The Kubernetes Authors
+    type: docs
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment
+    section: "Rolling Update Deployment (maxUnavailable, maxSurge); minReadySeconds"
+    version: "Kubernetes documentation (current release when checked)"
+    why: "The reference for how a rollout uses readiness to decide when old instances may be removed."
+    free: true
+    offline: true
+    license: "CC BY 4.0 (Kubernetes documentation)"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Pod Lifecycle: Termination of Pods"
+    author: The Kubernetes Authors
+    type: docs
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination
+    section: "Termination of Pods; Pod termination flow"
+    version: "Kubernetes documentation (current release when checked)"
+    why: "Describes the SIGTERM, grace period and SIGKILL sequence that draining has to fit into."
+    free: true
+    offline: true
+    license: "CC BY 4.0 (Kubernetes documentation)"
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+You deploy a new version. For about thirty seconds, some users see error pages. The new instances were running, so the platform sent them traffic, but they were still loading caches and could not answer yet. Meanwhile the old instances were stopped in the middle of requests. This lesson shows the two habits that prevent both failures: send traffic only to instances that report ready, and stop old instances politely.
+
+## Where it fits
+
+[Recreate and rolling deployments](/learn/7-infrastructure/deployment-strategies/recreate-and-rolling/) showed how a rollout replaces old instances with new ones. A rolling update replaces them a few at a time. That lesson left one question open: how does the rollout know a new instance is safe to use? This lesson answers it. The Compose lesson on [healthchecks and startup order](/learn/7-infrastructure/compose/healthchecks-and-startup-order/) used a similar check on one machine; here the same idea protects live traffic.
+
+Later lessons build on this. [Blue/green and canary](/learn/7-infrastructure/deployment-strategies/blue-green-and-canary/) need the same readiness signal before they move traffic. [Rollback and smoke tests](/learn/7-infrastructure/deployment-strategies/rollback-and-smoke-tests/) decide what to do when the signal never turns green. [Database migrations](/learn/7-infrastructure/deployment-strategies/migrations-in-deployments/) explain why old and new versions must run side by side safely.
+
+## Intuitive explanation
+
+Think of a restaurant changing its kitchen staff during dinner service. A new cook walks in the door. That does not mean the new cook can take orders. The cook still has to find the knives, light the stove and read the menu. If the host seats guests at the new cook's station right away, those guests wait and complain.
+
+A careful host does three things:
+
+1. Lets the new cook finish getting ready.
+2. Waits for the cook to say "ready."
+3. Only then sends the first guests, and only then lets an old cook go home.
+
+The old cook does not leave mid-meal either. They finish the plates already in progress, take no new tables, then leave.
+
+Map that to software:
+
+- An **instance** is one running copy of your service (a container or process).
+- A **load balancer** (or router) is the host: it picks which instance gets each request.
+- A **readiness check** is the cook saying "ready": a small request the platform sends to ask "can you serve users right now?"
+- **Draining** is the old cook finishing their plates: stop new requests, finish the ones in progress.
+
+Zero downtime means users never notice the swap. At every moment, at least one ready instance can answer, and no request is cut off halfway.
+
+## Core explanation
+
+### Started is not ready
+
+An instance goes through stages after it launches. The process exists first. Then it loads configuration, opens database connections and warms caches. Only after that can it answer a real request. The time between "process started" and "can serve" is the **warm-up**. It can be one second or two minutes.
+
+A platform that treats "started" as "ready" sends traffic into the warm-up window. Those requests fail.
+
+### The three checks
+
+Platforms such as Kubernetes ask for three different kinds of check. They have different questions and different consequences.
+
+| Check | Question it asks | What the platform does when it fails |
+|---|---|---|
+| **Startup** | "Has the app finished starting?" | Waits (other checks are paused); restarts the container if it never succeeds in time |
+| **Readiness** | "Should this instance receive traffic now?" | Removes the instance from the load balancer. Does not restart it. |
+| **Liveness** | "Is this process stuck for good?" | Restarts the container |
+
+These behaviors are documented in the Kubernetes [probe guide](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/). Other platforms (Amazon ECS, load balancers, Nomad) offer similar ideas under other names, so learn the questions, not only the names.
+
+The most common mistake is to use one check for all three jobs. Suppose you point liveness at an endpoint that also checks the database. When the database is slow, every instance fails liveness, the platform restarts them all, and the restarts make the outage longer. Keep liveness shallow: "can the process answer at all?"
+
+### Gating traffic
+
+**Gating** means a check controls a door. While readiness is failing, the instance stays out of the pool of targets. When readiness passes, it joins. If readiness later fails (the instance is overloaded, or shutting down), it leaves again, with no restart.
+
+A readiness check should answer: "If I send one request here now, will it work?" It should check only things this instance owns: its own startup is finished, its worker pool has room, its required local configuration loaded.
+
+Be careful with shared dependencies. If all instances report not-ready because one shared database is down, the pool is empty and every request fails, even requests that did not need the database. A shared dependency problem is better handled by returning errors from the endpoints that need it, and by alerting, than by removing every instance from service.
+
+### Zero-downtime rolling update
+
+A rolling update replaces instances gradually. Two settings, named here as Kubernetes calls them, control the pace:
+
+- `maxSurge`: how many extra instances may exist above the desired count while updating.
+- `maxUnavailable`: how many instances may be missing from the ready pool.
+
+Setting `maxUnavailable: 0` and `maxSurge: 1` means: start one new instance, wait until it is ready, then stop one old instance, and repeat. The ready pool never shrinks. Kubernetes documents these in its [Deployment guide](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment). Without a readiness check, "available" has no real meaning, because the platform has no way to tell warm-up from ready.
+
+### Stopping politely: draining
+
+When the platform removes an old instance, it runs a shutdown sequence:
+
+1. Mark the instance as not ready, so the router stops sending new requests.
+2. Wait a moment, because routers learn about changes with a small delay.
+3. Let in-flight requests finish.
+4. Exit.
+
+The platform sends the process a **signal**, a small message from the operating system. `SIGTERM` means "please shut down." If the process is still alive after a **grace period**, the platform sends `SIGKILL`, which cannot be caught and ends the process at once. Kubernetes uses a default grace period of 30 seconds and runs steps in parallel, so steps 1 and 2 matter ([pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)).
+
+Your application must handle `SIGTERM`. A process that ignores it keeps running until `SIGKILL` and loses everything in flight. The earlier lesson on [signals and PID 1](/learn/7-infrastructure/container-operations/pid1-signals-tini/) explains why containers sometimes never see the signal at all.
+
+<Callout type="deeper" title="Why wait after the readiness check fails?">
+
+Removing an instance from a router is not instant. The router, a proxy and a service-discovery system each learn the change at a slightly different time. For a short moment, a request can still arrive at an instance that has already decided to shut down. Many teams add a short sleep (a few seconds) between "not ready" and "stop accepting connections" for that reason. The right number depends on your platform. Measure it instead of guessing.
+
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="One rolling-update step with a readiness gate" alt="Sequence of events between the rollout controller, the new instance, the load balancer and the old instance. The new instance starts, fails readiness while warming, then passes, then the load balancer adds it, and only then the old instance is drained and stopped.">
+
+```mermaid alt="Sequence diagram of a gated rolling update step."
+sequenceDiagram
+  participant R as Rollout controller
+  participant N as New instance
+  participant L as Load balancer
+  participant O as Old instance
+  R->>N: 1. Start
+  L->>N: 2. Readiness check
+  N-->>L: Not ready (warming up)
+  L->>N: 3. Readiness check
+  N-->>L: Ready
+  L->>N: 4. Begin sending requests
+  R->>O: 5. SIGTERM
+  O-->>L: Readiness now fails
+  O->>O: 6. Finish in-flight requests
+  O-->>R: 7. Exit
+```
+
+<Fragment slot="guide">
+**Components.** The rollout controller makes the plan. The load balancer asks the checks and routes requests. The new and old instances are the two versions of the service.
+
+**How information moves.** Readiness answers flow from an instance to the load balancer. Requests flow from the load balancer to instances. The controller sends only start and stop commands.
+
+**What each step means.** Steps 2 and 3 are the warm-up. Step 4 happens only after a pass. Steps 5 to 7 are the polite shutdown of the old instance.
+
+**Why it is drawn this way.** The old instance keeps serving until step 4 is done, so the ready pool is never empty.
+</Fragment>
+</Figure>
+
+<Figure caption="Readiness as a state machine" alt="Three states: starting, ready and draining. Starting moves to ready after a pass. Ready moves to draining on SIGTERM. Ready can also move to not ready and back.">
+
+```mermaid alt="State diagram of an instance's traffic state."
+stateDiagram-v2
+  [*] --> Starting: process launched
+  Starting --> Ready: readiness passes
+  Ready --> NotReady: check fails (overloaded)
+  NotReady --> Ready: check passes again
+  Ready --> Draining: SIGTERM received
+  NotReady --> Draining: SIGTERM received
+  Draining --> [*]: in-flight done, exit
+```
+
+<Fragment slot="guide">
+**Components.** Each box is a state of one instance as the load balancer sees it. Only `Ready` receives new requests.
+
+**How information moves.** Arrows are events. Passing or failing a check moves an instance in or out of `Ready`. A shutdown signal moves it to `Draining`, which has no way back.
+
+**Why it is drawn this way.** `NotReady` is temporary and reversible. `Draining` is final. Mixing them up causes both stuck rollouts and dropped requests.
+</Fragment>
+</Figure>
+
+<Stepper title="Two instances replaced by two new ones, with the gate">
+<Step title="Start: A and B serve">
+
+| Instance | State | In pool |
+|---|---|---|
+| A (old) | ready | yes |
+| B (old) | ready | yes |
+
+The pool has two members.
+</Step>
+<Step title="Start C: warming up">
+
+| Instance | State | In pool |
+|---|---|---|
+| A | ready | yes |
+| B | ready | yes |
+| C (new) | starting | no |
+
+C exists but gets no traffic. Users see no change.
+</Step>
+<Step title="C passes readiness: swap A out">
+
+| Instance | State | In pool |
+|---|---|---|
+| A | draining | no |
+| B | ready | yes |
+| C | ready | yes |
+
+A finishes its open requests and exits. The pool still has two members.
+</Step>
+<Step title="Repeat for D and B">
+
+| Instance | State | In pool |
+|---|---|---|
+| B | draining | no |
+| C | ready | yes |
+| D (new) | ready | yes |
+
+Both old instances are gone. The pool never dropped below two.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+The Python cells run in the browser and use a tick-based simulation: each tick is one unit of time. They are models, not real network traffic. The terminal example at the end runs a real HTTP server. Outputs were produced with CPython 3.13 and 3.14 on macOS. Nothing in this lesson needs Docker or Kubernetes. The Kubernetes configuration shown later was not run here, because it needs a cluster.
+
+### 1. Minimal: rolling update with and without a gate
+
+A new instance needs three ticks of warm-up. One request arrives per tick. `x` marks a failed request.
+
+```python run title="Gated versus ungated rollout"
+WARMUP = 3  # ticks a new instance needs before it can answer requests
+
+
+def rolling_update(gated: bool) -> str:
+    born = {"A": -99, "B": -99}  # tick when each instance started
+    alive = {"A", "B"}
+    plan = [("C", "A"), ("D", "B")]  # (new instance, old instance it replaces)
+    step, step_start = 0, 0
+    results = []
+    rotation = 0
+
+    def ready(name: str, t: int) -> bool:
+        return t - born[name] >= WARMUP
+
+    for t in range(12):
+        # Rollout controller: start the next replacement when allowed.
+        if step < len(plan) and t >= step_start and plan[step][0] not in alive:
+            new, old = plan[step]
+            born[new] = t
+            alive.add(new)
+            if not gated:  # "started" counts as "up"
+                alive.discard(old)
+                step, step_start = step + 1, t + 1
+        if gated and step < len(plan):
+            new, old = plan[step]
+            if new in alive and ready(new, t):  # old stops only after new is ready
+                alive.discard(old)
+                step, step_start = step + 1, t
+        # Router: send this tick's request to one instance.
+        pool = sorted(n for n in alive if (ready(n, t) or not gated))
+        if not pool:
+            results.append("x")  # nothing to send to
+            continue
+        target = pool[rotation % len(pool)]
+        rotation += 1
+        results.append("." if ready(target, t) else "x")  # x = 503, still warming up
+    return "".join(results)
+
+
+for gated in (False, True):
+    line = rolling_update(gated)
+    print(f"gated={gated!s:5}  {line}  failed={line.count('x')}/12")
+```
+
+```output
+gated=False  .xxx........  failed=3/12
+gated=True   ............  failed=0/12
+```
+
+Without the gate, the controller stops each old instance the moment its replacement starts. The router sends requests to instances that are still warming up, and three requests fail. With the gate, the old instance stays in the pool until the new one is ready, so no request fails. The gated rollout is slower, and that is the price of safety.
+
+### 2. Intermediate: draining in-flight requests
+
+An old instance has three requests in progress. They need 1, 2 and 4 more ticks. Compare killing it at once with draining for a grace period.
+
+```python run title="Kill versus drain"
+def shut_down(remaining: list[int], drain: bool, grace: int) -> tuple[int, int]:
+    """Stop one instance that has requests in flight.
+
+    remaining: ticks each in-flight request still needs.
+    Returns (requests dropped, ticks the shutdown took).
+    """
+    if not drain:
+        return len(remaining), 0  # killed at once: every open request is cut off
+    waited = 0
+    pending = list(remaining)
+    while pending and waited < grace:
+        waited += 1  # no new requests arrive: the router already removed us
+        pending = [r - 1 for r in pending if r - 1 > 0]
+    return len(pending), waited
+
+
+in_flight = [1, 2, 4]
+for drain, grace in [(False, 0), (True, 2), (True, 5)]:
+    dropped, took = shut_down(in_flight, drain, grace)
+    label = "kill now" if not drain else f"drain, grace={grace}"
+    print(f"{label:16} dropped={dropped} shutdown_took={took} ticks")
+```
+
+```output
+kill now         dropped=3 shutdown_took=0 ticks
+drain, grace=2   dropped=1 shutdown_took=2 ticks
+drain, grace=5   dropped=0 shutdown_took=4 ticks
+```
+
+A grace period of 2 is too short for the slowest request, so one request is still cut off. A grace period of 5 is enough, and the shutdown ends early (after 4 ticks) because nothing is left to wait for. Set the grace period above your slowest normal request, not at the average.
+
+### 3. Intermediate: three checks, three different actions
+
+This model shows why liveness and readiness must differ. First the shared database is down. Then one instance is deadlocked.
+
+```python run title="Readiness is not liveness"
+from dataclasses import dataclass
+
+
+@dataclass
+class Instance:
+    name: str
+    process_ok: bool = True  # the process can still make progress (not deadlocked)
+    db_ok: bool = True       # its database connection works
+
+
+def live(i: Instance) -> bool:
+    return i.process_ok  # liveness: "is this process worth keeping?"
+
+
+def ready_shallow(i: Instance) -> bool:
+    return i.process_ok  # readiness that checks only the instance itself
+
+
+def ready_deep(i: Instance) -> bool:
+    return i.process_ok and i.db_ok  # readiness that also asks the shared database
+
+
+def pool_size(fleet: list[Instance], ready) -> int:
+    return sum(1 for i in fleet if ready(i))
+
+
+# The shared database has a short outage. Every instance sees it.
+fleet = [Instance(n, db_ok=False) for n in "ABC"]
+print("database outage")
+print("  shallow readiness, pool size:", pool_size(fleet, ready_shallow))
+print("  deep readiness,    pool size:", pool_size(fleet, ready_deep))
+print("  liveness keeps:", [i.name for i in fleet if live(i)])
+
+# One instance deadlocks. Only that instance is affected.
+fleet = [Instance("A"), Instance("B", process_ok=False), Instance("C")]
+print("one deadlocked instance")
+print("  readiness pool:", [i.name for i in fleet if ready_deep(i)])
+print("  liveness restarts:", [i.name for i in fleet if not live(i)])
+```
+
+```output
+database outage
+  shallow readiness, pool size: 3
+  deep readiness,    pool size: 0
+  liveness keeps: ['A', 'B', 'C']
+one deadlocked instance
+  readiness pool: ['A', 'C']
+  liveness restarts: ['B']
+```
+
+With the deep readiness check, a database outage empties the pool. Requests that never needed the database fail too. The liveness check correctly leaves the healthy processes alone. A deadlocked instance is different: readiness takes B out of the pool right away, and liveness restarts it.
+
+### 4. Advanced: a real server with liveness, readiness and draining
+
+This is a real program, so it does not run in the browser. Save it as `app.py`. It takes 1.5 seconds to "start", answers `/livez` always, answers `/readyz` only when ready and not shutting down, and handles `SIGTERM` by draining.
+
+```python title="app.py"
+import signal
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STARTUP_SECONDS = 1.5  # pretend to load caches and warm connections
+state = {"ready": False, "draining": False, "in_flight": 0}
+lock = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status: int, body: str) -> None:
+        data = (body + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        if self.path == "/livez":  # liveness: the process can answer at all
+            self.reply(200, "alive")
+        elif self.path == "/readyz":  # readiness: send me traffic now?
+            ok = state["ready"] and not state["draining"]
+            self.reply(200 if ok else 503, "ready" if ok else "not ready")
+        elif self.path == "/work":  # a request that takes a while
+            with lock:
+                state["in_flight"] += 1
+            try:
+                time.sleep(2)
+                self.reply(200, "work finished")
+            finally:
+                with lock:
+                    state["in_flight"] -= 1
+        else:
+            self.reply(404, "not found")
+
+    def log_message(self, *args) -> None:  # keep the terminal quiet
+        pass
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 8099), Handler)
+
+
+def start_up() -> None:
+    time.sleep(STARTUP_SECONDS)
+    state["ready"] = True
+    print("startup done: now ready", flush=True)
+
+
+def stop(signum, frame) -> None:
+    def drain() -> None:
+        state["draining"] = True  # readiness now answers 503
+        print("SIGTERM: not ready, draining", flush=True)
+        time.sleep(1)  # give the router time to notice the failing readiness
+        while state["in_flight"] > 0:
+            time.sleep(0.1)
+        print("drained: exiting", flush=True)
+        server.shutdown()
+
+    threading.Thread(target=drain).start()
+
+
+signal.signal(signal.SIGTERM, stop)
+threading.Thread(target=start_up).start()
+server.serve_forever()
+```
+
+Now drive it from a shell script. It starts the server, asks the two checks, starts a slow request, sends `SIGTERM` while that request is running, and waits.
+
+```bash title="try.sh"
+python3 app.py &
+PID=$!
+code() { curl -s -o /dev/null -w "$1 -> %{http_code}\n" "http://127.0.0.1:8099$1"; }
+sleep 0.5
+code /livez
+code /readyz
+sleep 1.5
+code /readyz
+curl -s http://127.0.0.1:8099/work &
+sleep 0.5
+kill -TERM $PID
+sleep 0.3
+code /readyz
+wait
+echo "server exit status: $?"
+```
+
+```text
+/livez -> 200
+/readyz -> 503
+startup done: now ready
+/readyz -> 200
+SIGTERM: not ready, draining
+/readyz -> 503
+work finished
+drained: exiting
+server exit status: 0
+```
+
+Read the output in order. Right after launch, liveness is already 200 and readiness is 503: the process is alive but not ready. After warm-up, readiness is 200. On `SIGTERM`, readiness flips to 503 again, but the slow request still prints `work finished`. Only then does the server exit with status 0. The exact order of lines can vary slightly with timing, because the server and the shell script write to the same terminal.
+
+### 5. Real world: the platform configuration (not run here)
+
+On Kubernetes, you describe the same behavior in a Deployment. This block was not run, because it needs a cluster. The field names come from the Kubernetes documentation linked in Go deeper.
+
+```yaml title="deployment.yaml (excerpt, not run here)"
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0   # never shrink the ready pool
+      maxSurge: 1         # start one extra instance at a time
+  template:
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app
+          image: registry.example.com/shop/app:2.4.1
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /livez, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 30   # allows up to about 150 seconds to start
+```
+
+The image name is a placeholder. Each setting maps to an idea above: `maxUnavailable: 0` is the "never shrink" rule, `readinessProbe` is the gate, `livenessProbe` is the restart trigger, `startupProbe` covers slow starts, and `terminationGracePeriodSeconds` is the drain budget.
+
+### 6. Debugging demonstration: errors only during deploys
+
+A team reports a burst of 502 responses on every deploy and nothing between deploys. Check three timestamps for one new instance: when it started, when it became ready, and when it got its first request. If the first request comes before the ready time, the gate is missing or the check does not test what matters (for example, it answers 200 as soon as the web server starts, before the cache loads). Then check the old instance: if its last request ends in a connection reset, it was killed instead of drained. Fix the first problem with a real readiness check, the second with a `SIGTERM` handler and a grace period longer than the slowest request.
+
+## Mental model
+
+An instance has a door with a light above it. Green means "send people in." The platform watches the light, not the building. A new building does not get its light turned green by being built. An old building turns its light red first, then finishes serving the people already inside, then closes.
+
+This is a simplification. Real routers also add their own delays and caches, so "red" does not take effect everywhere at the same moment.
+
+## How it works underneath
+
+**Who runs the check.** On Kubernetes, the kubelet (the agent on each machine) sends the probe. For an HTTP probe, any status from 200 up to but not including 400 counts as success, as the probe guide states. A failed readiness check changes the Pod's Ready condition, and the control plane then removes the Pod's address from the Service's list of endpoints. Proxies on each machine update from that list. That chain is why removal takes a moment.
+
+**Thresholds.** A check does not flip on a single result. A failure threshold (how many failures in a row) and a success threshold avoid flapping on one slow response. A longer period and a higher threshold make a check calmer but slower to react. A readiness check that reacts too slowly keeps a broken instance in the pool for longer. A check that reacts too fast removes healthy instances during a brief spike.
+
+**Why SIGTERM first.** A process can catch `SIGTERM` and run cleanup code. It cannot catch `SIGKILL`. A graceful shutdown depends on the process getting the first signal and finishing before the second arrives.
+
+**Long-lived connections.** Draining waits for in-flight HTTP requests, but WebSocket and streaming connections can last hours. Those need an application-level plan, such as telling clients to reconnect elsewhere, or a longer grace period.
+
+## Misconceptions
+
+<Callout type="misconception" title="“The container is running, so it can take traffic.”">
+
+Running means the process exists. Ready means it can serve a request. A cache load, a connection pool or a migration check can take much longer than process start. The readiness check exists to close that gap.
+
+</Callout>
+
+<Callout type="misconception" title="“A readiness failure restarts the container.”">
+
+It does not. A failing readiness check only removes the instance from the pool. A failing liveness check restarts it. Using readiness for a problem that needs a restart leaves a broken instance idle forever.
+
+</Callout>
+
+<Callout type="misconception" title="“One /health endpoint is enough for everything.”">
+
+One endpoint forces one answer to three different questions. If it includes the database, a database blip triggers liveness restarts. If it excludes the database, readiness can send traffic to an instance that cannot do its work. Two endpoints with different depth are cheap and avoid both.
+
+</Callout>
+
+<Callout type="misconception" title="“Zero downtime just means rolling update.”">
+
+A rolling update with no readiness check, or with `maxUnavailable` above zero and slow starts, still drops requests. Zero downtime needs the gate, the surge-first order, and a polite shutdown. All three.
+
+</Callout>
+
+<Callout type="still-confused" title="Why must the new instance be ready before the old one stops?">
+
+Count the working instances. Start with two. If you stop one old instance and its replacement is still warming up, you have one working instance plus one that cannot serve. Your capacity just halved, and half your requests may go to the warming instance. If you wait until the new one is ready, you briefly have three working instances, then two again. Capacity never dips. The cost is a short time of running one extra copy.
+
+</Callout>
+
+## In practice
+
+Teams usually follow this checklist:
+
+1. Add `/livez` (shallow) and `/readyz` (checks only what this instance owns).
+2. Make startup honest: do not report ready until caches, pools and configuration are loaded.
+3. Handle `SIGTERM`: fail readiness, wait a few seconds, finish in-flight requests, exit.
+4. Set `maxUnavailable: 0` and `maxSurge` of at least 1 for services where capacity matters.
+5. Set the grace period above the slowest normal request plus the router delay.
+6. Test it: run a steady stream of requests during a deploy and count failures. A zero-downtime claim without that measurement is a guess.
+
+When not to bother: a batch job or an internal tool used by a handful of people can use the simple recreate strategy from the previous lesson. The extra settings cost time to maintain. Running one extra instance during a rollout also costs money and memory, and a stateful service (a database) needs its own plan, not this one.
+
+Security note: health endpoints are often reachable without login. Return a status code and a short word, never version numbers, hostnames or error details.
+
+## Design perspective
+
+| Approach | Downtime risk | Extra cost | Complexity | Best for |
+|---|---|---|---|---|
+| Recreate (stop all, start all) | Certain, for the restart time | None | Lowest | Tools, jobs, off-hours services |
+| Rolling, no gate | Likely during warm-up | Low | Low | Almost never a good idea |
+| Rolling with readiness gate and drain | Very low | One extra instance | Medium | Most web services |
+| Blue/green or canary | Lowest | A second full environment, or partial | Higher | Risky releases (next lessons) |
+
+<DecisionTree
+  title="Which rollout settings do I need?"
+  root={{
+    question: 'Can users tolerate a short outage during deploys?',
+    options: [
+      {
+        label: 'Yes',
+        next: { answer: 'Recreate is enough', why: 'Keep a liveness check so crashes restart. The extra rollout settings cost more than they save.' },
+      },
+      {
+        label: 'No',
+        next: {
+          question: 'Does a new instance need time before it can serve?',
+          options: [
+            { label: 'Yes', next: { answer: 'Readiness gate, surge first', why: 'Add a readiness check (and a startup check for very slow starts). Use maxUnavailable 0 with a surge of at least 1.' } },
+            { label: 'No', next: { answer: 'Still add readiness and a SIGTERM drain', why: 'Both are cheap and protect in-flight requests even when startup is instant.' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+<Callout type="design" title="The design-review question">
+
+"What does this readiness check prove, and what happens to traffic if every instance fails it at once?" A good answer names what the check tests, and says why a shared dependency outage will not empty the pool.
+
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Readiness check**: asks whether an instance should receive traffic now.
+- **Liveness check**: asks whether the process is stuck and needs a restart.
+- **Startup check**: gives a slow-starting app time before the other checks begin.
+- **Draining**: stopping new requests to an instance and letting in-flight ones finish.
+- **Grace period**: the time between the polite stop signal and the forced kill.
+- **Surge**: extra instances allowed above the desired count during a rollout.
+
+### Rules and pitfalls
+
+- Keep liveness shallow. Never let a shared database decide whether to restart a process.
+- Test readiness against the real startup path, not just "the port is open."
+- Handle `SIGTERM` in the application, and confirm the signal reaches it.
+- Set the grace period from measured request times.
+
+### Interview questions
+
+1. What is the difference between liveness and readiness?
+2. How would you roll out a service so no request fails?
+3. Why can a rolling update still drop requests after the new pod is "Running"?
+
+### Connections
+
+Builds on [recreate and rolling](/learn/7-infrastructure/deployment-strategies/recreate-and-rolling/). Feeds [blue/green and canary](/learn/7-infrastructure/deployment-strategies/blue-green-and-canary/) and [rollback](/learn/7-infrastructure/deployment-strategies/rollback-and-smoke-tests/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Explain why started does not mean ready, and what a readiness check decides.
+- Describe a zero-downtime rolling update in three steps: surge, gate, drain.
+- Choose which of liveness, readiness and startup checks should react to a given failure.
+
+</Checkpoint>
+
+<MasteryChecklist />

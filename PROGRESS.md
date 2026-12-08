@@ -598,3 +598,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 04:09 merged 5 lesson(s): 6-design/anti-patterns/leaky-abstractions-and-framework-coupling, 6-design/error-handling-design/exceptions-vs-result-types, 6-design/error-handling-design/exception-hierarchies-per-layer, 6-design/error-handling-design/translating-exceptions-and-error-boundaries, 6-design/anti-patterns/over-mocking
 
 - 2026-12-08 04:32 merged 1 lesson(s): 7-infrastructure/quality-gates/ci-quality-gates · build ok
+
+- 2026-12-08 06:04 merged 1 lesson(s): 6-design/error-handling-design/user-facing-errors-and-logging · build FAILED

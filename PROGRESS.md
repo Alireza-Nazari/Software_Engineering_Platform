@@ -586,3 +586,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 02:26 merged 3 lesson(s): 6-design/anti-patterns/hidden-global-state-and-service-locators, 6-design/anti-patterns/premature-optimization-and-abstraction, 6-design/anti-patterns/circular-dependencies
 
 - 2026-12-08 03:09 merged 4 lesson(s): 4-databases/transactions/acid, 4-databases/transactions/begin-commit-rollback-savepoints, 4-databases/transactions/read-uncommitted-and-read-committed, 4-databases/transactions/repeatable-read · build ok
+
+- 2026-12-08 03:38 merged 7 lesson(s): 7-infrastructure/quality-gates/security-and-license-scanning, 7-infrastructure/releases/versioning-tags-releases, 7-infrastructure/github-actions/artifacts-reports-badges, 7-infrastructure/github-actions/other-ci-systems, 7-infrastructure/releases/changelogs-and-release-notes, 7-infrastructure/releases/build-once-deploy-many, 7-infrastructure/releases/versioning-apis-and-images · build ok

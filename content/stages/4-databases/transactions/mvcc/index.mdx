@@ -119,6 +119,27 @@ Everything else in this lesson follows from that one design: the hidden `xmin` a
 
 You already know the isolation levels: [read committed](/learn/4-databases/transactions/read-uncommitted-and-read-committed/), [repeatable read](/learn/4-databases/transactions/repeatable-read/) and [serializable](/learn/4-databases/transactions/serializable-and-write-skew/). Those lessons said what each level promises. This lesson shows the mechanism underneath. The next lesson, [VACUUM and bloat](/learn/4-databases/transactions/vacuum-and-bloat/), is the cleanup half of the same design. For how a table page is laid out, see [pages and tuples](/learn/4-databases/storage-internals/page-layout/).
 
+```mermaid caption="Where MVCC sits between the isolation levels and the storage lessons" alt="Flowchart, left to right. Three isolation-level lessons (read committed, repeatable read, serializable) lead into this MVCC lesson. This lesson leads to three later lessons: VACUUM and bloat, page layout, and write-ahead logging and crash recovery."
+flowchart LR
+  RC["Read committed"] --> THIS
+  RR["Repeatable read"] --> THIS
+  SER["Serializable and write skew"] --> THIS
+  THIS["MVCC: row versions<br/>and snapshots · 4.09.06"]
+  THIS -->|cleanup half| VAC["VACUUM and bloat"]
+  THIS -->|where versions live| PAGE["Page layout"]
+  THIS -->|surviving a crash| WAL["WAL and crash recovery"]
+```
+
+**Components.** Three earlier isolation-level lessons on the left, this lesson in the middle, three later lessons on the right.
+
+**How information moves.** Arrows point from "what you learned" to "what builds on it". The isolation-level lessons say what each level promises. This lesson explains the mechanism behind those promises.
+
+**What each step means.** The label on each right-hand arrow names the question that lesson answers: how old versions are cleaned up, where they sit on disk, and how page changes survive a crash.
+
+**Why it is drawn this way.** One lesson in the middle makes the dependency visible: the three left lessons are the "what", the three right lessons are the "where" and "what next".
+
+**Simplification.** Only direct neighbors are shown. Other lessons (for example locking) also relate to MVCC.
+
 The PostgreSQL output below was produced on **PostgreSQL 16.14**. Other recent versions behave the same way for these examples. The SQL blocks are static, because the in-browser SQL runner uses SQLite, which has no MVCC system columns. The Python blocks are runnable models of the same rules.
 
 ## Intuitive explanation
@@ -132,6 +153,26 @@ Two people read the ledger at the same moment. One started reading before clerk 
 A database table works the same way. Each line is a **row version**. PostgreSQL also calls it a **tuple**. The clerk's number is a **transaction ID**, or **xid**. A reader decides which line to trust by asking: "Did the clerk who wrote this line finish before I started?"
 
 The cost shows up in the ledger too. Struck-through lines pile up. Someone has to cut them out once nobody could still need them. That cleaner is `VACUUM`.
+
+The smallest code that shows the whole idea is two `SELECT`s around one `UPDATE`. The hidden columns `xmin`, `xmax` and `ctid` (explained next) tell you which clerk wrote the line and where it sits:
+
+```sql
+SELECT xmin, xmax, ctid, balance FROM acct;               -- before
+UPDATE acct SET balance = 150 WHERE id = 1;
+SELECT xmin, xmax, ctid, balance FROM acct;               -- after
+```
+
+```text
+ xmin | xmax | ctid  | balance        <- before
+------+------+-------+---------
+  732 |    0 | (0,1) |     100
+
+ xmin | xmax | ctid  | balance        <- after
+------+------+-------+---------
+  733 |    0 | (0,2) |     150
+```
+
+The "after" row has a new clerk number (733) and a new address (slot 2). The line with 100 was not erased. It is still in slot 1.
 
 ## Core explanation
 
@@ -203,6 +244,8 @@ Whether a transaction sees a version depends on two questions:
 
 A version is visible when the answer to question 1 is yes and the answer to question 2 is no.
 
+There is one exception: your own changes. A transaction sees the versions it created itself (`xmin` is its own xid), even though it has not committed. It does not see the versions it deleted or replaced (`xmax` is its own xid). So after `UPDATE` inside a transaction, your next `SELECT` there reads the new value. The two questions above describe how a transaction sees **other transactions'** work.
+
 The in-flight case shows why this matters. One session has an uncommitted UPDATE. Another session runs:
 
 ```sql
@@ -232,7 +275,7 @@ If 734 rolls back, nothing has to be undone. Version 3 simply stays invisible fo
 "Committed before my snapshot" needs a precise meaning. A **snapshot** records three things, written `xmin:xmax:xip_list`:
 
 - **xmin**: the lowest xid that was still running. Every xid below it had finished (committed or aborted).
-- **xmax**: one past the highest xid that had been assigned. Every xid at or above it started after the snapshot and is invisible.
+- **xmax**: one past the highest completed xid (the wording of the PostgreSQL 16 docs for `pg_snapshot`). Every xid at or above it is treated as not yet finished, so it is invisible.
 - **xip_list**: the xids between those two that were still running. They stay invisible, even if they commit later.
 
 You can print your own snapshot with `pg_current_snapshot()`. The snapshot `737:737:` means: everything below 737 is finished, nothing at or above 737 counts, and nothing was running in between.
@@ -251,13 +294,13 @@ class Version:
 @dataclass
 class Snapshot:
     xmin: int          # every xid below this had finished
-    xmax: int          # first xid not yet assigned: this xid and later are invisible
-    running: frozenset # xids still running when the snapshot was taken
+    xmax: int          # one past the highest completed xid: this xid and later count as not finished
+    running: frozenset[int]  # xids still running when the snapshot was taken
 
-def finished_before(xid, snap, committed):
+def finished_before(xid: int, snap: Snapshot, committed: set[int]) -> bool:
     return xid in committed and xid < snap.xmax and xid not in snap.running
 
-def visible(v, snap, committed):
+def visible(v: Version, snap: Snapshot, committed: set[int]) -> bool:
     if not finished_before(v.xmin, snap, committed):
         return False                      # creator not committed, or too new
     if v.xmax != 0 and finished_before(v.xmax, snap, committed):
@@ -266,7 +309,7 @@ def visible(v, snap, committed):
 
 # One row of history: xid 10 inserted balance 100, xid 12 changed it to 150.
 heap = [Version(100, xmin=10, xmax=12), Version(150, xmin=12)]
-committed = {10, 12}
+committed: set[int] = {10, 12}
 
 old = Snapshot(xmin=11, xmax=11, running=frozenset())   # taken before xid 12 committed
 new = Snapshot(xmin=13, xmax=13, running=frozenset())   # taken after
@@ -281,6 +324,8 @@ new snapshot [150]
 ```
 
 The same two versions sit in the same "table". The old snapshot sees 100 and the new one sees 150. No locks, no copying, no waiting.
+
+This function models only **other** transactions' rows. It has no "my own xid" case, so it would wrongly hide a transaction's own uncommitted changes. The `mini_mvcc.py` cell in Lab 2 adds that case through its `me` parameter.
 
 <Callout type="deeper" title="What the real check also handles">
 The Python function is the core of the rule, not all of it. PostgreSQL also tracks a **command ID** inside one transaction (so a statement does not see its own half-done changes), subtransactions from savepoints, and row locks (which also use `xmax`, with flag bits saying "this is a lock, not a delete"). It looks up commit status in a small on-disk log (`pg_xact`) and caches the answer in **hint bits** on the row, so later readers skip the lookup. None of this changes the idea above.
@@ -325,10 +370,10 @@ A `REPEATABLE READ` snapshot is taken at the first query after `BEGIN`, not at `
 
 MVCC removes read/write blocking. It does not remove write/write conflicts. Two transactions cannot both replace the same version, because the second one finds `xmax` already stamped.
 
-- Under `READ COMMITTED`, the second writer waits for the first to finish. If the first commits, the second re-reads the newest version of the row and applies its change on top.
-- Under `REPEATABLE READ`, the second writer fails, because the newest version is not the one in its snapshot.
+- Under `READ COMMITTED`, the second writer waits for the first to finish. If the first commits, the second re-reads the newest version of the row and applies its change on top. If the first rolls back, the second proceeds on the old version.
+- Under `REPEATABLE READ`, the second writer also waits while the first is still in progress. The outcome then depends on how the first ends. If the first **commits**, the second fails with `could not serialize access due to concurrent update`, because the newest version is not the one in its snapshot. If the first **rolls back**, the second proceeds normally.
 
-This is a real run of the second case. A read 100, then B committed +50, then A tried to subtract 10:
+This is a real run of the second case, where B had already committed before A wrote. A read 100, then B committed +50, then A tried to subtract 10:
 
 ```text
 BEGIN
@@ -342,9 +387,17 @@ ROLLBACK
 
 Without this error, A would have written 90 and silently erased B's +50. That is the **lost update** you met earlier, blocked by MVCC. Your application must **catch this error and retry the whole transaction**.
 
+### The common wrong way and the right way
+
+| Goal | Wrong | Right | Exercised in |
+|---|---|---|---|
+| Decide whether a version is deleted | Treat any nonzero `xmax` as deleted | `xmax` hides a version only if that transaction committed before the snapshot | Lab 6 and the exercise "Fix the vanishing row" |
+| Keep a table from bloating | Open a transaction, then wait on a slow call, a user or a report | Keep transactions short: open, work, commit | Labs 3 and 5, and the exercise "Which versions can VACUUM remove?" |
+| Count hits on a hot row | `UPDATE ... SET views = views + 1` on the same row, with an indexed column that changes each time | Append events or batch the counts, and keep hot columns out of indexes | The exercise "Plan for a hot counter table" |
+
 ## Diagrams and flows
 
-Three diagrams follow. The first shows how versions point to each other, the second replays the conflict above, and the third is the visibility decision as a flowchart.
+Four diagrams appear in this lesson. The first, in "Where it fits", places the lesson in the course. The three below show how versions point to each other, replay the conflict above, and give the visibility decision as a flowchart.
 
 ```mermaid caption="One row's version chain: each old version points to its replacement" alt="Flowchart, left to right. Version 1 has balance 100, xmin 732, xmax 733. An arrow labeled t_ctid points to version 2 with balance 150, xmin 733, xmax 734. Another arrow points to version 3 with balance 200, xmin 734, xmax 0."
 flowchart LR
@@ -352,7 +405,15 @@ flowchart LR
   V2 -->|"t_ctid"| V3["Version 3<br/>balance 200<br/>xmin 734, xmax 0"]
 ```
 
-**Reading guide.** Read left to right, oldest to newest. Each version's `xmax` equals the next version's `xmin`: the transaction that closed one version opened the next. Keeping old versions in the table lets a reader with an old snapshot still find the value it should see.
+**Components.** Three boxes, one per row version of Ada's row. Each shows the balance and the two hidden columns `xmin` and `xmax`.
+
+**How information moves.** Each arrow is the `t_ctid` pointer from an old version to the version that replaced it. Read left to right, oldest to newest.
+
+**What each step means.** Each version's `xmax` equals the next version's `xmin`: the transaction that closed one version opened the next. Version 3 was written by transaction 734, which is in flight or rolled back in this picture. Other sessions therefore cannot see version 3, and version 2 (whose `xmax` of 734 is not committed) stays the visible one.
+
+**Why it is drawn this way.** Keeping old versions in the table lets a reader with an old snapshot still find the value it should see. The chain makes "an UPDATE adds a version" visible.
+
+**Simplification.** Real versions also carry hint bits, a command ID and the other columns. Only the fields that decide visibility are drawn.
 
 ```mermaid caption="Session A keeps its snapshot while session B commits" alt="Sequence diagram with session A, the table and session B. A begins with repeatable read and reads 100. B updates the row and commits. A reads again and still gets 100. A then tries to update and gets a serialization error."
 sequenceDiagram
@@ -370,82 +431,155 @@ sequenceDiagram
   T-->>A: ERROR could not serialize access
 ```
 
-**Reading guide.** B's commit lands between A's two reads, yet A's second read ignores it. That is the snapshot at work. A's write needs the newest version, so it has to fail rather than overwrite B's work.
+**Components.** Three participants: session A (running `REPEATABLE READ`), the table `acct`, and session B.
 
-```mermaid caption="The visibility decision for one row version" alt="Flowchart. Start with a row version. If its xmin did not commit before the snapshot, it is invisible. Otherwise, if xmax is nonzero and committed before the snapshot, it is invisible. Otherwise it is visible."
+**How information moves.** Time runs downward. Solid arrows are requests to the table, dashed arrows are answers. The note on the table marks what B's update does to the stored versions.
+
+**What each step means.** A's first read takes its snapshot (100). B's update stamps `xmax` on the old version and adds a version with 150, then commits. A's second read ignores B's commit because it is outside A's snapshot. A's write needs the newest version, which A cannot see, so it fails instead of overwriting B's work.
+
+**Why it is drawn this way.** B's commit lands between A's two reads, which isolates the one fact that matters: the snapshot, not the data, decides what A sees. Sequence diagrams show that ordering best.
+
+**Simplification.** B's xid, A's snapshot numbers and the wait that happens when B has not yet committed are left out. The earlier section describes that wait.
+
+```mermaid caption="The visibility decision for one row version" alt="Flowchart. Start with a row version. If its xmin is my own xid, skip to the xmax check. Otherwise, if its xmin did not commit before the snapshot, it is invisible. Then, if xmax is my own xid or is nonzero and committed before the snapshot, it is invisible. Otherwise it is visible."
 flowchart TB
-  S["Row version"] --> Q1{"xmin committed<br/>before my snapshot?"}
+  S["Row version"] --> Q0{"xmin = my own xid?"}
+  Q0 -->|yes: my own change| Q2
+  Q0 -->|no| Q1{"xmin committed<br/>before my snapshot?"}
   Q1 -->|no| NO1["Invisible: not created yet for me,<br/>or its creator rolled back"]
-  Q1 -->|yes| Q2{"xmax nonzero and committed<br/>before my snapshot?"}
+  Q1 -->|yes| Q2{"xmax = my xid, or nonzero and<br/>committed before my snapshot?"}
   Q2 -->|yes| NO2["Invisible: already replaced<br/>or deleted for me"]
   Q2 -->|no| YES["Visible"]
 ```
 
-**Reading guide.** Every version takes exactly one path from the top. The first question asks whether the version exists for me. The second asks whether it still exists for me. A scan can judge each version alone, with no locks.
+**Components.** One start box (a row version), three decision boxes, and three end boxes (two "invisible", one "visible").
+
+**How information moves.** Every version takes exactly one path from the top. The first decision asks whether the version is my own; the answers route it to the right question.
+
+**What each step means.** If the creator is not me, the first question asks whether the version exists for me yet (creator committed in my past). If the creator is me, I skip that question, because my own work is visible to me. The second question asks whether the version is already replaced for me: its `xmax` is my own xid, or a transaction that committed in my past.
+
+**Why it is drawn this way.** The check needs only the version's own two numbers and the snapshot. A scan can judge each version alone, with no locks.
+
+**Simplification.** The real check also handles command IDs, subtransactions and row-lock bits in `xmax` (see the Deeper dive callout earlier).
 
 The stepper below follows the page of one table as three transactions touch Ada's row. Before each step, predict which versions a new reader sees.
 
 <Stepper title="The heap page after each statement">
 <Step title="Txn 732 inserts Ada with balance 100">
 
-```text
+```sql {1}
+INSERT INTO acct VALUES (1, 'ada', 100);       -- txn 732 (autocommit)
+BEGIN;                                         -- txn 733
+UPDATE acct SET balance = 150 WHERE id = 1;
+COMMIT;
+BEGIN;                                         -- txn 734
+UPDATE acct SET balance = 200 WHERE id = 1;
+ROLLBACK;
+VACUUM acct;                                   -- no old reader is open
+```
+
+```text {2}
 slot  balance  xmin  xmax
- 1      100     732    0
+ 1      100     732    0     <- new version
 ```
 
 One version. A reader whose snapshot comes after 732 committed sees slot 1.
 </Step>
 <Step title="Txn 733 updates the balance to 150">
 
-```text
+```sql {3}
+INSERT INTO acct VALUES (1, 'ada', 100);       -- txn 732 (autocommit)
+BEGIN;                                         -- txn 733
+UPDATE acct SET balance = 150 WHERE id = 1;
+COMMIT;
+BEGIN;                                         -- txn 734
+UPDATE acct SET balance = 200 WHERE id = 1;
+ROLLBACK;
+VACUUM acct;                                   -- no old reader is open
+```
+
+```text {2,3}
 slot  balance  xmin  xmax
- 1      100     732   733
- 2      150     733    0
+ 1      100     732   733    <- xmax set
+ 2      150     733    0     <- new version
 ```
 
 Two versions. Slot 1 got `xmax = 733` and slot 2 is new. Until 733 commits, every other reader still sees slot 1.
 </Step>
 <Step title="Txn 733 commits">
 
+```sql {4}
+INSERT INTO acct VALUES (1, 'ada', 100);       -- txn 732 (autocommit)
+BEGIN;                                         -- txn 733
+UPDATE acct SET balance = 150 WHERE id = 1;
+COMMIT;
+BEGIN;                                         -- txn 734
+UPDATE acct SET balance = 200 WHERE id = 1;
+ROLLBACK;
+VACUUM acct;                                   -- no old reader is open
+```
+
 ```text
 slot  balance  xmin  xmax
  1      100     732   733
  2      150     733    0
 ```
 
-Nothing on the page changes. The commit is recorded in the commit log, and that flips visibility. A snapshot taken now sees slot 2. A snapshot taken earlier still sees slot 1.
+Nothing on the page changes (no highlighted rows). The commit is recorded in the commit log, and that flips visibility. A snapshot taken now sees slot 2. A snapshot taken earlier still sees slot 1.
 </Step>
 <Step title="Txn 734 updates the balance to 200, then rolls back">
 
-```text
+```sql {5,6,7}
+INSERT INTO acct VALUES (1, 'ada', 100);       -- txn 732 (autocommit)
+BEGIN;                                         -- txn 733
+UPDATE acct SET balance = 150 WHERE id = 1;
+COMMIT;
+BEGIN;                                         -- txn 734
+UPDATE acct SET balance = 200 WHERE id = 1;
+ROLLBACK;
+VACUUM acct;                                   -- no old reader is open
+```
+
+```text {3,4}
 slot  balance  xmin  xmax
  1      100     732   733
- 2      150     733   734
- 3      200     734    0
+ 2      150     733   734    <- xmax set
+ 3      200     734    0     <- new version
 ```
 
 Slot 3 was created by 734, and slot 2 got `xmax = 734`. After the rollback, nobody treats 734 as committed. So slot 3 is invisible and slot 2's `xmax` is ignored. Slot 2 is still the visible version.
 </Step>
 <Step title="VACUUM runs when no old reader remains">
 
-```text
-slot  balance  xmin  xmax
- 1    (space reclaimed)
- 2      150     733    0
- 3    (space reclaimed)
+```sql {8}
+INSERT INTO acct VALUES (1, 'ada', 100);       -- txn 732 (autocommit)
+BEGIN;                                         -- txn 733
+UPDATE acct SET balance = 150 WHERE id = 1;
+COMMIT;
+BEGIN;                                         -- txn 734
+UPDATE acct SET balance = 200 WHERE id = 1;
+ROLLBACK;
+VACUUM acct;                                   -- no old reader is open
 ```
 
-Slot 1 is dead for everyone, because its replacer committed before every snapshot in use. Slot 3 is dead, because its creator rolled back. Their space can be reused. (Real PostgreSQL may leave a tiny redirect pointer in slot 1. The idea is the same.)
+```text {2,4}
+slot  balance  xmin  xmax
+ 1    (space reclaimed)      <- removed
+ 2      150     733   734 (aborted, ignored)
+ 3    (space reclaimed)      <- removed
+```
+
+Slot 1 is dead for everyone, because its replacer committed before every snapshot in use. Slot 3 is dead, because its creator rolled back. Their space can be reused. Slot 2 keeps the aborted `xmax = 734` in its header. PostgreSQL marks it with a hint bit (`XMAX_INVALID`) so readers skip it. (Real PostgreSQL may also leave a tiny redirect pointer in slot 1. The idea is the same.)
 </Step>
 </Stepper>
 
 ## Code laboratory
 
-The Python cells run in your browser (and were also run with CPython 3.13). They model the rules above in a few lines. The PostgreSQL blocks were run on **PostgreSQL 16.14** with `psql`. Press **Run** on a cell, then change a number and predict the result before you run it again.
+The Python cells run in your browser (and were also run with CPython 3.13). They model the rules above in a few lines. The PostgreSQL blocks were run on **PostgreSQL 16.14** with `psql`. Press **Run** on a cell, then change a number and predict the result before you run it again. Every Python cell and every exercise starter and solution carries type annotations and passes `mypy --strict`, so you can paste them into a typed project.
 
 ### 1. Minimal: the visibility function
 
-Run the `visibility.py` cell in [Snapshots](#snapshots-who-had-committed-when-i-looked) first. Then change `old` to `Snapshot(xmin=11, xmax=11, running=frozenset())` with `xmax=13`, and predict which versions appear. (Answer: the new one, because xid 12 is now below the snapshot's `xmax` and committed.)
+Run the `visibility.py` cell in [Snapshots](#snapshots-who-had-committed-when-i-looked) first. Then change the `old` line to `old = Snapshot(xmin=13, xmax=13, running=frozenset())`. This snapshot says "everything below 13 has finished and nothing was running". Before you run it, predict what `old snapshot` prints. (Answer: `[150]`. Xid 12 is below 13 and committed, so version 150 exists and version 100 is replaced for this snapshot. It now behaves like `new`.)
 
 ### 2. Intermediate: a tiny MVCC store with two sessions
 
@@ -462,30 +596,30 @@ class Version:
 
 @dataclass
 class Store:
-    heap: list = field(default_factory=list)
-    committed: set = field(default_factory=set)
+    heap: list[Version] = field(default_factory=list)
+    committed: set[int] = field(default_factory=set)
     next_xid: int = 100
-    running: set = field(default_factory=set)
+    running: set[int] = field(default_factory=set)
 
-    def begin(self):
+    def begin(self) -> int:
         xid = self.next_xid
         self.next_xid += 1
         self.running.add(xid)
         return xid
 
-    def commit(self, xid):
+    def commit(self, xid: int) -> None:
         self.running.discard(xid)
         self.committed.add(xid)
 
-    def snapshot(self):
+    def snapshot(self) -> tuple[int, frozenset[int]]:
         return (self.next_xid, frozenset(self.running))   # (xmax, running)
 
-    def seen(self, xid, snap):
+    def seen(self, xid: int, snap: tuple[int, frozenset[int]]) -> bool:
         xmax, running = snap
         return xid in self.committed and xid < xmax and xid not in running
 
-    def read(self, snap, me=None):
-        out = []
+    def read(self, snap: tuple[int, frozenset[int]], me: int | None = None) -> list[int]:
+        out: list[int] = []
         for v in self.heap:
             made = v.xmin == me or self.seen(v.xmin, snap)
             gone = v.xmax != 0 and (v.xmax == me or self.seen(v.xmax, snap))
@@ -493,7 +627,7 @@ class Store:
                 out.append(v.value)
         return out
 
-    def update(self, xid, new_value):
+    def update(self, xid: int, new_value: int) -> None:
         for v in self.heap:
             if v.xmax == 0 and (v.xmin == xid or v.xmin in self.committed):
                 v.xmax = xid                                     # stamp the old version
@@ -541,18 +675,18 @@ class Version:
     xmin: int
     xmax: int = 0
 
-def removable(v, committed, horizon):
+def removable(v: Version, committed: set[int], horizon: int) -> bool:
     """Dead to everyone: its deleter committed before the oldest snapshot still in use."""
     return v.xmax != 0 and v.xmax in committed and v.xmax < horizon
 
-def vacuum(heap, committed, horizon):
+def vacuum(heap: list[Version], committed: set[int], horizon: int) -> list[Version]:
     return [v for v in heap if not removable(v, committed, horizon)]
 
 # A counter updated 5 times: xids 11..15 each replaced the previous version.
-heap = [Version(0, xmin=10, xmax=11)]
+heap: list[Version] = [Version(0, xmin=10, xmax=11)]
 for i in range(1, 6):
     heap.append(Version(i, xmin=10 + i, xmax=11 + i if i < 5 else 0))
-committed = {10, 11, 12, 13, 14, 15}
+committed: set[int] = {10, 11, 12, 13, 14, 15}
 
 print("versions before:", len(heap))
 print("horizon 16 (nobody old):", len(vacuum(heap, committed, 16)), "left")
@@ -607,31 +741,33 @@ The xid values and slot layout above came from one run. They will differ on your
 
 ### 5. Advanced: a hot row grows its table only when an old reader exists
 
-Update one row 2,000 times, each update as its own transaction, with autovacuum off. First with no other session open:
+Update one row 2,000 times, each update as its own transaction, with autovacuum off. A SQL file cannot loop, so the loop lives in the shell. `pgbench` (installed with PostgreSQL) runs a one-statement script many times; each run is its own transaction. Set up the table and the script, then run it:
 
-```sql
-CREATE TABLE counter (id int PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
-INSERT INTO counter VALUES (1, 0);
--- 2,000 times, each its own transaction:
-UPDATE counter SET n = n + 1;
-SELECT pg_relation_size('counter');
+```bash
+psql -c "CREATE TABLE counter (id int PRIMARY KEY, n int) WITH (autovacuum_enabled = off)"
+psql -c "INSERT INTO counter VALUES (1, 0)"
+echo "UPDATE counter SET n = n + 1;" > inc.sql
+pgbench -n -f inc.sql -t 2000
+psql -c "SELECT n, pg_relation_size('counter') AS bytes FROM counter"
 ```
+
+What each part does. `-f inc.sql` names the script file. `-t 2000` runs it 2,000 times in one client, so 2,000 separate transactions. `-n` skips pgbench's own vacuum step, which would otherwise try to clean its standard tables (`pgbench_*`) and fail. `pg_relation_size` reports the table file in bytes. (Without pgbench, the same loop is `for i in $(seq 2000); do psql -qc 'UPDATE counter SET n = n + 1'; done`. It takes about two minutes because it starts `psql` 2,000 times.) With no other session open:
 
 ```text
- pg_relation_size 
-------------------
-             8192
+  n   | bytes 
+------+-------
+ 2000 |  8192
 ```
 
-The table stays at one 8 KiB page. With no old snapshot around, PostgreSQL **prunes** dead versions from a page on its own when the page fills up, and reuses the space. Now repeat it, but first open a second session with `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT n FROM counter;` and leave it open:
+The table stays at one 8 KiB page. With no old snapshot around, PostgreSQL **prunes** dead versions from a page on its own when the page fills up, and reuses the space. Now drop and recreate the table, and in a second `psql` session run `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT n FROM counter;`, leaving it open. Then repeat the `pgbench` and size commands:
 
 ```text
- pg_relation_size 
-------------------
-            73728
+  n   | bytes 
+------+-------
+ 2000 | 73728
 ```
 
-One live row now takes nine pages (73,728 bytes). The old reader's snapshot might still need the older versions, so nothing can be pruned. In a run where all 2,000 updates were in one transaction, a plain `VACUUM` afterwards left the size at 73,728: it makes the space reusable but does not shrink the file.
+One live row now takes nine pages (73,728 bytes). The old reader's snapshot might still need the older versions, so nothing can be pruned. A plain `VACUUM VERBOSE counter` while the reader is open reports `0 removed, 2001 remain, 2000 are dead but not yet removable`. After the reader commits, the same command reports `2000 removed, 1 remain`. The file stays at 73,728 bytes, because plain `VACUUM` makes the space reusable and can only truncate empty pages at the end of the file. Here the live version sits on the last page, so nothing at the end can be cut. (These numbers come from a run on PostgreSQL 16.14.)
 
 ### 6. Debugging demonstration: an uncommitted deleter
 
@@ -646,12 +782,12 @@ class Version:
     xmin: int
     xmax: int = 0
 
-def buggy_visible(v, committed):
+def buggy_visible(v: Version, committed: set[int]) -> bool:
     # BUG: any nonzero xmax hides the version, even if that transaction is still running.
     return v.xmin in committed and v.xmax == 0
 
-heap = [Version(150, xmin=12, xmax=14)]   # xid 14 stamped xmax but has not committed
-committed = {12}
+heap: list[Version] = [Version(150, xmin=12, xmax=14)]   # xid 14 stamped xmax but has not committed
+committed: set[int] = {12}
 
 print("buggy reader sees:", [v.value for v in heap if buggy_visible(v, committed)])
 print("expected: [150], because xid 14 is not committed")
@@ -717,7 +853,7 @@ In PostgreSQL an UPDATE writes a new version and stamps `xmax` on the old one. T
 </Callout>
 
 <Callout type="misconception" title="MVCC means PostgreSQL never takes locks">
-MVCC removes blocking between readers and writers. Two writers of the same row still conflict: under `READ COMMITTED` the second waits, under `REPEATABLE READ` it fails with a serialization error. DDL such as `ALTER TABLE` also takes locks.
+MVCC removes blocking between readers and writers. Two writers of the same row still conflict: the second writer waits for the first. If the first commits, the second re-reads the row under `READ COMMITTED` and fails with a serialization error under `REPEATABLE READ`. DDL such as `ALTER TABLE` also takes locks.
 </Callout>
 
 <Callout type="misconception" title="A rolled-back transaction leaves no trace">
@@ -730,6 +866,20 @@ A DELETE stamps `xmax`. The version stays on the page until `VACUUM` marks the s
 
 <Callout type="still-confused" title="Try the ledger method">
 Draw a column for each version of one row with its `xmin` and `xmax`. Write your snapshot as "xids below N, except these". For each version, answer the two questions in order: creator in my past? Closer in my past? Cross out any version that fails. Exactly one version should be left for a live row.
+
+**A worked check.** Your snapshot is `22:24:22`. That means: xids below 22 have finished, xid 22 was still running, and xid 24 and above count as not finished. All of 18, 21 and 22 eventually commit. One row has three versions:
+
+| Version | value | xmin | xmax |
+|---|---|---|---|
+| A | red | 18 | 21 |
+| B | green | 21 | 22 |
+| C | blue | 22 | 0 |
+
+1. **Version A.** Creator 18 is below 22 and committed, so A exists for me. Closer 21 is below 22 and committed, so A is replaced for me. Cross out A.
+2. **Version B.** Creator 21 is below 22 and committed, so B exists for me. Closer 22 is in my running list, so it is not in my past. B is not replaced for me. Keep B.
+3. **Version C.** Creator 22 is in my running list, so C does not exist for me yet. Cross out C.
+
+I see `green`, one version, as expected. Transaction 22 committing later does not change this snapshot.
 </Callout>
 
 ## In practice
@@ -741,11 +891,82 @@ Draw a column for each version of one row with its `xmin` and `xmax`. Write your
 - **Do not turn autovacuum off.** Tune it per table instead. Hot tables may need a smaller scale factor.
 - **Know your tools.** `SELECT xmin, xmax, ctid, * FROM t` works on any table for debugging. `pageinspect` needs superuser rights or equivalent. Run these on a test database.
 
+The commands below were run on **PostgreSQL 16.14**. The first finds sessions that hold the horizon back. The second makes PostgreSQL end such sessions on its own (`SET` affects only your session; `ALTER DATABASE ... SET` makes it the default for new sessions; replace `mydb`). The third makes autovacuum start earlier on one table. The fourth shows which tables carry dead versions.
+
+```sql
+SELECT pid, state, now() - xact_start AS xact_age, backend_xmin, left(query, 30) AS query
+FROM pg_stat_activity
+WHERE state = 'idle in transaction'
+ORDER BY xact_start;
+
+ALTER DATABASE mydb SET idle_in_transaction_session_timeout = '5min';
+
+ALTER TABLE counter SET (autovacuum_vacuum_scale_factor = 0.02);
+
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 3;
+```
+
+```text
+  pid  |        state        |    xact_age     | backend_xmin |         query          
+-------+---------------------+-----------------+--------------+------------------------
+ 66590 | idle in transaction | 00:00:02.070939 |       457292 | SELECT n FROM counter;
+(1 row)
+
+ relname | n_live_tup | n_dead_tup | last_autovacuum 
+---------+------------+------------+-----------------
+ counter |          1 |        300 | 
+(1 row)
+```
+
+`xact_age` is how long the transaction has been open; hours is a red flag. `backend_xmin` is the oldest xid that session's snapshot still needs, which is the number that holds the horizon back. `autovacuum_vacuum_scale_factor = 0.02` means "vacuum after about 2 percent of the table changed" (the default is 0.2, or 20 percent). The `ALTER` statements change settings persistently; the `SELECT`s only read. The pid, ages and xids will differ on your system.
+
+**When not to bother.** Do not tune autovacuum, add timeouts or restructure tables for a small table, a table that is mostly inserted and read, or a development database. The defaults handle those. Start tuning when `n_dead_tup` stays high relative to `n_live_tup`, or when a table's size keeps growing while its live row count does not.
+
 ## Design perspective
 
 MVCC trades **cleanup work** for **concurrency**. Readers and writers never wait for each other, and rollback is free. The bill arrives as dead versions, extra index entries, `VACUUM` work and the horizon problem.
 
 A table whose rows are written once and read many times is nearly free of this bill. A table where a few rows are updated thousands of times a second pays the most. For such a table, you can often change the design: batch the updates, keep the counter somewhere else, or append events and sum them. These designs avoid creating thousands of versions for one logical value.
+
+<Comparison
+  caption="Three ways a database can let readers and writers share data"
+  columns={['Where old values live', 'Do readers block writers?', 'Cost of a rollback', 'Cleanup work']}
+  rows={[
+    { label: 'PostgreSQL heap MVCC', cells: ['In the table, next to live rows', 'No', 'Near zero: the versions are just never treated as committed', '`VACUUM`; pinned by long transactions'] },
+    { label: 'Undo-log MVCC (InnoDB, Oracle)', cells: ['In a separate undo log; the table holds the newest version', 'No', 'Proportional to the work: changes are undone from the log', 'Purge of the undo log; pinned by long transactions'] },
+    { label: 'Locking readers (two-phase locking, or SQL Server READ COMMITTED without snapshot isolation)', cells: ['Nowhere: there is one version', 'Yes: readers take shared locks, so they wait for writers', 'Proportional to the work', 'None for versions, but lock waits and deadlocks'] },
+  ]}
+/>
+
+A table that is updated often can be tuned in a fixed order. Start with the question at the top.
+
+<DecisionTree
+  title="A table is updated often and keeps growing: what first?"
+  root={{
+    question: 'Is any transaction open for minutes or hours (see backend_xmin in pg_stat_activity)?',
+    options: [
+      {
+        label: 'Yes',
+        next: { answer: 'Shorten or end it first, and add a timeout', why: 'While it is open, no other fix helps: VACUUM cannot remove what its snapshot may need. Use idle_in_transaction_session_timeout, and move long reports to a replica.', lesson: 's4/transactions/vacuum-and-bloat' },
+      },
+      {
+        label: 'No',
+        next: {
+          question: 'Does each update change an indexed column?',
+          options: [
+            { label: 'Yes', next: { answer: 'Remove the index or stop updating that column, or append events instead', why: 'Updates that touch no index and fit on the page can be HOT, which skips index work.', lesson: 's4/storage-internals/page-layout' } },
+            { label: 'No', next: { answer: 'Tune autovacuum for this table', why: 'Lower autovacuum_vacuum_scale_factor so vacuum starts earlier and keeps up with the dead versions.', lesson: 's4/transactions/vacuum-and-bloat' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+**Architectural impact.** The version storage choice shapes the systems around the database. With heap MVCC, long reports belong on a read replica or in short chunks (and a replica with `hot_standby_feedback` on can still hold the primary's horizon back). Connection pools and application frameworks must not leave transactions open while waiting for users or other services. Hot counters often move out of the primary table, into an append-only events table or a cache, because every update to one row creates a version plus index work. Retry logic for serialization failures becomes part of the application, not an afterthought.
 
 <Callout type="design" title="The design-review question">
 When you review a design that updates a row often, ask: how many versions per second does this create, which indexes must each one touch, and what is the longest transaction that could hold the horizon back while this runs?
@@ -791,11 +1012,11 @@ Work through them in order: they climb from recall to design. Hints appear one a
 ### Rules and pitfalls
 
 - UPDATE = stamp `xmax` on the old version + insert a new version. DELETE = stamp `xmax`. INSERT = new version.
-- A version is visible when `xmin` is in your past and `xmax` is zero or not in your past.
+- A version is visible when `xmin` is in your past (or is your own xid) and `xmax` is zero or not in your past (and is not your own xid).
 - `READ COMMITTED`: one snapshot per statement. `REPEATABLE READ`: one per transaction, taken at its first query.
 - A rolled-back write leaves an invisible version; only `VACUUM` removes it.
 - One old open transaction blocks cleanup of everything newer than its snapshot.
-- Plain `VACUUM` reuses space but does not shrink the file. `VACUUM FULL` rewrites the table and takes an exclusive lock, so avoid it on busy tables.
+- Plain `VACUUM` makes space reusable and can only truncate empty pages at the end of the file. `VACUUM FULL` rewrites the table and takes an exclusive lock, so avoid it on busy tables.
 
 ### Interview questions
 

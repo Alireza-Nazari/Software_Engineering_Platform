@@ -209,14 +209,14 @@ If there are no pending, unlocked rows, the query returns zero rows and the work
 
 ### Two designs for the claim
 
-The loop above keeps the transaction open while the work runs. That is **Design A: hold the lock while working.** It is simple and it recovers from crashes by itself, as you will see. Its cost is that every in-flight job holds a connection and a transaction open.
+The loop above keeps the transaction open while the work runs. That is **Design A: hold the lock while working.** It is simple and it recovers from crashes by itself, as long as the server notices the disconnect, as you will see. Its cost is that every in-flight job holds a connection and a transaction open.
 
 **Design B: mark the job and let go.** The worker claims the job and changes its status to `running` in one short transaction, then does the work with no transaction open, then marks it `done` in a second short transaction. A crashed worker leaves the job `running` forever, so Design B needs a **lease**: the claim records `locked_at = now()`, and a **reaper** periodically moves jobs that have been `running` for longer than the lease back to `pending`.
 
 | | Design A: hold the lock | Design B: status plus lease |
 |---|---|---|
 | Transaction during the work | Open the whole time | Closed |
-| Worker crash | The connection drops, PostgreSQL releases the lock, the job is `pending` again | The job stays `running` until the reaper resets it |
+| Worker crash | When the server sees the connection drop, it releases the lock and the job is `pending` again. A hung worker or a half-open connection keeps the lock until `idle_in_transaction_session_timeout` or TCP keepalives end it | The job stays `running` until the reaper resets it |
 | Extra parts | None | `locked_at` column, a reaper, a lease length to choose |
 | Good for | Short jobs (milliseconds to seconds) | Long jobs, or jobs that call other systems |
 
@@ -543,7 +543,9 @@ B> SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR
   1 | job 1
 ```
 
-While worker A lived, B got job 2. After A died, PostgreSQL rolled back A's transaction, the lock vanished, and job 1 was claimable again. No cleanup code was needed. That is the strength of Design A: **the lock's lifetime is the worker's lifetime.**
+While worker A lived, B got job 2. After A died, PostgreSQL rolled back A's transaction, the lock vanished, and job 1 was claimable again. No cleanup code was needed. That is the strength of Design A: **the lock's lifetime is the worker's connection lifetime.**
+
+**Hung workers.** A worker that hangs, or a connection that goes half-open (the network dies without a clean close), keeps its transaction and its lock open until the server notices. Set `idle_in_transaction_session_timeout` as the safety net, and enable TCP keepalives (`tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`) so dead connections are detected. Without them, Design A does not recover by itself in this case.
 
 **Common mistake.** If the worker did its side effect (sent the email) and then crashed before `COMMIT`, the job is claimed again and the email goes out twice. A queue built this way gives **at-least-once** delivery. To get the effect of exactly-once, make the handler safe to repeat, which is the subject of [idempotent writes](/learn/4-databases/locking/idempotent-writes/).
 
@@ -733,20 +735,22 @@ This is a simplification in two places. `SKIP LOCKED` does not sort jobs fairly:
 
 ## How it works underneath
 
-**The scan, then the lock.** A `SELECT ... FOR UPDATE` plan has a `LockRows` node on top of the scan. For our queue query:
+**The scan, then the lock.** A `SELECT ... FOR UPDATE` plan has a `LockRows` node on top of the scan. For the claim query:
 
-```text title="EXPLAIN (COSTS OFF) of the claim query, PostgreSQL 16.14"
+```text title="EXPLAIN (COSTS OFF) of the claim query on the 20-row lab table, PostgreSQL 16.14"
  Limit
    ->  LockRows
          ->  Index Scan using jobs_pkey on jobs
                Filter: (status = 'pending'::text)
 ```
 
+This is the plan on the 20-row lab table where every job is pending, and `jobs_pkey` returns rows already in `id` order. The plan depends on table size, statistics and indexes. On a 4-row table, after `ANALYZE`, PostgreSQL 16.14 chose `Limit -> LockRows -> Sort -> Seq Scan` instead. With a `Sort` node, every pending row is read and sorted before `LockRows` starts, and then the rows are locked one by one. With the partial index from [In practice](#in-practice) the plan is `Index Scan using jobs_pending_idx`, with the same shape as above. The explanation that follows is for the index-scan plan.
+
 The scan reads one row that matches the `WHERE`. `LockRows` then tries to lock it. With plain `FOR UPDATE` it waits if the row is locked. With `NOWAIT` it raises an error. With `SKIP LOCKED` it drops the row and asks the scan for the next one. `Limit` stops the process when it has enough rows. This is why the manual says that with a `LIMIT`, "locking stops once enough rows have been returned." Rows after the first `LIMIT` rows are not locked at all, so workers do not interfere with them.
 
-**The `WHERE` is checked before the lock.** A row that matched at scan time is locked, and then, if you had to wait for it, PostgreSQL re-reads the newest version and checks the `WHERE` again (this happens in `READ COMMITTED`, the default). We tested it. Session B's plain `FOR UPDATE` waited on job 1. Session A then set job 1 to `done` and committed, and B's query moved on to the next row and returned job 2. Under `REPEATABLE READ` that wait would end in a serialization error instead. A queue worker therefore normally runs in `READ COMMITTED`.
+**The `WHERE` is checked again after a wait.** A row that matched at scan time is locked, and then, if you had to wait for it, PostgreSQL re-reads the newest version and checks the `WHERE` again (this happens in `READ COMMITTED`, the default). We tested it. Session B's plain `FOR UPDATE` waited on job 1. Session A then set job 1 to `done` and committed, and B's query moved on to the next row and returned job 2. Under `REPEATABLE READ` that wait would end in a serialization error instead. A queue worker therefore normally runs in `READ COMMITTED`.
 
-**Where the row lock lives.** As the previous lesson showed, a row lock is written into the row header (`xmax`), not into the shared-memory lock table. Claiming a job therefore writes to the table. A busy queue is a write-heavy table: it creates many dead row versions that `VACUUM` has to clean up.
+**Where the row lock lives.** As the previous lesson showed, a row lock is written into the row header (`xmax`), not into the shared-memory lock table. Taking the lock therefore writes `xmax` into the existing row, which is a page write plus WAL, but it creates no dead tuple. The dead row versions that `VACUUM` has to clean up come from the status `UPDATE`s and from deleting finished jobs, so a busy queue is still a write-heavy table.
 
 **Where an advisory lock lives.** The opposite. An advisory lock is an entry in the shared-memory lock table, the same one used for table locks. That is why it appears in `pg_locks`, and why it is fast and creates no table bloat. It is also a limited resource: the manual says that advisory and regular locks share a memory pool sized by `max_locks_per_transaction` and `max_connections`, and that the limit is "typically in the tens to hundreds of thousands." One lock per job for a million jobs would not fit, so take an advisory lock per task, not per row.
 
@@ -756,7 +760,7 @@ The scan reads one row that matches the `WHERE`. `LockRows` then tries to lock i
 
 <Callout type="deeper" title="Locking order and the LIMIT trap for advisory locks">
 
-A function in the `SELECT` list runs when the row is produced, not after `LIMIT`. The manual warns about this: `SELECT pg_advisory_lock(id) FROM foo WHERE id > 12345 LIMIT 100` can take more locks than 100, because the planner may call the function on rows it later discards. The safe form puts `LIMIT` in a subquery, so the function runs only on rows that survived it: `SELECT pg_advisory_lock(q.id) FROM (SELECT id FROM foo WHERE id > 12345 LIMIT 100) q`. If you lock several keys at once, always lock them in one fixed order. Two sessions that lock keys 1 and 2 in opposite orders can deadlock, which the [deadlocks lesson](/learn/4-databases/locking/deadlocks/) explains.
+PostgreSQL does not promise to apply `LIMIT` before it calls a function in the `SELECT` list. The manual warns about this: `SELECT pg_advisory_lock(id) FROM foo WHERE id > 12345 LIMIT 100` can take more locks than 100, because the function may be called on rows that `LIMIT` later discards. The safe form puts `LIMIT` in a subquery, so the function runs only on rows that survived it: `SELECT pg_advisory_lock(q.id) FROM (SELECT id FROM foo WHERE id > 12345 LIMIT 100) q`. If you lock several keys at once, always lock them in one fixed order. Two sessions that lock keys 1 and 2 in opposite orders can deadlock, which the [deadlocks lesson](/learn/4-databases/locking/deadlocks/) explains.
 
 </Callout>
 
@@ -813,7 +817,7 @@ Check yourself: at every step, no two workers hold the same job. That is all the
 - **Prefer `pg_try_advisory_lock` for "run only if free."** The waiting form `pg_advisory_lock` can hold a connection for hours.
 - **Prefer transaction-level locks when the work fits in one transaction.** They cannot leak.
 - **Keep keys in one place.** Define each key once, as a named constant. Two tasks that accidentally use the same number block each other.
-- **Turn a name into a key with your own stable hash.** Python's built-in `hash()` of a string changes between runs, so do not use it. A fixed digest such as BLAKE2b with an 8-byte output fits a `bigint`, and the first exercise in this lesson has you write it.
+- **Turn a name into a key with your own stable hash.** Python's built-in `hash()` of a string changes between runs, so do not use it. A fixed digest such as BLAKE2b with an 8-byte output fits a `bigint`, and exercise 4 (`advisory-key`) has you write it.
 - **Mind the connection pooler.** A session-level lock belongs to one server connection. PgBouncer's feature table lists session-level advisory locks as supported in session pooling and "Never" in transaction pooling, because in transaction mode your next statement may run on a different server connection. Use transaction-level locks there, or a session-pooled connection.
 
 All commands and outputs in this lesson were run on PostgreSQL 16.14.
@@ -874,7 +878,7 @@ For most applications that already use PostgreSQL, start with a jobs table and `
   }}
 />
 
-**Trade-offs worth naming.** Design A trades a transaction held open for crash safety you get for free. Design B trades extra moving parts (a lease, a reaper) for short transactions. Advisory locks trade safety nets (no row, no table, no `VACUUM` visible) for flexibility. Optimistic [locking](/learn/4-databases/locking/optimistic-locking/) avoids locks entirely when conflicts are rare, and a queue is the case where conflicts are certain, so a lock is the right tool.
+**Trade-offs worth naming.** Design A trades a transaction held open for crash safety you get for free. Design B trades extra moving parts (a lease, a reaper) for short transactions. Advisory locks trade safety nets (no row, no table, no `VACUUM` visible) for flexibility. [Optimistic locking](/learn/4-databases/locking/optimistic-locking/) avoids locks entirely when conflicts are rare, and a queue is the case where conflicts are certain, so a lock is the right tool.
 
 **Architectural impact.** A table queue ties your job system to the availability and load of your main database. A burst of jobs competes with user queries for the same CPU, I/O and connections, so give workers their own small connection pool. Choosing at-least-once delivery means every handler must be safe to run twice, and that rule spreads to every team that writes a job.
 

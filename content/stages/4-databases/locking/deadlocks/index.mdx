@@ -1,0 +1,399 @@
+---
+id: s4/locking/deadlocks
+code: "4.10.03"
+title: "Deadlocks and how PostgreSQL detects them"
+description: "How two transactions end up waiting for each other forever, how PostgreSQL notices, and how to design code so it rarely happens."
+stage: 4
+module: locking
+slug: deadlocks
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I048]
+prerequisites: [s4/locking/for-update-skip-locked-advisory]
+related: []
+usedLater: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [postgresql, locking, deadlock, transactions]
+objectives:
+  - Draw the wait-for graph of a deadlock and explain why a cycle means no transaction can ever finish.
+  - Explain what PostgreSQL does after deadlock_timeout expires, and what the aborted session receives.
+  - Prevent deadlocks with a consistent lock order, and recover from them with a retry loop.
+  - Read a deadlock error message, pg_stat_activity and pg_blocking_pids to find who blocks whom.
+mastery:
+  recognize: ["Spot two transactions that update the same rows in opposite order."]
+  explain: ["Explain why PostgreSQL waits before it checks for a deadlock."]
+  implement: ["Write a retry loop that handles SQLSTATE 40P01 safely."]
+  debug: ["Fix a transfer routine that locks rows in a random order."]
+references:
+  - title: "PostgreSQL 17 Documentation: Explicit Locking, 13.3.4 Deadlocks"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-DEADLOCKS
+    section: "13.3.4 Deadlocks"
+    version: "PostgreSQL 17"
+    why: "The official statement of what PostgreSQL does about deadlocks, with the two-account example and the lock-order advice."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+  - title: "PostgreSQL 17 Documentation: Lock Management settings (deadlock_timeout)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/runtime-config-locks.html
+    section: "19.12 Lock Management"
+    version: "PostgreSQL 17"
+    why: "Defines deadlock_timeout (default 1 s) and its link to log_lock_waits."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+  - title: "PostgreSQL source: src/backend/storage/lmgr/README, The Deadlock Detection Algorithm"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/README
+    section: "The Deadlock Detection Algorithm"
+    version: "master branch (changes over time)"
+    why: "The developers' own description of the waits-for graph, hard and soft edges, and queue rearrangement."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+  - title: "PostgreSQL 17 Documentation: Appendix A, PostgreSQL Error Codes"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/errcodes-appendix.html
+    section: "Class 40, Transaction Rollback"
+    version: "PostgreSQL 17"
+    why: "Lists SQLSTATE 40P01 (deadlock_detected), the code your retry loop should catch."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+---
+
+## Why this matters
+
+Two people stand in a narrow hallway. Each waits for the other to step aside, so neither moves. Databases have the same problem. If two transactions each hold a lock the other one needs, both wait forever. Without a way out, your app freezes and connections pile up until the pool is empty. PostgreSQL has a built-in way out, but it costs you an error. You need to know why the error happens and how to make it rare.
+
+## Where it fits
+
+You have seen row locks, `SELECT ... FOR UPDATE` and advisory locks. Every one of them makes some transaction wait. A deadlock is what happens when waiting forms a circle. This lesson closes the module's story about locks: how they block, and what the database does when blocking can never end.
+
+## Intuitive explanation
+
+Take a bank with two accounts, Ana (id 1) and Ben (id 2). Two transfers run at the same moment.
+
+- Transfer A takes 10 from Ana and gives it to Ben.
+- Transfer B takes 5 from Ben and gives it to Ana.
+
+Each transfer is two `UPDATE` statements. An `UPDATE` locks the row it changes, and the lock stays until the transaction commits. Now watch the timing.
+
+1. A updates Ana's row. A holds the lock on Ana.
+2. B updates Ben's row. B holds the lock on Ben.
+3. A tries to update Ben's row. Ben is locked by B, so A waits.
+4. B tries to update Ana's row. Ana is locked by A, so B waits.
+
+A waits for B. B waits for A. Neither can commit, and committing is the only thing that releases a lock. This is a **deadlock**: a group of transactions where each one waits for a lock held by another one in the group.
+
+Nobody did anything wrong in a single statement. The problem is the *order*: A went Ana then Ben, and B went Ben then Ana.
+
+## Core explanation
+
+**Lock.** A marker on a row or table that makes conflicting operations wait. A row lock taken by `UPDATE` stays until the transaction ends.
+
+**Wait-for graph.** Draw one dot per transaction. Draw an arrow from X to Y when X waits for a lock that Y holds. This picture is how databases reason about deadlocks.
+
+**The rule.** A deadlock exists exactly when the wait-for graph contains a cycle. Waiting alone is normal. A chain of waits (X waits for Y, Y waits for Z) ends when Z commits. A cycle never ends, because every member waits for another member.
+
+**Detection.** Checking for cycles on every wait would be expensive, and most waits are short. So PostgreSQL does this:
+
+1. A transaction asks for a lock that conflicts with a held lock.
+2. It goes to sleep on that lock. No check yet.
+3. If the lock is granted within `deadlock_timeout` (default 1 second), nothing else happens.
+4. If the wait lasts that long, the waiting session runs the **deadlock detector**. The detector walks the wait-for graph starting from itself and looks for a cycle that includes itself.
+5. No cycle: the session goes back to sleep, and the wait continues.
+6. Cycle found: the session cancels its own lock request. Its transaction aborts with `ERROR: deadlock detected`. Its locks are released, and the other transactions in the cycle can continue.
+
+**Resolution.** PostgreSQL breaks the cycle by aborting one transaction. In practice it is the one whose timer fired first, because it detects the problem on itself. The documentation says you cannot predict which one it will be, and you must not depend on it. The other transaction commits normally.
+
+The aborted session gets SQLSTATE `40P01` (name: `deadlock_detected`). The application should treat it as "roll back and try again", because the failure came from timing, not from bad data.
+
+**Prevention.** The best defense is a **consistent lock order**. If every transaction locks accounts in ascending id order, B would lock Ana first too. B would wait for A, A would finish, and B would continue. Waits can happen, but cycles cannot, because everyone walks the same direction through the resources.
+
+The wrong way and the right way:
+
+1. Wrong: lock "from" then "to" in the order the request names them.
+2. Right: sort the ids first, then lock in that order.
+3. Right, as a safety net: catch `40P01` and retry the whole transaction.
+
+<Callout type="deeper" title="Hard edges, soft edges and queue rearranging">
+PostgreSQL's detector knows two kinds of arrows. A *hard* edge means "X waits for a lock Y already holds". A *soft* edge means "X waits behind Y in the queue for the same lock, and Y's request conflicts with X's". If a cycle uses a soft edge, the detector can reorder the wait queue so the cycle disappears, and no one has to abort. Only when no safe reorder exists does it cancel a request. The source file `src/backend/storage/lmgr/README` describes this in detail.
+</Callout>
+
+## Diagrams and flows
+
+```mermaid caption="The wait-for graph of the bank example: an arrow means waits for" alt="Two circles, transaction A and transaction B, with an arrow from A to B labeled needs Ben's row and an arrow from B to A labeled needs Ana's row, forming a cycle."
+flowchart LR
+  A((Transaction A)) -->|"needs Ben's row, held by B"| B((Transaction B))
+  B -->|"needs Ana's row, held by A"| A
+```
+
+Reading guide: follow the arrows from any dot. If you return to where you started, you found a cycle, and a cycle is a deadlock.
+
+```mermaid caption="Timeline of the bank example, with the default deadlock_timeout of 1 second" alt="Sequence diagram with sessions A and B and the database. A locks Ana, B locks Ben, A waits for Ben, B waits for Ana, then after the timeout the database aborts A with a deadlock error and B continues and commits."
+sequenceDiagram
+  participant A as Session A
+  participant DB as PostgreSQL
+  participant B as Session B
+  A->>DB: UPDATE Ana (lock Ana)
+  B->>DB: UPDATE Ben (lock Ben)
+  A->>DB: UPDATE Ben (waits for B)
+  B->>DB: UPDATE Ana (waits for A)
+  Note over DB: 1 s passes, A's timer fires first
+  DB-->>A: ERROR deadlock detected (40P01)
+  Note over DB: A's locks are released
+  DB-->>B: UPDATE Ana succeeds
+  B->>DB: COMMIT
+```
+
+Reading guide: read top to bottom. The pivot is the note in the middle: one session pays an error so the other can continue.
+
+<Stepper title="From first statement to resolution">
+<Step title="Both transactions hold one lock">
+A holds Ana. B holds Ben. Wait-for graph: no arrows yet.
+</Step>
+<Step title="A asks for Ben">
+A waits. Graph: A to B. This is only a chain, and B can still finish, so this is not a deadlock.
+</Step>
+<Step title="B asks for Ana">
+B waits. Graph: A to B and B to A. This is a cycle. Nothing can move, but nobody has noticed yet.
+</Step>
+<Step title="deadlock_timeout expires in one session">
+That session runs the detector, finds the cycle and aborts its own transaction with 40P01.
+</Step>
+<Step title="The other transaction continues">
+The aborted transaction's locks are gone. B gets Ana and commits. A must retry.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All commands below were run on PostgreSQL 17.12 (Homebrew build, macOS). They need two or more database sessions at once, so they are plain `sql` blocks, not runnable cells. PIDs and transaction numbers differ on every run.
+
+**Setup.** One table, two rows:
+
+```sql
+CREATE TABLE accounts (id int PRIMARY KEY, owner text, balance int);
+INSERT INTO accounts VALUES (1, 'Ana', 100), (2, 'Ben', 100);
+```
+
+**Minimal: make a deadlock.** Run these in two `psql` windows. Do the steps in the order of the numbers, within a second or two of each other.
+
+```sql
+-- Session A (step 1)
+BEGIN;
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+-- Session B (step 2)
+BEGIN;
+UPDATE accounts SET balance = balance - 5 WHERE id = 2;
+-- Session A (step 3): blocks
+UPDATE accounts SET balance = balance + 10 WHERE id = 2;
+-- Session B (step 4): blocks, and about a second later one session fails
+UPDATE accounts SET balance = balance + 5 WHERE id = 1;
+```
+
+In one run, the victim was session A (the one that had waited longest). It printed:
+
+```text
+ERROR:  deadlock detected
+DETAIL:  Process 71002 waits for ShareLock on transaction 742; blocked by process 71001.
+Process 71001 waits for ShareLock on transaction 741; blocked by process 71002.
+HINT:  See server log for query details.
+CONTEXT:  while updating tuple (0,2) in relation "accounts"
+```
+
+Read the DETAIL as a cycle: process 71002 waits for 71001, and 71001 waits for 71002. "Transaction 742" is the transaction ID that owns the row lock. Why `ShareLock on transaction`? A waiting `UPDATE` queues on the *transaction ID* of the row's current locker, and sleeps until that transaction ends. The server log also records the full statements of both processes. After the error, the other session's `UPDATE` completes. With `COMMIT` in both, the final rows are Ana 105 and Ben 95: only B's transfer took effect, and A's whole transaction was rolled back.
+
+**Intermediate: watch the wait before the detector fires.** The first second is the quiet period. To make it long enough to look at, a test run set `SET deadlock_timeout = '4s'` in both sessions (this setting needs superuser rights; do not do this in production). From a third session, 2.5 seconds after the cycle formed:
+
+```sql
+SELECT pid, wait_event_type, wait_event,
+       pg_blocking_pids(pid) AS blocked_by, left(query, 40) AS query
+FROM pg_stat_activity
+WHERE datname = 'lab' AND pid <> pg_backend_pid() AND state = 'active'
+ORDER BY pid;
+```
+
+```text
+  pid  | wait_event_type |  wait_event   | blocked_by |                  query
+-------+-----------------+---------------+------------+------------------------------------------
+ 71237 | Lock            | transactionid | {71238}    | update accounts set balance = balance +
+ 71238 | Lock            | transactionid | {71237}    | update accounts set balance = balance +
+(2 rows)
+```
+
+That is the wait-for graph as a table. Each process lists who blocks it, and the two lists point at each other. `pg_blocking_pids(pid)` is the quickest way to find the root of a pile-up on a live system.
+
+**Advanced: the error code.** `psql` hides the SQLSTATE unless you ask. With `\set VERBOSITY verbose`, or `-v VERBOSITY=verbose`:
+
+```text
+psql:a.sql:4: ERROR:  40P01: deadlock detected
+```
+
+Application drivers expose the same five-character code, and that is what you should test for instead of matching the message text.
+
+**Fix: one lock order.** Make session B update Ana first, then Ben, like A. Run B about 0.3 seconds after A starts:
+
+```sql
+-- Session B, fixed
+BEGIN;
+UPDATE accounts SET balance = balance + 5 WHERE id = 1;  -- waits for A
+UPDATE accounts SET balance = balance - 5 WHERE id = 2;
+COMMIT;
+```
+
+Measured result: zero errors in both sessions. B waited for A's `COMMIT`, then ran. Final rows: Ana 95, Ben 105.
+
+**Real-world: lock all rows up front, in order.** When a transaction touches several rows, take all the locks in one ordered statement first:
+
+```sql
+BEGIN;
+SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE;
+-- now update either row in any order
+COMMIT;
+```
+
+```text
+ id
+----
+  1
+  2
+(2 rows)
+```
+
+`ORDER BY` here sets the order in which rows are returned and locked. Every transaction that uses this pattern queues in the same order, so no cycle can form.
+
+And the application side. A retry loop in Python, as a pattern (the exception type depends on your driver; psycopg 3 raises `psycopg.errors.DeadlockDetected`):
+
+```python run title="retry.py"
+class DeadlockDetected(Exception):
+    """Stand-in for the driver's error with SQLSTATE 40P01."""
+
+calls = {"n": 0}
+
+def transfer():
+    calls["n"] += 1
+    if calls["n"] < 3:
+        raise DeadlockDetected("deadlock detected")
+    return "committed"
+
+def run_with_retry(fn, attempts=5):
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except DeadlockDetected:
+            print(f"attempt {attempt}: deadlock, retrying")
+    raise RuntimeError("gave up after repeated deadlocks")
+
+print(run_with_retry(transfer))
+```
+
+```output
+attempt 1: deadlock, retrying
+attempt 2: deadlock, retrying
+committed
+```
+
+The key rule: retry the *whole transaction* from `BEGIN`. After a deadlock the transaction is already rolled back, so you cannot just re-run the failed statement.
+
+## Mental model
+
+Picture a one-lane road with two cars facing each other, and a traffic officer who only looks up after a minute of silence. When the officer sees the standoff, one car is told to back up. The other drives on. The cure is a one-way rule: everyone enters in the same direction.
+
+Simplification: the officer is not a separate process. The stuck car itself does the checking, once its waiting time passes `deadlock_timeout`.
+
+## How it works underneath
+
+Row locks are not stored in the lock table. They live in the row's header, as the ID of the transaction that changed it (`xmax`). When a second transaction meets such a row, it asks the lock manager for a lock on the *first transaction's ID*. It gets that lock only when the first transaction ends. That is why the error says `ShareLock on transaction 742`.
+
+The lock manager is a shared table in memory. Each backend process that waits sleeps on a semaphore and sets a timer for `deadlock_timeout`. When the timer fires, the backend wakes up and runs the detector. The detector follows waiting processes outward from itself and looks for a path that returns to itself (this is a depth-first search). If it finds a cycle, it removes its own request from the wait queue and raises the error. If the search shows a cycle that only involves queue order, it can rearrange the queue instead.
+
+Because the check only runs after the timeout, a real deadlock costs at least `deadlock_timeout` of dead time. Because the check is rare, normal short waits cost nothing extra. Lowering the timeout finds deadlocks faster but runs the detector more often. With `log_lock_waits = on` (default off), the same timeout also decides when a long lock wait is written to the server log, which is a handy way to find slow lock waits.
+
+## Misconceptions
+
+<Callout type="misconception" title="Deadlocks are a PostgreSQL bug, so the database should avoid them">
+No. Any system where parties lock several things in unpredictable order can deadlock. The database cannot know what your transaction will ask for next. What it *can* do is detect the cycle and break it, and PostgreSQL does.
+</Callout>
+
+<Callout type="misconception" title="A deadlock is the same as a long wait">
+A long wait ends when the lock holder commits. A deadlock never ends by itself. If one transaction sits idle while holding a lock, other sessions can wait for hours, and PostgreSQL will not abort anyone, because no cycle exists. Deadlock detection does not fix slow or forgotten transactions.
+</Callout>
+
+<Callout type="misconception" title="PostgreSQL aborts the transaction that started last (or the cheapest one)">
+It does not choose by age or cost. The session whose timer fires first aborts itself. The documentation says the victim is hard to predict and must not be relied on. Your code must be correct whichever side is aborted.
+</Callout>
+
+<Callout type="misconception" title="Only explicit LOCK TABLE can deadlock">
+Plain `UPDATE` and `DELETE` statements deadlock too, as the bank example shows. Foreign keys and `SELECT ... FOR UPDATE` can also take part.
+</Callout>
+
+<Callout type="still-confused" title="Why did the transaction that did nothing wrong get the error?">
+Both transactions were equally "wrong": each was half of the circle. The database has no way to say one of them is the cause. It picks whichever one notices first. Think of it as a two-person traffic jam: whoever backs up is not at fault, and the fix is a rule for everyone, not a blame decision.
+</Callout>
+
+## In practice
+
+- **Order first.** Sort ids before locking. In a transfer between accounts, lock `min(id)` first. For many rows, use `SELECT ... ORDER BY id FOR UPDATE`.
+- **Short transactions.** Do slow work (HTTP calls, user input) before `BEGIN` or after `COMMIT`. A transaction that holds locks for less time is in fewer cycles.
+- **Retry on 40P01.** The PostgreSQL manual recommends retrying as the fallback. Keep the loop bounded, and add a small random delay so the retried transactions do not collide again.
+- **Make retries safe.** Everything the transaction does must be repeatable. Do not send an email inside the transaction, because a retry sends it twice.
+- **Find them in logs.** Deadlock errors are written to the server log with both queries. Search the log for `deadlock detected`. Turn on `log_lock_waits` to see slow lock waits that never became deadlocks.
+- **Do not raise `deadlock_timeout` to hide them.** A longer timeout only makes real deadlocks stall longer.
+
+## Design perspective
+
+<Comparison caption="Three ways to deal with deadlocks" columns={['Consistent lock order', 'Retry on 40P01', 'Shorter transactions']} rows={[{ label: 'What it does', cells: ['Removes cycles', 'Recovers after one', 'Shrinks the time window'] }, { label: 'Needs', cells: ['Discipline in all code paths', 'Repeatable transaction body', 'Moving slow work outside'] }, { label: 'Guarantee', cells: ['Strong, if every path obeys it', 'Always works, costs an error and rework', 'Fewer collisions, no guarantee'] }]} recommend={0} />
+
+<DecisionTree title="A deadlock showed up in the logs. What now?" root={{ question: 'Do you know the two statements involved (from the server log)?', options: [{ label: 'No', next: { answer: 'Read the DETAIL lines in the server log. They show both queries.' } }, { label: 'Yes', next: { question: 'Do they touch the same rows in a different order?', options: [{ label: 'Yes', next: { answer: 'Fix the order: sort the ids, or lock all rows first with ORDER BY ... FOR UPDATE.' } }, { label: 'No', next: { answer: 'Look for other locks involved (foreign keys, table locks). Shorten the transactions, and add a bounded retry loop.' } }] } }] }} />
+
+The design-review question: *if two requests hit this code at the same moment with their arguments swapped, do they lock in the same order?*
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** Deadlock: a cycle of waiting transactions. Wait-for graph: arrows from waiter to holder. `deadlock_timeout`: how long a session waits before it runs the detector (default `1s`). SQLSTATE `40P01`: the error code for an aborted deadlock victim.
+
+**Syntax.** `SELECT ... FOR UPDATE` after `ORDER BY` locks rows in sorted order. `pg_blocking_pids(pid)` returns the PIDs that block a session.
+
+**Pitfalls.** Retrying only the failed statement, not the whole transaction. Retrying forever without limit. Holding a transaction open during user input.
+
+**Interview questions.** What is a wait-for graph? Why does PostgreSQL wait one second before it looks for a deadlock? How do you prevent deadlocks between two transfers? Which session is aborted?
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the wait-for graph for two transactions that update rows 1 and 2 in opposite order.
+- Explain what happens after `deadlock_timeout` and what the application receives.
+- Write the transaction pattern that prevents the deadlock and the retry loop that covers what is left.
+</Checkpoint>
+
+<MasteryChecklist />

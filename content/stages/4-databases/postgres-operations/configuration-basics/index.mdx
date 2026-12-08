@@ -1,0 +1,609 @@
+---
+id: s4/postgres-operations/configuration-basics
+code: "4.14.02"
+title: "Configuration basics: shared_buffers, work_mem and max_connections"
+description: "Inspect PostgreSQL settings, budget memory across concurrent queries, and choose a scoped change with a verification and rollback plan."
+stage: 4
+module: postgres-operations
+slug: configuration-basics
+order: 2
+origin: roadmap
+awareness: false
+status: complete
+version: "1.1.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I074, S4-M02-I074-01, S4-M02-I074-02, S4-M02-I074-03]
+prerequisites: [s4/postgres-operations/users-roles-grants]
+related: [s4/query-performance/connection-overhead]
+usedLater: [s4/postgres-operations/pgbouncer, s4/postgres-operations/monitoring]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [postgresql, configuration, memory, concurrency, operations]
+objectives:
+  - "Distinguish shared cache memory, operation memory, and connection capacity."
+  - "Inspect effective settings, their units, sources, and restart requirements."
+  - "Calculate a memory scenario that includes concurrent sorts and hashes."
+  - "Use a transaction-local setting for a controlled query experiment."
+  - "Design a configuration rollout with measurements and a rollback condition."
+mastery:
+  recognize:
+    - "Classify shared_buffers, work_mem, and max_connections by scope and change timing."
+  explain:
+    - "Explain why work_mem multiplied by max_connections is not a server memory limit."
+  implement:
+    - "Inspect pg_settings and run a work_mem experiment inside a transaction."
+  debug:
+    - "Distinguish an unapplied restart setting from a session override using configuration evidence."
+  design:
+    - "Budget connection slots and query memory while reserving operational headroom."
+  evaluate:
+    - "Accept or reject a proposed global memory increase using concurrent workload evidence."
+references:
+  - title: "PostgreSQL 19: Resource Consumption"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/runtime-config-resource.html
+    section: "19.4.1 Memory; 19.4.7 Worker Processes"
+    version: "PostgreSQL 19; laboratory targets PostgreSQL 16 and later"
+    why: "Defines the shared cache, per-operation memory, hash multiplier, and parallel-worker implications."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL 19: Connections and Authentication"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/runtime-config-connection.html
+    section: "19.3.1 Connection Settings"
+    version: "PostgreSQL 19"
+    why: "Explains the connection ceiling and the two categories of reserved slots."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL 19: Setting Parameters"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/config-setting.html
+    section: "19.1.1–19.1.5"
+    version: "PostgreSQL 19"
+    why: "Describes units, configuration files, ALTER SYSTEM, and overriding defaults."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL 19: pg_settings"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/view-pg-settings.html
+    section: "53.27 Columns and context values"
+    version: "PostgreSQL 19"
+    why: "Provides the diagnostic meanings of source, unit, reset_val, and pending_restart."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL 19: SET"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/sql-set.html
+    section: "Description; SESSION and LOCAL"
+    version: "PostgreSQL 19"
+    why: "Specifies what survives COMMIT, ROLLBACK, and the end of a session."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+A report runs faster after you give it more memory. Then twenty people open it together, and the database runs out of memory. Raising the connection limit can make the problem worse by admitting more work. Before changing either setting, count how much work can run at once.
+
+## Where it fits
+
+[Users, roles and GRANT](/learn/4-databases/postgres-operations/users-roles-grants/) established who may connect and change objects. This lesson asks how much work those connections can support. Next, [PgBouncer](/learn/4-databases/postgres-operations/pgbouncer/) introduces connection pooling: reusing a bounded set of database connections for many clients.
+
+```mermaid caption="From permission to capacity" alt="Roles allow connections; configuration budgets their resources; pooling bounds the connections used by applications."
+flowchart TB
+  R["Roles and permissions"] -->|allow access| C["Configuration and capacity"]
+  C -->|bound database sessions| P["Connection pooling"]
+```
+
+Read downward: permission admits a caller, configuration sets resource boundaries, and pooling controls how applications share those boundaries.
+
+## Intuitive explanation
+
+Imagine a workshop with one shared parts cabinet, a workbench for each active task, and a limit on people inside. Enlarging the cabinet does not enlarge the benches. Adding more people does not create more floor space.
+
+For PostgreSQL, `shared_buffers` sizes a **cache**: memory holding database data for reuse. `work_mem` gives certain query operations room to work. `max_connections` limits admitted connections. One person can have several tasks underway, just as one query can contain several operations that need memory.
+
+Suppose ten queries each have two **sorts**, operations that put rows in order. With 16 MiB allowed for each sort, their combined allowance is 320 MiB. A **MiB**, or mebibyte, is 1,048,576 bytes. PostgreSQL spells this binary unit `MB` in configuration.
+
+Predict the result before running this small model:
+
+```python run title="Count operations, not just connections"
+active_queries = 10
+sorts_per_query = 2
+work_mib = 16
+print(active_queries * sorts_per_query * work_mib, "MiB")
+```
+
+```output
+320 MiB
+```
+
+We counted twenty sorts, not ten connections. **Concurrency** means work happening at the same time. Before raising an allowance, ask how many operations can use it together. The calculation is a planning example; later we will add the shared cache and other memory.
+
+## Core explanation
+
+### Three controls, three different meanings
+
+Two applications can connect to different databases on the same PostgreSQL server and still share its cache. A **cluster** is the collection of databases managed by that server instance. A **session** is the conversation carried by one connection. A **backend** is the server process handling that session.
+
+| Setting | What it controls | Scope | How a change takes effect |
+|---|---|---|---|
+| `shared_buffers` | Cache of table and index pages | One shared allocation per instance | Server restart |
+| `work_mem` | Base allowance for operations such as sorts and hashes | Individual operations in executing queries | `SET`, `SET LOCAL`, or a changed default |
+| `max_connections` | Maximum concurrent client connections | Whole instance, across databases | Server restart |
+
+An **effective setting** is the value the current session actually uses. Writing a new value in a file does not prove that it is active. A **reload** asks running processes to reread configuration. A **restart** stops and starts the server.
+
+### `shared_buffers`: reuse pages across queries
+
+Two reports read the same part of an orders table. PostgreSQL can reuse one cached copy of that data. It stores data in **pages**, fixed-size blocks normally containing 8 KiB. A **KiB**, or kibibyte, is 1,024 bytes. All databases and connections in the instance share the `shared_buffers` cache.
+
+On a dedicated server with 4 GiB of RAM, a 1 GiB shared cache is a reasonable starting experiment. **RAM** is the machine's working memory; a **GiB**, or gibibyte, is 1,024 MiB. The operating system also caches file data. Leave memory for that cache, executing queries, and other processes.
+
+Use the database's actual memory limit. A host may have 64 GiB while its database is limited to 4 GiB. Taking 25% of the host's memory would already exceed the database's allowance.
+
+<Callout type="deeper" title="Deeper dive: the 25% guideline">
+The official starting guideline is about 25% for a dedicated database server with at least 1 GB of RAM. Smaller machines need a smaller share for the cache. This is a starting value to test, not a required ratio. A container, an isolated environment for running a process, may have a lower memory limit than its host. See [Resource Consumption](https://www.postgresql.org/docs/19/runtime-config-resource.html).
+</Callout>
+
+Cache capacity helps when useful pages can be reused. It cannot remove a bad join or a sort of an unnecessarily large result. Compare representative workloads before and after a change, and include the restart in the deployment plan.
+
+### `work_mem`: temporary work multiplies
+
+A customer report might match orders to customers, then sort the result. A **hash operation** can build a lookup table to find matching customer rows. A **query plan** is the tree of operations PostgreSQL chooses to execute SQL. The hash table and sort can each need memory at the same time.
+
+When a sort cannot keep its working data in memory, it can **spill**: write temporary files and use disk during processing. More `work_mem` can reduce that extra disk work. It also permits greater memory use when many queries run together.
+
+With `work_mem = '8MB'`, a sort gets an 8 MiB base allowance. A hash gets 16 MiB when `hash_mem_multiplier = 2`. The hash budget is `work_mem × hash_mem_multiplier`. That multiplier defaults to 2.0 in PostgreSQL 16 and 19; inspect yours before calculating.
+
+For a **serial** plan, which uses no parallel worker processes, use this planning model:
+
+**Query-operation allowance ≈ active queries × work_mem × (overlapping sorts + overlapping hashes × hash multiplier).**
+
+Add the shared cache, memory used by each backend, maintenance work, and other processes separately. Leave **headroom**: spare capacity for bursts and uncertainty.
+
+For example, twelve queries with two sorts, one hash, 8 MiB `work_mem`, and multiplier 2 give `12 × 8 × (2 + 2) = 384 MiB`. Raising `work_mem` to 64 MiB makes the same scenario 3,072 MiB. The SQL has not changed; the permitted resource use has.
+
+<Callout type="deeper" title="Deeper dive: allowances are not a server limit">
+An operation need not consume its full allowance. Queries also need memory outside sorts and hashes, so the formula is not a hard limit on total memory. **Parallel queries** use additional worker processes to execute parts of a plan. Workers can add operation budgets; some parallel operations share structures. Inspect the actual plan before extending this serial model.
+</Callout>
+
+### `max_connections`: admission is not throughput
+
+Ten connections occupy ten slots even if nine are idle. The idle sessions still need some memory, but they do not automatically allocate sort workspaces. The one busy session might run two sorts and use two allowances. Keep the connection count separate from the operation count.
+
+Raising `max_connections` permits more sessions and increases some server resource allocations. It does not add processors, memory, or disk bandwidth. Under overload, more simultaneous work can increase contention: tasks competing for the same resources. Throughput means completed work per unit time; connection count is not throughput.
+
+Suppose `max_connections = 100`, `superuser_reserved_connections = 3`, and `reserved_connections = 2`. Budget at most 95 slots for ordinary clients. A **superuser** is a role that bypasses normal privilege checks. The final three slots admit only superusers; the additional two also admit roles with `pg_use_reserved_connections` privileges. These reserves preserve a way to connect during an incident.
+
+<Callout type="deeper" title="Deeper dive: reserved slots are admission thresholds">
+The values above are an example, not your server's measured settings. In PostgreSQL 16 and 19, `reserved_connections` defaults to zero. Privileged clients can also use slots before the reserve is reached, so ordinary clients are not guaranteed 95 available slots. Role and database limits may reduce access further. See [Connection Settings](https://www.postgresql.org/docs/19/runtime-config-connection.html).
+</Callout>
+
+Four application processes with a pool maximum of twenty can request eighty database connections. A **pool** is a set of reusable connections owned by an application or pooler. Add connections for background jobs, schema changes, and measurement tools. Count old and new application processes that run together during a deployment. Reducing this demand may solve connection exhaustion without a server restart.
+
+### Scope and change procedure
+
+A report needs more memory for just one run. Start a **transaction**, a group of SQL work between `BEGIN` and `COMMIT` or `ROLLBACK`. Use `SET LOCAL work_mem = '8MB'` before running the report. The override ends when the transaction ends. `COMMIT` keeps the transaction's changes; `ROLLBACK` discards them.
+
+Plain `SET work_mem = '8MB'` changes the current session and can survive a commit. On a reused connection, the next request can inherit it. `SET LOCAL` keeps the report's experiment within its transaction.
+
+<Callout type="deeper" title="Deeper dive: rollback and configuration sources">
+A plain `SET` inside a transaction is undone if that transaction rolls back. `SET LOCAL` outside an explicit transaction warns and has no effect.
+
+Defaults can come from `postgresql.conf`, database settings, or role settings. `ALTER SYSTEM` writes `postgresql.auto.conf`, which overrides the main file. Server command-line settings can override files. Database, role, and session settings can override these defaults for parameters such as `work_mem`. Inspect `pg_settings.source` to find which source supplied the current value.
+</Callout>
+
+1. Record the current value, source, workload, and reason for changing it.
+2. Try the narrowest applicable scope, preferably one transaction for `work_mem`.
+3. Measure behavior under expected concurrency.
+4. Persist the chosen default through the team's configuration owner.
+5. Reload or schedule a restart as required, then verify the effective setting again.
+
+| Goal | Common wrong way | Better approach |
+|---|---|---|
+| Speed up one report | Increase global `work_mem` immediately | Test `SET LOCAL` on that report |
+| Fix connection exhaustion | Double the server ceiling without counting clients | Inventory every pool and reserve |
+| Confirm a change | Read the edited file | Inspect the live value and source |
+| Apply `shared_buffers` | Assume reload resized the cache | Verify after a planned restart |
+
+## Diagrams and flows
+
+### Where memory lives
+
+```mermaid caption="One shared cache, separate query work areas" alt="Two database backends share one cache of database pages while keeping separate sort work areas; the operating system sits between database file reads and storage."
+flowchart TB
+  A["Session A backend"] -->|uses| WA["A sort work area"]
+  B["Session B backend"] -->|uses| WB["B sort work area"]
+  A -->|reads pages| S["One shared_buffers cache"]
+  B -->|reads pages| S
+  S -->|cache misses request file data| OS["Operating system file cache"]
+  OS -->|file reads on misses| D[("Database files")]
+```
+
+Follow the page-read arrows downward. Each backend has its own sort area, while both use the same shared cache. This picture follows reads; writes appear later in the lesson.
+
+### Separate logical data, physical pages, and execution
+
+Consider a report that joins customers to their orders and sorts by total. An **entity-relationship (ER) diagram** shows the kinds of data and how they connect. It describes data relationships, not memory allocations.
+
+```mermaid caption="Logical data for a customer report" alt="One customer can have many orders; each order refers to a customer through customer_id."
+erDiagram
+  CUSTOMER ||--o{ PURCHASE_ORDER : places
+  CUSTOMER {
+    int id PK
+    text name
+  }
+  PURCHASE_ORDER {
+    int id PK
+    int customer_id FK
+    int total
+  }
+```
+
+Read the line as one customer placing zero or more orders. A **primary key** identifies a row; a **foreign key** links an order to its customer. Changing `work_mem` changes neither relationship.
+
+A **B-tree** is an ordered index structure whose branch pages direct searches toward leaf pages containing index entries. Its pages can occupy the shared cache.
+
+```mermaid caption="Index pages are cached data, not sort workspaces" alt="A simplified B-tree root separates customer IDs below 50 from IDs at least 50 and points to two leaf pages."
+flowchart TB
+  R["Root page: separator 50"] -->|ID below 50| L["Leaf page: 10, 20, 30"]
+  R -->|ID at least 50| H["Leaf page: 50, 60, 70"]
+```
+
+For customer 20, follow the left branch; for customer 60, follow the right. Each box represents a page that can be reused through `shared_buffers`. Real pages hold many more entries.
+
+```mermaid caption="A possible report plan with two memory consumers" alt="A sort consumes rows from a hash join; the join reads orders and uses a hash table built from customers."
+flowchart TB
+  O["Scan orders"] -->|order rows| J["Hash join"]
+  C["Scan customers"] -->|customer rows| H["Build hash table"]
+  H -->|lookup table| J
+  J -->|joined rows| S["Sort by total"]
+```
+
+Read from the scans toward the sort: the hash table and sort can retain memory at the same time. This is one possible plan, not a measured result. PostgreSQL may choose different operations for a real query.
+
+### Transaction-local does not mean global
+
+```mermaid caption="Interleaved sessions with independent work_mem values" alt="A and B start at 4 MB. A starts a transaction and sets local work_mem to 16 MB. B still sees 4 MB. A commits and sees 4 MB again."
+sequenceDiagram
+  participant A as Session A
+  participant P as PostgreSQL
+  participant B as Session B
+  Note over A,B: Both sessions start with work_mem = 4MB
+  A->>P: BEGIN
+  A->>P: SET LOCAL work_mem = '16MB'
+  P-->>A: A now uses 16MB
+  B->>P: SHOW work_mem
+  P-->>B: B still uses 4MB
+  A->>P: COMMIT
+  A->>P: SHOW work_mem
+  P-->>A: A returns to 4MB
+```
+
+Read time downward, alternating between the two sessions; the server keeps separate setting state for each, so A's transaction changes only A's allowance.
+
+## Code laboratory
+
+The Python outputs were rerun with **CPython 3.13.1**. The SQL examples target PostgreSQL 16 and later; the configuration references use PostgreSQL 19. Verification on 2026-12-08 found that the sandbox blocks shared-memory creation during PostgreSQL 16.14 initialization. All four `psql` commands were attempted, but no disposable server could start. Their SQL transcripts remain unverified, with `RUN-OUTSIDE` markers where output belongs.
+
+Use `psql`, PostgreSQL's command-line client, against a disposable development database. Run these commands from the repository root. They use your existing connection settings: `PGHOST` selects the server or socket directory, `PGPORT` its port, `PGUSER` your role, and `PGDATABASE` the database. A **socket** is an endpoint through which the client talks to the server.
+
+`-X` skips psql startup files, `--file` reads a SQL file, and `ON_ERROR_STOP=1` stops the script on an SQL error. The commands work in macOS zsh and Linux shells. The sort lab needs permission to create temporary tables. The diagnostic lab also reads configuration files, which requires superuser access by default. Use a disposable database, not production.
+
+### Minimal: inspect before changing
+
+Start by reading the live values. `pg_settings` is a **view**, a queryable result presented like a table. Its `setting` column uses the unit reported by `unit`. `context = postmaster` means a restart is necessary; `context = user` permits a session change.
+
+```sql title="inspect.sql"
+SELECT name, setting, unit, context, source, pending_restart
+FROM pg_settings
+WHERE name IN ('shared_buffers', 'work_mem', 'max_connections',
+               'hash_mem_multiplier', 'reserved_connections',
+               'superuser_reserved_connections')
+ORDER BY name;
+```
+
+```bash
+psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/inspect.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/inspect.sql --> */}
+
+**Execution flow.** The query reads six settings without changing anything. Read each number together with its unit. For example, 16,384 blocks of `8kB` equal 128 MiB; 4,096 units of `kB` equal 4 MiB. These are unit-conversion examples, not measured settings. Use the three connection settings to calculate the ordinary-client budget.
+
+### Intermediate: bound a setting's lifetime
+
+Run the whole file in one connection. It establishes a known session baseline, shows a transaction-local override, and restores the connection's default at the end.
+
+```sql title="scope.sql"
+SET work_mem = '4MB';
+SHOW work_mem;
+BEGIN;
+SET LOCAL work_mem = '16MB';
+SHOW work_mem;
+COMMIT;
+SHOW work_mem;
+RESET work_mem;
+```
+
+```bash
+psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/scope.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/scope.sql --> */}
+
+**Execution flow.** Predict the third `SHOW` using the timeline above. `COMMIT` ends the local override and restores the earlier session value. `RESET` then restores the session's configured default. Replacing `COMMIT` with `ROLLBACK` also ends the local override. The initial `SET` happened before `BEGIN`, so that baseline survives either ending.
+
+### Advanced: observe a sort's workspace
+
+This experiment sorts 6,000 generated rows twice. A **temporary table** holds the data for this session. `EXPLAIN ANALYZE` executes a query and reports its plan; `BUFFERS` adds counts of data blocks accessed. The transaction disables parallel workers so the comparison uses serial execution.
+
+```sql title="sort.sql"
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather = 0;
+CREATE TEMP TABLE config_orders ON COMMIT DROP AS
+SELECT n AS id, (n % 100) AS customer_id,
+       repeat(md5(n::text), 4) AS payload
+FROM generate_series(1, 6000) AS g(n);
+ANALYZE config_orders;
+
+SET LOCAL work_mem = '64kB';
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, COSTS OFF)
+SELECT id, customer_id, payload FROM config_orders ORDER BY payload;
+
+SET LOCAL work_mem = '8MB';
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, COSTS OFF)
+SELECT id, customer_id, payload FROM config_orders ORDER BY payload;
+ROLLBACK;
+```
+
+```bash
+psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/sort.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/sort.sql --> */}
+
+**Execution flow.** `generate_series` produces the integers 1 through 6,000. `md5` turns each number's text into a fixed-length string; `repeat` makes it wider. `ANALYZE` gathers table statistics for planning. Both queries sort the same rows, first with 64 KiB, then with 8 MiB. `ROLLBACK` removes the newly created table and restores the settings.
+
+**What to inspect.** Find the Sort node, its method, and its memory or disk amount. An external sort uses disk; an in-memory sort keeps its work in memory. Look for temporary blocks read and written. Expect the smaller budget to spill and the larger one to fit; confirm that prediction in your actual output.
+
+<Callout type="deeper" title="Deeper dive: what this sort experiment measures">
+Plans and block counts vary by version and environment. `TIMING OFF` and `SUMMARY OFF` hide execution timings; `COSTS OFF` hides planner estimates. The temporary table uses session-local buffers, so this is not a shared-cache benchmark. A faster sort on these rows does not establish a safe global memory setting.
+</Callout>
+
+**Alternative implementations.** Reduce the rows or columns being sorted, or investigate whether a suitable ordered index can avoid the sort. More memory is one option, not the only one. Compare under realistic concurrency before promoting this transaction-local experiment to a default.
+
+### Real world: reject an unsafe budget on paper
+
+A service has 2,048 MiB available. Reserve 512 MiB for shared buffers and 768 MiB for other memory and headroom. Count twelve serial queries, each with two overlapping sorts and one hash. Compare an 8 MiB allowance with a proposed 64 MiB allowance.
+
+```python run title="A small capacity review"
+def query_allowance_mib(
+    active: int, sorts: int, hashes: int, work_mib: int,
+    hash_multiplier: float,
+) -> float:
+    return active * work_mib * (sorts + hashes * hash_multiplier)
+
+total_mib = 2048
+fixed_and_reserved_mib = 512 + 768
+for work_mib in (8, 64):
+    query_mib = query_allowance_mib(12, 2, 1, work_mib, 2.0)
+    remaining = total_mib - fixed_and_reserved_mib - query_mib
+    print(f"work_mem={work_mib}MB: queries={query_mib:.0f} MiB, remaining={remaining:.0f} MiB")
+```
+
+```output
+work_mem=8MB: queries=384 MiB, remaining=384 MiB
+work_mem=64MB: queries=3072 MiB, remaining=-2304 MiB
+```
+
+**Execution flow.** Only the operation allowance changes. The 64 MiB proposal exceeds the budget by 2,304 MiB, so reject it for this workload. The 8 MiB choice leaves 384 MiB in the model. Test that candidate under concurrent load before accepting it.
+
+### Debugging demonstration: the file changed, the session did not
+
+Suppose a file says `work_mem = '8MB'`, but an application sees 32 MB. A fresh diagnostic connection cannot show that application's session override. The script below creates its own 32 MB override so you can practice the diagnosis. It displays the original value first and restores it with `ROLLBACK`. It does not edit any configuration file.
+
+```sql title="diagnose.sql"
+SHOW work_mem;
+BEGIN;
+SET work_mem = '32MB';
+
+SELECT name, setting, unit, source, reset_val,
+       sourcefile, sourceline, pending_restart
+FROM pg_settings
+WHERE name IN ('shared_buffers', 'work_mem', 'max_connections')
+ORDER BY name;
+
+SELECT name, setting, applied, error
+FROM pg_file_settings
+WHERE name IN ('shared_buffers', 'work_mem', 'max_connections')
+   OR error IS NOT NULL
+ORDER BY seqno;
+
+ROLLBACK;
+SHOW work_mem;
+```
+
+```bash
+psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/diagnose.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X --set=ON_ERROR_STOP=1 --file=content/stages/4-databases/postgres-operations/configuration-basics/diagnose.sql --> */}
+
+1. In this practice connection, expect `work_mem` to show `source = session` and `setting = 32768` with unit `kB`. This is a prediction to check, not a recorded output.
+2. Compare `reset_val`; it describes what `RESET` would restore in this session.
+3. Inspect file entries for errors or a later override. `pg_file_settings` describes the files now, not the live settings. A setting left at its built-in default may have no file entry.
+4. Compare the first and last `SHOW` values. They should match because the transaction's ordinary `SET` was rolled back.
+
+For a real incident, run only the first `SELECT` through the affected application connection. Do not run the practice `SET`, which would overwrite the evidence. Investigate application setup when `source` is `session`. For a file change needing restart, check `pending_restart` after reload processing, then plan the restart.
+
+<Callout type="deeper" title="Deeper dive: diagnostic evidence has limits">
+`pg_reload_conf()` returning true reports that the reload signal was sent. It does not prove every proposed value became active. `sourcefile` can be null when the source is not a file or when the reader lacks permission to see it. `reset_val` is this session's reset target, not necessarily PostgreSQL's built-in default. See [server signaling functions](https://www.postgresql.org/docs/19/functions-admin.html#FUNCTIONS-ADMIN-SIGNAL).
+</Callout>
+
+## Mental model
+
+**One shared cache; many operation budgets; a gate on connections.** Always ask which count multiplies a proposed setting. Then ask which event makes the change effective.
+
+This is a simplification: PostgreSQL has other shared areas, maintenance budgets, process overhead, and parallel workers. The three settings organize the investigation; they do not describe every byte.
+
+## How it works underneath
+
+At startup, PostgreSQL creates shared structures and sizes resources that depend on the connection ceiling. That is why changing `shared_buffers` or `max_connections` needs a restart. Backends access the same buffer pool rather than creating a separate copy of each cached page.
+
+During execution, operations allocate working memory as needed. A sort can retain rows while waiting for its input. A join can retain a hash table while producing rows for a parent sort. Their lifetimes may overlap even though the plan is drawn as a tree, not as simultaneous tasks.
+
+Shared buffers can hold changed pages that have not yet been written back to their data files. Those are called **dirty pages**. A larger cache can therefore change the amount and timing of writeback work as well as read reuse. Cache tuning belongs in an observation cycle, not a one-time percentage calculation.
+
+Configuration has a lifecycle too:
+
+```mermaid caption="A changed file does not immediately change the running server" alt="A proposed file change is read on reload; an error requires correction, a reloadable value becomes active unless overridden, and a startup-only value waits for restart."
+stateDiagram-v2
+  Proposed --> Checked: reload reads files
+  Checked --> Rejected: invalid setting
+  Rejected --> Proposed: correct file
+  Checked --> Active: reloadable and no override
+  Checked --> Pending: startup-only change
+  Pending --> Active: successful restart
+  Active --> Verified: inspect effective settings
+```
+
+Follow the labeled state transitions: editing produces a proposal, activation depends on context, and inspection supplies evidence. The diagram omits higher-priority overrides; when present, investigate them before expecting the file value to win.
+
+## Misconceptions
+
+<Callout type="misconception" title="`work_mem` is the maximum memory for one query">
+A query can have several sorts and hashes, and parallel workers can multiply their budgets. It also needs memory outside those operations. Count the plan's concurrent work, not just SQL statements.
+</Callout>
+
+<Callout type="misconception" title="Each connection immediately reserves `work_mem`">
+The setting is an allowance for eligible operations. An idle connection does not reserve a full sort workspace, though the connection itself has overhead.
+</Callout>
+
+<Callout type="misconception" title="A bigger shared cache always makes queries faster">
+It may displace memory needed by the operating system or active queries. Useful page reuse and the total memory budget determine whether a larger cache helps.
+</Callout>
+
+<Callout type="misconception" title="Reload succeeded, so every setting is active">
+A reload signal does not resize startup-only resources. Check live values, errors, overrides, and restart requirements.
+</Callout>
+
+<Callout type="misconception" title="More connections mean more completed requests">
+More connections permit more contention. Bound active work and measure completed requests and waiting time before increasing the ceiling.
+</Callout>
+
+<Callout type="still-confused" title="Use two ledgers">
+Keep one ledger for connection slots and one for memory. In the first, ten connected sessions consume ten slots even if nine are idle. In the second, count one shared cache plus the operations executing now. If the busy session runs two sorts, enter two sort allowances. The ledgers describe different things and cannot be substituted for each other.
+</Callout>
+
+## In practice
+
+Record an initial snapshot with `inspect.sql`. Keep the old value, source, workload description, and rollback condition with the change. Use `scope.sql` to learn setting lifetime and `sort.sql` to inspect one operation; neither replaces a representative load test.
+
+For a lasting change, choose one owner: the hosting provider's controls, reviewed files, or an administrator's documented procedure. Untracked `ALTER SYSTEM` changes can cause **configuration drift**, where the running settings differ from the intended settings. Defaults set with `ALTER DATABASE` or `ALTER ROLE` apply when a new session starts. Reconnect existing application sessions to receive them.
+
+Measure query duration, throughput, active sessions, temporary file activity, and total memory pressure together. A faster isolated query is not enough if the same change causes failures under concurrent traffic. [Monitoring](/learn/4-databases/postgres-operations/monitoring/) means collecting these measurements over time so you can compare normal load with incidents.
+
+Keep application roles out of superuser access. Ordinary users can still change `work_mem` for their own sessions, so a small global default does not enforce a memory quota. Separating untrusted workloads needs additional controls. Also measure temporary disk usage: spilling saves memory by adding disk work.
+
+Do not tune when the default configuration meets measured needs. For a small development database, inspection and a reproducible baseline may be sufficient. Do not add a pooler merely because pooling is the next topic; use it when connection demand and reuse justify the extra component.
+
+## Design perspective
+
+| Choice | Benefit | Cost or constraint | Evidence to collect |
+|---|---|---|---|
+| Increase `shared_buffers` | More cached database pages | Restart; less memory elsewhere | Page reuse and total memory pressure |
+| Increase global `work_mem` | More room for many query operations | Multiplied concurrent allowance | Plans and memory at peak load |
+| Use `SET LOCAL work_mem` | Narrow, temporary change | Application must open a transaction | Report plan and concurrent report count |
+| Reduce simultaneous work | Lower memory and CPU contention | Requests may queue before execution | Throughput and waiting time |
+| Increase `max_connections` | More admitted clients | Restart and more resource demand | Full client inventory and load test |
+
+```mermaid caption="Choose the smallest change that addresses the measured problem" alt="Start from the observed symptom. Spilling leads to a local experiment; connection exhaustion leads to a pool inventory; repeated page reads lead to a cache investigation; no measured issue leads to keeping the baseline."
+flowchart TB
+  S{"Measured problem?"} -->|sort or hash spills| W["Test query shape and local work_mem"]
+  S -->|connection slots exhausted| C["Count pools and bound demand"]
+  S -->|repeated page reads| B["Measure cache reuse and RAM budget"]
+  S -->|none| K["Keep the baseline"]
+```
+
+Read each edge as evidence leading to an investigation, not as an automatic instruction to increase a value.
+
+Reports and checkout requests share a database. Giving each report a local 128 MiB allowance leaves checkout settings unchanged, but ten reports can still consume too much memory together. Queue reports to limit how many run at once. The setting's scope controls who inherits it; the queue controls how many reports use it together.
+
+<Callout type="design" title="The review question">
+Which operations can use this allowance at the same time, what capacity remains for other work, and what measurement will make us roll the change back?
+</Callout>
+
+## Exercises
+
+Start with the two ledgers, then build the budget calculation and diagnose a setting that did not take effect. Python exercises model a review calculation; they do not replace PostgreSQL measurements.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+The glossary distinguishes cluster, session, backend, page, spill, and headroom. Keep their scopes separate during an incident.
+
+| Syntax or field | Meaning |
+|---|---|
+| `SHOW work_mem` | Read the current session value |
+| `SET work_mem = '8MB'` | Change this session |
+| `SET LOCAL work_mem = '8MB'` | Change only this transaction |
+| `RESET work_mem` | Restore this session's default |
+| `pg_settings.context` | Identify when and by whom a value can change |
+| `pg_settings.source` | Identify the source of the effective value |
+| `pg_settings.pending_restart` | Identify a file change waiting for restart |
+
+Always include units when proposing memory changes. Keep administrative connection reserves available, and count every application process when adding pool maxima. Treat a memory worksheet as a hypothesis that needs a load test.
+
+### Interview checks and connections
+
+Why can a 16 MB `work_mem` query use more than 16 MB? Explain multiple operations, hashes, workers, and other memory. Why can a file say 8 MB while a session sees 32 MB? Explain overrides and effective values before suggesting a restart.
+
+The [connection overhead lesson](/learn/4-databases/query-performance/connection-overhead/) explains the cost of opening sessions. The next pooling lesson turns a connection budget into an application boundary.
+
+<KeyPoints />
+
+## Go deeper
+
+Start with the memory and connection sections, then use `pg_settings` as a reference while diagnosing a real value. The [pg_file_settings documentation](https://www.postgresql.org/docs/19/view-pg-file-settings.html) explains why file inspection and effective-setting inspection answer different questions.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain which of the three settings is shared, multiplied per operation, or counted in connection slots.
+- Inspect a live setting's value, unit, source, and change context, then verify a transaction-local experiment.
+- Reject or justify a configuration proposal using concurrency, headroom, a measurement plan, and a rollback condition.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,707 @@
+---
+id: s4/locking/long-transactions
+code: "4.10.05"
+title: "Long transactions and what they cost"
+description: "See how one open PostgreSQL transaction holds locks, blocks schema changes, and stops VACUUM, then keep transactions short and fence them with timeouts."
+stage: 4
+module: locking
+slug: long-transactions
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I050]
+prerequisites: [s4/locking/optimistic-locking]
+related: [s4/locking/row-and-table-locks, s4/locking/deadlocks, s4/transactions/mvcc, s4/transactions/vacuum-and-bloat]
+usedLater: [s4/locking/idempotent-writes]
+forwardRefs:
+  - s4/locking/idempotent-writes
+  - s4/query-performance/connection-overhead
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [postgresql, transactions, locks, vacuum, timeouts, pg_stat_activity]
+objectives:
+  - "Explain why every lock in a transaction lasts until COMMIT or ROLLBACK."
+  - "Name four costs of a long transaction: row locks, table-lock queues, vacuum delay, and a held connection."
+  - "Find idle and old transactions with pg_stat_activity and find blockers with pg_blocking_pids."
+  - "Set idle_in_transaction_session_timeout, lock_timeout, statement_timeout and transaction_timeout for a role or a transaction."
+  - "Restructure code so slow work runs outside the transaction and big jobs run in small batches."
+mastery:
+  recognize:
+    - "Spot an idle-in-transaction session and an ALTER TABLE queue in monitoring output."
+  explain:
+    - "Explain why one old snapshot makes VACUUM report rows as dead but not yet removable."
+  implement:
+    - "Write a monitor that flags old and idle transactions, and a handler that keeps its network call outside the transaction."
+  debug:
+    - "Trace a frozen table back to the one idle session at the head of the lock queue."
+  design:
+    - "Choose timeouts per role and shape a nightly job as many small committed batches."
+  evaluate:
+    - "Judge when ending a blocking session is safe and what it rolls back."
+references:
+  - title: "PostgreSQL: Client Connection Defaults, Statement Behavior"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/runtime-config-client.html
+    section: "19.11.1: statement_timeout, lock_timeout, idle_in_transaction_session_timeout, transaction_timeout"
+    version: "PostgreSQL 17"
+    why: "Defines each timeout, its default of zero, and notes that an idle open transaction can contribute to table bloat."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL: Explicit Locking"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/explicit-locking.html
+    section: "13.3.1 Table-Level Locks; 13.3.2 Row-Level Locks"
+    version: "PostgreSQL 17"
+    why: "States that SELECT takes ACCESS SHARE, that ACCESS EXCLUSIVE conflicts with it, and that locks are held until the end of the transaction."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL: ALTER TABLE"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/sql-altertable.html
+    section: "Description (lock levels)"
+    version: "PostgreSQL 17"
+    why: "Says ALTER TABLE takes an ACCESS EXCLUSIVE lock unless a subcommand notes a weaker one."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "PostgreSQL: The Cumulative Statistics System, pg_stat_activity"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/monitoring-stats.html
+    section: "27.2.3 pg_stat_activity"
+    version: "PostgreSQL 17"
+    why: "Documents state, xact_start, state_change and backend_xmin, the columns used to find long transactions."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+A developer opens a database session in a terminal, types `BEGIN`, updates one customer row, and goes to lunch. By noon, the support tool that edits that customer hangs. By one o'clock, a deploy that adds a column is stuck, and every page that reads the table is stuck behind the deploy. Nothing is broken. One transaction is simply still open.
+
+This lesson shows what an open transaction costs and how to keep that cost small.
+
+## Where it fits
+
+The [optimistic locking lesson](/learn/4-databases/locking/optimistic-locking/) avoided holding locks while a user thinks. This lesson covers the general problem: any transaction that stays open longer than its work needs. The [next lesson](/learn/4-databases/locking/idempotent-writes/) shows how to retry safely when you split work into small pieces.
+
+<Figure caption="From short locks to the costs of long transactions" alt="Row and table locks lead to deadlocks, optimistic locking, and long transactions, which lead to idempotent writes.">
+
+```mermaid alt="Row and table locks lead to deadlocks, optimistic locking, and long transactions, which lead to idempotent writes."
+flowchart LR
+  L["Row and table locks"] --> D["Deadlocks"]
+  L --> O["Optimistic locking"]
+  L --> T["Long transactions<br/>(this lesson)"]
+  T --> I["Idempotent writes"]
+```
+
+<Fragment slot="guide">
+
+**Components.** Five boxes: locks, deadlocks, optimistic locking, long transactions, and idempotent writes.
+
+**How information moves.** Arrows point from a topic to the topic that builds on it.
+
+**What each step means.** Locks explain what a transaction holds. Long transactions are what happens when it holds them too long. Idempotent writes are the safety net for splitting work up.
+
+**Why it is drawn this way.** It shows this lesson as the cost side of locking.
+
+**Simplification.** Real systems mix all of these at once.
+
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Picture a shared whiteboard in an office. To change a number, you put your sticky note on it: "I am editing this." Others may read the board, but nobody else may change that number until you take your note off.
+
+Now you put your note on, then walk away to make a phone call that takes 20 minutes. Everyone who needs that number waits. A **transaction** works the same way. It is a group of statements that succeed or fail together. The sticky note is a **lock**. PostgreSQL takes the note off only when you finish with `COMMIT` (keep the changes) or `ROLLBACK` (throw them away).
+
+A **long transaction** is one that stays open much longer than its database work needs. The database is not slow. The transaction is just waiting for something else: a person, a network call, or a forgotten terminal.
+
+## Core explanation
+
+### Cost 1: row locks last until the end
+
+When a statement updates a row, PostgreSQL locks that row. The PostgreSQL manual says row-level locks are released at transaction end, like table-level locks. The lock does not end when the statement ends. If another transaction wants the same row, it waits until you commit or roll back.
+
+So the age of a transaction is also the time other writers might wait.
+
+### Cost 2: a table lock that blocks schema changes
+
+Even a plain `SELECT` takes a light **table-level lock** called `ACCESS SHARE`. It does not block other readers or writers. But it conflicts with the strongest lock, `ACCESS EXCLUSIVE`, which most `ALTER TABLE` commands need. So an old transaction that once read a table can make a schema change wait.
+
+It gets worse. While `ALTER TABLE` waits, new queries on that table line up behind it. We call that line the **lock queue**. A tiny migration then freezes the whole table, even though the migration needs only milliseconds.
+
+### Cost 3: old row versions that VACUUM cannot clean
+
+PostgreSQL does not overwrite a row on `UPDATE` or `DELETE`. It keeps the old version for transactions that may still need it. Later, `VACUUM` removes versions that no transaction can see. (The [MVCC lesson](/learn/4-databases/transactions/mvcc/) explains why, and the [VACUUM lesson](/learn/4-databases/transactions/vacuum-and-bloat/) explains the cleanup.)
+
+A long transaction keeps an old **snapshot**, its view of the data. VACUUM must keep every row version that snapshot might still read. Dead rows pile up and tables grow. This is **bloat**. The PostgreSQL manual notes that an open transaction prevents vacuuming away recently-dead tuples, even when it holds no significant locks.
+
+### Cost 4: a connection held
+
+Each open transaction lives in one database session, and each session uses one of a limited number of connection slots. A handler that opens a transaction and then waits on the network holds a slot while it does nothing.
+
+### The remedy in one sentence
+
+Keep transactions to database work only. Do slow things before `BEGIN` or after `COMMIT`, and run big jobs as many small transactions. Then add timeouts so a mistake costs seconds, not hours.
+
+## Diagrams and flows
+
+### Who waits for whom
+
+<Figure caption="One idle transaction freezes a table" alt="Session A reads orders and goes idle. Session B runs ALTER TABLE and waits for A. Session C reads orders and waits behind B. When A commits, B and then C run.">
+
+```mermaid alt="Session A reads orders and goes idle. Session B runs ALTER TABLE and waits for A. Session C reads orders and waits behind B. When A commits, B and then C run."
+sequenceDiagram
+  participant A as Session A (idle)
+  participant B as Session B (ALTER TABLE)
+  participant C as Session C (SELECT)
+  A->>A: BEGIN; SELECT from orders
+  B->>A: ALTER TABLE orders ... (needs ACCESS EXCLUSIVE)
+  Note over B: waits for A
+  C->>B: SELECT from orders
+  Note over C: waits behind B
+  A->>A: COMMIT
+  B->>B: ALTER finishes
+  C->>C: SELECT runs
+```
+
+<Fragment slot="guide">
+
+**Components.** Three sessions: A is idle inside a transaction, B wants to change the table, C wants to read it.
+
+**How information moves.** Time flows downward. Arrows show a session asking for a lock.
+
+**What each step means.** A's read lock blocks B. B's wait then blocks C. Commit by A releases B, then C.
+
+**Why it is drawn this way.** It shows that C is blocked by B, not by A directly.
+
+**Simplification.** Real queues can hold many sessions.
+
+</Fragment>
+</Figure>
+
+### The life of a session
+
+<Figure caption="Session states that matter here" alt="A session moves from idle to active when it runs a statement, to idle in transaction after BEGIN and a finished statement, and back to idle on COMMIT or ROLLBACK. A timeout can end an idle in transaction session.">
+
+```mermaid alt="A session moves from idle to active when it runs a statement, to idle in transaction after BEGIN and a finished statement, and back to idle on COMMIT or ROLLBACK. A timeout can end an idle in transaction session."
+stateDiagram-v2
+  [*] --> idle
+  idle --> active: statement arrives
+  active --> idle: statement done, no transaction
+  active --> idle_in_transaction: statement done inside BEGIN
+  idle_in_transaction --> active: next statement
+  idle_in_transaction --> idle: COMMIT or ROLLBACK
+  idle_in_transaction --> [*]: idle_in_transaction_session_timeout
+```
+
+<Fragment slot="guide">
+
+**Components.** Three states: idle, active, and idle in transaction.
+
+**How information moves.** Each arrow is an event that moves the session to another state.
+
+**What each step means.** The dangerous state is the one in the middle: the transaction is open and nothing is running.
+
+**Why it is drawn this way.** It shows the exits: send more work, finish, or get terminated by a timeout.
+
+**Simplification.** PostgreSQL has a few more states, such as `idle in transaction (aborted)`.
+
+</Fragment>
+</Figure>
+
+### Trace one blocked update
+
+<Stepper title="A blocked update, step by step">
+<Step title="1. A updates a row">
+
+**Predict before pressing Next:** Can B update the same row right now?
+
+```sql
+-- A
+BEGIN;
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;  -- <== you are here
+```
+
+| Item | State |
+|---|---|
+| Session A | **idle in transaction**, holds the row lock on id 1 |
+| Session B | not started |
+</Step>
+<Step title="2. B tries the same row">
+
+**Predict before pressing Next:** What does B see?
+
+```sql
+-- B
+UPDATE accounts SET balance = balance + 10 WHERE id = 1;  -- <== you are here
+```
+
+| Item | State |
+|---|---|
+| Session A | idle in transaction, holds the lock |
+| Session B | **active, waiting for A** (no error, no result) |
+</Step>
+<Step title="3. A commits">
+
+**Predict before pressing Next:** What happens to B?
+
+```sql
+-- A
+COMMIT;  -- <== you are here
+```
+
+| Item | State |
+|---|---|
+| Session A | idle, lock released |
+| Session B | **wakes up and runs its UPDATE** |
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All SQL output below comes from a real run on **PostgreSQL 17.12** using `psql`. The browser's built-in SQL cells use SQLite, so copy these examples into a PostgreSQL client. Several labs need **two sessions** (A and B), so open two terminals. Process IDs and exact times vary, so the queries print state and yes/no checks instead. The companion `examples.sql` has every lab in order. The Python output comes from the lesson verifier.
+
+Setup for labs 1, 3, 5 and 7:
+
+```sql title="00-setup.sql"
+CREATE TABLE accounts (id int PRIMARY KEY, owner text NOT NULL, balance int NOT NULL);
+INSERT INTO accounts VALUES (1, 'ana', 100), (2, 'ben', 100), (3, 'cy', 100);
+```
+
+### 1. Minimal: a lock waits for COMMIT
+
+Session A updates a row and stays open. Session B updates the same row. A third session looks at `pg_stat_activity`, the view that lists every session.
+
+```sql title="01-lock-wait.sql"
+-- Session A:  BEGIN; UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+-- Session B:  UPDATE accounts SET balance = balance + 10 WHERE id = 1;
+-- Session C:
+SELECT state, wait_event_type, wait_event, left(query, 52) AS query
+FROM pg_stat_activity
+WHERE datname = current_database() AND pid <> pg_backend_pid()
+ORDER BY backend_start;
+```
+
+```text title="PostgreSQL 17.12 output"
+        state        | wait_event_type |  wait_event   |                        query
+---------------------+-----------------+---------------+------------------------------------------------------
+ idle in transaction | Client          | ClientRead    | UPDATE accounts SET balance = balance - 10 WHERE id
+ active              | Lock            | transactionid | UPDATE accounts SET balance = balance + 10 WHERE id
+```
+
+**Execution flow.** Session A is `idle in transaction`: it waits for the client (`ClientRead`). Session B is `active` but waiting for a `Lock`. When A runs `COMMIT`, B finishes.
+
+**Common mistake.** Reading "active" as "working". B is not working. It is stuck.
+
+### 2. Intermediate: an old snapshot stops VACUUM
+
+Here A starts a `REPEATABLE READ` transaction and reads once. B deletes 9000 of 10000 rows and runs `VACUUM`. Autovacuum is off for this table so it cannot interfere.
+
+```sql title="02-vacuum.sql"
+CREATE TABLE events (id int PRIMARY KEY, payload text);
+INSERT INTO events SELECT g, repeat('x', 100) FROM generate_series(1, 10000) AS g;
+ALTER TABLE events SET (autovacuum_enabled = false);
+-- Session A:  BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM events;
+-- Session B:
+DELETE FROM events WHERE id <= 9000;
+VACUUM (VERBOSE) events;
+```
+
+```text title="PostgreSQL 17.12 output (main table lines only)"
+pages: 0 removed, 173 remain, 173 scanned (100.00% of total)
+tuples: 0 removed, 10000 remain, 9000 are dead but not yet removable
+```
+
+Now A runs `COMMIT`, and B runs `VACUUM (VERBOSE) events` again.
+
+```text title="PostgreSQL 17.12 output after A commits"
+pages: 0 removed, 173 remain, 173 scanned (100.00% of total)
+tuples: 9000 removed, 1000 remain, 0 are dead but not yet removable
+```
+
+**Execution flow.** A's snapshot predates the delete, so A could still read all 10000 rows. VACUUM must keep them. After the commit, nobody can see them, so VACUUM removes them.
+
+**Common mistake.** Blaming VACUUM. It ran correctly; a long transaction told it to keep the rows.
+
+### 3. Intermediate: a reader blocks an ALTER, and the ALTER blocks everyone
+
+```sql title="03-ddl-queue.sql"
+-- Session A:  BEGIN; SELECT count(*) FROM accounts;   (then stay idle)
+-- Session B:  ALTER TABLE accounts ADD COLUMN note text;
+-- Session C:  SELECT count(*) FROM accounts;
+-- Session D:
+SELECT state, wait_event_type AS wait_type,
+       cardinality(pg_blocking_pids(pid)) AS blockers, left(query, 38) AS query
+FROM pg_stat_activity
+WHERE datname = current_database() AND pid <> pg_backend_pid()
+ORDER BY backend_start;
+```
+
+```text title="PostgreSQL 17.12 output"
+        state        | wait_type | blockers |                 query
+---------------------+-----------+----------+----------------------------------------
+ idle in transaction | Client    |        0 | SELECT count(*) FROM accounts;
+ active              | Lock      |        1 | ALTER TABLE accounts ADD COLUMN note t
+ active              | Lock      |        1 | SELECT count(*) FROM accounts
+```
+
+**Execution flow.** The `SELECT` in A took a light lock that lasts until A ends. The `ALTER TABLE` needs a stronger lock, so it waits. The new `SELECT` in C waits too, even though a plain `SELECT` would normally never wait for A.
+
+**Common mistake.** Assuming a read-only session is harmless. Its transaction still holds a table lock.
+
+### 4. Advanced: timeouts end the problem for you
+
+```sql title="04-timeouts.sql"
+-- Session setting examples, each tried in its own psql session:
+SET idle_in_transaction_session_timeout = '2s';
+-- then: BEGIN; UPDATE accounts SET balance = balance WHERE id = 1;  (wait 3 seconds)
+
+SET lock_timeout = '500ms';
+-- then, while another session holds the row: UPDATE accounts SET balance = balance + 1 WHERE id = 1;
+
+SET transaction_timeout = '2s';   -- PostgreSQL 17 and later
+-- then: BEGIN; SELECT 1;  (wait 3 seconds)
+
+SET statement_timeout = '300ms';
+-- then: SELECT pg_sleep(2);
+```
+
+```text title="PostgreSQL 17.12 output (one block per setting, in order)"
+FATAL:  terminating connection due to idle-in-transaction timeout
+
+ERROR:  canceling statement due to lock timeout
+
+FATAL:  terminating connection due to transaction timeout
+
+ERROR:  canceling statement due to statement timeout
+```
+
+**Execution flow.** The idle and transaction timeouts end the whole session, so the transaction rolls back and its locks go away. The lock and statement timeouts cancel only the statement, and the transaction stays open (in an explicit transaction it becomes aborted). All four default to zero, which means no limit.
+
+**Common mistake.** Expecting `statement_timeout` to catch an idle transaction. It only measures statements, so it never sees time spent between them.
+
+### 5. Real world: find the old transactions
+
+```sql title="05-find-old.sql"
+SELECT state,
+       now() - xact_start > interval '2 seconds' AS txn_older_than_2s,
+       left(query, 45) AS last_query
+FROM pg_stat_activity
+WHERE state <> 'idle'
+  AND pid <> pg_backend_pid()
+  AND datname = current_database()
+ORDER BY xact_start;
+```
+
+```text title="PostgreSQL 17.12 output (with lab 1's two sessions open for 3 seconds)"
+        state        | txn_older_than_2s |                  last_query
+---------------------+-------------------+-----------------------------------------------
+ idle in transaction | t                 | UPDATE accounts SET balance = balance - 10 WH
+ active              | t                 | UPDATE accounts SET balance = balance + 10 WH
+```
+
+**Execution flow.** `xact_start` is when the current transaction began. Ordering by it lists the oldest transaction first. In production, use thresholds like 5 minutes instead of 2 seconds.
+
+**Common mistake.** Watching `query_start` instead. A session can run a quick query inside a transaction that began an hour ago.
+
+### 6. Real world: big jobs in small batches
+
+```sql title="06-batches.sql"
+CREATE TABLE jobs (id int PRIMARY KEY, done boolean NOT NULL DEFAULT false);
+INSERT INTO jobs SELECT g FROM generate_series(1, 1000) AS g;
+
+-- psql autocommit: each statement below is its own short transaction.
+UPDATE jobs SET done = true
+WHERE id IN (SELECT id FROM jobs WHERE NOT done ORDER BY id LIMIT 400);
+UPDATE jobs SET done = true
+WHERE id IN (SELECT id FROM jobs WHERE NOT done ORDER BY id LIMIT 400);
+UPDATE jobs SET done = true
+WHERE id IN (SELECT id FROM jobs WHERE NOT done ORDER BY id LIMIT 400);
+
+SELECT count(*) FILTER (WHERE done) AS done, count(*) FILTER (WHERE NOT done) AS left FROM jobs;
+DROP TABLE jobs;
+```
+
+```text title="PostgreSQL 17.12 output"
+CREATE TABLE
+INSERT 0 1000
+UPDATE 400
+UPDATE 400
+UPDATE 200
+ done | left
+------+------
+ 1000 |    0
+
+DROP TABLE
+```
+
+**Execution flow.** Each `UPDATE` locks at most 400 rows and commits on its own. If the job dies after the second batch, the first 800 rows stay done and a restart picks up the rest, because the `WHERE NOT done` filter skips finished rows.
+
+**Common mistake.** Putting the three updates between one `BEGIN` and `COMMIT`. That is the long transaction again.
+
+### 7. Debugging demonstration: find the blocker and end it
+
+```sql title="07-blockers.sql"
+SELECT blocked.state AS blocked_state,
+       left(blocked.query, 40) AS blocked_query,
+       blocker.state AS blocker_state,
+       left(blocker.query, 45) AS blocker_last_query
+FROM pg_stat_activity AS blocked
+CROSS JOIN LATERAL unnest(pg_blocking_pids(blocked.pid)) AS b(pid)
+JOIN pg_stat_activity AS blocker ON blocker.pid = b.pid;
+```
+
+```text title="PostgreSQL 17.12 output"
+ blocked_state |              blocked_query               |    blocker_state    |              blocker_last_query
+---------------+------------------------------------------+---------------------+-----------------------------------------------
+ active        | UPDATE accounts SET balance = balance +  | idle in transaction | UPDATE accounts SET balance = balance - 10 WH
+```
+
+`pg_blocking_pids(pid)` returns the sessions that block `pid`. The query pairs each waiting session with its blocker. As a last resort, you can end the blocker:
+
+```sql title="08-terminate.sql"
+SELECT pg_terminate_backend(b.pid) AS terminated
+FROM pg_stat_activity AS blocked
+CROSS JOIN LATERAL unnest(pg_blocking_pids(blocked.pid)) AS b(pid);
+```
+
+```text title="PostgreSQL 17.12 output"
+ terminated
+------------
+ t
+```
+
+The blocker's session gets `FATAL: terminating connection due to administrator command`, its uncommitted work rolls back, and the waiting `UPDATE` runs. In the lab, the final balance of account 1 was 110: A's `-10` was rolled back and B's `+10` was applied.
+
+**Common mistake.** Terminating without looking. The blocker's work is lost, so check its owner first when you can.
+
+### 8. Application boundary: keep the slow call outside the transaction
+
+This Python model counts how long the row lock is held in two designs. The durations are made-up milliseconds, so this is arithmetic, not a measurement.
+
+```python run title="lock_hold.py"
+# Simulated durations in milliseconds, not measured times.
+CLAIM, CARRIER_CALL, SAVE = 5, 800, 5
+
+
+def longest_hold(transactions: list[list[int]]) -> int:
+    """Each inner list holds the step durations of one transaction."""
+    return max(sum(steps) for steps in transactions)
+
+
+one_transaction = longest_hold([[CLAIM, CARRIER_CALL, SAVE]])
+call_outside = longest_hold([[CLAIM], [SAVE]])
+
+print("one transaction, longest lock hold:", one_transaction, "ms")
+print("API call outside, longest lock hold:", call_outside, "ms")
+print("hot row, one transaction:", 1000 // one_transaction, "order per second")
+print("hot row, split:", 1000 // call_outside, "orders per second")
+```
+
+```output
+one transaction, longest lock hold: 810 ms
+API call outside, longest lock hold: 5 ms
+hot row, one transaction: 1 order per second
+hot row, split: 200 orders per second
+```
+
+A row that every request touches can serve at most `1000 / hold time in ms` requests per second, because requests take the lock one at a time. The exercises ask you to fix a real handler this way.
+
+## Mental model
+
+> A transaction is a promise to hold things until you finish. The longer the promise, the more everyone else pays.
+
+This is a simplification. Short transactions still hold locks, and some work really needs one big transaction. Ask what the transaction is waiting for. If the answer is not the database, move that wait outside.
+
+## How it works underneath
+
+### Locks are tracked per transaction
+
+PostgreSQL records each lock against the transaction that took it, not the statement. That is why the wait event in lab 1 is `transactionid`: B is waiting for A's transaction to end. Ending the transaction is the only normal way to release the lock.
+
+### The snapshot sets the cleanup limit
+
+Each session with an open snapshot publishes the oldest transaction it may still need (`backend_xmin` in `pg_stat_activity`). VACUUM may remove a dead row only if it died before the oldest of these values. The `removable cutoff` line in `VACUUM VERBOSE` output reports the result. One old transaction therefore limits cleanup for every table in the database, not just the table it touched.
+
+A transaction at `READ COMMITTED`, the default, takes a fresh snapshot for each statement. It holds an old snapshot only while a statement runs. In lab 2 we used `REPEATABLE READ`, which keeps one snapshot for the whole transaction. At any level, the locks still last to the end.
+
+### The lock queue
+
+When a lock request conflicts with one already held, it waits in a queue. A later request must also wait if it conflicts with a request already waiting, not only with the lock that is held. That rule keeps `ALTER TABLE` from being starved by an endless stream of readers. The price is lab 3: the waiting `ALTER` makes new readers wait.
+
+<Callout type="deeper" title="Deeper dive: a safe migration pattern">
+Set `lock_timeout` in the migration session, for example `SET lock_timeout = '2s'`. If the `ALTER TABLE` cannot get its lock in two seconds, it fails and the queue clears. Retry a few seconds later. A failed attempt is much cheaper than a frozen table.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Only writes hold locks, so an open read is safe">
+A plain SELECT takes an ACCESS SHARE table lock that lasts until the transaction ends. It blocks ALTER TABLE, and that blocks everyone behind it. An open read also holds back VACUUM when it keeps a snapshot.
+</Callout>
+
+<Callout type="misconception" title="The lock ends when my statement ends">
+Locks last until COMMIT or ROLLBACK. A finished statement inside an open transaction still holds every lock it took.
+</Callout>
+
+<Callout type="misconception" title="Autovacuum will clean up, so long transactions do not affect size">
+Autovacuum runs, but it cannot remove rows an old snapshot might still read. Tables grow until the transaction ends.
+</Callout>
+
+<Callout type="misconception" title="statement_timeout protects me from forgotten transactions">
+It limits one statement. An idle open transaction runs no statement. Use idle_in_transaction_session_timeout for that, and transaction_timeout (PostgreSQL 17+) to cap the total.
+</Callout>
+
+<Callout type="misconception" title="A bigger connection limit fixes lock waits">
+More connections only means more sessions stuck in the same queue. Shorten the transaction that holds the lock.
+</Callout>
+
+<Callout type="still-confused" title="Still confused about why a reader blocks a schema change?">
+Think of a library shelf. Many people can browse it together. A librarian who wants to rearrange the whole shelf needs it empty, so she waits at the shelf and asks everyone to leave first. While she waits, new visitors are told to wait behind her. One reader who never leaves means the librarian waits forever, and so does everyone behind her. The idle transaction is that reader.
+</Callout>
+
+## In practice
+
+Start with where transactions begin. Web frameworks often open one for each request. Make sure nothing slow, such as an HTTP call, an email, or a file upload, runs between the first and last statement. If it must happen, move it outside, as in lab 8.
+
+Set timeouts as role defaults, so no one has to remember them:
+
+```sql
+ALTER ROLE app_web SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE app_web SET lock_timeout = '2s';
+ALTER ROLE app_web SET statement_timeout = '5s';
+```
+
+These apply to new sessions of that role. Use a different role for batch jobs, with a longer `statement_timeout`. The values here are examples; choose yours from your own slowest legitimate query.
+
+Watch for the signals: sessions in `idle in transaction`, an old `xact_start`, and growing dead-row counts. Alert when a transaction is older than a few minutes.
+
+An application that uses a connection pool should also make sure every code path ends the transaction, even when an exception occurs. A pooled connection returned with an open transaction keeps its locks while some other request uses it.
+
+**When not to split.** Two changes that must succeed together, such as moving money between accounts, belong in one transaction. Keep that transaction short. Do not split it to save time.
+
+## Design perspective
+
+| Choice | Benefit | Cost |
+|---|---|---|
+| One big transaction | All-or-nothing | Long locks, bloat, blocked deploys |
+| Many small transactions | Short locks, easy restarts | Partial progress; needs a safe re-run |
+| Claim, work outside, save | Short locks around slow work | Needs cleanup if the work fails |
+| Tight timeouts | Mistakes end quickly | Slow legitimate work fails; needs retries |
+
+<Figure caption="Decide where the slow step goes" alt="A decision flow: if a step does not need the database, run it outside the transaction. If it is a large job, split it into batches. Otherwise keep one short transaction and set timeouts.">
+
+```mermaid alt="A decision flow: if a step does not need the database, run it outside the transaction. If it is a large job, split it into batches. Otherwise keep one short transaction and set timeouts."
+flowchart TB
+  Q{"Does the step need the database?"} -->|no| O["Run it before BEGIN or after COMMIT"]
+  Q -->|yes| S{"Is it a large job?"}
+  S -->|yes| B["Many small committed batches"]
+  S -->|no| T["One short transaction plus timeouts"]
+```
+
+<Fragment slot="guide">
+
+**Components.** Two questions and three outcomes.
+
+**How information moves.** Start at the top question and follow the answer.
+
+**What each step means.** Slow non-database work leaves the transaction. Large database work is cut into batches. Small work stays in one short transaction.
+
+**Why it is drawn this way.** It turns the lesson into a review checklist.
+
+**Simplification.** Real code often needs two of these at once.
+
+</Fragment>
+</Figure>
+
+<Callout type="design" title="The design-review question">
+"For every transaction in this code, what is it waiting for besides the database?" If the answer is anything else, move that wait outside.
+</Callout>
+
+## Exercises
+
+Work from naming costs to designing limits. The two Python exercises run automated tests with fake database objects, so no database is needed.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms
+
+- **Transaction:** A group of statements that commit or roll back together.
+- **Idle in transaction:** An open transaction whose client is not sending work.
+- **Lock queue:** The line of waiting lock requests on one table.
+- **Snapshot:** A session's view of which row versions are visible.
+- **Dead row version:** An old row copy that no snapshot can see, waiting for VACUUM.
+- **Bloat:** Table size taken by dead row versions.
+
+### Syntax
+
+| Syntax | Use |
+|---|---|
+| `SET idle_in_transaction_session_timeout = '30s'` | End a session idle in a transaction too long |
+| `SET lock_timeout = '2s'` | Cancel a statement waiting too long for a lock |
+| `SET statement_timeout = '5s'` | Cancel a statement running too long |
+| `SET transaction_timeout = '60s'` | End a session whose transaction runs too long (PostgreSQL 17+) |
+| `SET LOCAL lock_timeout = '1s'` | Apply a setting only to the current transaction |
+| `pg_blocking_pids(pid)` | List the sessions blocking `pid` |
+| `pg_terminate_backend(pid)` | End a session; its open transaction rolls back |
+
+### Rules for reviews
+
+- No network call, email, file upload, or user wait between BEGIN and COMMIT.
+- Every code path, including errors, ends its transaction.
+- Large jobs commit in batches and are safe to run again.
+- Migrations set `lock_timeout` and retry.
+- Application roles have `idle_in_transaction_session_timeout`.
+- Alert on old `xact_start` and on `idle in transaction`.
+
+### Interview questions
+
+- **Why can a long read-only transaction hurt a database?** It keeps a snapshot that stops VACUUM, and it holds a table lock that can queue behind ALTER TABLE.
+- **Why does one stuck ALTER TABLE freeze a table?** New queries wait behind it in the lock queue.
+- **Which timeout ends an idle open transaction?** `idle_in_transaction_session_timeout`.
+- **How do you run a million-row update safely?** In small committed batches ordered by key, written so a restart can resume.
+
+### Connections
+
+[Row and table locks](/learn/4-databases/locking/row-and-table-locks/) explain the lock modes. [Deadlocks](/learn/4-databases/locking/deadlocks/) cover waits that can never end. [MVCC](/learn/4-databases/transactions/mvcc/) and [VACUUM and bloat](/learn/4-databases/transactions/vacuum-and-bloat/) explain the cleanup limit. [Idempotent writes](/learn/4-databases/locking/idempotent-writes/) make split work safe to retry. [Connection overhead](/learn/4-databases/query-performance/connection-overhead/) explains why held connections matter.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain the four costs of a long transaction using one example.
+- Diagnose a frozen table from `pg_stat_activity` output and choose a safe fix.
+- Choose timeouts for a web role and a batch role, and restructure a handler whose slow call sits inside a transaction.
+</Checkpoint>
+
+<MasteryChecklist />

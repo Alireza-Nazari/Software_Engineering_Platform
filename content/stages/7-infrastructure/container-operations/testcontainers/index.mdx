@@ -288,13 +288,15 @@ answers PING after waiting: True
 
 The port was open at once, yet the service was not ready. A real wait strategy asks a question the service can only answer when it works: a log line, an HTTP 200, a real query. The rule is to wait for the thing your tests will actually do.
 
+**The classic log-wait trap.** A log wait looks safe until the image prints the line twice. On the first start, the official `postgres` image runs a temporary server to create the database and the user, and that server logs `database system is ready to accept connections`. It then shuts down, and the real server starts and logs the same line again. A wait that stops at the first line releases your test while the temporary server is still about to disappear, so the first connection gets "connection refused" or "the database system is shutting down". There are two fixes. Wait for the line twice (only some strategies take a count, so check your version), or, better, check with a real query. That is why the `PostgresContainer` module does not watch the log: it runs a `psql` query inside the container until it succeeds. For your own image, prefer a check that does what your tests will do.
+
 ### Cleanup, and why `with` is not enough
 
 A `with` block or a `yield` fixture removes the container when your Python code finishes normally or raises. It cannot help when the test process is killed, for example by the CI system's timeout or `kill -9`. No Python code runs after that, so the container would live on and eat memory.
 
 Testcontainers handles this with a helper container called **Ryuk**, the reaper. The library starts it the first time you start a container. In testcontainers-python 4.15.0 the default image is `testcontainers/ryuk:0.8.1`. Here is how it works, according to the moby-ryuk README:
 
-1. Your test process connects to Ryuk over TCP (port 8080 inside the reaper) and sends label filters, such as `label=testing.sessionid=abc`.
+1. Your test process connects to Ryuk over TCP (port 8080 inside the reaper) and sends label filters, such as `label=org.testcontainers.session-id=abc`.
 2. The library puts those labels on every container, network and volume it creates.
 3. Ryuk watches the connection. When the last connection closes, it waits for a grace period (10 seconds by default) and removes every resource that carries the registered labels.
 
@@ -505,11 +507,11 @@ The library starts Ryuk, registers its labels, then starts Postgres with those l
 <Step title="3. The wait: started, not ready">
 
 ```text
-t = 0.0 s   container running, connection refused
-t = 1.8 s   log line "ready to accept connections"
+t = 0.0 s   container running, the psql query fails
+t = 1.8 s   the psql query succeeds -> ready
 ```
 
-The library polls the wait strategy. The first test does not begin until it passes, or a timeout raises an error that names the strategy.
+The library polls the wait strategy. For `PostgresContainer` the check is a `psql` query run inside the container, not a log line, because Postgres prints its "ready" line twice on first start (see the box in "Started is not ready"). The first test does not begin until the check passes, or a timeout raises an error that names the strategy.
 </Step>
 <Step title="4. Tests run against a real database">
 
@@ -532,11 +534,11 @@ Two safety layers: your fixture, then the reaper. Either one leaves the machine 
 
 ## Code laboratory
 
-The macOS examples ran on macOS with Python 3.13.1. This machine has no Docker, so code that starts a real container is shown without output and labeled. Every example that prints output was really run.
+**What was verified, in one place.** There is no Docker or Colima on the machine where this lesson was written. These were run for real: `ports.py`, `notready.py`, `mini_reaper.py` with `crashing_tests.py`, the `DockerException` text, and the skip hook in example 4 (it was run with Docker absent and skipped cleanly). Everything that starts a real container, meaning examples 1 to 3, the `docker ps` and `docker inspect` output, and the debugging checklist, is **documented but not run against a live engine**. The API names were checked against the testcontainers 4.15.0 package, but the printed output of Docker-backed code in this lesson is illustrative and labeled that way. If you have Docker, run examples 1 to 3 and compare.
 
 ### 1. Minimal: a fixture with a real wait
 
-**Lead-in.** This is the smallest useful Postgres fixture. It needs Docker.
+**Lead-in.** The smallest useful Postgres fixture. It needs Docker.
 
 ```python title="tests/conftest.py (needs Docker; not run here)"
 import pytest
@@ -549,48 +551,195 @@ def postgres_url():
         yield pg.get_connection_url()
 ```
 
-**Execution flow.** Entering `with` starts the container and waits until Postgres answers. `get_connection_url()` builds a URL with the mapped port. After the last test, leaving the block stops the container.
+**Execution flow.** Entering `with` starts the container and waits until Postgres answers a `psql` query. `get_connection_url()` builds a URL with the mapped port. After the last test, leaving the block stops the container.
 
-**Note: a labeled simplification.** The module chooses its own wait strategy. For a generic image you attach one with `.waiting_for(...)`, as in the first example.
+**Note: a labeled simplification.** The module chooses its own wait strategy. For a generic image you attach one with `.waiting_for(...)`, as in the first example of the lesson.
 
-### 2. Intermediate: a reaper that survives a crash
+### 2. Intermediate: a shared database with a per-test reset
 
-**Lead-in.** The toy reaper above. Run it with `python3 -u crashing_tests.py` and compare the file list before and after the crash.
+**Lead-in.** One container for the whole session is fast, but tests then see each other's rows. This fixture creates the schema once and rolls back every test's work.
 
-**Execution flow.** The client registers a label, creates a file named with that label, and is then killed. The reaper sees the connection close, waits the grace period and deletes the matching file.
+```python title="tests/conftest.py (needs Docker; not run here)"
+import pytest
+import sqlalchemy as sa
+from testcontainers.community.postgres import PostgresContainer
 
-**Note: a labeled simplification.** Real Ryuk filters Docker resources by label and retries removals. The toy filters file names by prefix.
 
-### 3. Intermediate: wait for readiness yourself
+@pytest.fixture(scope="session")
+def engine():
+    with PostgresContainer("postgres:16", driver="psycopg") as pg:
+        engine = sa.create_engine(pg.get_connection_url())
+        with engine.begin() as c:                      # schema: once per session
+            c.execute(sa.text("create table orders (id serial primary key, item text not null)"))
+        yield engine
+        engine.dispose()
 
-**Lead-in.** The `notready.py` demo above, as a pattern. Replace `answers_ping` with your service's real check, and put a deadline around the loop so a broken service fails the test instead of hanging it.
 
-### 4. Real world: Testcontainers or CI service containers
+@pytest.fixture
+def conn(engine):
+    """A connection inside a transaction that is rolled back after the test."""
+    with engine.connect() as c:
+        tx = c.begin()
+        yield c
+        tx.rollback()
+
+
+@pytest.fixture
+def clean_db(engine):
+    """Alternative for code that commits by itself: empty the tables before the test."""
+    with engine.begin() as c:
+        c.execute(sa.text("truncate orders restart identity"))
+```
+
+```python title="tests/test_orders.py (needs Docker; not run here)"
+import sqlalchemy as sa
+
+
+def count(conn):
+    return conn.execute(sa.text("select count(*) from orders")).scalar_one()
+
+
+def test_first_insert(conn):
+    conn.execute(sa.text("insert into orders (item) values ('book')"))
+    assert count(conn) == 1
+
+
+def test_second_test_starts_empty(conn):
+    assert count(conn) == 0          # the first test's row was rolled back
+```
+
+**Execution flow.** The container and schema exist once. Each test gets a connection in an open transaction, so its inserts are invisible to the next test after `rollback()`. The test order does not matter.
+
+**Note: a labeled simplification.** Rollback only works when the code under test uses the connection you hand it and does not call `commit()` itself. If it does, use `clean_db` (TRUNCATE) instead. TRUNCATE is slower but cannot be bypassed.
+
+### 3. Advanced: two containers on a network
+
+**Lead-in.** An app container must reach a database container. This is the host-port versus alias-port rule from the callout above, in code.
+
+```python title="tests/test_network.py (needs Docker; not run here)"
+import sqlalchemy as sa
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.network import Network
+from testcontainers.community.postgres import PostgresContainer
+
+
+def test_alias_and_real_port():
+    with Network() as net:
+        db = (
+            PostgresContainer("postgres:16", username="app", password="secret", dbname="shop", driver="psycopg")
+            .with_network(net)
+            .with_network_aliases("db")                 # other containers say "db"
+        )
+        # A stand-in "app": a container that only has the psql client and stays alive.
+        app = (
+            DockerContainer("postgres:16")
+            .with_env("PGPASSWORD", "secret")
+            .with_command("sleep 300")
+            .with_network(net)
+        )
+        with db, app:
+            # 1) From a container: alias + the REAL container port (5432).
+            code, out = app.exec(["psql", "-h", "db", "-p", "5432", "-U", "app", "-d", "shop", "-tAc", "select 1"])
+            assert code == 0 and out.decode().strip() == "1"
+
+            # 2) From the test process: host + the MAPPED port. The alias does not resolve here.
+            #    get_connection_url() already contains the host and the mapped port.
+            engine = sa.create_engine(db.get_connection_url())
+            with engine.connect() as c:
+                assert c.execute(sa.text("select 1")).scalar_one() == 1
+            engine.dispose()
+```
+
+**Execution flow.** `Network()` creates a Docker network that Testcontainers also labels for Ryuk. Both containers join it. The name `db` resolves only inside that network, and only the real port 5432 is open there. The test process is outside the network, so it uses `get_exposed_port(5432)`.
+
+**Note: a labeled simplification.** The stand-in app is just a `psql` client. If you swap the two rules, you get `could not translate host name "db"` from the host, or `connection refused` on the random port from a container.
+
+### 4. Real world: skip container tests cleanly when Docker is missing
+
+**Lead-in.** A new teammate without Docker should see "skipped: Docker not available", not a wall of `DockerException` tracebacks. A marker plus one hook does it.
+
+```python title="conftest.py"
+import shutil
+import subprocess
+
+import pytest
+
+
+def docker_is_available() -> bool:
+    """True only if the docker CLI exists and `docker info` succeeds (the engine answers)."""
+    if shutil.which("docker") is None:
+        return False
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "container: needs a running Docker engine (Testcontainers)")
+
+
+def pytest_collection_modifyitems(config, items):
+    marked = [item for item in items if "container" in item.keywords]
+    if not marked or docker_is_available():          # run `docker info` at most once, and only if needed
+        return
+    skip = pytest.mark.skip(reason="Docker not available: container tests skipped")
+    for item in marked:
+        item.add_marker(skip)
+```
+
+```python title="tests/test_marker_demo.py"
+import pytest
+
+
+@pytest.mark.container
+def test_needs_docker():
+    raise AssertionError("never reached when Docker is down")
+
+
+def test_plain_logic():
+    assert 2 + 2 == 4
+```
+
+```text title="python3 -m pytest -v -rs (Docker absent; pytest 9.2.0, Python 3.13.1)"
+tests/test_marker_demo.py::test_needs_docker SKIPPED (Docker not ava...) [ 50%]
+tests/test_marker_demo.py::test_plain_logic PASSED                       [100%]
+SKIPPED [1] tests/test_marker_demo.py:4: Docker not available: container tests skipped
+========================= 1 passed, 1 skipped in 0.04s =========================
+```
+
+**Execution flow.** After collection, the hook finds tests carrying the `container` marker. If `docker info` fails, it adds a skip marker to each. Plain tests are untouched. In CI you want the opposite, a hard failure, so gate the hook on an environment variable such as `CI` if a silent skip would hide a broken runner.
+
+### 5. Real world: Testcontainers or CI service containers
 
 **Lead-in.** On GitHub Actions a workflow can declare services with the `services` keyword. GitHub creates each service container for the job and destroys it when the job ends. Compare the two ways to get Postgres into CI:
 
 | Question | Testcontainers | CI service container |
 |---|---|---|
-| Where is the database defined? | In test code | In the workflow file |
-| Does it run locally the same way? | Yes, same code | No, you start your own locally |
-| Port | Random, read at run time | You map it in the workflow (`ports`) |
+| Where is the database defined? | In test code, next to the tests that use it | In the workflow file (YAML), away from the tests |
+| Does it run locally the same way? | Yes, the same code on a laptop and in CI | No, locally you start your own copy, so the two can drift |
+| Port | Random host port, read from the container object | Fixed (`5432:5432`) or random (`- 5432`, read from `job.services.<id>.ports`) |
 | Who cleans up? | The fixture and Ryuk | The CI job |
 | Needs Docker on the runner | Yes | Yes |
 | Best when | One test suite needs different images or per-test isolation | Every job needs the same one or two services |
+
+Both options can use a fixed or a random port, so that is not the difference. The real differences are where the definition lives and whether local runs match CI.
 
 The Stage 7 lesson on [matrix builds and service containers](/learn/7-infrastructure/github-actions/matrix-and-service-containers/) covers the second column.
 
 **Note.** Inside CI, the test process must reach Docker. If your tests run inside a container, mount the Docker socket or set `DOCKER_HOST`, as the testcontainers-python docs describe. Some locked-down CI systems cannot start Ryuk; the library then offers `TESTCONTAINERS_RYUK_DISABLED` and `TESTCONTAINERS_RYUK_PRIVILEGED`. Disable Ryuk only when the CI system already removes leftover containers itself.
 
-### 5. Debugging demonstration
+### 6. Debugging demonstration
 
-**Lead-in.** A checklist for "my Testcontainers tests fail". These steps need Docker and were not run here.
+**Lead-in.** A checklist for "my Testcontainers tests fail". These steps need Docker and were not run against a live engine here.
 
 1. `docker info`. If it fails, the engine is down or the socket path is wrong. That is the `DockerException` seen earlier.
 2. `docker ps` while the tests run. You should see the database and the Ryuk container, each with a random host port.
 3. First test fails, later tests pass: the wait strategy is too weak. Use a log message, an HTTP check or the module's default instead of a port check.
 4. A container is left over after a crash: check whether Ryuk was disabled or could not start.
 5. Works on your laptop, fails in CI: check the Docker socket mount, image pull limits and the runner's CPU, which makes slow startup show up as timeouts.
+
+The copyable commands for these steps are in "In practice" below.
 
 ### Alternative implementations
 
@@ -608,6 +757,8 @@ The Stage 7 lesson on [matrix builds and service containers](/learn/7-infrastruc
 
 Three questions test your understanding. Where does the test get the port? From the engine, at run time. How does the test know the service is ready? A wait strategy that asks a real question. Who removes the container if the test is killed? Ryuk.
 
+**Where the hotel analogy breaks.** A hotel cleans room by room, soon after each guest leaves. Ryuk does not work per guest. It cleans by label, and only after the whole test process has disconnected plus a grace period (10 seconds by default). During a run, nothing is cleaned up for you except what your own fixtures stop. Also, a hotel room is a place you walk into, but a container is a process that Docker reaches through a mapped port, and your test never "enters" it.
+
 This is a simplification: Testcontainers does not make tests fast. It makes them honest and repeatable. Speed comes from your scope and reset choices.
 
 ## How it works underneath
@@ -615,6 +766,14 @@ This is a simplification: Testcontainers does not make tests fast. It makes them
 **A Docker API client.** The library calls the Docker engine's HTTP API, usually over a Unix socket. "Start a container" means a create call and a start call. "Publish a port" means asking for a host port to be chosen.
 
 **Labels.** Every resource the library creates carries labels, including a session id. Labels are the only link between "what I created" and "what Ryuk may delete". That keeps the reaper from touching your other containers.
+
+You can see the labels on a running test container with `docker inspect`. This is the documented shape, not output captured on this machine, and the id is made up:
+
+```text title="docker inspect <container> --format '{{json .Config.Labels}}' (illustrative, not run here)"
+{"org.testcontainers":"true","org.testcontainers.session-id":"3f1c9a52b7e84d0a9c6e1d2f4b8a7c01"}
+```
+
+Every container started in one test run shares the same session id. That id is what the library sends to Ryuk. Labels set by the image itself may appear next to these.
 
 **Ryuk.** The reaper is itself a container. It needs access to the Docker socket to delete things, which is why some CI systems restrict it. It removes resources a grace period after the last client connection closes. The moby-ryuk README documents the default as 10 seconds, set by `RYUK_RECONNECTION_TIMEOUT`.
 
@@ -624,6 +783,10 @@ This is a simplification: Testcontainers does not make tests fast. It makes them
 
 <Callout type="misconception" title="A running container is a ready service">
 Running means the main process started. The service may still be loading. Waiting for the port is better than nothing, but a log line, an HTTP check or a real query is better still.
+</Callout>
+
+<Callout type="misconception" title="Postgres prints its ready line once, so a log wait is safe">
+The official image prints `database system is ready to accept connections` twice on first start: once for the temporary init server and once for the real one. A log wait that accepts the first line releases the test too early. Wait for the line twice, or use a real query, which is what `PostgresContainer` does.
 </Callout>
 
 <Callout type="misconception" title="The with block guarantees cleanup">
@@ -651,6 +814,23 @@ Forget Docker for a moment. You book a hotel room (the image). You get a random 
 - **Skip cleanly.** Mark container tests so they can be skipped when Docker is absent, or run them in a separate CI job.
 - **Parallel runs.** Random ports and per-run labels make parallel jobs safe on one machine.
 - **Other engines.** Colima, OrbStack and Podman can work when they expose a Docker-compatible socket. Check the library's documentation for the settings your engine needs.
+- **When not to bother.** Pure logic, a tiny script with no real dependency, or a team where nobody can run Docker: use plain unit tests, a fake, or CI service containers instead. Testcontainers pays off when the real dependency's behavior is what you are testing.
+
+Copyable commands. Each line is explained after the block. They were not run against a live engine here.
+
+```bash title="shell (needs Docker)"
+docker info
+docker ps --filter label=org.testcontainers=true
+export DOCKER_HOST=unix:///var/run/docker.sock
+export TESTCONTAINERS_RYUK_DISABLED=true
+```
+
+- `docker info` asks the engine for its details. If it errors, the engine is down or unreachable, which is the cause of the `DockerException`.
+- `docker ps --filter label=org.testcontainers=true` lists only containers that Testcontainers created, including Ryuk. Run it after a crash to find leftovers.
+- `export DOCKER_HOST=...` tells the library which socket to use when it is not the default. Colima and Podman use a different path. Use this when the engine is remote or in a non-standard place.
+- `export TESTCONTAINERS_RYUK_DISABLED=true` turns the reaper off. In CI, set it only if the runner is thrown away after each job, so leftovers do not matter.
+
+**Security note.** Access to the Docker socket is effectively root on the host: anyone who can start containers can mount the host filesystem into one. Ryuk mounts the socket so it can delete resources, so it has that power too. Do not expose the socket to untrusted code, and prefer a throwaway CI runner.
 
 ## Design perspective
 
@@ -660,6 +840,35 @@ Forget Docker for a moment. You book a hotel room (the image). You get a random 
 | Per test vs per session | tests change schema or must be isolated | tests only read, or can reset data cheaply |
 | Testcontainers vs Compose | different tests need different images | a fixed stack is shared by many tools |
 | Testcontainers vs CI services | you want identical local and CI behavior | CI only needs one fixed service |
+
+<DecisionTree
+  title="Where should this test's dependency come from?"
+  root={{
+    question: 'Does the test depend on how the real service behaves (SQL rules, constraints, queue semantics)?',
+    options: [
+      { label: 'No, pure logic', next: { answer: 'Use a fake or no dependency', why: 'A plain unit test is faster and easier to debug. A container adds nothing here.' } },
+      {
+        label: 'Yes',
+        next: {
+          question: 'Does every developer machine have a Docker-compatible engine?',
+          options: [
+            { label: 'No', next: { answer: 'Use CI service containers', why: 'The workflow file defines the service and the CI job cleans it up. Local runs may drift, so keep a documented way to start the same service.', lesson: 's7/github-actions/matrix-and-service-containers' } },
+            {
+              label: 'Yes',
+              next: {
+                question: 'Do different tests need different images or per-test isolation?',
+                options: [
+                  { label: 'Yes', next: { answer: 'Use Testcontainers', why: 'The test code starts exactly the images it needs on random ports, and Ryuk cleans up after a crash.', lesson: 's5/integration-testing/testcontainers-and-compose' } },
+                  { label: 'No, one fixed stack shared by many tools', next: { answer: 'Use Docker Compose', why: 'One YAML file everyone already knows. Starting, ports and cleanup are your job.', lesson: 's5/integration-testing/testcontainers-and-compose' } },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ],
+  }}
+/>
 
 **Trade-offs.** You get realism and isolation, and you pay with Docker on every machine, slower startup and image downloads.
 

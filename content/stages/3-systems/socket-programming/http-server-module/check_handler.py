@@ -14,8 +14,51 @@ class QuietHandler(GreetingHandler):
         pass
 
 
+def check_one_connection(client: HTTPConnection) -> None:
+    """Send GET, HEAD, GET on one client and prove it reused one socket."""
+    requests = [
+        ("GET", "/hello", "café\n".encode("utf-8"), "6"),
+        ("HEAD", "/hello", b"", "6"),
+        ("GET", "/health?probe=1", b"ok\n", "3"),
+    ]
+    first_socket = None
+    for method, path, expected_body, expected_length in requests:
+        client.request(method, path)  # Opens the socket on the first call.
+        if first_socket is None:
+            first_socket = client.sock
+        # The same socket object means the connection stayed open.
+        assert client.sock is first_socket, "Connection was replaced"
+        response = client.getresponse()
+        body = response.read()
+        assert response.status == 200
+        assert response.version == 11
+        assert body == expected_body
+        assert response.getheader("Content-Length") == expected_length
+        print(method, path, response.status, expected_length, repr(body))
+
+
+def check_error_responses(client: HTTPConnection) -> None:
+    """Check 404 and 501 lengths, then HEAD for the same missing path."""
+    get_length = ""
+    for method, path, status in [("GET", "/missing", 404), ("POST", "/hello", 501)]:
+        client.request(method, path)
+        response = client.getresponse()
+        body = response.read()
+        assert response.status == status
+        assert int(response.getheader("Content-Length", "0")) == len(body)
+        if status == 404:
+            get_length = str(len(body))
+        print(method, path, status)
+    client.request("HEAD", "/missing")
+    response = client.getresponse()
+    assert response.status == 404
+    assert response.read() == b""
+    assert response.getheader("Content-Length") == get_length
+    print("HEAD /missing 404 with matching GET length")
+
+
 def check_head_on_wire(port: int) -> None:
-    # HTTPResponse.read() hides HEAD bodies. Inspect the received bytes too.
+    """Read raw bytes: HTTPResponse.read() hides an illegal HEAD body."""
     with create_connection(("127.0.0.1", port), timeout=3) as connection:
         connection.sendall(
             b"HEAD /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -36,41 +79,8 @@ def main() -> None:
         worker.start()
         client = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
         try:
-            checks = [
-                ("GET", "/hello", 200, "café\n".encode("utf-8"), "6"),
-                ("HEAD", "/hello", 200, b"", "6"),
-                ("GET", "/health?probe=1", 200, b"ok\n", "3"),
-                ("GET", "/missing", 404, None, None),
-                ("POST", "/hello", 501, None, None),
-            ]
-            persistent_socket = None
-            missing_length = ""
-            for method, path, status, expected_body, expected_length in checks:
-                client.request(method, path)
-                if expected_body is not None:
-                    if persistent_socket is None:
-                        persistent_socket = client.sock
-                    assert client.sock is persistent_socket, "Connection was replaced"
-                response = client.getresponse()
-                body = response.read()
-                assert response.status == status
-                assert response.version == 11
-                if expected_body is not None:
-                    assert body == expected_body
-                    assert response.getheader("Content-Length") == expected_length
-                    print(method, path, status, expected_length, repr(body))
-                else:
-                    assert int(response.getheader("Content-Length", "0")) == len(body)
-                    if status == 404:
-                        missing_length = str(len(body))
-                    print(method, path, status)
-            client.request("HEAD", "/missing")
-            response = client.getresponse()
-            assert response.status == 404
-            assert response.read() == b""
-            assert response.getheader("Content-Length") == missing_length
-            print("HEAD /missing 404 with matching GET length")
-            client.close()
+            check_one_connection(client)
+            check_error_responses(client)
             check_head_on_wire(server.server_port)
         finally:
             client.close()

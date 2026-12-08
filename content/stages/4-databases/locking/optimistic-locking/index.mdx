@@ -1,0 +1,626 @@
+---
+id: s4/locking/optimistic-locking
+code: "4.10.04"
+title: "Optimistic locking with version columns"
+description: "Add a version column, write guarded UPDATE statements, detect lost updates by checking the affected row count, and decide when to retry, ask the user or use a lock instead."
+stage: 4
+module: locking
+slug: optimistic-locking
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S4-M02-I049]
+prerequisites: [s4/locking/deadlocks]
+related: [s4/locking/row-and-table-locks, s4/locking/for-update-skip-locked-advisory, s4/transactions/repeatable-read]
+usedLater:
+  - s4/locking/long-transactions
+  - s4/locking/idempotent-writes
+forwardRefs:
+  - s4/locking/long-transactions
+  - s4/locking/idempotent-writes
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [locking, optimistic-locking, version-column, lost-update, concurrency, postgresql, etag]
+objectives:
+  - "Explain how a read-modify-write cycle loses an update, and why a plain UPDATE cannot notice it."
+  - "Write a guarded UPDATE that checks and bumps a version column in one statement, and detect a conflict from the affected row count."
+  - "Implement a bounded retry loop that re-reads, re-applies the change and gives up cleanly."
+  - "Map the same idea onto HTTP with ETag and If-Match, and onto ORMs with a version attribute."
+  - "Choose between optimistic locking and row locks for a given workload."
+mastery:
+  recognize:
+    - "Spot a read-then-UPDATE sequence that has no version check and can lose an update."
+  explain:
+    - "Explain why the guarded UPDATE is safe under READ COMMITTED even when two clients write at the same instant."
+  implement:
+    - "Write a save function that returns false on a stale version, and a retry wrapper around it."
+  debug:
+    - "Find the missing `AND version = ...` or the forgotten version bump that makes a conflict go unnoticed."
+  design:
+    - "Design a conflict policy (auto-retry, merge, or show the user both versions) for an editing feature."
+  evaluate:
+    - "Judge from conflict rate and cost of redoing work whether optimistic or pessimistic locking fits a table."
+references:
+  - title: "PostgreSQL 16 Documentation: Transaction Isolation, Read Committed Isolation Level"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED
+    section: "13.2.1 Read Committed Isolation Level"
+    version: "PostgreSQL 16"
+    why: "States exactly what a blocked UPDATE does after the other transaction commits: it re-checks the WHERE clause against the new row version. The guarded UPDATE depends on this rule."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Optimistic Offline Lock"
+    author: Martin Fowler
+    type: article
+    url: https://martinfowler.com/eaaCatalog/optimisticOfflineLock.html
+    section: "Whole page (pattern from Patterns of Enterprise Application Architecture)"
+    version: "2003 pattern catalog entry"
+    why: "The classic name and description of the pattern: check for conflicting changes before commit, and assume conflicts are uncommon."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "RFC 9110: HTTP Semantics"
+    author: IETF (Fielding, Nottingham, Reschke, editors)
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc9110.html
+    section: "13.1.1 If-Match and 15.5.13 412 Precondition Failed"
+    version: "RFC 9110, June 2022"
+    why: "The standard way to carry a version over HTTP: the client sends the ETag it saw in If-Match, and the server answers 412 when it no longer matches."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "SQLAlchemy 2.0: Configuring a Version Counter"
+    author: SQLAlchemy authors
+    type: docs
+    url: https://docs.sqlalchemy.org/en/20/orm/versioning.html
+    section: "version_id_col and StaleDataError"
+    version: "SQLAlchemy 2.0"
+    why: "A real ORM implementation of the same technique: UPDATE ... WHERE id = ? AND version_id = ?, and an error when no row matches."
+    free: true
+    offline: true
+    license: "MIT"
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+Two people open the same product page in an admin tool. Alice raises the price. Bob, who loaded the page a minute earlier, fixes the name and clicks Save. The tool writes back every field it showed Bob, including the old price. Alice's change is gone, and nobody gets an error. This is a **lost update**. It is hard to catch because each write is valid on its own, and no test that uses one user at a time will ever show it.
+
+**Optimistic locking** fixes this without holding any database lock while people think or type. You add a counter to the row. A write succeeds only if the counter still has the value you read. If it does not, you find out immediately and decide what to do.
+
+## Where it fits
+
+You already know the [isolation levels](/learn/4-databases/transactions/repeatable-read/) and the [row-level locks](/learn/4-databases/locking/row-and-table-locks/) that make writers wait for each other. You saw how waiting can end in a [deadlock](/learn/4-databases/locking/deadlocks/). Optimistic locking takes the opposite approach: nobody waits, and a stale writer is told "no" instead.
+
+```mermaid caption="Optimistic locking in the locking module" alt="Flowchart, top to bottom. Row and table locks lead to SELECT FOR UPDATE, which leads to deadlocks, which leads to this lesson, optimistic locking. This lesson leads to long transactions and idempotent writes."
+flowchart TB
+  RL["Row and table locks"] -->|writers wait| FU["SELECT FOR UPDATE"]
+  FU -->|waiting can cycle| DL["Deadlocks"]
+  DL -->|avoid waiting entirely| OL["Optimistic locking (this lesson)"]
+  OL -->|why long transactions hurt| LT["Long transactions"]
+  OL -->|safe retries| IW["Idempotent writes"]
+```
+
+Two later lessons build on this one: [long transactions](/learn/4-databases/locking/long-transactions/) explain why holding a lock across a user's think time is costly, and [idempotent writes](/learn/4-databases/locking/idempotent-writes/) cover making retries safe.
+
+## Intuitive explanation
+
+Picture a shared recipe card pinned to a board. The card has a small number in the corner: "edition 7".
+
+You copy the card to your notebook and write down "edition 7". You go home, change the sugar amount, and come back. Before you replace the card, you check the corner. If it still says "edition 7", nobody touched it. You pin your new card and write "edition 8" in the corner. If it says "edition 8", someone else replaced it while you were away. You do not pin your card. You read their version and redo your change on top of it.
+
+The card is the row. The edition number is the **version column**. Checking the corner and replacing the card must happen as one step, so nobody can slip in between. In a database, that one step is a single `UPDATE` statement:
+
+```sql
+UPDATE products
+SET    price_cents = 2700, version = version + 1
+WHERE  id = 1 AND version = 7;
+```
+
+If the row is still at version 7, one row changes. If not, zero rows change. The database tells you how many rows it changed, and that number is your answer.
+
+## Core explanation
+
+**Lost update.** Two transactions read the same row, each computes a new value, and each writes it back. The second write overwrites the first, because it was based on data that was already out of date.
+
+**Pessimistic locking** prevents this by blocking: `SELECT ... FOR UPDATE` locks the row, and everyone else waits until you commit. **Optimistic locking** assumes conflicts are rare. It lets everyone read and work freely, and checks at write time whether the row changed.
+
+The technique has four parts.
+
+1. Add a column `version integer NOT NULL DEFAULT 1`.
+2. Read the row, including its version. Remember the version as `seen_version`.
+3. Write with a guard. Put `AND version = seen_version` in the `WHERE` clause, and `version = version + 1` in the `SET` clause. Both live in the same statement.
+4. Check the number of affected rows. One means success. Zero means a conflict: someone changed (or deleted) the row after you read it.
+
+| | Wrong way | Right way |
+|---|---|---|
+| Write | `UPDATE products SET name = ?, price_cents = ? WHERE id = ?` | `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?` |
+| After the write | Assume it worked | Check the affected row count |
+| Version bump | Client computes `seen_version + 1` and sends it | Database computes `version = version + 1` |
+
+The wrong-way write overwrites whatever is there. The right-way write only changes the row you actually read.
+
+> A guarded UPDATE turns "I hope nobody changed this" into a question the database answers for you: did exactly one row match?
+
+## Diagrams and flows
+
+The first diagram is the failure. Both clients read version 1. Alice writes first and wins. Bob's write finds no row with version 1.
+
+```mermaid caption="Two clients, one row: the second writer is rejected" alt="Sequence diagram with participants Alice, Bob and the database. Alice and Bob both read the row at version 1. Alice sends an UPDATE with version equals 1, and the database answers UPDATE 1. Bob sends an UPDATE with version equals 1, and the database answers UPDATE 0. Bob then re-reads and sees version 2."
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  participant DB as Database
+  A->>DB: SELECT (sees version 1)
+  B->>DB: SELECT (sees version 1)
+  A->>DB: UPDATE ... WHERE version = 1
+  DB-->>A: UPDATE 1 (row is now version 2)
+  B->>DB: UPDATE ... WHERE version = 1
+  DB-->>B: UPDATE 0 (no row has version 1)
+  B->>DB: SELECT (sees version 2)
+```
+
+Read it top to bottom: the two SELECT lines happen first, then the writes race, and only the first one matches.
+
+The table below shows the row after each step.
+
+| Step | price_cents | version | Rows changed |
+|---|---|---|---|
+| start | 2500 | 1 | none |
+| Alice UPDATE (version = 1) | 2700 | 2 | 1 |
+| Bob UPDATE (version = 1) | 2700 | 2 | 0 |
+
+The version only goes up, and only through a successful write. Bob's write matched no row, so his edit was not saved and the row was not damaged. The last column is the signal your code reads.
+
+The second diagram is what a careful client does after a conflict.
+
+```mermaid caption="The retry loop" alt="Flowchart, top to bottom. Read row and version. Apply the change. Run the guarded update. If one row changed, done. If zero rows changed, check the attempt count: if attempts remain, go back to read; otherwise report a conflict."
+flowchart TB
+  R["Read row + version"] --> C["Apply change"]
+  C --> U["Guarded UPDATE"]
+  U -->|1 row| D["Done"]
+  U -->|0 rows| Q{"Attempts left?"}
+  Q -->|yes| R
+  Q -->|no| E["Raise conflict error"]
+```
+
+Read it top to bottom: a conflict sends you back to the start with fresh data, and the attempt limit stops an endless loop.
+
+## Code laboratory
+
+The Python cells below use Python 3.13 and its built-in `sqlite3` module, so you can press **Run** in the browser. The `UPDATE ... WHERE` rule is the same in PostgreSQL. The PostgreSQL sessions later in this section were run on PostgreSQL 16.14.
+
+### 1. The bug: a lost update
+
+Alice and Bob each read the row. Each then writes back both columns.
+
+```python run title="lost_update.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price_cents INTEGER)")
+db.execute("INSERT INTO products VALUES (1, 'Desk lamp', 2500)")
+
+# Alice and Bob each read the row and keep a private copy.
+alice = db.execute("SELECT name, price_cents FROM products WHERE id = 1").fetchone()
+bob = db.execute("SELECT name, price_cents FROM products WHERE id = 1").fetchone()
+
+# Alice raises the price. She writes back both columns.
+db.execute("UPDATE products SET name = ?, price_cents = ? WHERE id = 1", (alice[0], 2700))
+
+# Bob renames the product. He also writes back both columns, with the price he read earlier.
+db.execute("UPDATE products SET name = ?, price_cents = ? WHERE id = 1", ("Desk lamp (LED)", bob[1]))
+
+print(db.execute("SELECT name, price_cents FROM products WHERE id = 1").fetchone())
+```
+
+```output
+('Desk lamp (LED)', 2500)
+```
+
+**Execution flow.** The final row has Bob's name and the old price of 2500. Alice's 2700 vanished, and no statement failed.
+
+### 2. The fix: a guarded UPDATE
+
+```python run title="guarded_update.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute(
+    "CREATE TABLE products ("
+    " id INTEGER PRIMARY KEY, name TEXT NOT NULL,"
+    " price_cents INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1)"
+)
+db.execute("INSERT INTO products (id, name, price_cents) VALUES (1, 'Desk lamp', 2500)")
+
+
+def read(product_id: int) -> tuple[str, int, int]:
+    row = db.execute(
+        "SELECT name, price_cents, version FROM products WHERE id = ?", (product_id,)
+    ).fetchone()
+    return row
+
+
+def save(product_id: int, name: str, price_cents: int, seen_version: int) -> bool:
+    cur = db.execute(
+        "UPDATE products SET name = ?, price_cents = ?, version = version + 1"
+        " WHERE id = ? AND version = ?",
+        (name, price_cents, product_id, seen_version),
+    )
+    return cur.rowcount == 1
+
+
+alice = read(1)
+bob = read(1)
+print("alice saves:", save(1, alice[0], 2700, alice[2]))
+print("bob saves:  ", save(1, "Desk lamp (LED)", bob[1], bob[2]))
+print(read(1))
+```
+
+```output
+alice saves: True
+bob saves:   False
+('Desk lamp', 2700, 2)
+```
+
+**Execution flow.** `cur.rowcount` is the number of rows the statement changed. Alice's write matched version 1 and bumped it to 2. Bob's write looked for version 1, found none, and changed nothing. The row keeps Alice's price.
+
+**Common mistake.** Not checking `rowcount`. Without the check, Bob's code carries on as if his save worked.
+
+### 3. Intermediate: retry on conflict
+
+Some changes can be safely redone on fresh data, such as "add 1 to a counter". The function below re-reads the row and re-runs the change after every conflict. A stand-in `rival()` sneaks in two writes to force conflicts.
+
+```python run title="retry.py"
+import sqlite3
+from collections.abc import Callable
+
+class ConflictError(Exception):
+    """The row changed between our read and our write."""
+
+db = sqlite3.connect(":memory:")
+db.execute(
+    "CREATE TABLE counters (id INTEGER PRIMARY KEY, value INTEGER NOT NULL,"
+    " version INTEGER NOT NULL DEFAULT 1)"
+)
+db.execute("INSERT INTO counters (id, value) VALUES (1, 10)")
+
+rival_writes_left = 2   # simulates another client that sneaks in twice
+
+
+def rival() -> None:
+    global rival_writes_left
+    if rival_writes_left > 0:
+        rival_writes_left -= 1
+        db.execute("UPDATE counters SET value = value + 100, version = version + 1 WHERE id = 1")
+
+
+def update_with_retry(change: Callable[[int], int], max_attempts: int = 5) -> int:
+    for attempt in range(1, max_attempts + 1):
+        value, version = db.execute(
+            "SELECT value, version FROM counters WHERE id = 1"
+        ).fetchone()
+        new_value = change(value)          # business logic runs on the data we just read
+        rival()                            # someone else may write right here
+        cur = db.execute(
+            "UPDATE counters SET value = ?, version = version + 1"
+            " WHERE id = 1 AND version = ?",
+            (new_value, version),
+        )
+        if cur.rowcount == 1:
+            print(f"attempt {attempt}: saved {new_value}")
+            return new_value
+        print(f"attempt {attempt}: conflict, version {version} is stale")
+    raise ConflictError(f"gave up after {max_attempts} attempts")
+
+
+update_with_retry(lambda v: v + 1)
+print(db.execute("SELECT value, version FROM counters WHERE id = 1").fetchone())
+```
+
+```output
+attempt 1: conflict, version 1 is stale
+attempt 2: conflict, version 2 is stale
+attempt 3: saved 211
+(211, 4)
+```
+
+**Execution flow.** The final value is 211: the start value 10, plus 100 twice from the rival, plus our 1. No update was lost. The version is 4 because there were three successful writes after the initial version 1.
+
+**Common mistake.** An unbounded `while True` loop. Under heavy contention it can spin forever. Always cap attempts.
+
+### 4. Real world: ETag and If-Match over HTTP
+
+A web client cannot hold a database transaction between "load the form" and "click Save". So it carries the version itself. The server sends the version as an **ETag** (an opaque version label for a resource). The client sends it back in an `If-Match` header. If it no longer matches, the server answers `412 Precondition Failed` ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html), sections 13.1.1 and 15.5.13).
+
+```python run title="etag_if_match.py"
+import sqlite3
+from dataclasses import dataclass
+
+db = sqlite3.connect(":memory:")
+db.execute(
+    "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL,"
+    " version INTEGER NOT NULL DEFAULT 1)"
+)
+db.execute("INSERT INTO docs (id, body) VALUES (1, 'first draft')")
+
+
+@dataclass
+class Response:
+    status: int
+    etag: str | None = None
+    body: str | None = None
+
+
+def get_doc(doc_id: int) -> Response:
+    row = db.execute("SELECT body, version FROM docs WHERE id = ?", (doc_id,)).fetchone()
+    if row is None:
+        return Response(404)
+    return Response(200, etag=f'"{row[1]}"', body=row[0])
+
+
+def put_doc(doc_id: int, body: str, if_match: str | None) -> Response:
+    if if_match is None:
+        return Response(428)  # Precondition Required: client must say which version it edited
+    cur = db.execute(
+        "UPDATE docs SET body = ?, version = version + 1 WHERE id = ? AND version = ?",
+        (body, doc_id, int(if_match.strip('"'))),
+    )
+    if cur.rowcount == 1:
+        return get_doc(doc_id)  # new ETag for the client's next edit
+    exists = db.execute("SELECT 1 FROM docs WHERE id = ?", (doc_id,)).fetchone()
+    return Response(412 if exists else 404)  # Precondition Failed: stale ETag
+
+
+first = get_doc(1)
+print("GET   ->", first.status, first.etag)
+print("PUT   ->", put_doc(1, "second draft", first.etag).status)
+print("PUT   ->", put_doc(1, "late edit", first.etag).status, "(same stale ETag)")
+print("PUT   ->", put_doc(1, "no header", None).status)
+print("GET   ->", get_doc(1))
+```
+
+```output
+GET   -> 200 "1"
+PUT   -> 200
+PUT   -> 412 (same stale ETag)
+PUT   -> 428
+GET   -> Response(status=200, etag='"2"', body='second draft')
+```
+
+**Execution flow.** The first PUT matches version 1 and succeeds. The second PUT reuses the same ETag and is rejected with 412. The 428 status ("Precondition Required") comes from RFC 6585, not RFC 9110: it tells clients that an unconditional write is not allowed.
+
+### 5. PostgreSQL: the same guard, with RETURNING
+
+PostgreSQL can return the new row from the `UPDATE`, so you get the new version without a second query (see [RETURNING](/learn/4-databases/reading-and-writing-rows/returning-and-upsert/)). These sessions ran on PostgreSQL 16.14.
+
+```sql
+CREATE TABLE products (
+  id          integer PRIMARY KEY,
+  name        text    NOT NULL,
+  price_cents integer NOT NULL CHECK (price_cents >= 0),
+  version     integer NOT NULL DEFAULT 1
+);
+INSERT INTO products (id, name, price_cents) VALUES (1, 'Desk lamp', 2500);
+
+UPDATE products SET price_cents = 2700, version = version + 1
+WHERE id = 1 AND version = 1;
+UPDATE products SET name = 'Desk lamp (LED)', version = version + 1
+WHERE id = 1 AND version = 1;
+```
+
+```text title="psql output (PostgreSQL 16.14)"
+UPDATE 1
+UPDATE 0
+```
+
+With `RETURNING`, the next guarded write (the row is now at version 2) returns the new version:
+
+```sql
+UPDATE products SET price_cents = 2900, version = version + 1
+WHERE id = 1 AND version = 2
+RETURNING id, price_cents, version;
+```
+
+```text title="psql output (PostgreSQL 16.14)"
+ id | price_cents | version 
+----+-------------+---------
+  1 |        2900 |       3
+(1 row)
+
+UPDATE 1
+```
+
+Running the same statement again, now stale, prints `(0 rows)` and `UPDATE 0`.
+
+### 6. Debugging demonstration: a conflict you never see
+
+Symptom: users report that edits sometimes disappear, but the code has a version column.
+
+1. **Reproduce.** Run two saves with the same `seen_version`. If both report success, the guard is broken.
+2. **Read the SQL.** Look for `AND version = ?` in the `WHERE` clause. If it is missing, the version column is decoration.
+3. **Check the bump.** Every writer must run `version = version + 1`. A batch job or a manual `UPDATE` that skips it lets a stale writer pass the check later.
+4. **Check the count.** Search for code that runs the `UPDATE` and ignores `rowcount` (or the ORM's stale-data error).
+
+**Alternative implementations.** An `updated_at timestamptz` column can serve as the version, but two writes in the same clock tick can share a value, and clients may round it. An integer counter is simpler and exact. Some ORMs also support a random UUID as the version, which avoids guessing the next number.
+
+## Mental model
+
+Think of a **compare-and-swap** on a row: "set the new value only if the version is still the one I saw". The database does the comparing and the swapping in one indivisible step.
+
+This is a simplification in one way. A compare-and-swap in a CPU compares the value itself. Here you compare a separate counter, so a write that changes the value and then changes it back still bumps the version. That is a feature: the version records that something happened, not what the value is.
+
+## How it works underneath
+
+Why is one `UPDATE` safe when two clients send theirs at the same instant? Because of how PostgreSQL runs `UPDATE` under `READ COMMITTED`, its default isolation level (see [Read committed](/learn/4-databases/transactions/read-uncommitted-and-read-committed/)).
+
+1. Each `UPDATE` finds the rows that match its `WHERE` clause, using a snapshot.
+2. To change a row, it must take that row's lock. Only one transaction can hold it.
+3. The loser waits until the winner commits or rolls back.
+4. If the winner committed, the loser does not use its old copy of the row. PostgreSQL re-checks the `WHERE` clause against the **new** row version. If the clause no longer matches, the row is skipped.
+
+Step 4 is the whole trick. The loser's clause says `version = 1`, the new row says `version = 2`, so nothing matches and the loser reports `UPDATE 0`. The PostgreSQL manual describes this re-check in its [Read Committed section](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED).
+
+In a test with two real psql sessions: session A started a transaction and ran the guarded update without committing. Session B then ran its own guarded update with the same version. B waited, and `pg_stat_activity` showed it waiting on a lock. After A committed, B finished.
+
+```text title="Session B, PostgreSQL 16.14 (it blocked until A committed)"
+UPDATE 0
+```
+
+Under `REPEATABLE READ` the behavior differs. The loser does not re-check, because that would break its snapshot. PostgreSQL raises an error instead, and you must retry the whole transaction (see [Repeatable read](/learn/4-databases/transactions/repeatable-read/)):
+
+```text title="Session at REPEATABLE READ, PostgreSQL 16.14"
+ERROR:  could not serialize access due to concurrent update
+```
+
+So at `REPEATABLE READ` your code handles two signals: zero rows, and a serialization error. Treat both as "retry".
+
+<Callout type="deeper" title="Why a short lock still exists">
+The guarded UPDATE is not lock-free. The row lock exists only during the `UPDATE` itself, usually for microseconds. What "optimistic" means is that you hold no lock while the user thinks, or while your code does slow work between the read and the write.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Optimistic locking means no locks at all">
+The `UPDATE` still takes a row lock for its own duration. The difference is that you never hold a lock between your read and your write. Only the final compare-and-swap is locked.
+</Callout>
+
+<Callout type="misconception" title="A version column makes the database reject conflicts automatically">
+The database knows nothing about your version column. It only evaluates your `WHERE` clause. Conflicts are detected only if every writer includes `AND version = ?` and checks the row count.
+</Callout>
+
+<Callout type="misconception" title="Zero rows updated always means a conflict">
+Zero rows means "no row matched `id` and `version`". The row may also have been deleted. If you need to tell them apart, run a second query (as the ETag example does to return 404 instead of 412).
+</Callout>
+
+<Callout type="misconception" title="Retrying is always the right response">
+Retrying the same change is safe for "add 1". It is wrong for "set the price to 2700" if the other writer set it to 3000 for a reason. For human edits, show both versions and let the person decide.
+</Callout>
+
+<Callout type="still-confused" title="Try the bookkeeping method">
+Write two columns on paper: the **row** and each **client's notes**. Start with `v=1`. Alice notes `v=1`, Bob notes `v=1`. Alice writes: the row says `v=1`, her note says `v=1`, so the match holds. The row becomes `v=2`. Bob writes: the row says `v=2`, his note says `v=1`, so the match fails. Bob's note is always the version he saw, never the current one.
+</Callout>
+
+## In practice
+
+- **ORMs do this for you.** SQLAlchemy uses `version_id_col`, and raises `StaleDataError` when the guarded UPDATE matches no row. Other ORMs offer a similar version attribute. Check that yours is enabled for the tables that need it.
+- **Web APIs** use `ETag` with `If-Match`, as in example 4. Return `412` for a stale version and `428` when you require the header.
+- **Index and cost.** The guard filters on the primary key first, so it needs no extra index. The version column adds 4 bytes per row.
+- **Raw SQL and migrations.** Anything that writes to the table must bump the version. A trigger can enforce this if many tools write to the table.
+- **Security.** A version number sent by a client only detects staleness. It is not proof of permission. Check authorization separately.
+- **Retry hygiene.** Cap attempts, add a small random delay between them, and log the conflict count. A rising conflict rate means contention is higher than "optimistic" assumes.
+- **When not to bother.** Single-writer tables, append-only tables, and updates that are already atomic (`SET quantity = quantity - 1 WHERE quantity > 0`) do not need a version column.
+
+## Design perspective
+
+<Comparison
+  caption="Optimistic locking compared with the alternatives"
+  columns={['Waiting', 'Cost when a conflict happens', 'Best when']}
+  rows={[
+    { label: 'Optimistic (version column)', cells: ['None while working', 'Redo or merge the work', 'Conflicts are rare; users edit slowly'] },
+    { label: 'Pessimistic (`SELECT ... FOR UPDATE`)', cells: ['Others wait for the row', 'Waiting, and possible deadlocks', 'Conflicts are common; work between read and write is short'] },
+    { label: 'Atomic UPDATE (`SET n = n + 1`)', cells: ['Only for the statement', 'None; no read-modify-write', 'The change is a simple formula of the stored value'] },
+    { label: 'SERIALIZABLE isolation', cells: ['None; errors instead', 'Retry the whole transaction', 'Complex invariants across several rows'] },
+  ]}
+/>
+
+<DecisionTree
+  title="How should this write be protected?"
+  root={{
+    question: 'Can the change be written as one UPDATE using only the stored value, like n = n + 1?',
+    options: [
+      { label: 'Yes', next: { answer: 'Use the atomic UPDATE', why: 'There is no read-modify-write, so there is nothing to lose.' } },
+      {
+        label: 'No: the client reads first',
+        next: {
+          question: 'Will conflicts be frequent, or is the work between read and write short and inside one transaction?',
+          options: [
+            { label: 'Frequent or short', next: { answer: 'Use SELECT ... FOR UPDATE', why: 'Waiting a few milliseconds costs less than redoing work.', lesson: 's4/locking/for-update-skip-locked-advisory' } },
+            { label: 'Rare, or the user thinks between read and write', next: { answer: 'Use a version column', why: 'No lock is held while the user thinks. Decide the conflict policy: retry, merge, or ask.' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+The trade-off is simple. Pessimistic locking pays a small cost every time. Optimistic locking pays nothing most times and a large cost on a conflict. If conflicts are rare, optimistic wins. If a hot row is edited constantly, optimistic locking turns into a retry storm, and a lock is cheaper.
+
+<Callout type="design" title="The design-review question">
+When a reviewer sees a read followed by a write on the same row, they ask: "What happens if someone changes this row between the read and the write?" If the answer is "the last write wins", that must be a decision, not an accident.
+</Callout>
+
+## Exercises
+
+Work through them in order. Hints appear one at a time, and solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Lost update**: a write based on stale data overwrites a newer write without any error.
+- **Optimistic locking**: detect conflicts at write time instead of blocking readers and writers.
+- **Version column**: an integer that increases on every successful write.
+- **Guarded UPDATE**: an UPDATE whose `WHERE` clause includes the version the client saw.
+- **Affected row count**: the number of rows an `UPDATE` changed; the conflict signal.
+- **ETag / If-Match**: the HTTP header pair that carries a version to the client and back.
+
+### Syntax reference
+
+| Goal | Statement |
+|---|---|
+| Add the column | `ALTER TABLE t ADD COLUMN version integer NOT NULL DEFAULT 1;` |
+| Guarded write | `UPDATE t SET ..., version = version + 1 WHERE id = $1 AND version = $2;` |
+| Get the new version | add `RETURNING version` |
+| Detect a conflict | affected rows is 0 (or no row returned) |
+
+### Rules and pitfalls
+
+- Bump the version in the same statement as the change, with `version = version + 1`.
+- Every writer to the table must follow the rule, including scripts and migrations.
+- Always check the affected row count.
+- Cap retries. Retry only changes that are safe to redo.
+- At `REPEATABLE READ` and above, also handle serialization errors.
+
+### Interview questions
+
+1. How do you stop two users from overwriting each other's edits without locking rows while they type? *(Version column and guarded UPDATE.)*
+2. Why does the second guarded UPDATE affect zero rows even if both ran at the same instant? *(It waits for the row lock, then re-checks `WHERE` against the new row version.)*
+3. When would you choose `SELECT ... FOR UPDATE` over a version column? *(Frequent conflicts and short work between read and write.)*
+4. What does HTTP `412` mean, and how does it relate to this pattern? *(Stale `If-Match`; the web form of the version check.)*
+
+### Connections
+
+Next, [long transactions](/learn/4-databases/locking/long-transactions/) show what holding locks or snapshots open costs, and [idempotent writes](/learn/4-databases/locking/idempotent-writes/) show how to make a retried write safe.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Write a guarded UPDATE with a version column from memory, and explain what an affected row count of zero means.
+- Explain why two simultaneous guarded updates cannot both succeed.
+- Pick optimistic locking, `FOR UPDATE` or an atomic UPDATE for a given workload, and justify the choice.
+</Checkpoint>
+
+<MasteryChecklist />

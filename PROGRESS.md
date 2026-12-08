@@ -592,3 +592,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 03:39 merged 5 lesson(s): 3-systems/http/cookies, 3-systems/http/http-versions, 3-systems/socket-programming/tcp-client-and-server, 3-systems/http/compression-and-chunked-transfer, 3-systems/network-tools/openssl-s-client
 
 - 2026-12-08 03:39 merged 2 lesson(s): 4-databases/transactions/serializable-and-write-skew, 4-databases/transactions/mvcc
+
+- 2026-12-08 04:07 merged 6 lesson(s): 5-backend/testing-strategy/parametrization-markers-plugins, 5-backend/testing-strategy/test-doubles, 5-backend/integration-testing/api-integration-tests, 5-backend/integration-testing/factories-and-test-data, 5-backend/integration-testing/testing-celery-and-redis, 5-backend/integration-testing/snapshot-tests · build ok

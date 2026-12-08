@@ -572,3 +572,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 23:16 merged 5 lesson(s): 3-systems/network-tools/tcpdump-and-wireshark, 3-systems/http/content-negotiation, 3-systems/network-tools/devtools-and-api-clients, 3-systems/socket-programming/udp-sockets, 3-systems/socket-programming/threaded-server · build FAILED
 
 - 2026-12-08 01:45 merged 3 lesson(s): 4-databases/modeling-patterns/temporal-and-history-tables, 4-databases/modeling-patterns/multi-tenancy, 4-databases/normalization/functional-dependencies
+
+- 2026-12-08 01:48 merged 6 lesson(s): 5-backend/browser-fundamentals/core-web-vitals, 5-backend/browser-fundamentals/lazy-loading-and-browser-caching, 5-backend/frontend-security/dependency-vulnerabilities, 5-backend/testing-strategy/kinds-of-tests, 5-backend/testing-strategy/pytest-fixtures-and-factories, 5-backend/testing-strategy/pyramid-and-trophy

@@ -1,0 +1,594 @@
+---
+id: s5/testing-practices/finding-bottlenecks
+code: "5.37.06"
+title: "Finding bottlenecks under load"
+description: "A load test tells you that the system is slow. This lesson shows how to find out why: queues, the USE method, profiling under load, and the usual culprits."
+stage: 5
+module: testing-practices
+slug: finding-bottlenecks
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-08
+syllabusItems: [S5-M10-I034]
+prerequisites: [s5/testing-practices/load-testing-with-locust-and-k6]
+related: [s5/testing-practices/latency-percentiles-and-throughput, s1/profiling/cprofile, s4/query-performance/slow-queries-and-query-caching, s4/python-drivers/connection-pools]
+usedLater:
+  - s6/performance-by-design/profiling-and-hot-paths
+forwardRefs:
+  - s6/performance-by-design/profiling-and-hot-paths
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [testing, performance, load-testing, bottleneck, profiling, use-method, queueing]
+objectives:
+  - "Define a bottleneck and name the resource that limits a system from a table of capacities."
+  - "Explain why latency rises sharply as utilization nears 100 percent."
+  - "Apply the USE method (utilization, saturation, errors) to find the limiting resource during a load test."
+  - "Choose a tool for each kind of bottleneck: cProfile for CPU, query counts for the database, thread and pool waits for contention."
+  - "Use Amdahl's law to decide whether a proposed optimization is worth doing."
+  - "Run the loop of measuring, changing one thing and measuring again."
+mastery:
+  recognize:
+    - "Recognize the signs of a saturated resource: a full pool, a long queue, throughput that stops growing."
+    - "Recognize an N+1 query pattern in a list of executed queries."
+  explain:
+    - "Explain why a resource at 90 percent utilization can already make requests slow."
+    - "Explain why the next bottleneck appears after you fix the first."
+  implement:
+    - "Write a small function that computes the capacity limit of a pipeline of stages."
+    - "Write a function that finds repeated query templates in one request."
+  debug:
+    - "Find the unit or worker-count mistake in a utilization calculation."
+  design:
+    - "Plan an ordered bottleneck investigation for a service that misses its throughput target."
+  evaluate:
+    - "Judge from a profile and Amdahl's law which optimization is worth its cost."
+references:
+  - title: "The USE Method"
+    author: Brendan Gregg
+    type: article
+    url: https://www.brendangregg.com/usemethod.html
+    section: "Whole page"
+    version: "Page last updated 24 August 2017"
+    why: "The original description of checking utilization, saturation and errors for every resource, with checklists per resource."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "Monitoring Distributed Systems: The Four Golden Signals"
+    author: Google SRE team (Site Reliability Engineering book, chapter 6)
+    type: book
+    url: https://sre.google/sre-book/monitoring-distributed-systems/
+    section: "The Four Golden Signals"
+    version: "First edition, 2016"
+    why: "Defines latency, traffic, errors and saturation, the four numbers to watch while you load test."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-08"
+  - title: "The Python Profilers"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/profile.html
+    section: "cProfile, Profile.runcall and pstats.Stats.sort_stats"
+    version: "Python 3.13"
+    why: "The official reference for the CPU profiler used in this lesson and for the sort keys such as tottime."
+    free: true
+    offline: true
+    license: "PSF License"
+    verified: true
+    verifiedAt: "2026-12-08"
+---
+
+## Why this matters
+
+A load test gives you a number: the service falls over at 80 requests per second, or p95 latency jumps from 150 ms to 4 seconds. The number tells you that something is wrong. It does not say where. Teams that guess often spend a week rewriting code that was never the problem, and the test result does not move. This lesson shows how to find the one part that limits the system, before you change anything.
+
+## Where it fits
+
+In [load testing with Locust and k6](/learn/5-backend/testing-practices/load-testing-with-locust-and-k6/) you learned to create traffic. In [latency percentiles and throughput](/learn/5-backend/testing-practices/latency-percentiles-and-throughput/) you learned which numbers to read. This lesson is the next step: use those numbers to locate the limit. Later, [profiling and hot paths](/learn/6-design/performance-by-design/profiling-and-hot-paths/) goes deeper on fixing it.
+
+```mermaid caption="Where this lesson sits" alt="Flowchart, left to right. Latency percentiles and throughput, then load testing with Locust and k6, then this lesson on finding bottlenecks, then coverage in depth."
+flowchart LR
+  A["Latency percentiles<br/>and throughput"] --> B["Load testing<br/>with Locust and k6"] --> C["Finding bottlenecks<br/>(this lesson)"] --> D["Coverage<br/>in depth"]
+```
+
+## Intuitive explanation
+
+Picture a shop with one cashier. Customers walk in at random times. Each one needs two minutes at the till.
+
+If a customer arrives every four minutes, the cashier is busy half the time. Nobody waits long. If a customer arrives every two minutes, the cashier is busy all the time. Any small burst of customers makes a line, and the line never shrinks. Hiring a second shelf-stacker does not help. The till is the **bottleneck**: the part with the lowest capacity, which sets how many customers the whole shop can serve.
+
+A web service is the same shop. A request passes through a web worker, then maybe a cache, then a database connection. Each is a till. The one with the lowest capacity decides your maximum requests per second. Finding bottlenecks means finding that till.
+
+Two facts from the shop carry over:
+
+1. **Capacity is set by the slowest stage.** Speeding up any other stage changes nothing.
+2. **Waiting starts before the till is full.** Customers arrive at random, so bursts find the cashier busy even when the average load is below 100 percent.
+
+## Core explanation
+
+### Capacity and the bottleneck
+
+A stage with `w` workers that each need `t` milliseconds per request can handle `w * 1000 / t` requests per second. That is its **capacity**. The **throughput** of the system is how many requests per second actually complete. Throughput can never exceed the lowest capacity along the path. That stage is the bottleneck.
+
+**Utilization** is how busy a resource is: arrivals per second divided by capacity. At 120 arrivals per second and a capacity of 100, utilization is 120 percent. That is overload. The extra 20 requests per second pile up in a queue.
+
+### Why latency explodes near full load
+
+Each request spends time waiting in a queue and time being served. At low load, the wait is near zero. As utilization approaches 100 percent, the wait grows very fast, not in a straight line. Lab 1 shows numbers. Because of this, a resource at 85 or 90 percent can already hurt your p95 latency.
+
+### The USE method
+
+You cannot watch everything. The **USE method** gives a short checklist. For every resource, check three things:
+
+- **Utilization**: how busy is it? (CPU at 70 percent, 18 of 20 connections in use.)
+- **Saturation**: how much work is waiting for it? (A run queue, requests waiting for a free connection, threads waiting for a lock.)
+- **Errors**: is it failing? (Timeouts, refused connections, out-of-memory kills.)
+
+Resources include CPU, memory, network, disk, and software resources such as connection pools, thread pools and locks. A resource with high utilization and a queue is your suspect. Saturation is the most useful signal, because a full pool can have a long queue while its CPU is idle.
+
+Google's SRE book lists a similar set, the four golden signals: latency, traffic, errors and saturation.
+
+### Where to look inside the service
+
+Once you know which resource is full, ask what is using it. Four common causes cover most cases:
+
+| Symptom under load | Likely cause | First tool |
+|---|---|---|
+| CPU near 100 percent on the app | Slow code in a hot path, or too much work per request | A CPU profiler such as cProfile |
+| Database busy, many queries per request | N+1 queries, missing index | Query counts per request, slow query log |
+| Throughput flat, CPU low, requests waiting | Lock, small connection pool or thread pool | Pool and lock wait metrics |
+| Memory climbing, then pauses or kills | Leak or large objects held per request | Memory profiler, process memory over time |
+
+### Is the fix worth it? Amdahl's law
+
+Say a function takes fraction `p` of request time and you make it `s` times faster. The whole request becomes `1 / ((1 - p) + p / s)` times faster. This is **Amdahl's law**. If `p` is 10 percent, even an infinite speedup gives only 1.11 times. Profile first, then work on the part that has the biggest share.
+
+### The loop
+
+1. Run a repeatable load test and record the numbers.
+2. Find the resource that is full and has a queue.
+3. Find what inside the service uses it.
+4. Change **one** thing.
+5. Run the same test. Compare.
+
+Repeat. After you fix the first bottleneck, the limit moves to the next-lowest-capacity stage. That is normal. It means you made progress.
+
+## Diagrams and flows
+
+<Figure caption="The bottleneck loop" alt="Flowchart. Run a repeatable load test, find the resource that is full with a queue, find what uses it, change one thing, rerun the same test. If the target is not met, go back to finding the full resource. If met, stop.">
+```mermaid alt="Flowchart of the bottleneck loop: run a repeatable load test, find the full resource, find what uses it, change one thing, rerun, and repeat until the target is met."
+flowchart TB
+  A["Run a repeatable<br/>load test"] --> B["Find the resource that<br/>is full with a queue"]
+  B --> C["Find what inside the<br/>service uses it"]
+  C --> D["Change ONE thing"]
+  D --> E["Rerun the same test"]
+  E --> F{"Target met?"}
+  F -- no --> B
+  F -- yes --> G["Stop and keep the test"]
+```
+<Fragment slot="guide">
+**Components.** Five steps and one decision.
+
+**How information moves.** Each step feeds the next. The decision sends you back to step two when the target is missed.
+
+**What each step means.** The loop returns to "find the full resource" because a fixed bottleneck is replaced by the next one.
+
+**Why it is drawn this way.** The cycle makes clear that this is a repeated process, not a one-time fix.
+</Fragment>
+</Figure>
+
+```mermaid caption="One request through three stages" alt="Sequence diagram. A client sends a request to the web worker. The web worker asks the connection pool for a connection and waits. The pool gives a connection after a delay. The web worker queries the database and returns the response to the client. The wait at the pool is highlighted as the saturated step."
+sequenceDiagram
+  participant C as Client
+  participant W as Web worker
+  participant P as DB connection pool
+  participant D as Database
+  C->>W: request
+  W->>P: ask for a connection
+  Note over W,P: waits here when the pool is full (saturation)
+  P-->>W: connection
+  W->>D: query
+  D-->>W: rows
+  W-->>C: response
+```
+
+Reading guide: the time a request spends at the note is queueing time. A profiler that looks only at CPU would never show it. Saturation metrics do.
+
+## Code laboratory
+
+### Lab 1: latency against utilization
+
+This simulation sends random arrivals to one worker that takes 20 ms per request. Its capacity is 50 requests per second. The seed makes the output the same every run.
+
+```python run title="queue_sim.py"
+import random
+
+
+def simulate(arrival_rate, service_ms, workers, n=20000, seed=7):
+    """FIFO queue with `workers` identical servers. Returns (utilization, avg_wait_ms, p95_wait_ms)."""
+    rng = random.Random(seed)
+    service = service_ms / 1000
+    free_at = [0.0] * workers          # time each worker becomes free
+    t = 0.0
+    waits = []
+    busy = 0.0
+    for _ in range(n):
+        t += rng.expovariate(arrival_rate)      # next request arrives
+        i = min(range(workers), key=free_at.__getitem__)
+        start = max(t, free_at[i])              # waits if every worker is busy
+        waits.append((start - t) * 1000)
+        free_at[i] = start + service
+        busy += service
+    waits.sort()
+    return busy / (t * workers), sum(waits) / n, waits[int(n * 0.95)]
+
+
+print("1 worker, 20 ms per request (capacity 50 req/s)")
+print("arrivals/s  utilization  avg wait ms  p95 wait ms")
+for rate in (10, 25, 40, 45, 48):
+    u, avg, p95 = simulate(rate, 20, 1)
+    print(f"{rate:>10}  {u:>11.0%}  {avg:>11.1f}  {p95:>11.1f}")
+```
+
+```output
+1 worker, 20 ms per request (capacity 50 req/s)
+arrivals/s  utilization  avg wait ms  p95 wait ms
+        10          20%          2.4         17.0
+        25          50%         10.2         41.4
+        40          80%         39.9        130.4
+        45          90%         87.0        251.0
+        48          96%        202.9        545.2
+```
+
+Going from 50 to 80 percent busy multiplies the wait by four. Going from 80 to 96 percent multiplies it by five again. The worker is never overloaded, yet it already feels slow at 90 percent.
+
+### Lab 2: find the limit of a pipeline
+
+Each stage has workers and a time per request. The offered load is 120 requests per second.
+
+```python run title="pipeline.py"
+# Each stage: (name, workers, ms per request). Capacity = workers * 1000 / ms.
+stages = [
+    ("load balancer", 8, 1),
+    ("web workers", 4, 40),
+    ("database pool", 5, 30),
+    ("cache", 2, 1),
+]
+offered = 120  # requests per second arriving
+
+print(f"{'stage':<14} {'capacity/s':>10} {'utilization':>12}")
+for name, workers, ms in stages:
+    capacity = workers * 1000 / ms
+    print(f"{name:<14} {capacity:>10.0f} {offered / capacity:>12.0%}")
+
+limit = min(stages, key=lambda s: s[1] * 1000 / s[2])
+print("system limit:", round(limit[1] * 1000 / limit[2]), "req/s, set by", limit[0])
+```
+
+```output
+stage          capacity/s  utilization
+load balancer        8000           2%
+web workers           100         120%
+database pool         167          72%
+cache                2000           6%
+system limit: 100 req/s, set by web workers
+```
+
+Only the web workers are overloaded. Making the database twice as fast would not raise the limit by one request.
+
+### Lab 3: count the queries
+
+A list page shows 50 books with their authors. The slow version asks the database for each author. The code records every statement with `set_trace_callback`.
+
+```python run title="n_plus_one.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+create table author (id integer primary key, name text);
+create table book (id integer primary key, author_id integer, title text);
+""")
+db.executemany("insert into author values (?, ?)", [(i, f"author {i}") for i in range(1, 51)])
+db.executemany("insert into book values (?, ?, ?)", [(i, i, f"book {i}") for i in range(1, 51)])
+
+queries = []
+db.set_trace_callback(queries.append)   # records every SQL statement the connection runs
+
+
+def slow_list():
+    out = []
+    for book_id, author_id, title in db.execute("select id, author_id, title from book").fetchall():
+        name = db.execute("select name from author where id = ?", (author_id,)).fetchone()[0]
+        out.append((title, name))
+    return out
+
+
+def fast_list():
+    return db.execute(
+        "select book.title, author.name from book join author on author.id = book.author_id"
+    ).fetchall()
+
+
+for fn in (slow_list, fast_list):
+    queries.clear()
+    rows = fn()
+    print(f"{fn.__name__}: {len(rows)} rows, {len(queries)} queries")
+```
+
+```output
+slow_list: 50 rows, 51 queries
+fast_list: 50 rows, 1 queries
+```
+
+Same rows, 51 round trips against 1. This is the **N+1 query problem**. On a real database over a network, each trip costs about a millisecond or more, and each one holds a connection. Under load, that quickly fills the pool.
+
+### Lab 4: is the optimization worth it?
+
+```python run title="amdahl.py"
+def overall_speedup(fraction, local_speedup):
+    """Whole-program speedup when `fraction` of the time gets `local_speedup` times faster."""
+    return 1 / ((1 - fraction) + fraction / local_speedup)
+
+
+for fraction in (0.10, 0.50, 0.90):
+    row = [overall_speedup(fraction, s) for s in (2, 10, 1000)]
+    print(f"{fraction:>4.0%} of time:  x2 -> {row[0]:.2f}   x10 -> {row[1]:.2f}   x1000 -> {row[2]:.2f}")
+```
+
+```output
+ 10% of time:  x2 -> 1.05   x10 -> 1.10   x1000 -> 1.11
+ 50% of time:  x2 -> 1.33   x10 -> 1.82   x1000 -> 2.00
+ 90% of time:  x2 -> 1.82   x10 -> 5.26   x1000 -> 9.91
+```
+
+A 1000 times faster function that takes 10 percent of the time gains 11 percent overall.
+
+### Lab 5: a lock that caps throughput (run on your machine)
+
+Python code that sleeps is not CPU work, so threads overlap while they wait. This handler waits 10 ms outside a lock and holds a lock for 5 ms. Only one thread can be inside the lock at once. This block uses real threads and timing, so run it locally. The numbers vary by machine.
+
+```python title="lock.py"
+import threading
+import time
+
+lock = threading.Lock()
+
+
+def handle():
+    time.sleep(0.010)          # 10 ms of "waiting on the network": threads overlap here
+    with lock:                 # 5 ms inside a shared resource: only one thread at a time
+        time.sleep(0.005)
+
+
+def run(threads, requests_each=20):
+    def worker():
+        for _ in range(requests_each):
+            handle()
+
+    pool = [threading.Thread(target=worker) for _ in range(threads)]
+    start = time.perf_counter()
+    for t in pool:
+        t.start()
+    for t in pool:
+        t.join()
+    return threads * requests_each / (time.perf_counter() - start)
+
+
+print("threads  requests/s")
+for n in (1, 2, 4, 8, 16):
+    print(f"{n:>7}  {run(n):>10.0f}")
+t0 = time.perf_counter()
+with lock:
+    time.sleep(0.005)
+held = time.perf_counter() - t0
+print(f"the lock was really held {held * 1000:.1f} ms, so the ceiling is about {1 / held:.0f} requests/s")
+```
+
+```text title="Output (macOS, Python 3.13.1; numbers vary)"
+threads  requests/s
+      1          46
+      2          93
+      4         132
+      8         134
+     16         135
+the lock was really held 7.5 ms, so the ceiling is about 133 requests/s
+```
+
+Throughput doubles from 1 to 2 threads, then flattens near 134. Adding threads stopped helping. A sleep of 5 ms took about 7.5 ms here, so the ceiling is one divided by 0.0075. CPU use was close to zero the whole time. A CPU graph would have shown nothing, but the flat curve shows a shared limit.
+
+### Lab 6: find a CPU hot spot with cProfile (run on your machine)
+
+The handler removes duplicate rows with a list. Checking `r not in seen` scans the whole list for every row.
+
+```python title="prof.py"
+import cProfile
+import pstats
+
+
+def parse(row):
+    return [int(x) for x in row.split(",")]
+
+
+def total_cost(rows):
+    return sum(sum(parse(r)) for r in rows)
+
+
+def slow_dedupe(rows):
+    seen = []
+    for r in rows:
+        if r not in seen:      # linear scan of a list, for every row
+            seen.append(r)
+    return seen
+
+
+def handler():
+    rows = [f"{i % 3000},{i},{i * 2}" for i in range(6000)]
+    unique = slow_dedupe(rows)
+    return total_cost(unique)
+
+
+profiler = cProfile.Profile()
+profiler.runcall(handler)
+pstats.Stats(profiler).sort_stats("tottime").print_stats(4)
+```
+
+```text title="Output (Python 3.13.1; times vary, file paths shortened)"
+         30006 function calls (24006 primitive calls) in 0.150 seconds
+
+   Ordered by: internal time
+   List reduced from 9 to 4 due to restriction <4>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.140    0.140    0.140    0.140 prof.py:13(slow_dedupe)
+     6000    0.003    0.000    0.004    0.000 prof.py:5(parse)
+     6001    0.002    0.000    0.008    0.000 prof.py:10(<genexpr>)
+   6001/1    0.002    0.000    0.008    0.008 {built-in method builtins.sum}
+```
+
+`tottime` is time spent inside the function itself. `slow_dedupe` takes 0.140 of 0.150 seconds, about 93 percent. Replacing the list by a `set` for the membership check would remove most of it. That is the whole profile reading skill: sort, look at the top line, ask why.
+
+<Callout type="deeper" title="Profile under load, and what profilers miss">
+cProfile adds overhead and measures one process. In a load test, run it on one worker, or sample with a lower-overhead tool such as py-spy (see [line and memory profiling](/learn/1-python/profiling/line-and-memory-profiling/)). A CPU profiler shows where time goes while the code runs. It does not show time spent waiting for a lock, a pool or a network call. For that, add timers or metrics around the waiting, or use distributed tracing.
+</Callout>
+
+## Mental model
+
+Think of your system as a chain of pipes of different widths. Water (requests) can only flow as fast as the narrowest pipe. Widening a wide pipe does nothing. Widen the narrowest and a new narrowest pipe appears. Your job is to find the narrow pipe, widen it, and check again.
+
+## How it works underneath
+
+**Queues form from randomness.** Real requests do not arrive evenly. Sometimes three arrive together. A worker that is busy 90 percent of the time is busy when many of them arrive, so they wait. The closer to 100 percent, the less time the worker has to catch up, so waiting grows steeply.
+
+**Thread and pool limits are bottlenecks you chose.** A pool of 20 connections can serve at most 20 queries at once. If each request holds a connection for 100 ms, the pool tops out at 200 requests per second, however fast the database is. If a request holds the connection while it calls another slow service, the number drops.
+
+**Python threads and CPU work.** In CPython, threads run Python code one at a time (the Global Interpreter Lock). Threads overlap while they wait for I/O, as in Lab 5. They do not run CPU-heavy Python code in parallel. A CPU-bound handler hits one core's limit, and more threads do not help. More processes do.
+
+**The load generator can be the bottleneck.** If the test machine is at 100 percent CPU, you measure the generator, not the service. Always check the generator's own CPU and network.
+
+## Misconceptions
+
+<Callout type="misconception" title="The slowest function in the profile is the bottleneck.">
+The slowest function limits one request. The bottleneck limits the whole system under load. A slow function that runs rarely, or that runs in parallel across many workers, may not matter. The bottleneck is the resource that is full and has a queue.
+</Callout>
+
+<Callout type="misconception" title="CPU is at 40 percent, so the system has plenty of room.">
+CPU is one resource. A lock, a pool, a single-threaded component or a rate limit can be full while the CPU is idle. Lab 5 had near-zero CPU use and still stopped scaling. Check saturation on every resource.
+</Callout>
+
+<Callout type="misconception" title="Adding more servers always fixes a bottleneck.">
+More web servers help only if the web tier is the limit. If the database is the limit, more web servers send even more queries to it and make things worse. Find the bottleneck first, then scale that part.
+</Callout>
+
+<Callout type="still-confused" title="Still confused about utilization against saturation?">
+Utilization is how full a thing is: 8 of 10 seats taken. Saturation is how many people are waiting for a seat. A restaurant can be 100 percent full with nobody waiting, and that is fine. It is a problem when the line is out of the door.
+</Callout>
+
+## In practice
+
+A typical session on a real service:
+
+1. Fix the test: same data, same ramp, same machine sizes. Write down request rate, errors, p50, p95 and p99.
+2. Watch dashboards during the run: CPU, memory, database connections, pool waiters, queue depth. Many teams use Prometheus and Grafana for this.
+3. Pull evidence at the full resource. For Python CPU use a profiler or py-spy. For the database, read the slow query log and count queries per request. For waits, look at pool wait times.
+4. Fix one thing. Rerun. Keep a log of what changed and what the numbers did.
+5. Keep the load test as a regression check, so a later change cannot silently bring the bottleneck back.
+
+Test in an environment that looks like production. A laptop database with 100 rows hides the missing index that production has trouble with.
+
+When not to do this: do not optimize before you have a target. If the service meets its goals at expected traffic, stop. Do not run load tests against production or third-party services without permission.
+
+Security note: load test data and profiler output can contain real user data. Use synthetic data.
+
+## Design perspective
+
+Every fix trades something. A bigger pool shifts load to the database. A cache adds stale data. More workers cost money. Choose the fix whose cost matches the size of the gain.
+
+<Comparison
+  caption="Common fixes for a saturated resource"
+  columns={["Helps when", "Cost or risk"]}
+  rows={[
+    { label: "Make the work cheaper (better query, index, algorithm)", cells: ["The same work repeats or is wasteful", "Needs code change and a profile"] },
+    { label: "Do less work (cache, batch)", cells: ["Many requests need the same data", "Stale data, cache invalidation"] },
+    { label: "Add capacity (more workers, bigger machine)", cells: ["The limited resource can scale out", "Money, and the next bottleneck sits closer"] },
+    { label: "Limit demand (rate limits, queues, timeouts)", cells: ["Load is bursty or abusive", "Some users get slower or rejected answers"] },
+  ]}
+/>
+
+<DecisionTree
+  title="Where do I look first?"
+  root={{
+    question: "At peak load, which resource is full and has a queue?",
+    options: [
+      { label: "App CPU is near 100 percent", next: { answer: "Profile the app (cProfile or py-spy). Look for hot loops, serialization and repeated work." } },
+      { label: "Database is busy or the pool has waiters", next: { answer: "Count queries per request and read the slow query log. Look for N+1 patterns and missing indexes. Then check pool size and how long connections are held." } },
+      { label: "Nothing is full, but throughput is flat", next: { answer: "Look for locks, single-threaded parts, rate limits, or a saturated load generator." } },
+    ],
+  }}
+/>
+
+A review question for a performance change: "Which measurement shows that this was the bottleneck, and what did the same test show before and after?"
+
+## Exercises
+
+The exercises go from reading a table to planning a full investigation. Hints appear one at a time, and solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Bottleneck**: the stage with the lowest capacity.
+- **Capacity**: the most requests per second a stage can handle.
+- **Throughput**: requests per second that actually complete.
+- **Utilization**: how busy a resource is.
+- **Saturation**: work waiting for a resource.
+- **USE method**: utilization, saturation, errors for every resource.
+- **Amdahl's law**: overall speedup is limited by the share of time you improve.
+- **N+1 queries**: one query for a list, then one per item.
+
+### Rules and pitfalls
+
+- Never optimize without a profile and a target.
+- Change one thing per test run.
+- A resource can be saturated at low CPU. Check pools, locks and queues.
+- Test with data and sizes like production.
+- Check that the load generator is not the limit.
+- Repeat the loop: the next bottleneck is always there.
+
+### Interview questions
+
+1. What is a bottleneck? *(The lowest-capacity stage, which caps system throughput.)*
+2. Why does latency jump near 100 percent utilization? *(Random bursts find the resource busy, so queues build and grow steeply.)*
+3. What does USE stand for? *(Utilization, saturation, errors, for every resource.)*
+4. Throughput is flat when you add threads and CPU is low. What do you suspect? *(A shared limit such as a lock, a pool or the database.)*
+5. What is an N+1 query problem and how do you fix it? *(One query per item in a list. Use a join, a batch or eager loading.)*
+6. Why is optimizing a function that takes 10 percent of the time often a bad idea? *(Amdahl's law: the best case is about 1.11 times overall.)*
+
+### Connections
+
+Before: [load testing with Locust and k6](/learn/5-backend/testing-practices/load-testing-with-locust-and-k6/) and [latency percentiles and throughput](/learn/5-backend/testing-practices/latency-percentiles-and-throughput/). Related: [cProfile](/learn/1-python/profiling/cprofile/), [finding slow queries](/learn/4-databases/query-performance/slow-queries-and-query-caching/) and [connection pools](/learn/4-databases/python-drivers/connection-pools/). Later: [profiling and hot paths](/learn/6-design/performance-by-design/profiling-and-hot-paths/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Given a table of stage capacities, name the bottleneck and the maximum throughput.
+- Explain why a resource at 90 percent utilization can already slow requests down.
+- Describe the loop you follow after a load test shows p95 latency over budget.
+</Checkpoint>
+
+<MasteryChecklist />

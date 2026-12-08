@@ -17,7 +17,7 @@ prerequisites: [s3/socket-programming/selectors-server, s3/async-io/the-event-lo
 related: [s3/socket-programming/threaded-server, s3/socket-programming/tcp-client-and-server]
 usedLater: [s3/socket-programming/http-server-by-hand]
 forwardRefs: []
-estimatedMinutes: 45
+estimatedMinutes: 55
 difficulty: intermediate
 tags: [asyncio, streams, tcp, framing, backpressure, cancellation]
 objectives:
@@ -104,7 +104,7 @@ references:
 
 ## Why this matters
 
-One client sends half a request and then pauses. A server using one thread and a blocking read cannot answer another client during that wait. Asyncio streams let the waiting connection give other connections a turn. You still decide when a message is complete and how long to wait.
+Picture a chat or telemetry server where one phone sends half a message and then loses signal. If the server uses one thread and a blocking read, that stalled phone freezes every other user until it recovers. Worse, if nothing sets a deadline, hundreds of idle half-sent connections can pin file descriptors until the service refuses new clients. Asyncio streams let a waiting connection give other connections a turn. You still decide when a message is complete and how long to wait.
 
 ## Where it fits
 
@@ -154,6 +154,8 @@ The tiny example assumes that the input ends with a newline. Without that assump
 
 > A handler can finish a message only when its protocol boundary is satisfied; while it waits asynchronously, another ready handler can run.
 
+For example, A's handler holds `he` and keeps waiting for a newline, while B's handler already has `ok\n`, so B gets its reply first.
+
 ### One reader and writer per connection
 
 A **stream** is an ordered flow of bytes. TCP (Transmission Control Protocol) preserves their order, but it does not preserve the boundaries between calls to `write`. Streams add convenient buffering and waiting; they do not turn TCP into a message queue.
@@ -181,23 +183,15 @@ A **delimiter** marks the end of a message. Our delimiter is the single byte **L
 |---|---|---|
 | `read(n)`, with positive `n` | Up to `n` bytes, as soon as some are available. | Returns `b""` once the input is exhausted. |
 | `read()` | All remaining bytes, after the peer ends its sending direction. | Returns the accumulated bytes. |
-| `readline()` | Through a newline, including it. | Can return a final partial line; then `b""`. |
+| `readline()` | Through a newline, including it. | Can return a final partial line; then `b""`. An oversized line raises `ValueError`. |
 | `readuntil(b"\n")` | Through the delimiter, including it. | Raises `IncompleteReadError` if the delimiter never arrives. |
-| `readexactly(n)` | Exactly `n` bytes. | Raises `IncompleteReadError` with the bytes received in `.partial`. |
+| `readexactly(n)` | Exactly `n` bytes. | Raises `IncompleteReadError` with the bytes received in `.partial`. It ignores the reader's limit, so validate a length prefix (a byte count sent before the body) yourself. |
 
 A complete line followed by EOF is valid in our protocol. A partial line followed by EOF is invalid: the sender never finished that frame.
 
 With `limit=4`, `readuntil(b"\n")` accepts `b"1234\n"` but rejects `b"12345\n"`. The limit counts bytes before LF. An oversized line raises `LimitOverrunError` and stays buffered. Our service closes that connection. Retrying the same read would encounter the same bad input.
 
-<Callout type="deeper" title="Read boundaries and limits">
-EOF applies to the incoming direction. TCP can keep the outgoing direction open. A peer can therefore finish sending and still receive a reply.
-
-`readline` reports an oversized line as `ValueError`. It also accepts a partial final line. Switching from `readuntil` requires changing both checks.
-
-A length prefix is a byte count sent before a message body. For example, read a two-byte count with `readexactly(2)`, check that count against your maximum, then read the body. `readexactly` ignores the reader's limit: you must validate the count yourself.
-
-The reader limit is a parsing threshold, not a strict memory cap. A network read may supply more bytes than that threshold at once. Keep application queues and connection counts bounded too.
-</Callout>
+EOF applies only to the incoming direction, so a peer can finish sending and still receive a reply. The reader limit is a parsing threshold, not a strict memory cap: one network read may supply more bytes at once. Keep application queues and connection counts bounded too.
 
 ### Writing, waiting, and closing
 
@@ -224,7 +218,122 @@ A client can send one byte and then wait forever. It stays under the size limit 
 
 ## Diagrams and flows
 
-<Figure caption="A waiting client leaves room for another handler" alt="Client A sends a partial line. Its handler waits while client B completes an echo. A then finishes its line and receives its echo.">
+<Figure caption="Step through two clients and one event loop" alt="Six snapshots of one handler function with the active line highlighted, showing client A's and client B's StreamReader buffers and whether each task is suspended or ready.">
+<Stepper title="Predict before you press Next">
+<Step title="1. Both clients connect">
+
+```python {3}
+async def handle(reader, writer):             # one task per client
+    while True:
+        line = await reader.readuntil(b"\n")  # waits for LF
+        writer.write(line)
+        await writer.drain()
+```
+
+| | Client A's handler | Client B's handler |
+|---|---|---|
+| StreamReader buffer | empty | empty |
+| Task state | suspended at `readuntil` | suspended at `readuntil` |
+
+Each connection has its own reader and its own task. Nothing is ready, so the loop has no handler to run.
+</Step>
+
+<Step title="2. A sends `he`">
+
+```python {3}
+async def handle(reader, writer):             # one task per client
+    while True:
+        line = await reader.readuntil(b"\n")  # waits for LF
+        writer.write(line)
+        await writer.drain()
+```
+
+| | Client A's handler | Client B's handler |
+|---|---|---|
+| StreamReader buffer | **`he`** | empty |
+| Task state | **woken, checks, suspends again** (no LF) | suspended at `readuntil` |
+
+New bytes wake A's reader, but `readuntil` still has no LF, so A goes back to waiting with `he` kept in its buffer. This is the short read from earlier, now handled by buffering.
+</Step>
+
+<Step title="3. B sends `ok\n`">
+
+```python {3}
+async def handle(reader, writer):             # one task per client
+    while True:
+        line = await reader.readuntil(b"\n")  # waits for LF
+        writer.write(line)
+        await writer.drain()
+```
+
+| | Client A's handler | Client B's handler |
+|---|---|---|
+| StreamReader buffer | `he` | **`ok\n`** |
+| Task state | suspended | **ready** (frame complete) |
+
+Only B's boundary is satisfied. A's unfinished `he` does not block B.
+</Step>
+
+<Step title="4. B runs and replies">
+
+```python {3-5}
+async def handle(reader, writer):             # one task per client
+    while True:
+        line = await reader.readuntil(b"\n")  # waits for LF
+        writer.write(line)
+        await writer.drain()
+```
+
+| | Client A's handler | Client B's handler |
+|---|---|---|
+| StreamReader buffer | `he` | **empty** (frame consumed) |
+| Task state | suspended | **runs, writes `ok\n`, drains, suspends at the next `readuntil`** |
+
+B's handler returns the frame, writes it, awaits `drain`, and loops back to waiting. A has not moved.
+</Step>
+
+<Step title="5. A sends `llo\n`">
+
+```python {3}
+async def handle(reader, writer):             # one task per client
+    while True:
+        line = await reader.readuntil(b"\n")  # waits for LF
+        writer.write(line)
+        await writer.drain()
+```
+
+| | Client A's handler | Client B's handler |
+|---|---|---|
+| StreamReader buffer | **`hello\n`** | empty |
+| Task state | **ready** (frame complete) | suspended |
+
+The new bytes join the `he` already buffered. A's boundary is now satisfied.
+</Step>
+
+<Step title="6. A runs and replies">
+
+```python {3-5}
+async def handle(reader, writer):             # one task per client
+    while True:
+        line = await reader.readuntil(b"\n")  # waits for LF
+        writer.write(line)
+        await writer.drain()
+```
+
+| | Client A's handler | Client B's handler |
+|---|---|---|
+| StreamReader buffer | **empty** | empty |
+| Task state | **runs, writes `hello\n`, drains, suspends** | suspended |
+
+Both conversations have completed one frame each. Both handlers wait again for the next frame.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Predict before Next.** Before each step, say aloud what each buffer will hold and which task will be ready. Then advance and compare. **Components:** one shared handler function, one buffer and one task per client. **How information moves:** bytes arrive into a buffer; a ready task runs until its next `await`. **What each step means:** bold cells changed since the previous step. **Simplification:** one possible schedule; `drain` may finish immediately.
+</Fragment>
+</Figure>
+
+<Figure caption="Summary: a waiting client leaves room for another handler" alt="Client A sends a partial line. Its handler waits while client B completes an echo. A then finishes its line and receives its echo.">
 ```mermaid alt="Five successive states show A waiting with he, B completing its echo, and then A receiving llo plus LF and completing its own echo."
 flowchart TB
     S1["1. A: he, waiting for LF<br/>B: waiting for input"]
@@ -260,7 +369,15 @@ flowchart TB
 </Fragment>
 </Figure>
 
-A **transport** manages a socket and its input/output (I/O) buffers. The **operating system (OS)** handles TCP and IP (Internet Protocol), which carries packets between computers. A packet has a **header**, control information before its payload. Payload is relative to a layer: our LF is framing overhead for the application, but ordinary payload for TCP.
+The next figure shows the layers under a stream, one term at a time.
+
+A **transport** is the asyncio object that manages one socket and its input and output buffers. The `StreamWriter` hands bytes to it.
+
+The **operating system (OS)** implements TCP and IP (Internet Protocol, which carries packets between computers). Your program never builds those packets itself.
+
+A **header** is control information placed before the data in a packet. For example, the OS adds a 20-byte TCP header in front of `68 69 0a`.
+
+A **payload** is the data a layer carries. Payload is relative to the layer: our LF is framing overhead for the application, but ordinary payload for TCP.
 
 <Figure caption="Streams sit above TCP's byte delivery" alt="A handler uses a stream writer and transport; the operating system wraps payload in TCP and IP headers, and the receiving stack reverses that layering.">
 ```mermaid alt="Layered encapsulation from application frames to the operating system and back."
@@ -308,7 +425,7 @@ flowchart TB
 
 These examples require **Python 3.13 or later** because the final lab uses `Server.close_clients()`. All displayed outputs were checked on **CPython 3.13.1** on macOS. Their source and the exercise solutions pass [`mypy --strict`](https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict), a static type check, with mypy 2.4.1. Save each named Python block under its displayed filename and pass that filename to `python3 -B`. The [`-B` flag](https://docs.python.org/3.13/using/cmdline.html#cmdoption-B) prevents bytecode cache files.
 
-Run the async examples in a local Python process. The lesson's web Python runtime cannot open TCP listening sockets. Every socket demo uses **loopback**, networking within this computer, at `127.0.0.1`. Each demo exits by itself.
+Run the async examples in a local Python process. `short_read.py`, `reader_outcomes.py`, and `debug_boundary.py` need no sockets, but they are still not runnable cells: each calls `asyncio.run`, which the page's browser Python runtime does not support. The socket demos also need TCP listening sockets, which that runtime cannot open. Every socket demo uses **loopback**, networking within this computer, at `127.0.0.1`. Each demo exits by itself.
 
 ### Minimal: see a short read without network timing
 
@@ -425,6 +542,8 @@ deadline expired
 ### Real world: two clients, limits, and owned cleanup
 
 The complete accompanying file, `streams_lab.py`, is a finite service exercise. It defines a deliberately small protocol: at most 32 payload bytes followed by LF, multiple frames per connection, unchanged echoes, and connection closure on invalid input. A blank line is a valid zero-byte payload.
+
+Three pieces of syntax appear in it. A **TaskGroup** (`async with asyncio.TaskGroup()`) runs several tasks together and waits for all of them; if one raises an ordinary exception, it cancels the others. The **walrus operator** `:=` assigns a value and lets you test it in the same expression, as in `while (frame := await read_frame(reader)) is not None`. The annotation `bytes | None` means "either bytes or `None`"; here `None` signals clean EOF, because even `b"\n"` is a real frame.
 
 Run it from the repository root:
 
@@ -583,21 +702,15 @@ truncated: connection closed without reply
 shutdown: listener closed, handlers finished
 ```
 
-Send `b"hi\n"` and `read_frame` returns that frame. Send `b"hi"` and then EOF and it raises `ValueError`: the frame was truncated, or cut short. Clean EOF returns `None`. The helper also rejects overlong frames, even if a caller supplied a reader with a larger limit.
+Walk through the file by function name.
 
-Each frame read and each server-side drain gets two seconds. The read timer starts once, when the read begins. Receiving another byte does not restart it. The demonstration has a ten-second outer deadline; shutdown cleanup runs afterward.
-
-In production, a truncated request can be mistaken for a valid command and an oversized request can grow memory use. The final two clients verify rejection through real sockets. `write_eof()` ends only their sending direction, letting them receive the server's closure. These checks complement the parser tests in the exercises.
-
-`handle` puts writer cleanup in `finally`. `close_writer` starts closure and waits up to two seconds. If that wait stalls or the connection fails, it aborts the transport and discards queued output. If cleanup itself is cancelled, it aborts and re-raises `CancelledError`. Exceptions outside the handler's explicitly caught classes remain visible through the task's completion callback.
-
-The first two clients run in a **TaskGroup**, which waits for its member tasks. If one raises an ordinary exception, the group cancels the others. We print results in a fixed order after both finish. Next, one client sends `par` while another receives `ready\n`. Finally, one write contains two frames. Those exchanges test independent client progress and message boundaries.
-
-The plain `connected` callback creates each handler task and stores it in a set. This lets `main` find handlers during shutdown. The earlier `async def echo` callback used automatic scheduling instead.
-
-The loop's `:=` assigns the frame and tests it in one expression. `bytes | None` means either frame bytes or the EOF sentinel `None`; even `b"\n"` is a frame. `gather(*pending, return_exceptions=True)` waits for every recorded task, retaining cancellations as results so one cancelled handler does not interrupt joining the rest.
-
-Shutdown has five steps: stop accepting, close accepted connections, cancel recorded handlers, await those handlers, and await server closure. `finished` removes completed tasks from the set. Calling `task.result()` there reports unexpected failures through the event loop.
+1. **`read_frame`** reads one frame under a two-second deadline. `b"hi\n"` returns that frame. `b"hi"` then EOF raises `ValueError`, because the frame was truncated (cut short). Clean EOF returns `None`. It also rejects overlong frames, even if the caller's reader has a larger limit. The timer starts once, when the read begins; receiving another byte does not restart it.
+2. **`close_writer`** calls `writer.close()` and waits up to two seconds for closure. The **transport** behind `writer.transport` manages the socket; `abort()` closes it immediately and discards queued output. `close_writer` aborts if the wait stalls or the connection fails. If cleanup itself is cancelled, it aborts and re-raises `CancelledError`.
+3. **`handle`** is the per-connection handler. It loops over frames, echoes each one, and bounds `drain` with a deadline. Rejected or stalled sessions close without a reply. Cleanup sits in `finally`, so every exit calls `close_writer`. Unexpected exceptions are not caught here; they surface through the task's completion callback.
+4. **`exchange`** is a small client: connect, send one payload, read one reply, and always close, with two-second deadlines on connecting and sending. `main` adds a ten-second deadline around the whole demonstration.
+5. **`demonstrate`** runs the checks. Two `exchange` calls run in a TaskGroup and print in a fixed order. Next, one client sends `par` while another receives `ready\n`, then finishes with `tial\n`: independent progress with a split frame. One write holding `red\nblue\n` tests combined frames. The last two clients send an oversized and a truncated frame; `write_eof()` ends only their sending direction so they can see the server close. These checks complement the parser tests in the exercises.
+6. **`main`, `connected`, and `finished`** wire the server. `connected` is a plain callback that creates each handler task and records it in a set, so shutdown can find handlers (the earlier `echo` relied on automatic scheduling). `finished` removes completed tasks and calls `task.result()` so unexpected failures reach the loop's exception handler.
+7. **Shutdown** happens in `main`'s `finally` in five steps: stop accepting (`server.close()`), close accepted connections (`close_clients()`), cancel recorded handlers, await them with `gather(*pending, return_exceptions=True)` (which keeps cancellations as results so one cancelled handler does not stop the joining), and await `server.wait_closed()`.
 
 <Callout type="deeper" title="Cancellation before startup">
 A task cancelled before its first step never enters its `finally` block. Python 3.13's `server.close_clients()` covers that case by closing accepted connections directly. Call `server.close()` first so new clients cannot keep arriving.
@@ -696,7 +809,7 @@ result: b'hello\n'
 
 On output, the transport tracks high and low **watermarks**, thresholds for pausing and resuming production. Once output crosses the high threshold, `drain` waits for it to fall to the low threshold or below. The [flow-control reference](https://docs.python.org/3.13/library/asyncio-protocol.html#asyncio.WriteTransport.set_write_buffer_limits) explains these thresholds. They are not a strict total-memory cap. A single enormous `write` can already have allocated too much, and the OS has buffers of its own. Bounded messages, bounded application queues, and bounded connection counts are separate controls.
 
-Now leave a client connected without sending LF. Calling `server.close()` stops new connections, but that handler still waits for input. In Python 3.13, `server.wait_closed()` also waits for active connections to finish. It can therefore keep waiting.
+Now leave a client connected without sending LF. Calling `server.close()` stops new connections, but that handler still waits for input. Since Python 3.12.1, `server.wait_closed()` waits for active connections to finish, so it can keep waiting. Earlier versions returned without waiting for them.
 
 Close the accepted connections or finish their handlers before waiting for server closure. `writer.close()` starts one connection's closure; `writer.wait_closed()` waits for it. Neither operation joins unrelated background tasks. The [Server Objects reference](https://docs.python.org/3.13/library/asyncio-eventloop.html#server-objects) documents these separate lifetimes.
 
@@ -752,9 +865,9 @@ This command was checked against the [debug-mode documentation](https://docs.pyt
 
 For production, measure active connections, rejected frames, timeout counts, handler failures, and output queue growth. Logging full input can reveal secrets or fill disks; record sizes and outcomes by default. Our lab intentionally binds only to loopback and sends unencrypted bytes. An exposed service needs an appropriate authentication and encryption policy as well as input limits.
 
-Memory grows with the number of open conversations and their queued data. Ten thousand connections each holding 32 KiB use `10,000 × 32 × 1,024 / 1,048,576 = 312.5 MiB` for that data alone. A KiB is 1,024 bytes; a MiB is 1,048,576 bytes. Tasks, sockets, and other buffers add more. Waiting in coroutines saves thread resources; it does not make waiting clients free. Set connection admission limits and keep downstream work queues bounded.
+Memory grows with open conversations and their queued data: ten thousand connections holding 32 KiB each use 312.5 MiB for that data alone, before tasks, sockets, and other buffers. Waiting in coroutines saves thread resources, but waiting clients are not free. Set connection admission limits and bound downstream queues.
 
-Keep one owner for each connection's outgoing message order. If several tasks need to send, route complete messages through a bounded queue owned by one writer task. Otherwise a header from one request and a body from another can be interleaved by application-level awaits. Concurrency helps overlap waits; CPU-heavy processing still needs a separate execution strategy.
+Give each connection one owner for outgoing messages. If several tasks must send, route complete messages through a bounded queue owned by one writer task, so awaits cannot interleave pieces of different messages. CPU-heavy work still needs a separate execution strategy.
 
 Do not introduce a custom async protocol merely for one occasional request. Blocking I/O or an existing protocol client can provide a smaller, easier-to-operate solution.
 

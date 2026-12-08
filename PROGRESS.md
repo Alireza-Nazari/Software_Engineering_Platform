@@ -570,3 +570,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-07 21:39 merged 2 lesson(s): 6-design/anti-patterns/neglect-anti-patterns, 6-design/anti-patterns/golden-hammer-and-cargo-cult · build ok
 
 - 2026-12-07 23:16 merged 5 lesson(s): 3-systems/network-tools/tcpdump-and-wireshark, 3-systems/http/content-negotiation, 3-systems/network-tools/devtools-and-api-clients, 3-systems/socket-programming/udp-sockets, 3-systems/socket-programming/threaded-server · build FAILED
+
+- 2026-12-08 01:45 merged 3 lesson(s): 4-databases/modeling-patterns/temporal-and-history-tables, 4-databases/modeling-patterns/multi-tenancy, 4-databases/normalization/functional-dependencies

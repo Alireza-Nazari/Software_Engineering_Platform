@@ -10,4 +10,4 @@ class Receipt:
 
 class ReceiptWriter(Protocol):
     def render(self, receipt: Receipt) -> str:
-        raise NotImplementedError
+        """Return text for the receipt."""

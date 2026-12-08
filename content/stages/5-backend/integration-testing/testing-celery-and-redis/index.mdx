@@ -117,7 +117,9 @@ references:
 
 ## Why this matters
 
-A team tests a receipt-sending task with `task_always_eager = True`. Every test is green. In production the task receives a list where the code expects a tuple, retries land on the struggling mail server within seconds, and after a broker restart one customer gets two emails. None of this showed up in the tests, because eager mode removes the three things that cause it: the serializer's strict view of arguments, the clock, and the broker.
+A team tests a receipt-sending task, and every test is green. In production three things go wrong. The task receives a list where the code expects a tuple. Retries hit the struggling mail server within seconds. After a broker restart, one customer gets two emails.
+
+Each bug slipped through for its own reason. The tuple bug passed because the tests called the function directly, or never asserted the argument type. A real publish turns a tuple into a JSON list. The retry bug passed because eager mode (`task_always_eager = True`) ignores `countdown`, so a wrong countdown value was never seen. A real worker honors it, so production only retried fast because the value was wrong. The double email came from redelivery: the broker sent an unacknowledged message again. Eager mode has no broker, so it cannot produce that.
 
 Redis code has a twin problem. A fake that returns whatever you expect hides a missing expiry, so a "run once" key lives forever, or a rate limit that never resets. This lesson shows what to test at each level, so you pick the cheapest test that can fail.
 
@@ -192,13 +194,13 @@ Everything above ran with no queue and no Redis. In the real code, `send_receipt
 | A. Plain function | Your Python function, called directly | Logic bugs | Everything about Celery |
 | B. Task body or eager mode | The task code, no broker | Wrong arguments, retry decisions, serializer errors | Routing, retry delay, redelivery, registration |
 | C. Embedded worker | A real worker and the in-memory broker | Task registration, result flow, argument round trip | Real broker behavior, tasks running in parallel processes |
-| D. Real broker | A worker and a Redis (or RabbitMQ) broker | Queue names, visibility timeout, redelivery | Nothing, but it is slow and needs a server |
+| D. Real broker | A worker and a Redis (or RabbitMQ) broker | Queue names, visibility timeout, redelivery | Concurrency across several worker processes, prefork-only problems, and real timing unless the test waits for it; it is also slow and needs a server |
 
 Most tests belong at levels A and B. Keep C to a handful. Keep D to one or two, usually in CI.
 
 ### Two ways to call a task without a worker
 
-A task is also a normal callable. `send_receipt(7, 1250)` runs the body in your process, with no message and no encoding. `send_receipt.run(7, 1250)` does the same and skips `bind` wrappers. Both are level B.
+A task is also a normal callable. `send_receipt(7, 1250)` runs the body in your process, with no message and no encoding. `send_receipt.run(7, 1250)` also calls the task function directly. For a `bind=True` task, `self` is still passed. The difference is that `run` does not push a request context, which a normal call does. Both are level B.
 
 Eager mode is different. `send_receipt.delay(7, 1250)` goes through the same call path as a real publish. In Celery 5.7 it encodes the arguments with the serializer, decodes them again, and then runs the task in place. It returns an `EagerResult`.
 
@@ -225,7 +227,7 @@ Isolation works like the database lessons: every test starts clean. For a real s
 
 ## Diagrams and flows
 
-<Figure caption="Which part of the system each Celery test level includes" alt="Flowchart with four rows. Level A includes only the plain function. Level B adds the task wrapper. Level C adds an embedded worker and an in-memory broker. Level D swaps in a real Redis broker.">
+<Figure caption="Which part of the system each Celery test level includes" alt="Flowchart, one left-to-right chain of four boxes. Level A is the plain function. Level B adds the task wrapper. Level C adds an embedded worker and an in-memory broker. Level D swaps in a real Redis broker.">
 
 ```mermaid alt="Four boxes joined left to right: plain function, task wrapper, embedded worker with memory broker, real worker with Redis broker. Each box is labeled with its test level, A to D."
 flowchart LR
@@ -242,6 +244,8 @@ flowchart LR
 **What each step means.** Each step to the right adds a layer. That layer can hide bugs in the layers to its left, and it can show new ones of its own.
 
 **Why this design.** A test that includes more than the bug needs is slower and no more convincing.
+
+*Simplification:* the chain draws the levels as strictly nested. In practice a level C test does not rerun the logic checks of level A, and some bugs show only at one level.
 </Fragment>
 </Figure>
 
@@ -270,6 +274,35 @@ sequenceDiagram
 **What each step means.** The "look up task by name" step is where an unregistered task fails. Eager mode skips that step.
 
 **Why this design.** The test goes through the same path as production, but nothing leaves the machine.
+
+*Simplification:* the result backend and the worker's acknowledgment are collapsed into one arrow. A real worker also acknowledges the message, which is not drawn.
+</Fragment>
+</Figure>
+
+<Figure caption="Eager path versus worker path: which steps each one runs" alt="Two flowcharts side by side. The eager path runs encode, decode and run the body in the same process, and returns an EagerResult. The worker path runs encode, publish, route to a queue, deliver, decode, look up the task by name, run the body, and acknowledge, with redelivery if there is no acknowledgment.">
+
+```mermaid alt="Left chain, eager: delay, encode, decode, run body in process, EagerResult. Right chain, worker: delay, encode, publish, route to queue, deliver, decode, look up task by name, run body, acknowledge, or redeliver when no acknowledgment arrives."
+flowchart LR
+  subgraph E["Eager path (level B)"]
+    direction TB
+    E1["delay()"] --> E2["encode args"] --> E3["decode args"] --> E4["run body<br/>in this process"] --> E5["EagerResult"]
+  end
+  subgraph W["Worker path (level C and D)"]
+    direction TB
+    W1["delay()"] --> W2["encode args"] --> W3["publish"] --> W4["route to queue"] --> W5["deliver to worker"] --> W6["decode args"] --> W7["look up task<br/>by name"] --> W8["run body"] --> W9["ack, or redeliver<br/>if no ack"]
+  end
+```
+
+<Fragment slot="guide">
+**Components.** Left: the eager path. Right: the worker path. Both start at `delay()`.
+
+**How information moves.** Each column reads top to bottom. The eager column has five steps. The worker column has nine.
+
+**What each step means.** Only the steps `encode args`, `decode args` and `run body` appear in both. Publish, route, look up by name, and ack or redeliver run only on the worker path, so only a worker test can fail there.
+
+**Why this design.** Counting the steps tells you which bugs a level can catch before you write the test.
+
+*Simplification:* a real publish also passes through a network connection and a result backend, which the picture omits.
 </Fragment>
 </Figure>
 
@@ -354,6 +387,8 @@ import os
 import redis
 from celery import shared_task
 
+from shop.guard import claim_once
+
 SENT: list[str] = []
 
 
@@ -373,8 +408,6 @@ def deliver(text: str) -> None:
 
 @shared_task(bind=True, max_retries=2, name="shop.send_receipt")
 def send_receipt(self, order_id: int, total_cents: int) -> str:
-    from shop.guard import claim_once
-
     if not claim_once(get_redis(), f"receipt:{order_id}"):
         return "duplicate"
     text = build_receipt(order_id, total_cents)
@@ -385,7 +418,7 @@ def send_receipt(self, order_id: int, total_cents: int) -> str:
     return text
 ```
 
-Next, the fixtures. The plugin comes from Celery itself. It provides `celery_app` and `celery_worker`. You tell it to use the in-memory broker and which module holds your tasks.
+Next, the fixtures. The `pytest_configure` hook registers the `slow` marker, so `-m "not slow"` works and pytest does not warn about an unknown marker. (A `markers =` entry in `pytest.ini` does the same.) The plugin comes from Celery itself. It provides `celery_app` and `celery_worker`. You tell it to use the in-memory broker and which module holds your tasks.
 
 ```python title="conftest.py"
 import os
@@ -395,6 +428,10 @@ import pytest
 import redis
 
 pytest_plugins = ("celery.contrib.pytest",)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "slow: tests that start an embedded Celery worker")
 
 REAL_URL = os.environ.get("TEST_REDIS_URL")  # for example redis://localhost:6390/15
 
@@ -470,18 +507,20 @@ def test_retry_is_requested_on_connection_error():
     assert retry.call_args.kwargs["countdown"] == 30
 
 
+@pytest.mark.slow
 def test_through_a_real_worker(celery_app, celery_worker):
     result = tasks.send_receipt.delay(9, 500)
     assert result.get(timeout=10) == "order 9: $5.00"
     assert tasks.SENT == ["order 9: $5.00"]
 
 
-def test_arguments_must_be_serializable(celery_app, celery_worker):
+def test_arguments_must_be_serializable(celery_app):
+    # No worker fixture: the error is raised at publish time, before any worker is involved.
     with pytest.raises(Exception, match="not JSON serializable"):
         tasks.send_receipt.delay({1, 2}, 500)
 ```
 
-**Execution flow.** The autouse fixture gives every test a fresh fake Redis and an empty outbox. The first three tests are levels A and B: no worker and no message. The retry test never waits: it replaces `retry` with a function that raises, so the test checks the arguments the task passed. The last two tests start an embedded worker (level C). The first sends a real message through the in-memory broker. The second proves a set fails at publish time.
+**Execution flow.** The autouse fixture gives every test a fresh fake Redis and an empty outbox. The first three tests are levels A and B: no worker and no message. The retry test never waits: it replaces `retry` with a function that raises, so the test checks the arguments the task passed. The next-to-last test starts an embedded worker (level C) and sends a real message through the in-memory broker. It is marked `slow`, because starting the worker costs seconds. The last test needs only the `celery_app` fixture and no worker: a set fails when the app encodes it for publishing, which is level B behavior, so it stays cheap.
 
 The worker runs in a thread of the test process. That is why patching `get_redis` also affects the worker, and why `SENT` is visible to the test.
 
@@ -506,6 +545,8 @@ def allow(r: Any, user: str, limit: int, window_seconds: int, now: int) -> bool:
         r.expire(key, window_seconds)
     return count <= limit
 ```
+
+`allow` has a weak spot. `INCR` and then `EXPIRE` are two commands. If the process crashes between them, the key stays with no TTL and never goes away. The atomic alternatives are to send both commands in one pipeline with `transaction=True`, to run a small Lua script, or to create the key first with `SET key 0 NX EX window_seconds` and then `INCR` it. Redis keeps the expiry when `INCR` changes a key, so the key always has a TTL. The tests below cover the logic, not that crash.
 
 The tests use the `r` fixture from `conftest.py`. They pass the time in as `now`, and they check the TTL with `ttl`. Nothing sleeps.
 
@@ -658,7 +699,20 @@ You are testing that your code sent the expiry, not that Redis can count. Read `
 </Callout>
 
 <Callout type="still-confused" title="I still do not see what a worker test proves that eager mode does not.">
-Imagine mailing a letter versus handing it to a friend in the same room. Eager mode is the friend in the same room: nothing can get lost, and nothing can be late. A worker test is the mail. The letter needs the right address (task name), the right envelope (JSON) and a mailbox that exists (the registered task). The worker test checks those three. Eager mode cannot, because the letter never leaves your hand.
+Use a checklist. List each step between `delay()` and the first line of the task body, then mark which level runs it.
+
+| Step | Eager (B) | Embedded worker (C) |
+|---|---|---|
+| Encode arguments | runs | runs |
+| Publish to a broker | skipped | runs |
+| Route to a queue | skipped | runs only if the worker listens on that queue |
+| Look up the task by name | skipped | runs |
+| Decode arguments | runs | runs |
+| Acknowledge or redeliver | skipped | runs, but redelivery needs a failure to show |
+
+Now apply it to the tuple bug. A task checks `isinstance(point, tuple)`. The bug lives in the encode and decode steps. Both levels run those steps, so an eager test through `delay((1, 2))` fails and finds it. A direct call skips both steps, so it passes. A worker test adds nothing new for this bug.
+
+Apply it to "the task is not registered". That bug lives in the lookup step. Eager mode skips it, so only the worker test can fail. The rule: find the step where the bug lives, then pick the cheapest level that runs that step.
 </Callout>
 
 ## In practice
@@ -691,7 +745,7 @@ redis-cli -p 6390 -n 15 dbsize          # confirm the test database is empty aft
   rows={[
     { label: 'Plain function', cells: ['Fastest', 'No', 'No', 'No', 'No'] },
     { label: 'Eager mode', cells: ['Fast', 'Yes (Celery 5.7)', 'No (runs at once)', 'No', 'No'] },
-    { label: 'Embedded worker, memory broker', cells: ['Seconds', 'Yes', 'No', 'Partly', 'No'] },
+    { label: 'Embedded worker, memory broker', cells: ['Seconds', 'Yes', 'No', 'Not by itself: the memory broker accepts any queue name. Check it with `app.amqp.router.route`', 'No'] },
     { label: 'Real Redis broker', cells: ['Slowest', 'Yes', 'Yes, with a wait', 'Yes', 'Yes'] },
   ]}
 />
@@ -707,14 +761,14 @@ redis-cli -p 6390 -n 15 dbsize          # confirm the test database is empty aft
         next: {
           question: 'Is it about the task code (arguments, retry choice, idempotency)?',
           options: [
-            { label: 'Yes', next: { answer: 'Call the task body, with a fake Redis and a patched retry', why: 'No worker is needed. Add one test through delay to check encoding.' } },
+            { label: 'Yes', next: { answer: 'Call the task body, with a fake Redis and a patched retry', why: 'No worker is needed. Add one test through delay to check encoding.', lesson: 's5/background-processing/celery-routing-and-retries' } },
             {
               label: 'No, it is about delivery (registration, routing, redelivery)',
               next: {
                 question: 'Can the in-memory broker show it?',
                 options: [
-                  { label: 'Yes (registration, result flow)', next: { answer: 'Embedded worker with the memory broker', why: 'A real worker, with nothing leaving the machine.' } },
-                  { label: 'No (queue in Redis, visibility timeout)', next: { answer: 'A real Redis broker, kept to one or two smoke tests', why: 'Only the real broker shows these. Run it in CI and keep the count low.' } },
+                  { label: 'Yes (registration, result flow)', next: { answer: 'Embedded worker with the memory broker', why: 'A real worker, with nothing leaving the machine.', lesson: 's5/background-processing/task-queues-and-celery' } },
+                  { label: 'No (queue in Redis, visibility timeout)', next: { answer: 'A real Redis broker, kept to one or two smoke tests', why: 'Only the real broker shows these. Run it in CI and keep the count low.', lesson: 's5/integration-testing/testcontainers-and-compose' } },
                 ],
               },
             },

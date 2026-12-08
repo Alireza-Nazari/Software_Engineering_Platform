@@ -582,3 +582,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 02:01 merged 4 lesson(s): 4-databases/normalization/first-second-third-normal-form, 4-databases/normalization/bcnf, 4-databases/normalization/denormalization, 4-databases/normalization/star-and-snowflake
 
 - 2026-12-08 02:08 merged 1 lesson(s): 3-systems/socket-programming/selectors-server
+
+- 2026-12-08 02:26 merged 3 lesson(s): 6-design/anti-patterns/hidden-global-state-and-service-locators, 6-design/anti-patterns/premature-optimization-and-abstraction, 6-design/anti-patterns/circular-dependencies

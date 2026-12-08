@@ -13,6 +13,8 @@ class Observation:
     base_url: str = ""
     connections: int = 0
     requests: list[tuple[str, str]] = field(default_factory=list)
+    # Each entry: the request line, then every header as received, in order.
+    raw: list[list[str]] = field(default_factory=list)
     lock: Lock = field(default_factory=Lock, repr=False)
 
 
@@ -37,6 +39,10 @@ def peer() -> Iterator[Observation]:
             with observed.lock:
                 observed.requests.append(
                     (self.requestline, self.headers.get("Connection", "absent"))
+                )
+                observed.raw.append(
+                    [self.requestline]
+                    + [f"{name}: {value}" for name, value in self.headers.items()]
                 )
             path = urlsplit(self.path).path
             status = 200

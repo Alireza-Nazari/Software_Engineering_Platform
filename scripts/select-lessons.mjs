@@ -29,7 +29,9 @@ const todo = plan.lessons
   .map((l, i) => ({ l, i, r: rank(l) }));
 const out = todo
   .filter((x) => !draftedOnly || x.r < 2)
-  .filter((x) => !undraftedOnly || (x.r === 2 && !existsSync(`${REPO}/.git/sea-drafting/${x.l.id.replace(/\//g, '-')}`)))
+  .filter((x) => !undraftedOnly || x.r === 2)
+  // Never hand out a lesson the Codex drafter is writing right now (its claim folder exists).
+  .filter((x) => x.r < 2 || !existsSync(`${REPO}/.git/sea-drafting/${x.l.id.replace(/\//g, '-')}`))
   .sort((a, b) => a.r - b.r || a.i - b.i)
   .map(({ l }) => ({ id: l.id, stage: l.stage, stageDir: l.stageDir, module: l.module, slug: l.slug, title: l.title, minutes: l.minutes }));
 // Codex counts as limited when the drafter's latest LIMIT line is recent and no draft finished after it.

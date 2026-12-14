@@ -1,0 +1,647 @@
+---
+id: s4/query-performance/pagination
+code: "4.12.06"
+title: "Pagination: OFFSET vs keyset (cursor) pagination"
+description: "Choose between OFFSET and keyset pagination for a query, write the keyset version with a tie-breaker, and show the cost difference in a query plan."
+stage: 4
+module: query-performance
+slug: pagination
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-14
+syllabusItems: [S4-M02-I064]
+prerequisites: [s4/query-performance/select-star-and-n-plus-one]
+related:
+  - s4/indexing/btree-indexes
+  - s4/indexing/explain-and-explain-analyze
+usedLater:
+  - s5/rest-api-design/offset-pagination
+  - s5/rest-api-design/cursor-pagination
+forwardRefs:
+  - s4/search-engines/search-pagination
+  - s6/performance-by-design/pagination
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [postgresql, sqlite, pagination, offset, keyset, cursor, performance]
+objectives:
+  - "Explain why OFFSET n costs more for a larger n, using the rows a plan reads."
+  - "Show how an insert between two requests makes OFFSET repeat or skip rows."
+  - "Write a keyset query with a unique tie-breaker and a matching composite index."
+  - "Decide, for a given screen, whether OFFSET, keyset or a cached count is the right tool."
+mastery:
+  recognize:
+    - "Pick out, from a list of queries, the ones that use OFFSET and the ones that use a keyset condition."
+  explain:
+    - "Explain why OFFSET 100000 reads 100,020 index entries even though it returns 20 rows."
+  implement:
+    - "Write a function that returns the next page after a (timestamp, id) cursor and reports whether more pages exist."
+  debug:
+    - "Find why a keyset pager silently skips rows when many rows share one timestamp."
+  design:
+    - "Choose a pagination method for an admin table and for an infinite feed, and defend each choice."
+  evaluate:
+    - "Compare an OFFSET plan and a keyset plan using the buffer counts and the actual rows of the index scan."
+references:
+  - title: "LIMIT and OFFSET (7.6)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/queries-limit.html
+    section: "7.6 LIMIT and OFFSET"
+    version: "PostgreSQL 16"
+    why: "States that OFFSET skips rows before returning any, and that LIMIT without a unique ORDER BY gives an unpredictable subset."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "Row Constructor Comparison (9.24.5)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/functions-comparisons.html#ROW-WISE-COMPARISON
+    section: "9.24.5 Row Constructor Comparison"
+    version: "PostgreSQL 16"
+    why: "Defines the left-to-right comparison that makes WHERE (created_at, id) < (x, y) a correct keyset condition."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "Row Values"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/rowvalue.html
+    section: "2.1 Row Value Comparisons; 3.1 Scrolling Window Queries"
+    version: "Living documentation; row values exist since SQLite 3.15.0"
+    why: "The SQLite form of the same comparison, used in the runnable Python cells of this lesson."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "We need tool support for keyset pagination"
+    author: Markus Winand
+    type: article
+    url: https://use-the-index-luke.com/no-offset
+    section: "Whole article"
+    version: "Updated 2023-09-08"
+    why: "A short argument for the seek method, with the duplicate-row anomaly and a list of frameworks that support keyset pagination."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-14"
+---
+
+## Why this matters
+
+A news feed shows 20 posts per page. Page 1 loads in 2 milliseconds. A bot that crawls to page 5,000 makes the database read 100,000 index entries to return 20 rows, and the whole crawl gets slower with every page. Meanwhile real readers see the same post twice, or miss one, when new posts arrive between two clicks.
+
+Both problems come from one choice: `OFFSET`. This lesson shows what `OFFSET` does, what the alternative (keyset pagination) does, and how to pick.
+
+## Where it fits
+
+[Select star and N+1](/learn/4-databases/query-performance/select-star-and-n-plus-one/) was about asking for less data per query. Pagination is the same idea for rows: ask for one page, not the whole result. It uses the sorted leaf pages from [B-tree indexes](/learn/4-databases/indexing/btree-indexes/) and the plan reading from [EXPLAIN](/learn/4-databases/indexing/explain-and-explain-analyze/). Later, the [REST cursor pagination lesson](/learn/5-backend/rest-api-design/cursor-pagination/) turns the cursor into an API token, and [search pagination](/learn/4-databases/search-engines/search-pagination/) covers the same trade-off in a search engine.
+
+<Figure caption="Where pagination sits in the query-performance module" alt="Flowchart, left to right. Select star and N+1 leads to this lesson, pagination. This lesson leads to REST cursor pagination and to search pagination.">
+
+```mermaid alt="Flowchart from the select star lesson to this lesson, then to REST cursor pagination and search pagination."
+flowchart LR
+  A["Select star<br/>and N+1"] --> B["Pagination<br/>(this lesson)"]
+  B --> C["REST cursor<br/>pagination"]
+  B --> D["Search<br/>pagination"]
+```
+
+<Fragment slot="guide">
+**Components.** Four boxes: the lesson before this one, this lesson, and two later lessons.
+
+**How information moves.** Each arrow means "the next lesson builds on this one".
+
+**What each step means.** You learn to fetch only what you need, then to fetch rows one page at a time, then to expose the page position in an API or a search engine.
+
+**Why it is drawn this way.** The database idea comes first. The API and search lessons reuse it.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Think of a long shelf of books sorted by title, and you read ten at a time.
+
+With the **OFFSET method** you write down "I read 30 books". Next time you start at the left end and count 30 books, then take the next ten. Counting costs more the further you are. And if someone slides a new book onto the left side of the shelf while you were away, your count is wrong. Everything shifted by one, and you see a book again.
+
+With the **keyset method** you leave a bookmark in the last book you read. Next time you go straight to the bookmark and take the ten books after it. You do no counting. A new book on the left does not matter.
+
+The bookmark is the idea. Here it is in code, on SQLite (a small database built into Python). A new post arrives between page 1 and page 2:
+
+```python run
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT)")
+db.executemany("INSERT INTO posts VALUES (?, ?)", [(i, f"post {i}") for i in range(1, 11)])
+
+def newest(sql: str, *args: object) -> list[int]:
+    return [row[0] for row in db.execute(sql, args)]
+
+page1 = newest("SELECT id FROM posts ORDER BY id DESC LIMIT 3 OFFSET 0")
+print("page 1:", page1)
+
+db.execute("INSERT INTO posts VALUES (11, 'post 11')")  # a new post arrives
+
+print("page 2 by OFFSET:", newest("SELECT id FROM posts ORDER BY id DESC LIMIT 3 OFFSET 3"))
+last_seen = page1[-1]
+print("page 2 by keyset:", newest("SELECT id FROM posts WHERE id < ? ORDER BY id DESC LIMIT 3", last_seen))
+```
+
+```output
+page 1: [10, 9, 8]
+page 2 by OFFSET: [8, 7, 6]
+page 2 by keyset: [7, 6, 5]
+```
+
+Post 8 appears on both pages when we use `OFFSET`. The keyset version continues exactly where page 1 stopped.
+
+## Core explanation
+
+### Definitions
+
+- **Pagination** means returning a long result in small pages, usually with `LIMIT`.
+- **OFFSET pagination** skips a count of rows: `LIMIT 20 OFFSET 100000`. The page is identified by a number.
+- **Keyset pagination** (also called the **seek method**) filters by the last row you saw: `WHERE id < 98765 ORDER BY id DESC LIMIT 20`. The page is identified by a **cursor**, which is the sort-key values of the last row.
+- A **cursor** here is a small value the client sends back to say "continue after this row". (Do not confuse it with a database cursor, an open result set on the server. The names collide, but these are different things.)
+- A **tie-breaker** is an extra unique column added to the sort so that two rows never compare equal. Usually it is the primary key.
+
+### How OFFSET works
+
+A database cannot jump to row 100,001. It does not know which row that is until it has produced the 100,000 rows before it. So `OFFSET n` means: produce rows in order, throw the first n away, return the next `LIMIT`. The work grows with n.
+
+### How keyset works
+
+The `WHERE` condition gives the index a starting key. The database descends the tree to that key (about four page reads) and reads 20 entries in order. The work does not depend on how deep the page is.
+
+### Wrong way and right way
+
+| | Wrong | Right |
+|---|---|---|
+| Sort | `ORDER BY created_at DESC` (ties possible) | `ORDER BY created_at DESC, id DESC` (unique) |
+| Cursor | `WHERE created_at < :last_ts` | `WHERE (created_at, id) < (:last_ts, :last_id)` |
+| Index | none, or `(created_at)` only | `(created_at DESC, id DESC)` |
+| Page 5,000 | reads 100,000 rows | reads about 20 rows |
+
+The left column loses rows. If 30 posts share one timestamp and a page ends in the middle of them, `created_at < :last_ts` skips the rest of that group. You will see it happen in the lab.
+
+### What you give up
+
+Keyset pagination cannot jump to "page 37", because there is no row count to skip. It gives you "next" and "previous". It also needs a stable, unique sort order and an index that matches. That is the trade, and the Design perspective section turns it into a decision.
+
+## Diagrams and flows
+
+<Figure caption="An insert between two OFFSET requests shifts every row down by one" alt="Sequence diagram with a reader and a database. The reader asks for page 1 with OFFSET 0 and gets ids 10, 9, 8. Another client inserts id 11. The reader asks for page 2 with OFFSET 3 and gets 8, 7, 6, so id 8 appears twice. A keyset request with id less than 8 gets 7, 6, 5.">
+
+```mermaid alt="Sequence of requests: page 1 returns 10, 9, 8; an insert of 11 happens; OFFSET 3 returns 8, 7, 6; a keyset request returns 7, 6, 5."
+sequenceDiagram
+  participant R as Reader
+  participant D as Database
+  R->>D: LIMIT 3 OFFSET 0
+  D-->>R: 10, 9, 8
+  Note over D: another client inserts id 11
+  R->>D: LIMIT 3 OFFSET 3
+  D-->>R: 8, 7, 6 (8 repeated)
+  R->>D: WHERE id < 8 LIMIT 3
+  D-->>R: 7, 6, 5 (correct)
+```
+
+<Fragment slot="guide">
+**Components.** Two lanes: the reader and the database.
+
+**How information moves.** Time runs downward. Each arrow is a request or its answer.
+
+**What each step means.** The new row 11 enters at the top of the sort order. Every old row moves one place down, so "skip 3" now lands on row 8 instead of row 7. The keyset request names a row, not a position, so it is not affected.
+
+**Why it is drawn this way.** The anomaly is about time order, which a sequence diagram shows best.
+
+**Simplification.** A delete between pages causes the opposite error: a row is skipped.
+</Fragment>
+</Figure>
+
+<Figure caption="What each method reads to return the same 20 rows deep in the result" alt="Two horizontal bars of sorted index entries. In the OFFSET bar, the first 100,000 entries are shaded as read and discarded, and the next 20 are returned. In the keyset bar, the database descends to entry 100,000 directly and reads only the next 20.">
+
+```mermaid alt="Two flows. OFFSET reads and discards 100,000 entries and then returns 20. Keyset descends the tree to a key and returns 20."
+flowchart LR
+  subgraph O["OFFSET 100000"]
+    direction LR
+    O1["Start of index"] --> O2["Read and drop<br/>100,000 entries"] --> O3["Return 20"]
+  end
+  subgraph K["Keyset: WHERE id > 100000"]
+    direction LR
+    K1["Root of index"] --> K2["Descend to<br/>key 100,000"] --> K3["Return 20"]
+  end
+```
+
+<Fragment slot="guide">
+**Components.** Two flows. The top one is OFFSET, the bottom one is keyset.
+
+**How information moves.** Left to right, in the order the database does the work.
+
+**What each step means.** OFFSET starts at the beginning and walks. Keyset uses the sorted tree to start at the right place.
+
+**Why it is drawn this way.** The only difference is the middle box. The lab measures it.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Plans below come from PostgreSQL 16.14 on macOS. I removed the `Planning:` lines. Buffer counts are exact for this data, and they will vary a little on yours. The Python cells use Python 3.13 and SQLite 3.45.3, and run in the browser.
+
+### 1. Setup: 300,000 posts
+
+Three posts share each minute, so ties are real.
+
+```sql
+CREATE TABLE posts (
+  id         integer PRIMARY KEY,
+  author     text NOT NULL,
+  title      text NOT NULL,
+  created_at timestamp NOT NULL
+);
+
+INSERT INTO posts
+SELECT g, 'user' || (g % 500), 'Post number ' || g,
+       timestamp '2026-01-01 00:00:00' + ((g / 3) * interval '1 minute')
+FROM generate_series(1, 300000) AS g;
+
+CREATE INDEX posts_created_id_idx ON posts (created_at DESC, id DESC);
+VACUUM ANALYZE posts;
+SET max_parallel_workers_per_gather = 0;
+```
+
+The table has 2,500 pages. The primary key index is 6,600 kB and the composite index is 9,264 kB.
+
+### 2. Minimal: OFFSET against keyset on the primary key
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, title FROM posts ORDER BY id LIMIT 20 OFFSET 100000;
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, title FROM posts WHERE id > 100000 ORDER BY id LIMIT 20;
+```
+
+```text title="EXPLAIN output, OFFSET and keyset on id, PostgreSQL 16.14"
+ Limit (actual rows=20 loops=1)
+   Buffers: shared hit=1110
+   ->  Index Scan using posts_pkey on posts (actual rows=100020 loops=1)
+         Buffers: shared hit=1110
+
+ Limit (actual rows=20 loops=1)
+   Buffers: shared hit=4
+   ->  Index Scan using posts_pkey on posts (actual rows=20 loops=1)
+         Index Cond: (id > 100000)
+         Buffers: shared hit=4
+```
+
+**Reading the plan.** The `Limit` node returns 20 rows in both plans. Look at the `Index Scan` below it. In the first plan it produced `actual rows=100020`: the 100,000 skipped rows plus the 20 returned. It read 1,110 buffers. In the second plan the `Index Cond` gave the scan a starting key, it produced 20 rows, and it read 4 buffers (the same four as in the B-tree lesson: three index pages and one table page).
+
+The cost of `OFFSET` grows in a straight line with the offset. Same query, other offsets:
+
+```text title="Buffers by OFFSET, LIMIT 20 on id, PostgreSQL 16.14"
+OFFSET        0   rows scanned=    20   buffers=   4
+OFFSET     1000   rows scanned=  1020   buffers=  14
+OFFSET    10000   rows scanned= 10020   buffers= 114
+OFFSET   100000   rows scanned=100020   buffers=1110
+OFFSET   250000   rows scanned=250020   buffers=2770
+```
+
+### 3. Intermediate: a sort on a non-unique column
+
+A feed is sorted by time, not by id. Take the 100,000th post in feed order. Its sort key is `('2026-02-16 07:07:00', 200001)`. Keyset needs a pair, because several posts share a timestamp.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, created_at FROM posts ORDER BY created_at DESC, id DESC LIMIT 20 OFFSET 100000;
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, created_at FROM posts
+WHERE (created_at, id) < ('2026-02-16 07:07:00', 200001)
+ORDER BY created_at DESC, id DESC LIMIT 20;
+```
+
+```text title="EXPLAIN output, OFFSET and row-value keyset on (created_at, id), PostgreSQL 16.14"
+ Limit (actual rows=20 loops=1)
+   Buffers: shared hit=387
+   ->  Index Only Scan using posts_created_id_idx on posts (actual rows=100020 loops=1)
+         Heap Fetches: 0
+         Buffers: shared hit=387
+
+ Limit (actual rows=20 loops=1)
+   Buffers: shared hit=4
+   ->  Index Only Scan using posts_created_id_idx on posts (actual rows=20 loops=1)
+         Index Cond: (ROW(created_at, id) < ROW('2026-02-16 07:07:00'::timestamp without time zone, 200001))
+         Heap Fetches: 0
+         Buffers: shared hit=4
+```
+
+The row comparison `(created_at, id) < (x, y)` means "created_at is smaller, or created_at is equal and id is smaller". PostgreSQL compares the pair left to right, which is what the index order does, so the whole comparison becomes one `Index Cond`. (These plans are index-only scans because the query selects only indexed columns and the table was just vacuumed. The 387 buffers are fewer than the 1,110 above for that reason, not because OFFSET got cheaper.)
+
+**Common mistake: write the same logic as OR.** It reads the same, but the planner cannot use it as a starting key:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, created_at FROM posts
+WHERE created_at < '2026-02-16 07:07:00'
+   OR (created_at = '2026-02-16 07:07:00' AND id < 200001)
+ORDER BY created_at DESC, id DESC LIMIT 20;
+```
+
+```text title="EXPLAIN output, OR form of the keyset condition, PostgreSQL 16.14"
+ Limit (actual rows=20 loops=1)
+   Buffers: shared hit=387
+   ->  Index Only Scan using posts_created_id_idx on posts (actual rows=20 loops=1)
+         Filter: ((created_at < '2026-02-16 07:07:00'::timestamp without time zone) OR ((created_at = '2026-02-16 07:07:00'::timestamp without time zone) AND (id < 200001)))
+         Rows Removed by Filter: 100000
+         Heap Fetches: 0
+         Buffers: shared hit=387
+```
+
+The answer is correct, but the condition is a `Filter`, not an `Index Cond`. The scan walks from the top of the index and drops 100,000 rows, exactly the cost of `OFFSET`. A keyset query that is correct but slow is the usual outcome of this mistake. Use the row comparison.
+
+### 4. Advanced: the index must match the order
+
+Inside a transaction, drop the composite index and run the keyset query again. Then roll back.
+
+```sql
+BEGIN;
+DROP INDEX posts_created_id_idx;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, created_at FROM posts
+WHERE (created_at, id) < ('2026-02-16 07:07:00', 200001)
+ORDER BY created_at DESC, id DESC LIMIT 20;
+ROLLBACK;
+```
+
+```text title="EXPLAIN output, keyset without a matching index, PostgreSQL 16.14"
+ Limit (actual rows=20 loops=1)
+   ->  Sort (actual rows=20 loops=1)
+         Sort Key: created_at DESC, id DESC
+         Sort Method: top-N heapsort  Memory: 26kB
+         Buffers: shared hit=2506
+         ->  Seq Scan on posts (actual rows=200000 loops=1)
+               Filter: (ROW(created_at, id) < ROW('2026-02-16 07:07:00'::timestamp without time zone, 200001))
+               Rows Removed by Filter: 100000
+               Buffers: shared hit=2500
+```
+
+Without the index, the query reads the whole table (2,500 pages), keeps the best 20 rows in a heap, and returns them. The keyset condition alone is not enough. Keyset is fast because the index can start at the cursor.
+
+(`DROP INDEX` inside a transaction takes a strong lock on the table until the transaction ends. Do this on a test database only.)
+
+### 5. Debugging demonstration: rows that vanish
+
+This SQLite program pages through 7 rows, 2 per page. Five rows share the day `d2`. The first loop keeps only the day in the cursor. The second keeps `(day, id)`.
+
+```python run
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, day TEXT)")
+rows = [(1, "d1"), (2, "d1"), (3, "d2"), (4, "d2"), (5, "d2"), (6, "d2"), (7, "d2")]
+db.executemany("INSERT INTO posts VALUES (?, ?)", rows)
+
+seen: list[int] = []
+last_day = "d9"
+while True:
+    page = db.execute(
+        "SELECT id, day FROM posts WHERE day < ? ORDER BY day DESC LIMIT 2", (last_day,)
+    ).fetchall()
+    if not page:
+        break
+    seen += [r[0] for r in page]
+    last_day = page[-1][1]
+print("day only:  ", seen)
+
+seen = []
+cursor = ("d9", 99)
+while True:
+    page = db.execute(
+        "SELECT id, day FROM posts WHERE (day, id) < (?, ?) ORDER BY day DESC, id DESC LIMIT 2",
+        cursor,
+    ).fetchall()
+    if not page:
+        break
+    seen += [r[0] for r in page]
+    cursor = (page[-1][1], page[-1][0])
+print("day and id:", seen)
+```
+
+```output
+day only:   [3, 4, 1, 2]
+day and id: [7, 6, 5, 4, 3, 2, 1]
+```
+
+**Procedure to find this bug.** First, count: the loop returned 4 of 7 rows, so rows vanished. Second, look at which ones: 5, 6 and 7 are all in group `d2`, and the first page ended inside that group. Third, read the condition: `day < 'd2'` means "strictly older days", and it drops the rest of `d2`. Fourth, notice that the order inside `d2` was not even defined (`[3, 4]`, not `[7, 6]`). Fix both at once with a unique sort key.
+
+**Alternative implementations.** Two other ways to write the pager exist. A `LIMIT 20 OFFSET` pager is simple but has the cost and drift you saw. A pager that keeps all ids it has returned and excludes them (`WHERE id NOT IN (...)`) works but grows every request. Keyset keeps a constant-size cursor.
+
+### 6. Real world: has_more without a count
+
+A UI wants to know if a "Next" button should show. `SELECT count(*)` over the whole table is a full scan every time:
+
+```sql
+\timing on
+SELECT count(*) FROM posts;
+SELECT id FROM posts ORDER BY id LIMIT 20 OFFSET 250000;
+SELECT id FROM posts WHERE id > 250000 ORDER BY id LIMIT 20;
+```
+
+```text title="timings in psql, PostgreSQL 16.14 (these vary on every run)"
+Time: 8.864 ms
+Time: 6.733 ms
+Time: 0.102 ms
+```
+
+The timings are for orientation only. A cheaper way to know if another page exists: ask for `LIMIT 21`, return 20, and show "Next" if you got 21. That costs one extra row, not a count.
+
+## Mental model
+
+> OFFSET says "count to the row". Keyset says "start after this row". Counting is slow and drifts. Starting after a row is a lookup in a sorted index.
+
+**A cursor is a bookmark, not a page number.** A page number depends on everything above it. A bookmark depends on one row.
+
+*Simplification:* if the sort column is not indexed, a keyset query still has to find the rows after the bookmark, and can be just as slow. The bookmark only helps when the index matches the sort order.
+
+## How it works underneath
+
+**Where the OFFSET rows go.** The executor asks the node below it for rows one at a time. The `Limit` node throws away the first n and returns the next `LIMIT`. Those n rows were fully produced: the index entries were read, and, for a plain `Index Scan`, the table rows were fetched. That is why the first plan above shows `actual rows=100020` on the scan node.
+
+**Why keyset can start in the middle.** An index is sorted by its columns, in order. A condition `(created_at, id) < (x, y)` is a range on a prefix order that matches the index order exactly. The B-tree descent finds the first entry below `(x, y)`, and the scan walks left from there. Section 9.24.5 of the PostgreSQL manual defines the comparison: pairs of elements are compared from left to right and the first unequal pair decides.
+
+**Direction and NULLs.** A row comparison applies one direction to every column, so `ASC, ASC` or `DESC, DESC` work with it. A mix like `created_at DESC, id ASC` does not become a single row comparison, and needs the OR form (which then needs more care to stay fast). A NULL in a sort column makes the comparison unknown, so keep sort keys `NOT NULL`.
+
+**Versions.** The runnable cells use row values, which SQLite supports from 3.15.0 (2016). Check that your own database supports them. If it does not, you must write the OR form, and check the plan.
+
+<Callout type="deeper" title="Why not just use the physical row order?">
+
+A row number is a position, and positions shift whenever a row is inserted or deleted above them. A key is a value, and it stays the same. That is why a key makes a safer bookmark than a count.
+
+</Callout>
+
+## Misconceptions
+
+**"OFFSET with an index is fast, because the index is sorted."**
+No. The index lets the database read rows in order without a sort, but it still reads every skipped entry. The lab read 100,020 index entries for `OFFSET 100000`.
+
+**"Keyset pagination is just WHERE id > last_id, so any ORDER BY works."**
+No. The sort needs a unique key, and the condition must match that sort. With ties, rows vanish, as the debugging demonstration showed.
+
+**"I need `ORDER BY` only for the first page."**
+No. Without `ORDER BY`, the order is unspecified and can differ between requests, even for the same query. The PostgreSQL manual says so in section 7.6.
+
+**"Keyset pagination cannot show page numbers, so it is a worse product."**
+It cannot jump to page 37. It also never shows duplicates or gaps. For feeds and infinite scroll, nobody needs page 37. For an admin grid with 800 rows, OFFSET is fine.
+
+**"A cursor must be encrypted or opaque."**
+No, it is just the last sort-key values. APIs often encode it (for example in base64) so clients treat it as a token and do not build their own. The encoding is a convention, not security.
+
+<Callout type="still-confused" title="Still confused about why OFFSET cannot skip ahead?">
+
+Try a different picture. Imagine a stack of numbered index cards sorted by number, but the numbers on the cards are missing. You only know the order. To find "the 100,001st card", the only way is to flip through 100,000 cards. A keyset query says "after the card marked 100000". The cards are sorted, so you can search for 100000 by halving, and then take the next 20. One method uses a count, the other uses a label.
+
+</Callout>
+
+## In practice
+
+**What teams do.** Use keyset for feeds, activity logs, exports and any list that is deep or live. Use `OFFSET` for small, rarely changing lists where users need page numbers. Many teams use both: an admin screen with `OFFSET` limited to the first few hundred rows, and an API with a cursor.
+
+**Tools.**
+
+```sql
+-- the index that backs the feed
+CREATE INDEX CONCURRENTLY posts_created_id_idx ON posts (created_at DESC, id DESC);
+
+-- first page, then every next page; $1 and $2 come from the last row of the previous page
+SELECT id, created_at, title FROM posts
+WHERE (created_at, id) < ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT 21;
+```
+
+Ask for one more row than the page size (21 for a 20-row page). If you get 21 rows, a next page exists. Return the first 20, and build the next cursor from the 20th row. For the first page, omit the `WHERE` line. Many frameworks support this: the Django REST framework has `CursorPagination`, and SQLAlchemy has the add-on `sqlakeyset`.
+
+**Going backwards.** For a "previous" page, flip the comparison and the sort (`>` and `ASC`), then reverse the 20 rows in the application.
+
+**Performance.** A keyset page costs the same at any depth. An `OFFSET` page costs in proportion to the offset. `count(*)` over a big table costs a scan every time, so show "about 1.2 million" from a cached or approximate count (the planner's estimate in `pg_class.reltuples` is free), or show no total at all.
+
+**Security.** Treat the cursor as client input. Bind it as a parameter, never paste it into SQL. Do not put secrets in it. Limit the page size on the server (for example, maximum 100), or a client can ask for `LIMIT 10000000`.
+
+**Concurrency.** Keyset pagination is stable against inserts and deletes of other rows, but it is not a snapshot. A row inserted above the cursor does not show up until the reader starts over. Two requests are two separate queries. If a reader needs a consistent view of the whole list, you need a snapshot (a transaction, or an exported id list), which is a heavier tool.
+
+**When not to bother.** A table of 500 rows, a page count the user needs, or an internal report run once a day: use `OFFSET`. The difference shows up past a few thousand rows.
+
+## Design perspective
+
+<Comparison
+  caption="Choosing a pagination method"
+  columns={['Deep page cost', 'Stable under inserts', 'Jump to page N', 'Needs']}
+  rows={[
+    { label: '`OFFSET`', cells: ['Grows with the offset', 'No: repeats or skips rows', 'Yes', 'Only an ORDER BY'] },
+    { label: 'Keyset (cursor)', cells: ['Constant', 'Yes', 'No: next and previous only', 'Unique sort key and a matching index'] },
+    { label: 'Cached total plus `OFFSET`', cells: ['Grows with the offset', 'No', 'Yes', 'A cached or estimated count'] },
+  ]}
+/>
+
+<DecisionTree
+  title="Which pagination method?"
+  root={{
+    question: 'Do users need to jump to an arbitrary page number?',
+    options: [
+      {
+        label: 'Yes',
+        next: {
+          question: 'Is the result more than a few thousand rows?',
+          options: [
+            { label: 'No', next: { answer: 'OFFSET is fine', why: 'The skipped rows are few, so the cost stays small. Add an ORDER BY with a tie-breaker.' } },
+            { label: 'Yes', next: { answer: 'Limit how deep users can go, or offer search and filters instead', why: 'Nobody reads page 5,000. Cap the depth, or give users a filter that makes the result small.' } },
+          ],
+        },
+      },
+      {
+        label: 'No: next, previous or infinite scroll',
+        next: { answer: 'Keyset pagination', why: 'Use a cursor on a unique sort key with a matching composite index. The cost is flat at any depth.', lesson: 's4/indexing/btree-indexes' },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs.** Keyset gives constant cost and stable pages, and takes away page jumps. It also ties the API to one sort order per index: a new sort option ("by likes") needs a new index and a new cursor shape. `OFFSET` is simple and flexible and gets slow and drifts. Search engines and REST APIs face the same choice, and the [search pagination](/learn/4-databases/search-engines/search-pagination/) lesson shows how a search engine handles deep pages.
+
+**Architectural impact.** The cursor passes through every layer: the database query, the API, and the client. A client that stores "page 3" must change to store a token. Decide before the first public release, because changing a public API later is costly.
+
+<Callout type="design" title="The design-review question">
+
+"What is the unique sort key, which index serves it, and what does a client do when the row its cursor points at has been deleted?" (A keyset cursor still works then, because it only compares values.)
+
+</Callout>
+
+## Exercises
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **OFFSET pagination**: skip a counted number of rows, then return a page.
+- **Keyset (seek) pagination**: return the rows after the last-seen sort key.
+- **Cursor (here)**: the last row's sort-key values, sent back by the client.
+- **Tie-breaker**: a unique column added to the sort so that no two rows tie.
+- **Row-value comparison**: `(a, b) < (x, y)`, compared left to right.
+
+### Syntax reference
+
+| Task | PostgreSQL / SQLite |
+|---|---|
+| Page by offset | `ORDER BY id LIMIT 20 OFFSET 40` |
+| Next keyset page | `WHERE (created_at, id) < (:ts, :id) ORDER BY created_at DESC, id DESC LIMIT 21` |
+| Matching index | `CREATE INDEX ON posts (created_at DESC, id DESC)` |
+| Check the plan | `EXPLAIN (ANALYZE, BUFFERS) query` and look for `Index Cond` |
+
+### Rules and pitfalls
+
+- Always `ORDER BY` a unique key. Add the primary key as the last column.
+- Make the index match the order, column for column.
+- Use row comparison, not OR. Check for `Index Cond` in the plan.
+- Fetch `LIMIT + 1` rows to know whether a next page exists.
+- Cap the page size on the server.
+
+### Interview questions
+
+1. Why does `OFFSET 100000 LIMIT 20` take longer than `OFFSET 0 LIMIT 20` even with an index?
+2. A user sees the same item on pages 2 and 3. What is the most likely cause?
+3. Why must a keyset sort include a unique column?
+4. Which index serves `ORDER BY created_at DESC, id DESC`?
+5. How do you show a "Next" button without running `count(*)`?
+
+### Connections
+
+This lesson uses the [B-tree](/learn/4-databases/indexing/btree-indexes/) range scan. The [offset](/learn/5-backend/rest-api-design/offset-pagination/) and [cursor](/learn/5-backend/rest-api-design/cursor-pagination/) lessons of the REST module show the API side, and [performance by design](/learn/6-design/performance-by-design/pagination/) revisits it as a design rule.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain why `OFFSET n` reads n extra rows, and why keyset does not.
+- Write a keyset query with a unique tie-breaker, and say which index it needs.
+- Choose between OFFSET and keyset for a given screen, and name what you give up.
+</Checkpoint>
+
+<MasteryChecklist />

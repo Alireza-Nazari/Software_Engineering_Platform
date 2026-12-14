@@ -1,0 +1,543 @@
+---
+id: s4/query-performance/archiving
+code: "4.12.10"
+title: "Archiving cold data"
+description: "How to move rows nobody reads anymore out of your hot tables, in safe batches or by detaching whole partitions, and why a plain DELETE does not shrink the file."
+stage: 4
+module: query-performance
+slug: archiving
+order: 10
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-14
+syllabusItems: [S4-M02-I070]
+prerequisites: [s4/query-performance/table-partitioning]
+related: [s4/query-performance/statistics-and-analyze]
+usedLater: []
+forwardRefs:
+  - s4/postgres-operations/pg-dump-and-restore
+estimatedMinutes: 25
+difficulty: intermediate
+tags: [archiving, retention, partitions, delete, vacuum, postgresql]
+objectives:
+  - "Explain why old rows slow a table down even when nobody queries them, and what archiving changes."
+  - "Move rows from a hot table to an archive table in small, atomic batches using DELETE ... RETURNING."
+  - "Archive a whole month of data by detaching a partition, and say why that beats a bulk DELETE."
+  - "Predict what a large DELETE does to table size, and when VACUUM or VACUUM FULL gives disk space back."
+  - "Choose a retention rule (keep, archive, drop) for a given table and state the risks."
+mastery:
+  recognize:
+    - "Spot tables that grow forever and whose recent rows are the only ones the application reads."
+  explain:
+    - "Explain why DELETE leaves the table file the same size and what VACUUM FULL changes."
+  implement:
+    - "Write a batched archive statement that moves rows atomically from one table to another."
+    - "Write the commands that detach, dump and later re-attach a partition."
+  debug:
+    - "Find the off-by-one that makes a batch loop skip its last rows."
+  design:
+    - "Write a retention policy with hot, archived and dropped tiers, including how to restore."
+  evaluate:
+    - "Judge whether a proposed archive job can lose rows, block writers or break foreign keys."
+references:
+  - title: "PostgreSQL 17 Documentation: Table Partitioning"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/ddl-partitioning.html
+    section: "5.12.1 Overview; 5.12.2.2 Partition Maintenance"
+    version: "PostgreSQL 17"
+    why: "Says that dropping or detaching a partition is far faster than a bulk DELETE, and shows DETACH PARTITION ... CONCURRENTLY."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 17 Documentation: Data-Modifying Statements in WITH"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-MODIFYING
+    section: "7.8.4 Data-Modifying Statements in WITH"
+    version: "PostgreSQL 17"
+    why: "The official example of moving rows between tables with DELETE ... RETURNING feeding an INSERT in one statement."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 17 Documentation: Routine Vacuuming"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY
+    section: "24.1.2 Recovering Disk Space"
+    version: "PostgreSQL 17"
+    why: "Explains why plain VACUUM only marks space reusable, and what VACUUM FULL costs (a full rewrite and an exclusive lock)."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+---
+
+## Why this matters
+
+A table that only ever grows gets slower and more expensive every month. Backups take longer. Indexes get deeper. Maintenance jobs run for hours. Yet the application may read only the last few weeks of rows. **Archiving** means moving the rows nobody reads out of the hot table, so the table you query every second stays small. Done badly, it also locks tables for minutes or loses rows.
+
+## Where it fits
+
+In [Table partitioning](/learn/4-databases/query-performance/table-partitioning/) you split one big table into many smaller pieces. This lesson uses that tool for its best job: retiring old data. You will also see the alternative for tables that are not partitioned, a batched move, and the cost of every `DELETE` you run on a big table.
+
+## Intuitive explanation
+
+Think of a store with a stockroom in the back. The shelves on the floor hold what customers buy today. Last year's seasonal stock still sits on those shelves. Staff walk past it all day, and every inventory count takes longer.
+
+You have two choices. Carry the old stock to the stockroom a box at a time. Or, if all the old stock is already in one crate, carry the crate. Both keep the stock. Both clear the floor.
+
+A database table works the same way. The floor is the **hot table**. The stockroom is an **archive**: another table, another schema, a dump file, or cheap storage. The box-by-box method is a **batched move**. The crate method is **detaching a partition**.
+
+## Core explanation
+
+### Hot, warm and cold data
+
+Data has a temperature. **Hot** rows are read and written all the time: this month's orders. **Warm** rows are read now and then: last quarter's orders for a report. **Cold** rows are almost never read: orders from five years ago, kept for legal reasons.
+
+Archiving targets cold data. The rule is simple: decide an age limit (the **retention period**), and move anything older.
+
+### Three possible fates for a cold row
+
+1. **Keep it** in the main table. Simple, but the table grows without limit.
+2. **Archive it**: move it to another table or file. You can still get it back.
+3. **Drop it**: delete it for good. Only correct when the law and the business allow it.
+
+Never mix these up. "Archive" in a ticket often means drop to one person and keep to another. Write down which one you mean.
+
+### Why `DELETE` alone is not archiving
+
+`DELETE` removes rows, so it can only implement fate 3. And in PostgreSQL it does not even free disk space. A deleted row is only **marked** dead. The row's bytes stay in the file until a cleanup step reuses them. Plain `VACUUM` makes that space reusable inside the file. It does not hand it back to the operating system. `VACUUM FULL` rewrites the whole table into a new, smaller file, but it blocks all access to the table while it runs.
+
+### Method 1: batched move
+
+You copy a small batch of old rows into the archive table and delete them from the hot table, in one statement. A batch of a few thousand rows keeps each transaction short. Short transactions hold locks briefly and produce less work for the cleanup step. You repeat until no old rows are left.
+
+### Method 2: detach a partition
+
+If the table is range-partitioned by date, one partition holds exactly one month. `ALTER TABLE ... DETACH PARTITION` turns that partition into an ordinary table. No row is touched. It takes the same short time for 10 rows or 10 million. After that you can dump the table to a file and drop it, or leave it in place as a read-only archive.
+
+## Diagrams and flows
+
+```mermaid caption="Life of a row under a retention policy" alt="Flowchart, left to right. A new row enters the hot table. After 12 months it is moved to the archive. After 7 years it is dropped. A restore arrow goes from the archive back to the hot table."
+flowchart LR
+  NEW([New row]) -->|inserted| HOT["Hot table<br/>last 12 months"]
+  HOT -->|archive job, monthly| ARC["Archive<br/>table or dump file"]
+  ARC -->|retention ends, 7 years| GONE([Dropped])
+  ARC -.->|restore, rare| HOT
+```
+
+Reading guide: follow the solid arrows for the normal life of a row. The dashed arrow is the rare restore. Every arrow is a job someone has to write, schedule and monitor.
+
+```mermaid caption="One batch of the batched move, as a sequence" alt="Sequence diagram with three participants: the archive job, the events table and the events_archive table. The job sends a DELETE with LIMIT to events. Events returns the deleted rows. The job inserts them into events_archive. If the insert fails, the whole statement rolls back and the rows stay in events."
+sequenceDiagram
+  participant J as Archive job
+  participant H as events (hot)
+  participant A as events_archive
+  J->>H: DELETE old rows, LIMIT 40000, RETURNING *
+  H-->>J: the deleted rows
+  J->>A: INSERT the returned rows
+  Note over J,A: One statement. If the INSERT fails, the DELETE rolls back too.
+  J->>J: COMMIT, then repeat until 0 rows moved
+```
+
+Reading guide: read top to bottom. The key point is that the delete and the insert are one statement, so a crash cannot leave a row in neither table.
+
+## Code laboratory
+
+All Postgres output below was produced by running the commands on PostgreSQL 17.12 with the table size and timestamps shown. The setup is an `events` table with 200,000 rows, one row every five minutes from 2024-01-01 to 2025-11-25. Our retention rule: rows older than 2025-01-01 are cold.
+
+### 1. Minimal: the move pattern in SQLite
+
+You can run this one right here. It shows the idea with the smallest possible tables: copy the old rows, delete them, and do both inside one transaction.
+
+```sql run title="move_old_orders.sql"
+CREATE TABLE orders         (id INTEGER PRIMARY KEY, ordered_on TEXT NOT NULL, total INTEGER NOT NULL);
+CREATE TABLE orders_archive (id INTEGER PRIMARY KEY, ordered_on TEXT NOT NULL, total INTEGER NOT NULL);
+INSERT INTO orders VALUES (1, '2023-05-02', 40), (2, '2023-11-19', 25), (3, '2024-06-01', 60), (4, '2024-06-15', 15);
+
+BEGIN;
+INSERT INTO orders_archive SELECT * FROM orders WHERE ordered_on < '2024-01-01';
+DELETE FROM orders WHERE ordered_on < '2024-01-01';
+COMMIT;
+
+SELECT 'orders' AS tbl, count(*) AS n FROM orders
+UNION ALL
+SELECT 'orders_archive', count(*) FROM orders_archive;
+```
+
+```output
+tbl            | n
+---------------+--
+orders         | 2
+orders_archive | 2
+```
+
+If the `DELETE` failed, the transaction would roll back and the archive copy would vanish with it. Nothing is lost, and nothing is half moved.
+
+### 2. Intermediate: set up the hot table and measure it
+
+This is PostgreSQL, so run it in `psql`. The `created_at` index is what the application uses for "recent events" queries.
+
+```sql
+CREATE TABLE events (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id    int NOT NULL,
+  created_at timestamptz NOT NULL,
+  payload    text NOT NULL
+);
+INSERT INTO events (user_id, created_at, payload)
+SELECT 1 + (g % 500), timestamptz '2024-01-01' + (g * interval '5 minutes'), repeat('x', 100)
+FROM generate_series(0, 199999) AS g;
+CREATE INDEX events_created_idx ON events (created_at);
+ANALYZE events;
+
+SELECT count(*) FILTER (WHERE created_at <  timestamptz '2025-01-01') AS cold,
+       count(*) FILTER (WHERE created_at >= timestamptz '2025-01-01') AS hot
+FROM events;
+SELECT pg_size_pretty(pg_total_relation_size('events')) AS total_size;
+```
+
+```text
+  cold  |  hot  
+--------+-------
+ 105408 | 94592
+
+ total_size 
+------------
+ 39 MB
+```
+
+More than half of the table is cold. `pg_total_relation_size` counts the table, its indexes and its TOAST data (the side storage for large values), so 39 MB is the real footprint.
+
+### 3. Intermediate: one atomic batch, repeated
+
+The archive table gets the same columns. The statement does the move: `DELETE ... RETURNING *` hands the deleted rows to an `INSERT`. Because it is one statement, it is atomic.
+
+```sql
+CREATE TABLE events_archive (LIKE events INCLUDING DEFAULTS);
+ALTER TABLE events_archive ADD PRIMARY KEY (id);
+
+CREATE PROCEDURE archive_events(cutoff timestamptz, batch_size int)
+LANGUAGE plpgsql AS $$
+DECLARE
+  moved int;
+BEGIN
+  LOOP
+    WITH moved_rows AS (
+      DELETE FROM events
+      WHERE id IN (
+        SELECT id FROM events
+        WHERE created_at < cutoff
+        ORDER BY id
+        LIMIT batch_size
+      )
+      RETURNING *
+    ), ins AS (
+      INSERT INTO events_archive SELECT * FROM moved_rows RETURNING 1
+    )
+    SELECT count(*) INTO moved FROM ins;
+
+    RAISE NOTICE 'moved % rows', moved;
+    EXIT WHEN moved = 0;
+    COMMIT;   -- end this batch's transaction, release its locks
+  END LOOP;
+END $$;
+
+CALL archive_events(timestamptz '2025-01-01', 40000);
+```
+
+```text
+NOTICE:  moved 40000 rows
+NOTICE:  moved 40000 rows
+NOTICE:  moved 25408 rows
+NOTICE:  moved 0 rows
+CALL
+```
+
+**Execution flow.** The inner `SELECT ... LIMIT` picks the next 40,000 old ids. The `DELETE` removes them and returns the rows. The `INSERT` writes those rows to the archive. `COMMIT` makes the batch permanent. The loop stops when a batch moves zero rows. The `ORDER BY id` makes the choice stable. `COMMIT` inside a procedure needs `CALL` outside an open transaction block (PostgreSQL 11 or later).
+
+The same loop in Python, with one `execute` per batch and a commit after each, is the more common shape in real jobs. The SQL statement inside it is the same.
+
+### 4. Advanced: what the delete did to the size
+
+```sql
+SELECT (SELECT count(*) FROM events) AS in_events, (SELECT count(*) FROM events_archive) AS in_archive;
+SELECT pg_size_pretty(pg_total_relation_size('events')) AS events_size,
+       pg_size_pretty(pg_total_relation_size('events_archive')) AS archive_size;
+VACUUM events;
+SELECT pg_size_pretty(pg_total_relation_size('events')) AS after_vacuum;
+VACUUM FULL events;
+SELECT pg_size_pretty(pg_total_relation_size('events')) AS after_vacuum_full;
+```
+
+```text
+ in_events | in_archive 
+-----------+------------
+     94592 |     105408
+
+ events_size | archive_size 
+-------------+--------------
+ 39 MB       | 18 MB
+
+VACUUM
+ after_vacuum 
+--------------
+ 39 MB
+
+VACUUM
+ after_vacuum_full 
+-------------------
+ 18 MB
+```
+
+No row is lost: 94,592 plus 105,408 is 200,000. But `events` is still 39 MB after the move and after plain `VACUUM`. Only `VACUUM FULL` shrinks it, by rewriting the table. Sizes may differ by a few percent on another machine.
+
+### 5. Advanced: archive by detaching a partition
+
+Here `events` is partitioned by month (the setup from the previous lesson, 23 monthly partitions named `events_2024_01` and so on). The primary key must include the partition column, so it is `(id, created_at)`.
+
+```sql
+SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'events'::regclass;
+SELECT count(*) AS rows_in_events FROM events;
+SELECT count(*) AS rows_in_jan_2024 FROM events_2024_01;
+
+ALTER TABLE events DETACH PARTITION events_2024_01;
+
+SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'events'::regclass;
+SELECT count(*) AS rows_in_events FROM events;
+SELECT count(*) AS rows_in_detached FROM events_2024_01;
+```
+
+```text
+ partitions 
+------------
+         23
+
+ rows_in_events 
+----------------
+         200000
+
+ rows_in_jan_2024 
+------------------
+             8928
+
+ partitions 
+------------
+         22
+
+ rows_in_events 
+----------------
+         191072
+
+ rows_in_detached 
+------------------
+             8928
+```
+
+One command removed 8,928 rows from `events`. No row was read or rewritten. `events_2024_01` is now an ordinary table holding all of January. On a busy system, use `ALTER TABLE events DETACH PARTITION events_2024_02 CONCURRENTLY`. It takes a weaker lock so writers keep working. It cannot run inside a transaction block.
+
+### 6. Real world: dump, drop, and bring it back
+
+```bash
+pg_dump -d lab2 -t events_2024_01 -Fc -f events_2024_01.dump
+```
+
+```sql
+DROP TABLE events_2024_01;
+SELECT count(*) FROM events;
+```
+
+```text
+DROP TABLE
+ count  
+--------
+ 191072
+```
+
+Months later, someone needs January back:
+
+```bash
+pg_restore -d lab2 events_2024_01.dump
+```
+
+```sql
+ALTER TABLE events ATTACH PARTITION events_2024_01
+  FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+SELECT count(*) FROM events;
+```
+
+```text
+ALTER TABLE
+ count  
+--------
+ 200000
+```
+
+All 200,000 rows are back. `-t` dumps one table. `-Fc` writes the compressed custom format that `pg_restore` reads. [Dump and restore](/learn/4-databases/postgres-operations/pg-dump-and-restore/) covers the tool in full.
+
+### 7. Debugging demonstration: the archive that was not archived
+
+A common bug: someone runs `DELETE FROM events WHERE created_at < '2025-01-01'` first and then `INSERT INTO events_archive SELECT ... WHERE created_at < '2025-01-01'`. The insert finds nothing, because the rows are gone. Or the insert runs first and the connection drops before the delete, so rows exist twice. Both are fixed the same way: one statement (`DELETE ... RETURNING` into `INSERT`), or one transaction, so the two steps succeed or fail together.
+
+## Mental model
+
+A hot table is a desk, and the archive is a filing cabinet. Keep on the desk only what you touch this week. Moving paper to the cabinet is cheap and reversible. Shredding it is not.
+
+One simplification: a real filing cabinet frees desk space at once. A PostgreSQL table does not shrink when rows leave it, as the size output above showed.
+
+## How it works underneath
+
+PostgreSQL stores each table as a file split into 8 kB **pages**. When you `DELETE` a row, PostgreSQL does not erase it. It writes the deleting transaction's id into the row's header. The row stays on the page until no running transaction can still see it. Then `VACUUM` marks its space reusable. New rows can fill that gap, but the file keeps its length. Only free pages at the very end of the file can be cut off, and only when the lock is easy to get.
+
+This is why a big delete has three costs. It writes every row's header once. It writes the same work to the write-ahead log, which also feeds replicas. And it leaves dead rows that cleanup must visit later. Indexes keep dead entries as well, until cleanup removes them.
+
+A partition is its own file. Detaching it only changes the catalog (the system tables that list which table belongs to which parent). Dropping the detached table deletes the file in one step. That is the whole reason partition-based archiving is cheap: it works on files, not on rows.
+
+<Callout type="deeper" title="Foreign keys and archives">
+Rows that other tables reference cannot be deleted while the reference exists. A batched move of `orders` fails if `order_items` still points at those orders. Archive children first, then parents, or archive both in the same job. The archive tables usually have no foreign keys at all, so they are never blocked by the live schema.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="I deleted half the rows, so the table is half the size">
+Not in PostgreSQL. After the delete and a plain `VACUUM`, the file was still 39 MB. The space is reusable by new rows, not returned. `VACUUM FULL` returns it, but it rewrites the table under an exclusive lock.
+</Callout>
+
+<Callout type="misconception" title="Archiving is just a DELETE with a backup first">
+A backup plus a delete is a drop, not an archive. An archive needs a defined place, a known format and a tested way to bring rows back. If you have never restored from it, you do not know that it works.
+</Callout>
+
+<Callout type="misconception" title="Bigger batches are always faster">
+A huge batch holds locks and one open transaction for a long time, blocks cleanup and can fill the write-ahead log. Very small batches waste time on round trips. Thousands to tens of thousands of rows per batch is a common starting range; measure on your own system.
+</Callout>
+
+<Callout type="still-confused" title="Why is detaching fast but deleting slow?">
+Deleting touches every row, so the cost grows with the row count. Detaching changes one line in the catalog that says "this table is no longer a child of that one", so the cost does not depend on the row count. Compare erasing every page of a book with taking the book off the shelf.
+</Callout>
+
+## In practice
+
+- **Schedule it.** Run the archive job from cron or a scheduler once a day or a month. Log how many rows each run moves. A job that moves 0 rows for a week, or 10 times the usual count, needs a look.
+- **Create future partitions ahead of time.** The detach side only works if the new months exist before data arrives.
+- **Use `CONCURRENTLY` on busy tables** for `DETACH PARTITION`, and set a `lock_timeout` so a blocked job fails loudly instead of queueing behind long queries and blocking everyone behind it.
+- **Archive in one direction, test the other.** Practice a restore on a copy before you need it.
+- **Mind the queries.** Once rows leave the hot table, a report that spans two years must read both places. A view with `UNION ALL` over the hot and archive tables is a common fix. Tell the report owners before you start.
+- **Check the law.** Some data must be kept for years. Some personal data must be deleted by a deadline. The retention rule comes from the business, not from the database.
+
+When not to bother: a table of 50,000 rows that grows slowly does not need an archive job. A job is code to maintain.
+
+## Design perspective
+
+<Comparison
+  caption="Ways to deal with a table of old rows"
+  columns={['Work per row moved', 'Blocks writers?', 'Frees disk?', 'Needs partitions?']}
+  rows={[
+    { label: 'Keep everything', cells: ['none', 'no', 'no, grows', 'no'] },
+    { label: 'Plain DELETE', cells: ['high (header, WAL, cleanup)', 'row locks only', 'not until VACUUM FULL', 'no'] },
+    { label: 'Batched move to archive table', cells: ['high, in small steps', 'brief row locks', 'not until VACUUM FULL', 'no'] },
+    { label: 'Detach partition, then dump and drop', cells: ['none', 'short lock; none with CONCURRENTLY', 'yes, on DROP', 'yes'] },
+  ]}
+/>
+
+<DecisionTree
+  title="How should we retire old rows?"
+  root={{
+    question: 'Is the table already partitioned by the date you retire on?',
+    options: [
+      {
+        label: 'Yes',
+        next: { answer: 'Detach the old partition', why: 'No row is touched. Dump it if you need to keep it, then drop it to free the disk space.' },
+      },
+      {
+        label: 'No',
+        next: {
+          question: 'Is the table large and growing fast (hundreds of millions of rows or more)?',
+          options: [
+            { label: 'Yes', next: { answer: 'Plan a move to partitioning first', why: 'Every future month of archiving gets cheap. Use a batched move to catch up on the backlog.', lesson: 's4/query-performance/table-partitioning' } },
+            { label: 'No', next: { answer: 'Batched move on a schedule', why: 'Small DELETE ... RETURNING batches into an archive table. Simple, and good enough at this size.' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs.** Partitioning makes archiving cheap but forces the partition column into every primary key and unique index. A batched move works on any table but costs real work and does not free disk space by itself.
+
+<Callout type="design" title="The design-review question">
+"If this job fails halfway at 3 a.m., where is every row, and how do we restore a month from the archive?" If nobody can answer both, the job is not ready.
+</Callout>
+
+## Exercises
+
+Work through them in order. Hints appear one at a time, and answers stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Hot / warm / cold data**: rows by how often they are read.
+- **Retention period**: how long a row stays in the hot table.
+- **Archive**: a separate place (table, schema, file) that keeps old rows and can give them back.
+- **Batched move**: repeatedly moving a small number of rows until none are left.
+- **Detach partition**: turn a partition into a standalone table without touching its rows.
+- **Dead row**: a deleted row whose space has not been reused yet.
+
+### Syntax reference
+
+| Command | What it does |
+|---|---|
+| `WITH m AS (DELETE ... RETURNING *) INSERT INTO a SELECT * FROM m` | Atomic move of rows between tables |
+| `ALTER TABLE t DETACH PARTITION p [CONCURRENTLY]` | Make partition `p` an ordinary table |
+| `ALTER TABLE t ATTACH PARTITION p FOR VALUES FROM (a) TO (b)` | Put a table back as a partition |
+| `VACUUM t` | Mark dead space reusable; no table lock that blocks reads or writes |
+| `VACUUM FULL t` | Rewrite the table to its minimum size; exclusive lock |
+| `pg_dump -t name -Fc -f file` | Dump one table in custom format |
+
+### Rules and pitfalls
+
+- Move rows in one statement or one transaction, never as two separate jobs.
+- Batch by a stable key (`ORDER BY id`) and commit after each batch.
+- Verify counts after a run: archived plus remaining must equal the original.
+- A detached partition keeps its data; `DROP TABLE` is the only step that destroys it.
+- Archive children before parents when foreign keys exist.
+
+### Interview questions
+
+1. Why does a large `DELETE` not shrink a PostgreSQL table? *(Dead rows stay in the file until reused; only VACUUM FULL rewrites it.)*
+2. How would you archive 500 million old rows without taking the application down? *(Detach partitions, or small committed batches.)*
+3. How do you make sure a failed archive job loses no rows? *(Single atomic statement or transaction.)*
+
+### Connections
+
+Builds on [table partitioning](/learn/4-databases/query-performance/table-partitioning/). Dumps and restores are covered in [pg_dump and restore](/learn/4-databases/postgres-operations/pg-dump-and-restore/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Write the statement that atomically moves old rows from a hot table to an archive table, and say why it is one statement.
+- Explain why detaching a partition is cheap and why `DELETE` does not shrink a table.
+- Write a retention rule for a table with hot, archived and dropped tiers, including how to restore.
+</Checkpoint>
+
+<MasteryChecklist />

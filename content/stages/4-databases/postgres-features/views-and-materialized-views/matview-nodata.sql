@@ -1,0 +1,14 @@
+BEGIN;
+CREATE SCHEMA mv_nodata;
+SET LOCAL search_path = mv_nodata;
+CREATE TABLE sale (id integer PRIMARY KEY, amount numeric(8,2) NOT NULL);
+INSERT INTO sale VALUES (1, 20.00), (2, 5.50);
+CREATE MATERIALIZED VIEW sale_total AS SELECT sum(amount) AS total FROM sale WITH NO DATA;
+SELECT matviewname, ispopulated FROM pg_matviews WHERE schemaname = 'mv_nodata';
+SAVEPOINT try_read;
+SELECT * FROM sale_total;
+ROLLBACK TO SAVEPOINT try_read;
+REFRESH MATERIALIZED VIEW sale_total;
+SELECT matviewname, ispopulated FROM pg_matviews WHERE schemaname = 'mv_nodata';
+SELECT * FROM sale_total;
+ROLLBACK;

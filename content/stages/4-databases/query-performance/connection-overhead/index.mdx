@@ -1,0 +1,618 @@
+---
+id: s4/query-performance/connection-overhead
+code: "4.12.07"
+title: "Connection overhead: why a connection is expensive and why we pool"
+description: "What happens when your code connects to PostgreSQL, why opening a connection per request wastes time and server memory, and how connection pools fix it."
+stage: 4
+module: query-performance
+slug: connection-overhead
+order: 7
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-14
+syllabusItems: [S4-M02-I066]
+prerequisites: [s4/query-performance/pagination]
+related: [s4/query-performance/select-star-and-n-plus-one]
+usedLater:
+  - s4/query-performance/slow-queries-and-query-caching
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [postgresql, connections, connection-pooling, pgbouncer, pgbench, performance]
+objectives:
+  - "Describe the steps PostgreSQL and a client perform to open a connection, and why each connection costs a server process."
+  - "Measure connection overhead with pgbench and explain the gap between a reused connection and a new connection per transaction."
+  - "Explain what a connection pool does, and what pool size, wait and release mean."
+  - "Size a small pool from request rate and query time, and say why a bigger pool is not a faster one."
+  - "Choose between an in-app pool and an external pooler such as PgBouncer, and name the session-state trap of transaction pooling."
+mastery:
+  recognize:
+    - "Spot code that opens a connection inside a request handler or a loop."
+    - "Recognize the `too many clients already` error as a connection-limit problem."
+  explain:
+    - "Explain why connecting costs far more than running a simple query."
+    - "Explain why a pool opens connections once and lends them out."
+  implement:
+    - "Write a pool that always returns its connection, even when the query fails."
+    - "Compute a starting pool size from request rate and query time."
+  debug:
+    - "Find a connection leak: a path where the connection is never released."
+  design:
+    - "Choose in-app pooling or an external pooler for a given number of app servers and justify it."
+  evaluate:
+    - "Judge whether raising `max_connections` or adding a pooler is the better fix for a connection-limit error."
+references:
+  - title: "PostgreSQL 16 documentation: How Connections Are Established"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/connect-estab.html
+    section: "52.2. How Connections Are Established"
+    version: "PostgreSQL 16"
+    why: "The official statement that the server spawns a new backend process for every connection."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 16 documentation: pgbench"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/pgbench.html
+    section: "The -C / --connect option"
+    version: "PostgreSQL 16"
+    why: "Documents the -C option that this lesson uses to measure connection overhead."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 16 documentation: Connection Settings"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/runtime-config-connection.html
+    section: "20.3.1 Connection Settings: max_connections, superuser_reserved_connections"
+    version: "PostgreSQL 16"
+    why: "The limit that makes `too many clients already` happen, with its default of 100 and the reserved superuser slots."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PgBouncer features"
+    author: PgBouncer developers
+    type: docs
+    url: https://www.pgbouncer.org/features.html
+    section: "Pooling modes: session, transaction, statement"
+    version: "PgBouncer 1.x (lesson tested with 1.26.1)"
+    why: "Defines the three pooling modes and what each one gives up."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "psycopg 3 documentation: Connection pools"
+    author: Psycopg team
+    type: docs
+    url: https://www.psycopg.org/psycopg3/docs/advanced/pool.html
+    section: "Connection pools"
+    version: "psycopg 3"
+    why: "An example of an in-application pool for Python, with minimum and maximum size settings."
+    free: true
+    offline: true
+    verified: false
+---
+
+## Why this matters
+
+A web page needs three small queries. Each query takes a tenth of a millisecond. But the code opens a new database connection for every request, and that costs more than a millisecond. The queries are not slow. The connecting is. Under load the server also runs out of connection slots, and users see errors. A **connection pool** removes both problems.
+
+## Where it fits
+
+In [Pagination](/learn/4-databases/query-performance/pagination/) you made each query cheaper. In [SELECT * and N+1](/learn/4-databases/query-performance/select-star-and-n-plus-one/) you cut the number of queries. This lesson looks at what happens before the first query: getting a connection. The next lesson, [slow queries and query caching](/learn/4-databases/query-performance/slow-queries-and-query-caching/), builds on it.
+
+```mermaid caption="Where connection overhead sits in the query-performance module" alt="Flowchart from left to right: pagination, then select-star and N+1, then connection overhead (this lesson), then slow queries and query caching."
+flowchart LR
+  P["Pagination"] --> N["SELECT * and N+1"]
+  N --> C["Connection overhead (this lesson)"]
+  C --> S["Slow queries and caching"]
+```
+
+## Intuitive explanation
+
+Think of a restaurant. A customer who walks in and asks "what is the soup?" gets an answer in a second. But first someone has to open the door, find a table, seat the customer and bring a menu. If every question needed a new table setup, the setup would take far longer than the answer.
+
+A database connection is the table. The query is the question. Setting up the table takes much longer than answering a simple question.
+
+A **connection pool** is a room where tables are already set. A request takes a table, asks its questions, and hands the table back. The next request reuses it.
+
+Here is the idea in numbers, measured on a laptop. One simple query took about 0.014 ms when the connection was already open. Opening a new connection for each query raised the cost to about 1.3 ms. That is roughly 90 times slower, with the same query.
+
+## Core explanation
+
+### What "connecting" does
+
+A **connection** is a long-lived channel between a client (your app) and the database server. For PostgreSQL, opening one involves these steps:
+
+1. The client opens a network socket (TCP, or a Unix socket on the same machine).
+2. The server's main process, the **postmaster**, accepts it and starts a new **backend process** just for this client. The PostgreSQL manual says the postmaster "spawns a new backend process every time a connection is requested".
+3. The client and server agree on a protocol version and exchange settings.
+4. The server checks who you are (**authentication**), for example with a password check.
+5. The backend sets up its own memory and loads session settings.
+6. Only now can the client send a query.
+
+If the connection uses TLS, there is also an encryption handshake, which adds network round trips. When the database is on another machine, every round trip costs real network time.
+
+### Why a connection is expensive for the server
+
+PostgreSQL uses one operating-system process per connection. An **idle** connection, one doing nothing, still holds that process and some memory. It also takes a slot in a fixed list. The setting `max_connections` caps that list. Its default is 100, and a few slots (`superuser_reserved_connections`, default 3) are held back for administrators.
+
+When all slots are taken, the next client fails with `FATAL: sorry, too many clients already`.
+
+More connections do not mean more work done. A machine has a fixed number of CPU cores. If 400 backends all want the CPU, the operating system switches between them. The switching is itself wasted effort.
+
+### What a pool does
+
+A **connection pool** keeps a small set of open connections and lends them out.
+
+1. At start-up the pool opens some connections.
+2. `acquire`: a request borrows an idle connection. If all are busy, the request **waits** in line.
+3. The request runs its queries.
+4. `release`: the request returns the connection. It stays open for the next borrower.
+
+Connecting now happens a handful of times, not once per request. The pool also puts a ceiling on connections, so the server never sees more than the pool allows.
+
+### The wrong way and the right way
+
+The wrong way opens a connection inside the request:
+
+```python
+def handle_request(user_id):
+    conn = connect()          # slow: new socket, new backend, authentication
+    rows = conn.query(...)
+    conn.close()
+    return rows
+```
+
+The right way borrows from a pool that was created once, when the app started:
+
+```python
+pool = make_pool(size=10)     # once, at start-up
+
+def handle_request(user_id):
+    conn = pool.acquire()
+    try:
+        return conn.query(...)
+    finally:
+        pool.release(conn)    # always, even if the query raised
+```
+
+The `finally` matters. If an error skips the release, that connection is lost to the pool forever. This is a **connection leak**. After enough leaks the pool is empty, and every request waits for a connection that never comes back.
+
+### Where the pool lives
+
+There are two common places.
+
+- **In the app** (an in-process pool): a library inside your app, such as a pool class in your database driver. It is simple. But each app process has its own pool. Ten app servers with a pool of 20 each can open 200 connections.
+- **Outside the app** (an external pooler): a separate program, such as **PgBouncer**, sits between all apps and the database. Apps connect to PgBouncer, which is cheap. PgBouncer keeps a small number of real connections to PostgreSQL and shares them.
+
+PgBouncer has three **pooling modes** (see its features page):
+
+- **Session:** a client keeps one server connection until it disconnects.
+- **Transaction:** a client holds a server connection only during a transaction, then gives it back.
+- **Statement:** each statement may use a different connection, so multi-statement transactions do not work.
+
+Transaction mode packs the most clients onto the fewest connections. Its price is that session state, such as `SET` values or temporary tables, may not survive to your next transaction, because your next transaction can land on a different connection.
+
+<Callout type="deeper" title="Deeper dive: why not just raise max_connections?">
+You can, but each connection costs memory, and the server must manage all the backends. Past a point, throughput drops instead of rising, because processes compete for the same cores and locks. A pool or PgBouncer lets thousands of app threads share a few dozen real connections. That is why raising `max_connections` is usually the wrong first fix.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="One request with and without a pool" alt="Two sequence diagrams. Without a pool, the app connects, authenticates, queries and closes for every request. With a pool, the app borrows an already-open connection, queries and gives it back.">
+```mermaid caption="Top: a new connection per request. Bottom: a borrowed connection." alt="Sequence diagram. Without a pool: App connects to PostgreSQL, PostgreSQL starts a backend and authenticates, App sends a query, gets rows, then closes. With a pool: App acquires a connection from the Pool, sends a query over the open connection, gets rows, then releases the connection back to the Pool."
+sequenceDiagram
+  participant A as App
+  participant P as Pool
+  participant D as PostgreSQL
+  Note over A,D: Without a pool, every request
+  A->>D: connect
+  D->>D: start backend, authenticate
+  A->>D: SELECT
+  D-->>A: rows
+  A->>D: close
+  Note over A,D: With a pool
+  A->>P: acquire
+  P-->>A: open connection
+  A->>D: SELECT
+  D-->>A: rows
+  A->>P: release
+```
+<Fragment slot="guide">
+**Components.** The app, the pool and the database.
+
+**How information moves.** Arrows are messages, in time order from top to bottom.
+
+**What each step means.** Connecting, starting a backend and authenticating happen on every request in the top half. In the bottom half they happened once, earlier, and are not drawn.
+
+**Why it is drawn this way.** Putting both halves in one picture makes the saved steps easy to see.
+</Fragment>
+</Figure>
+
+<Figure caption="Many apps, one pooler, few real connections" alt="Flowchart. Three app servers, each with many client connections, connect to PgBouncer. PgBouncer holds five real connections to PostgreSQL.">
+```mermaid caption="An external pooler turns many cheap client connections into a few real ones." alt="Flowchart from left to right. Three app servers connect to PgBouncer. PgBouncer connects to PostgreSQL with only five server connections."
+flowchart LR
+  A1["App server 1"] --> B["PgBouncer<br/>200 client connections"]
+  A2["App server 2"] --> B
+  A3["App server 3"] --> B
+  B -->|"5 real connections"| D[("PostgreSQL")]
+```
+<Fragment slot="guide">
+**Components.** App servers, PgBouncer, PostgreSQL.
+
+**How information moves.** Left arrows are cheap client connections. The right arrow is the few real connections.
+
+**What each step means.** PgBouncer queues clients and hands each one a real connection only when it has work.
+
+**Why it is drawn this way.** It shows that the database sees the small number, not the large one.
+</Fragment>
+</Figure>
+
+<Stepper title="Life of a pooled connection">
+<Step title="Start-up: the pool opens its connections">
+
+The pool opens, say, 3 connections. All are idle.
+
+</Step>
+<Step title="Request A and B acquire">
+
+A and B each borrow one. One connection is idle, two are busy.
+
+</Step>
+<Step title="Request C acquires, request D waits">
+
+C takes the last idle one. D arrives and finds none, so it waits in line. Nothing new is opened.
+
+</Step>
+<Step title="A releases, D proceeds">
+
+A returns its connection. D gets it at once. The number of open connections never changed.
+
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Outputs below come from CPython 3.13.1 and PostgreSQL 16.14 on a macOS laptop (Apple silicon) with a local server. Timing numbers vary by machine, so read the ratios, not the digits.
+
+### 1. Minimal: count the connections
+
+This cell uses a fake connection class that counts how many times one is opened. That count is deterministic.
+
+```python run title="pool_count.py"
+import queue
+
+opened = 0
+
+class FakeConnection:
+    """Stands in for a database connection. Opening one is the expensive step."""
+    def __init__(self):
+        global opened
+        opened += 1
+        self.id = opened
+
+    def query(self, sql):
+        return f"conn {self.id} ran: {sql}"
+
+def handle_request_no_pool(n):
+    conn = FakeConnection()          # connect, every single time
+    return conn.query(f"SELECT {n}")
+
+for n in range(1000):
+    handle_request_no_pool(n)
+print("without a pool, connections opened:", opened)
+
+class Pool:
+    def __init__(self, size):
+        self.idle = queue.Queue()
+        for _ in range(size):
+            self.idle.put(FakeConnection())   # open once, up front
+
+    def acquire(self):
+        return self.idle.get()                # waits if all are busy
+
+    def release(self, conn):
+        self.idle.put(conn)
+
+opened = 0
+pool = Pool(size=5)
+for n in range(1000):
+    conn = pool.acquire()
+    try:
+        conn.query(f"SELECT {n}")
+    finally:
+        pool.release(conn)                    # always give it back
+print("with a pool of 5, connections opened:", opened)
+```
+
+```output
+without a pool, connections opened: 1000
+with a pool of 5, connections opened: 5
+```
+
+**Execution flow.** The first loop builds a connection for each of 1000 requests. The pool builds 5 and reuses them. `queue.Queue` is safe to share between threads.
+
+### 2. Intermediate: waiting when the pool is empty
+
+Six workers share a pool of two connections. Each query takes 50 ms. The workers run in three rounds.
+
+```python run title="pool_wait.py"
+import queue
+import threading
+import time
+
+class FakeConnection:
+    def query(self, sql):
+        time.sleep(0.05)           # pretend the query takes 50 ms
+        return sql
+
+pool = queue.Queue()
+for _ in range(2):                 # a pool of only 2 connections
+    pool.put(FakeConnection())
+
+order = []
+
+def worker(name):
+    conn = pool.get()              # blocks while both connections are busy
+    try:
+        conn.query("SELECT 1")
+        order.append(name)
+    finally:
+        pool.put(conn)
+
+threads = [threading.Thread(target=worker, args=(f"w{i}",)) for i in range(6)]
+start = time.perf_counter()
+for t in threads: t.start()
+for t in threads: t.join()
+elapsed = time.perf_counter() - start
+
+print("all 6 workers finished:", len(order) == 6)
+print("took about 3 rounds of 50 ms:", 0.14 < elapsed < 0.30)
+```
+
+```output
+all 6 workers finished: True
+took about 3 rounds of 50 ms: True
+```
+
+**Execution flow.** `pool.get()` blocks when the queue is empty. That is the "wait in line" step. A pool that is too small turns into a line, and the line is the slowdown.
+
+### 3. Intermediate: sizing with a rule of thumb
+
+If requests arrive at a steady rate and each holds a connection for some time, the average number of busy connections is the rate times the time. This is a form of Little's law.
+
+```python run title="pool_size.py"
+def busy_connections(requests_per_second, query_seconds):
+    """Average number of connections in use at once (Little's law)."""
+    return requests_per_second * query_seconds
+
+print(busy_connections(400, 0.005))   # 400 req/s, 5 ms of database time each
+print(busy_connections(400, 0.250))   # same traffic, but each holds a connection 250 ms
+print(busy_connections(50, 0.020) * 4)  # a rough size with 4x headroom
+```
+
+```output
+2.0
+100.0
+4.0
+```
+
+**Execution flow.** Fast queries need very few connections: 400 requests a second at 5 ms need about 2 busy connections on average. Slow queries need many. A request that holds a connection for 250 ms needs 100. The lesson here: keep connections busy for as short a time as possible, and a small pool goes a long way.
+
+### 4. Real world: measure the overhead with pgbench
+
+`pgbench` ships with PostgreSQL. This script runs the query `SELECT 1;`. By default each pgbench client connects once and reuses the connection. With `-C` it connects for every transaction. The pgbench manual says `-C` "is useful to measure the connection overhead".
+
+```sql
+-- q.sql
+SELECT 1;
+```
+
+```bash
+pgbench -n -f q.sql -c 1 -j 1 -T 5 bench          # one connection, reused
+pgbench -C -n -f q.sql -c 1 -j 1 -T 5 bench       # a new connection for each transaction
+```
+
+Output (trimmed to the relevant lines; the numbers vary on every machine and run):
+
+```text
+latency average = 0.014 ms
+tps = 70828.604586 (without initial connection time)
+
+latency average = 1.356 ms
+average connection time = 1.275 ms
+tps = 737.355844 (including reconnection times)
+```
+
+**What it shows.** The same one-line query went from about 70,800 transactions per second to about 740. Almost all of the 1.356 ms per transaction in the second run (1.275 ms) is connecting. This server was on the same laptop. Across a network, and with TLS, the gap is larger.
+
+### 5. Real world: hitting the connection limit
+
+```bash
+psql -d bench -Atc "show max_connections"
+pgbench -n -f q.sql -c 120 -j 2 -T 3 bench
+```
+
+```text
+100
+pgbench: error: connection to server on socket "/.../.s.PGSQL.5499" failed: FATAL:  sorry, too many clients already
+pgbench: error: could not create connection for client 110
+```
+
+The 120 clients asked for more connections than the server allows (100 slots, 3 of them reserved for superusers). Which client number fails first varies from run to run.
+
+### 6. Real world: one process per connection
+
+While 20 clients were connected, the process list showed one backend process per connection:
+
+```bash
+ps -axo rss,command | grep "postgres: $USER bench" | grep -v grep | head -3
+```
+
+```text
+ 8880 postgres: alireza bench [local] SELECT
+ 8848 postgres: alireza bench [local] SELECT
+ 8832 postgres: alireza bench [local] SELECT
+```
+
+The first column is resident memory in KB. On this macOS machine each backend showed about 8.9 MB. That number includes pages shared with other backends, so it overstates the private cost, and it differs on Linux. The point is that every connection is its own process.
+
+## Mental model
+
+A connection is a **reserved table with a waiter assigned to it**. Setting it up is slow. Keeping it free is expensive. A pool is a **small set of tables that customers take turns using**. The simplification: real queries sometimes need a table for a long time, and a busy table is a table nobody else can use. Short turns make a small pool enough.
+
+## How it works underneath
+
+PostgreSQL does not use threads for connections. The postmaster listens on one port. For each accepted connection it creates a new process, the backend. That backend serves this client until the client disconnects.
+
+Starting a process is slow compared with a simple query. The operating system must set up the process, and PostgreSQL must run authentication and initialize session state. Each backend then keeps its own memory, such as caches of table and index information. A new backend starts with empty caches, so the first queries on a new connection can also be slower than later ones.
+
+A pooler like PgBouncer does not run queries. It speaks the PostgreSQL protocol, accepts the client, and forwards each transaction over one of a small set of server connections. Because it is a single lightweight program that handles many sockets, accepting a client is far cheaper than starting a PostgreSQL backend.
+
+## Misconceptions
+
+<Callout type="misconception" title="&quot;Connecting is free; the query is what costs time.&quot;">
+For a simple query the opposite is true. In the measurement above, connecting cost about 90 times more than the query. The cost is the process, the handshake and the authentication.
+</Callout>
+
+<Callout type="misconception" title="&quot;More connections means more speed.&quot;">
+A server has a fixed number of CPU cores. Beyond roughly a few connections per core doing real work, extra connections only add switching and waiting. A smaller pool is often faster.
+</Callout>
+
+<Callout type="misconception" title="&quot;If I get 'too many clients', I raise max_connections.&quot;">
+That makes room for the problem to grow. First ask why so many connections exist. Usually the answer is no pool, a leak, or many app servers each with a large pool. The fix is a pool or a pooler.
+</Callout>
+
+<Callout type="still-confused" title="Still confused? A pooled connection is not closed, so why can I not just keep one global connection?">
+One connection can run one statement at a time, and two requests sharing it would mix their transactions. A pool gives each request its own connection for its turn, and takes it back after. That is the whole difference.
+</Callout>
+
+## In practice
+
+- **Use the pool your framework or driver gives you.** Most ORMs and drivers include one. Create it once at start-up, not per request.
+- **Always release in `finally` or a `with` block.** A leaked connection is a quiet bug that shows up hours later as a hang.
+- **Set a timeout on acquire.** A request that waits forever for a connection is worse than one that fails after a few seconds with a clear error.
+- **Count connections across all app servers.** Total = servers x processes x pool size. Make sure it stays under `max_connections` with room for admin access.
+- **Keep transactions short.** A connection held for a slow request, or a transaction left open while the app calls another service, is a busy table.
+- **Check what is connected.** `SELECT count(*) FROM pg_stat_activity` shows the connection count. Many sessions in the state `idle in transaction` usually point to a bug.
+- **Transaction-mode poolers and session state.** Do not rely on `SET`, temporary tables or advisory locks held across transactions when using PgBouncer in transaction mode. Check the PgBouncer features page for the exact list of limitations.
+- **When not to add a pooler.** One app server with a modest in-app pool needs nothing more.
+
+## Design perspective
+
+<Comparison
+  caption="Three ways to handle connections"
+  columns={['Connect cost per request', 'Connections the database sees', 'Main risk']}
+  rows={[
+    { label: 'No pool: connect per request', cells: ['High', 'Grows with traffic', 'Slow, and `too many clients` under load'] },
+    { label: 'In-app pool', cells: ['Paid once per pooled connection', 'Servers x pool size', 'Many app servers add up'] },
+    { label: 'External pooler (PgBouncer)', cells: ['Cheap client connect', 'A small fixed number', 'An extra component; transaction mode limits session state'] },
+  ]}
+/>
+
+<DecisionTree
+  title="Which connection strategy fits?"
+  root={{
+    question: 'How many app processes or servers connect to the database?',
+    options: [
+      {
+        label: 'A few, with steady traffic',
+        next: { answer: 'Use an in-app pool', why: 'Simple and enough. Size it from request rate and query time, and keep the total under max_connections.' },
+      },
+      {
+        label: 'Many, or they scale up and down (serverless, many workers)',
+        next: {
+          question: 'Does your code depend on session state such as SET, temporary tables or advisory locks across transactions?',
+          options: [
+            { label: 'No', next: { answer: 'Use PgBouncer in transaction mode', why: 'Packs many clients onto few real connections.' } },
+            { label: 'Yes', next: { answer: 'Use session mode, or change the code', why: 'Session mode keeps one server connection per client, which saves less. Or remove the dependency on session state.' } },
+          ],
+        },
+      },
+    ],
+  }}
+/>
+
+**Trade-offs worth naming.** A pool trades a little waiting for a lot of saved work. A bigger pool waits less but loads the database more. An extra pooler adds one more thing to run and monitor, in return for a stable connection count.
+
+<Callout type="design" title="The design-review question">
+"How many connections will the database see at peak, from all servers together, and what happens to a request when none is free?"
+</Callout>
+
+## Exercises
+
+Hints appear one at a time, and solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Connection**: a long-lived channel between a client and the database server.
+- **Backend process**: the PostgreSQL process that serves one connection.
+- **Postmaster**: the main PostgreSQL process that accepts connections and starts backends.
+- **Connection pool**: a set of open connections that requests borrow and return.
+- **Acquire / release**: borrow a connection from the pool, and give it back.
+- **Connection leak**: a connection that is borrowed and never returned.
+- **PgBouncer**: a lightweight external connection pooler for PostgreSQL.
+- **Pooling mode**: session, transaction or statement; how long a client keeps a server connection.
+
+### Syntax reference
+
+| Command | Purpose |
+|---|---|
+| `SHOW max_connections;` | Maximum concurrent connections. |
+| `SELECT count(*) FROM pg_stat_activity;` | Connections now (includes background processes). |
+| `pgbench -n -f q.sql -c 1 -T 5 db` | Benchmark with a reused connection. |
+| `pgbench -C -n -f q.sql -c 1 -T 5 db` | Benchmark with a new connection per transaction. |
+
+### Rules and pitfalls
+
+- Create the pool once, at start-up.
+- Release in `finally` or a context manager.
+- Total connections = app servers x processes x pool size.
+- Keep the pool small; keep transactions short.
+- Transaction pooling can break session-level features.
+
+### Interview questions
+
+1. Why is opening a connection per request slow? *(Socket, new backend process, handshake, authentication, per request.)*
+2. What does a pool do when all connections are busy? *(The caller waits, up to a timeout.)*
+3. Why can a larger pool make the database slower? *(More backends compete for the same cores and locks.)*
+4. What breaks in PgBouncer transaction mode? *(Session state, such as `SET`, temporary tables and session-level advisory locks.)*
+5. Ten app servers each use a pool of 20. What does the database see? *(Up to 200 connections.)*
+
+### Connections
+
+Statistics and plans from the earlier lessons in this module explain why a query is slow once it runs. This lesson explains the cost before it runs. The next lesson, [slow queries and query caching](/learn/4-databases/query-performance/slow-queries-and-query-caching/), shows how to find the slow ones.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain, step by step, why a connection costs more than a simple query.
+- Write a pool user that always releases its connection, and compute a starting pool size.
+- Choose between an in-app pool and PgBouncer for a described deployment.
+</Checkpoint>
+
+<MasteryChecklist />

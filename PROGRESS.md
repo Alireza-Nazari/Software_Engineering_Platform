@@ -604,3 +604,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 06:50 merged 6 lesson(s): 3-systems/socket-programming/asyncio-streams-server, 3-systems/socket-programming/http-server-by-hand, 3-systems/the-full-story/what-happens-when-you-press-enter, 3-systems/the-full-story/from-keyboard-to-pixels, 3-systems/socket-programming/http-server-module, 3-systems/socket-programming/urllib-and-httpx · build FAILED
 
 - 2026-12-08 06:54 merged 4 lesson(s): 4-databases/locking/for-update-skip-locked-advisory, 4-databases/locking/deadlocks, 4-databases/locking/optimistic-locking, 4-databases/locking/long-transactions
+
+- 2026-12-14 17:48 merged 5 lesson(s): 6-design/behavioral-patterns/iterator-pattern, 6-design/behavioral-patterns/mediator, 6-design/behavioral-patterns/strategy, 6-design/patterns-beyond-gof/dependency-injection, 6-design/patterns-beyond-gof/di-containers

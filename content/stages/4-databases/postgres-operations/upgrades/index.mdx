@@ -1,0 +1,598 @@
+---
+id: s4/postgres-operations/upgrades
+code: "4.14.09"
+title: "Upgrading PostgreSQL: minor vs major versions and pg_upgrade"
+description: "Choose an upgrade method, rehearse pg_upgrade, and define validation and rollback gates before moving application writes."
+stage: 4
+module: postgres-operations
+slug: upgrades
+order: 9
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M02-I080]
+prerequisites: [s4/postgres-operations/monitoring]
+related:
+  - s4/postgres-operations/pg-dump-and-restore
+  - s4/postgres-operations/wal-and-pitr
+  - s4/postgres-operations/streaming-replication
+usedLater: [s4/postgres-operations/extensions]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [postgresql, upgrades, pg-upgrade, operations, rollback]
+objectives:
+  - "Classify a version change as minor or major and choose the corresponding procedure."
+  - "Prepare both clusters and run the target version's pg_upgrade compatibility check."
+  - "Explain how copy, link, and clone modes change disk use and recovery options."
+  - "Design a cutover with write fencing, application checks, and an explicit rollback boundary."
+mastery:
+  recognize:
+    - "Distinguish 16.13 to 16.14 from 16.14 to 17.12 without treating versions as decimals."
+  explain:
+    - "Explain why new catalogs and reusable table files let pg_upgrade avoid loading every row through SQL."
+  implement:
+    - "Run the disposable rehearsal with explicit old and new binary paths and inspect its validation logs."
+  debug:
+    - "Reject a rollback plan that restarts a linked source after the target has started."
+  design:
+    - "Specify who can write during each cutover state and how acknowledged writes survive recovery."
+  evaluate:
+    - "Choose an upgrade method using measured downtime, disk capacity, compatibility, and recovery requirements."
+references:
+  - title: "Upgrading a PostgreSQL Cluster"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/upgrading.html
+    section: "18.6; upgrading through dumps, pg_upgrade, and replication"
+    version: "PostgreSQL 17"
+    why: "Explains the storage compatibility boundary and the three major-upgrade approaches."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "pg_upgrade"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/pgupgrade.html
+    section: "Options; Usage; Statistics; Reverting to old cluster"
+    version: "PostgreSQL 17"
+    why: "The exact command and recovery contract for the lesson's 16-to-17 rehearsal."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Versioning Policy"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/support/versioning/
+    section: "Version Numbering; Upgrading; Releases"
+    version: "Policy checked December 15, 2026"
+    why: "Check support dates and the current minor release before planning an upgrade."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "pg_upgrade"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/pgupgrade.html
+    section: "Options; Post-upgrade processing; Statistics; Reverting to old cluster"
+    version: "PostgreSQL 19"
+    why: "Compare current behavior with the pinned lab, especially statistics transfer and recovery limits."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Logical Replication: Restrictions"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/logical-replication-restrictions.html
+    section: "29.9; schema, sequences, and large objects"
+    version: "PostgreSQL 19"
+    why: "Shows why a replication-based migration needs more than a table-copy progress indicator."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+Your shop has two orders before an upgrade and three afterward. Restarting the old database can bring the shop online while losing the third order. An upgrade plan needs evidence that the application works and that recovery preserves every acknowledged order.
+
+## Where it fits
+
+[Monitoring](/learn/4-databases/postgres-operations/monitoring/) gives you a baseline: normal query duration, error rate, and connection count. [Backups](/learn/4-databases/postgres-operations/pg-dump-and-restore/) provide recovery material. Upgrading combines those skills with a controlled change of server software.
+
+A **cluster** is all the databases managed by one PostgreSQL server instance. It can run on one computer. We call the existing cluster the **source** and the replacement the **target**. The tool `pg_upgrade` migrates a cluster to a newer major version. **Cutover** means switching application connections to the target.
+
+An **extension** is an installed package of database features. Check that each extension supports the target version. The [next lesson](/learn/4-databases/postgres-operations/extensions/) teaches extension management.
+
+<Figure caption="Rehearsal topology on one host" alt="The source serves the application until writers stop. The target pg_upgrade migrates into an isolated target; acceptance routes the application there, while rejection requires recovery.">
+
+```mermaid alt="Application traffic reaches the old cluster until the target is migrated and validated."
+flowchart TB
+  OLD[(Source serves application)] -->|stop writers and server| TOOL([Target pg_upgrade])
+  TOOL -->|migrate| NEW[(Isolated target)]
+  NEW -->|validate| CHECK{Accepted?}
+  CHECK -->|yes| APP[Application uses target]
+  CHECK -->|no| REC[Recovery plan]
+```
+
+**Components:** source, tool, target, acceptance gate. **How information moves:** downward through migration to a routing decision. **Steps:** stop, migrate, validate, switch. **Why:** application traffic reaches the target only after acceptance. **Simplification:** workers and replicas are omitted.
+</Figure>
+
+## Intuitive explanation
+
+`16.13 → 16.14` stays in release family 16, the **major version**, and changes its **minor version**, the maintenance release. `16.14 → 17.12` changes the major. The first normally keeps the **data directory**, the folder holding database files. The second needs a migration: moving the database into a form the new server can use.
+
+Imagine replacing a library's catalog software while keeping its books. A maintenance release can read the existing catalog. A major release may need a new catalog that points to the same books.
+
+The books represent table and index files; the catalog represents **system catalogs**, PostgreSQL's tables describing database objects. This analogy explains file reuse. Test compatibility separately.
+
+The smallest model of copy-mode recovery shows its limit:
+
+```python run title="A copy stops following the source"
+source = [1, 2]
+target = source.copy()
+target.append(3)
+print("Source orders:", source)
+print("Target orders:", target)
+```
+
+```output
+Source orders: [1, 2]
+Target orders: [1, 2, 3]
+```
+
+The files are independent, but the histories diverge. This is a model of order IDs, not PostgreSQL storage.
+
+> A source is a rollback candidate only if its files are safe and it contains every acknowledged business write.
+
+## Core explanation
+
+### Name the boundary
+
+**Binaries** are executable programs, such as `postgres` and `pg_upgrade`. Never point a new major server directly at the old data directory.
+
+Since PostgreSQL 10, the first number is the **major version**. The second is the **minor version**. A minor release fixes problems within a major version. A major release can change catalogs, features, and behavior that applications depend on.
+
+**Dump/restore** exports database definitions and rows, then loads them into the target. **Logical replication** copies table changes while the source keeps serving requests. They are alternatives to `pg_upgrade`.
+
+| Change | Procedure | Required preparation |
+|---|---|---|
+| Minor, such as 16.13 to 16.14 | Stop server, replace binaries, restart with the same data directory | Read release notes, maintain recoverable backups, test, follow any extra repair instructions |
+| Major, such as 16 to 17 | Migrate using `pg_upgrade`, dump/restore, or logical replication | Rehearse compatibility, downtime, application behavior, and recovery |
+
+Minor releases can fix security bugs and data corruption. Check the [version policy](https://www.postgresql.org/support/versioning/) for support dates and current minor releases. Use the latest minor release for your chosen major.
+
+<Callout type="deeper" title="Deeper dive: version numbers">
+Before PostgreSQL 10, the first two numbers identified the major version. For example, `9.6.24` belongs to major version 9.6. The code below handles only modern numbering. The lab requires majors 16 and 17; its paths do not pin particular minor releases.
+</Callout>
+
+### What pg_upgrade does
+
+`pg_upgrade` builds catalogs for the target major version and transfers compatible user-data files. It avoids exporting and reinserting every row. Use the **target version's** utility with access to both sets of binaries and both cluster directories. It is not a downgrade tool. [PostgreSQL 17 upgrade documentation](https://www.postgresql.org/docs/17/pgupgrade.html)
+
+Run the **preflight check**, `--check`, before migration; it can also check a running source. It finds blockers such as missing libraries and incompatible settings, but does not migrate data or test applications. An **extension library** is executable code loaded into the server. Install a compatible build and test its behavior separately.
+
+In **copy mode**, the target gets independent copies of the source's data files. **Link mode** gives both clusters names for shared files. **Clone mode** starts with shared storage blocks but keeps later changes separate. We use copy mode in the lab so that we can safely demonstrate how the source becomes out of date.
+
+**Rollback** means returning to the earlier service arrangement after a problem. It must account for orders already acknowledged to customers. Having the source directory on disk does not prove that it is safe or complete enough to reuse.
+
+### Prepare, stop, migrate, validate
+
+1. List versions, databases, extensions, settings, and **replicas**: servers that receive copies of database changes. Read migration notes for the target and skipped majors; supported upgrades need not visit every intervening major.
+2. Restore a backup into an isolated rehearsal environment. Measure the complete procedure, including validation and recovery.
+3. Create an empty target with `initdb`. Use compatible **encoding** (text representation), **locale** (language and sorting settings), and **checksum** settings (page-damage detection). Install target extension libraries; let `pg_upgrade` bring over definitions. Changed sorting rules can require [index rebuilds](https://www.postgresql.org/docs/17/sql-altercollation.html); refreshing version metadata alone does not repair them.
+4. Run `--check` with the intended transfer mode. Fix every reported blocker and repeat the check.
+5. **Fence writes**: prevent application servers, jobs, and administrators from changing the source. Finish or cancel outstanding **transactions**, groups of database changes committed together. Then stop both clusters for the actual upgrade.
+6. Upgrade and run required follow-up scripts. Refresh **planner statistics**, summaries of table data used to choose query plans. Check data and application behavior before cutover.
+
+| Tempting mistake | Better action |
+|---|---|
+| Compare versions as decimals | Compare integer components (minimal lab) |
+| Count only migration time | Include validation and recovery reserve (intermediate lab) |
+| Reuse any existing source directory | Check physical safety and missing writes (debugging lab) |
+| Accept matching totals as proof | Compare rows and exercise permissions (real-world lab) |
+
+## Diagrams and flows
+
+The rehearsal preserves one customer and two orders. Check three things: the customer still owns those orders, the files are usable, and only the intended server accepts new orders.
+
+An order's **foreign key** requires its customer ID to identify an existing customer. A **primary key** uniquely identifies a row. The diagram abbreviates them as FK and PK.
+
+<Figure caption="The relationship an upgrade must preserve" alt="One customer can have many orders; every order refers to exactly one customer.">
+
+```mermaid alt="Each order belongs to one customer; a customer may place many orders."
+erDiagram
+  CUSTOMERS ||--o{ ORDERS : places
+  CUSTOMERS {
+    integer id PK
+    text name
+  }
+  ORDERS {
+    integer id PK
+    integer customer_id FK
+    integer total_cents
+  }
+```
+
+**Components:** customers, orders, keys. **How information moves:** an order refers to its customer. **Steps:** insert a customer, then related orders. **Why:** totals cannot prove relationship integrity. A **join** combines related rows; an invalid-customer insert tests enforcement. **Simplification:** this fixture omits a real shop's other tables.
+</Figure>
+
+<Figure caption="File identity determines physical recovery" alt="A copy has separate source and target files. A hard link gives source and target names for one file. A clone separates changes using copy-on-write.">
+
+```mermaid alt="Copy separates files; link shares a file; clone separates changed storage blocks."
+flowchart TB
+  subgraph COPY[Copy]
+    CS["Source file"] -->|copy once| CT["Independent target file"]
+  end
+  subgraph LINK[Link]
+    LS["Source name"] --> SH["Shared file"]
+    LT["Target name"] --> SH
+  end
+  subgraph CLONE[Clone]
+    CL["Shared initial blocks"] -->|on modification| CW["Independent changed blocks"]
+  end
+  CT ~~~ LS
+  SH ~~~ CL
+```
+
+**Components:** names, files, storage blocks. **How information moves:** arrows show copying, shared identity, or separation on modification. **Steps:** read copy, link, then clone. **Why:** two names need not mean independent files. **Simplification:** catalogs and filesystem bookkeeping are omitted; the underneath lab tests copy and link.
+</Figure>
+
+<Figure caption="Copy-mode cutover has one production writer" alt="The source accepts orders 1 and 2, then all writers stop. After migration and validation the target accepts order 3. Rejection before new business writes can return to the independent source.">
+
+```mermaid alt="Source writing, write freeze, validation, then target writing; rejected validation returns to the source before new business writes."
+flowchart TB
+  OLD["Source: orders 1 and 2"] -->|fence and drain| STOP["Both servers stopped"]
+  STOP -->|copy upgrade| TEST["Target isolated: validate"]
+  TEST -->|reject before new orders| ABORT["Stop target; resume source"]
+  TEST -->|route and enable writes| NEW["Target: orders 1, 2, 3"]
+  NEW -->|recovery needed| REC["Preserve order 3"]
+```
+
+**Components:** operational states and recovery branches. **How information moves:** time flows downward. **Steps:** freeze, migrate, validate, route. **Why:** order 3 appears only after cutover, so the two recovery branches differ. **Simplification:** the return branch assumes a healthy copy-mode source and stopped target; link mode has an earlier boundary.
+</Figure>
+
+Predict before opening each step: which cluster can accept a customer order?
+
+<Stepper title="Track permission to write">
+<Step title="Prepared">
+Source: writes allowed. Target: isolated. A tested backup and successful preflight exist; migration has not happened.
+</Step>
+<Step title="Frozen">
+Source: stopped. Target: stopped. Transactions have ended; orders 1 and 2 define the last accepted state.
+</Step>
+<Step title="Validated">
+Source: stopped. Target: isolated tests only. Data and application checks pass; production writers remain fenced.
+</Step>
+<Step title="Live">
+Source: stopped. Target: production writes allowed. Order 3 makes the source stale; recovery must preserve it.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Python examples were executed with **CPython 3.13.1** and checked with **mypy 2.4.1 --strict**. PostgreSQL binaries report **16.14** and **17.12**. Database execution is blocked by sandbox shared-memory restrictions; its assertions remain unverified. These are installed test versions, not a recommendation to deploy an old minor release.
+
+### Minimal: classify a release change
+
+Version components are integers, not decimal fractions. This example handles forward changes for PostgreSQL 10 and later.
+
+```python run title="Classify a modern PostgreSQL version change"
+def upgrade_kind(old: str, new: str) -> str:
+    old_parts = tuple(map(int, old.split(".")))
+    new_parts = tuple(map(int, new.split(".")))
+    if len(old_parts) != 2 or len(new_parts) != 2:
+        raise ValueError("Use major.minor versions from PostgreSQL 10 onward")
+    if any(part < 0 for part in old_parts + new_parts):
+        raise ValueError("Version components cannot be negative")
+    if min(old_parts[0], new_parts[0]) < 10:
+        raise ValueError("Historical version numbering needs a different parser")
+    if new_parts <= old_parts:
+        raise ValueError("Target must be newer")
+    return "minor" if old_parts[0] == new_parts[0] else "major"
+
+print(upgrade_kind("16.13", "16.14"))
+print(upgrade_kind("16.14", "17.12"))
+```
+
+```output
+minor
+major
+```
+
+**Execution flow.** Parse both components, reject non-forward changes, then compare majors. Classification selects a procedure; it does not certify compatibility.
+
+### Intermediate: measure the whole outage
+
+A **downtime budget** is the maximum acceptable period of service unavailability. Use measured rehearsal durations, including checks after the file transfer. These numbers are illustrative inputs, not benchmark results.
+
+```python run title="Budget the complete interruption"
+minutes = {"drain": 2, "upgrade": 8, "validate": 5, "route": 1}
+budget = 20
+reserve = 6
+required = sum(minutes.values()) + reserve
+print("Required minutes:", required)
+print("Fits budget:", required <= budget)
+```
+
+```output
+Required minutes: 22
+Fits budget: False
+```
+
+**Common mistake.** An eight-minute file transfer does not fit every ten-minute maintenance window. Reserve time for a rehearsed abort procedure before the deadline.
+
+### Advanced: rehearse the real migration
+
+The `upgrade_lab.py` file beside this lesson is a complete rehearsal:
+
+1. Create two disposable clusters. Insert one customer and two orders on the source.
+2. Stop the source, run `--check`, and upgrade using copy mode.
+3. Start the target, collect planner statistics, and compare rows and totals as the limited application role, `lab_app`. A **role** is a database identity with permissions.
+4. Insert order 3 and reject an unknown customer. An **identity column** generates IDs from a **sequence**, a number-generating database object. Rejected inserts can consume numbers too.
+5. Stop the target and restart the independent source. Check that it still has only two orders.
+
+Run as an ordinary OS user from the repository root with Python 3.13 and both PostgreSQL versions installed. These binary checks succeeded:
+
+```bash title="Check the installed server binaries"
+/opt/homebrew/opt/postgresql@16/bin/postgres --version
+/opt/homebrew/opt/postgresql@17/bin/postgres --version
+```
+
+```output
+postgres (PostgreSQL) 16.14 (Homebrew)
+postgres (PostgreSQL) 17.12 (Homebrew)
+```
+
+Adjust these Homebrew paths for your installation. Create **one** private directory for both labs; reuse its variable in later commands. The short path leaves room for socket filenames.
+
+```bash title="One disposable rehearsal; macOS or Linux"
+upgrade_work=$(mktemp -d /tmp/sea-upgrades.XXXXXX)
+python3 content/stages/4-databases/postgres-operations/upgrades/upgrade_lab.py \
+  --work-dir "$upgrade_work" \
+  --old-bin /opt/homebrew/opt/postgresql@16/bin \
+  --new-bin /opt/homebrew/opt/postgresql@17/bin
+```
+
+**Verification boundary:** on December 15, 2026, `initdb` failed before any server started. Its log reported:
+
+```text title="Error excerpt, PostgreSQL 16.14 on macOS"
+FATAL:  could not create shared memory segment: Operation not permitted
+```
+
+This is an environment failure, not a migration result. In an environment permitting PostgreSQL, inspect `$upgrade_work/pg-lab/` for the compatibility, upgrade, and validation logs. The script stops both disposable servers on success or failure; any cleanup failure raises an error. Never remove a running cluster's files. Cleanup instructions follow the file demonstration.
+
+**Execution flow.** The target utility receives both binary and data directories. `--copy` requests independent files; `--jobs=1` limits concurrent work. A **Unix socket** lets programs on the same computer connect through a local path. This lab accepts connections only through its private socket directory.
+
+<Callout type="deeper" title="Disposable lab settings">
+**Trust authentication** accepts connections without a database password. The private parent directory restricts socket access to the OS owner; network connections are disabled. This tiny lab uses reduced memory limits. Production rehearsals need your deployment's authentication and capacity settings.
+</Callout>
+
+### Debugging demonstration: a misleading rollback flag
+
+The target starts after a link-mode upgrade. Nobody has placed a new order yet. A buggy helper allows restarting the source because its directory exists. Test that exact case, then fix the missing checks.
+
+```python run title="Expose the missing rollback conditions"
+def buggy_can_reuse(source_exists: bool) -> bool:
+    return source_exists
+
+def can_reuse(mode: str, target_started: bool, new_writes: bool) -> bool:
+    if mode not in {"copy", "clone", "link"}:
+        raise ValueError("Unsupported mode")
+    if new_writes:
+        return False
+    return mode != "link" or not target_started
+
+print("Buggy link decision:", buggy_can_reuse(True))
+print("Correct link decision:", can_reuse("link", True, False))
+print("Copy after writes:", can_reuse("copy", True, True))
+```
+
+```output
+Buggy link decision: True
+Correct link decision: False
+Copy after writes: False
+```
+
+Debug systematically: reproduce the link/start/no-orders case; record mode, startup, and acknowledged writes; check physical safety before data completeness; add a regression test for each boundary. `True` only identifies a candidate, assuming a retained healthy source and fenced writers. It does not authorize an immediate restart.
+
+<Callout type="deeper" title="Deeper dive: link-mode recovery">
+If linking began but the target has never started, PostgreSQL's recovery procedure includes restoring the old control file's name. That file records cluster state. Follow the [target utility's recovery instructions](https://www.postgresql.org/docs/17/pgupgrade.html) for the actual failure point. Once the target starts, restore an independent backup if you need the old version.
+</Callout>
+
+### Real world: validate business behavior
+
+A report can show the right revenue while individual orders are wrong. This fixture catches that production symptom:
+
+```python run title="Totals can hide changed orders"
+# Each pair contains an order ID and its amount in cents.
+expected = [(1, 1250), (2, 2750)]
+observed = [(1, 1500), (2, 2500)]
+print("Totals match:", sum(v for _, v in expected) == sum(v for _, v in observed))
+print("Rows match:", sorted(expected) == sorted(observed))
+```
+
+```output
+Totals match: True
+Rows match: False
+```
+
+**Execution flow.** Compare summaries, then identities and values. The database script's `rows.log`, `join.log`, `insert.log`, and `foreign-key.log` exercise different acceptance gates. `plan.log` records an **execution plan**, PostgreSQL's chosen query steps. Compare performance with the source baseline, not identical plan text.
+
+**Alternative implementations.** Full comparison fits tiny fixtures; large databases need samples and business invariants. **Reconciliation** identifies and resolves differences between histories. Test the actual login, route, and permissions; isolate test orders from customers.
+
+## Mental model
+
+**Two checks before reusing a source: safe files and complete history.** Picture two order ledgers: an intact old ledger still lacks order 3. This simplifies recovery; authentication, routing, and required repair steps must also work.
+
+## How it works underneath
+
+The orders table already has usable data and index **pages**, fixed-size storage blocks. The new server needs catalogs that describe them in its own format. `pg_upgrade` creates those catalogs and transfers compatible files. It avoids reinserting every order and rebuilding every unchanged index.
+
+A **hard link** is another filesystem name for the same file. Link mode saves copying because both cluster directories reference shared files. Starting the target changes shared files. The old server must not use them afterward.
+
+A **file clone** initially shares storage blocks. **Copy-on-write** gives a changed block separate storage when either copy changes. This keeps later writes independent. Check filesystem support before choosing clone mode.
+
+PostgreSQL 17 does not transfer planner statistics. The lab requests fresh statistics with `vacuumdb --all --analyze-in-stages`. Those summaries help choose between scanning table pages and using an index.
+
+<Callout type="deeper" title="Filesystem and version limits">
+PostgreSQL 17 clone mode requires supported storage, such as APFS on macOS, with old and new data directories on the same filesystem. Check the target utility's requirements before choosing it.
+
+PostgreSQL 19 normally transfers most optimizer statistics, but still requires follow-up collection. Use the actual target's instructions; do not reuse the version 17 procedure unchanged. [PostgreSQL 19 statistics guidance](https://www.postgresql.org/docs/19/pgupgrade.html)
+</Callout>
+
+Run the companion demonstration in the **same** scratch directory. It uses tiny text files, not PostgreSQL files; clone mode is not exercised.
+
+```bash title="Observe actual file identity without starting PostgreSQL"
+python3 content/stages/4-databases/postgres-operations/upgrades/file_modes.py \
+  --work-dir "$upgrade_work"
+```
+
+```text title="Actual file demonstration output, CPython 3.13.1 on macOS"
+Same file through link: True
+Same file through copy: False
+Source after linked write: orders 1, 2, 3
+Independent copy: orders 1, 2
+```
+
+**Execution flow.** Create a copy and hard link, then overwrite through the linked name. The source changes, the copy does not. This filesystem behavior explains link-mode risk; it does not simulate PostgreSQL startup. Filesystem support differs across platforms.
+
+After inspecting logs, confirm neither cluster has a process-ID file. If either does, stop that lab server with its matching `pg_ctl` before cleanup.
+
+```bash title="Cleanup only after both lab servers have stopped"
+if [ -n "$upgrade_work" ] && [ -d "$upgrade_work" ] &&
+   [ ! -e "$upgrade_work/pg-lab/old/postmaster.pid" ] &&
+   [ ! -e "$upgrade_work/pg-lab/new/postmaster.pid" ]; then
+  rm -r -- "$upgrade_work"
+  unset upgrade_work
+fi
+```
+
+## Misconceptions
+
+<Callout type="misconception" title="A minor upgrade needs `pg_upgrade`">
+Minor releases retain the storage format within their major version. Follow the maintenance procedure and release notes; `pg_upgrade` addresses a major-version migration.
+</Callout>
+
+<Callout type="misconception" title="A green check means the application works">
+Preflight checks cluster compatibility. It cannot know whether your report query, driver, or extension-specific behavior meets the application's contract.
+</Callout>
+
+<Callout type="misconception" title="Link mode leaves me a free backup">
+The old and new paths share files. After the target starts, restore an independent backup if you need the old version; do not restart its shared directory.
+</Callout>
+
+<Callout type="misconception" title="Copy mode makes rollback lossless forever">
+An independent source stays physically reusable, but it does not receive later target writes. A restart can discard acknowledged business changes.
+</Callout>
+
+<Callout type="misconception" title="I can promote an old physical replica after changing its binaries">
+**Physical replication** copies storage-level changes from the primary, the server accepting writes. It requires compatible major-version storage. Rebuild replicas from the upgraded primary or use the documented standby-upgrade procedure. Changing binaries alone cannot prepare an old-major replica to take over as primary.
+</Callout>
+
+<Callout type="still-confused" title="Keep a two-column order ledger">
+After copying finishes, write “orders 1 and 2” in both source and target columns. After cutover, add order 3 only to the target column. Copy mode keeps the source readable, but does not add order 3. Link mode adds another issue: the columns do not represent independent physical files.
+</Callout>
+
+## In practice
+
+A team's **runbook** lists owners, commands, checks, and abort conditions. Abort before new business writes if elapsed time plus remaining work and measured recovery reserve would exceed the outage deadline. Give one operator responsibility for the connection switch. A **connection pool** keeps database connections open for reuse. Stop scheduled jobs and drain those connections so old sessions cannot keep writing after routing changes.
+
+Tool help and documentation were checked for the installed versions. Inspect `upgrade_lab.py` for complete commands; server execution remains unverified.
+
+Review authentication, encrypted connections, and application-role permissions on the target. Preserve required configuration deliberately. Budget disk for the target, temporary files, backups, and growth; link and clone modes do not remove the need for recovery space.
+
+After migration, complete generated repair scripts before using affected tables. Restore replicas, monitoring, and backup jobs. Test a restore from a new target-version backup. Keep old recovery material until acceptance checks and the agreed retention period are complete.
+
+Do not use a major-upgrade workflow for a routine minor update. For a small database with an acceptable outage, dump/restore can be simpler to inspect. On a managed database service, use the provider's supported upgrade procedure and test its recovery guarantees.
+
+## Design perspective
+
+| Method | Main benefit | Main cost or limitation |
+|---|---|---|
+| Dump/restore | Recreates objects through a logical representation | Reloading rows and rebuilding indexes can take substantial time |
+| `pg_upgrade --copy` | Reuses compatible file layouts with an independent source | Copies data and needs space; source misses new writes |
+| `pg_upgrade --link` | Avoids copying table and index files | Target startup destroys safe reuse of the linked source |
+| `pg_upgrade --clone` | Fast initial transfer with independent later changes | Filesystem support and space for changed blocks are required |
+| Logical replication | Copies table changes while the source serves traffic | More moving parts; schema, sequences, and cutover need explicit handling |
+
+**For logical replication**, copying order ID 3 does not advance the target's sequence automatically. Before enabling writes, check that its next generated ID will not collide with existing orders.
+
+<Callout type="deeper" title="Deeper dive: replication migration gaps">
+Logical replication does not copy **schema** changes: changes to database definitions, such as adding a column. PostgreSQL **large objects**, data stored through its separate large-object facility, also need separate migration. Sequence handling depends on both server versions; ongoing sequence changes do not follow table rows automatically. Check the [target's restrictions](https://www.postgresql.org/docs/19/logical-replication-restrictions.html) before designing the cutover.
+</Callout>
+
+<Figure caption="Choose using a measured outage" alt="Minor updates use the maintenance procedure. Major upgrades choose dump and restore when its measured time fits, pg_upgrade when compatible and within budget, or a separately engineered replication migration.">
+
+```mermaid alt="Use minor maintenance for minor changes; for major changes compare measured dump, pg_upgrade, and replication procedures."
+flowchart TB
+  MAJOR{"Major changes?"} -->|no| MINOR["Minor maintenance"]
+  MAJOR -->|yes| DUMP{"Dump/restore fits?"}
+  DUMP -->|yes| SIMPLE["Rehearse dump/restore"]
+  DUMP -->|no| PG{"pg_upgrade compatible<br/>and fits outage?"}
+  PG -->|yes| MODE["Choose copy, clone, or link"]
+  PG -->|no| REP["Engineer replication migration<br/>or revise constraints"]
+```
+
+**Components:** decisions and candidate methods. **How information moves:** follow measured yes/no answers downward. **Steps:** classify, measure, check compatibility. **Why:** downtime and recovery costs select the method. **Simplification:** leaves are candidates, not zero-downtime promises. Continue with [dump/restore](/learn/4-databases/postgres-operations/pg-dump-and-restore/), this lesson's pg_upgrade lab, or the [replication foundations](/learn/4-databases/postgres-operations/streaming-replication/) before engineering a logical migration.
+</Figure>
+
+An upgrade also changes where application servers and workers connect. Include replicas and recovery jobs in that plan. Ask in review: **“After the target acknowledges its first new order, how will recovery preserve it?”** If the answer is only “restart the source,” the plan is incomplete.
+
+## Exercises
+
+Classify changes, inspect a cutover, repair a rollback decision, and design a measured migration. The Python exercises model planning decisions; they do not upgrade a server.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain:** cluster means one server instance's databases; preflight means prerequisite checking; fencing means preventing writes; cutover means moving connections; rollback means recovery to a previous service arrangement, not permission to lose new data.
+
+| Tool or option | Purpose |
+|---|---|
+| `initdb` | Create the empty target using matching settings |
+| `pg_upgrade --check` | Find compatibility blockers before migration |
+| `--old-bindir`, `--new-bindir` | Select explicit server installations |
+| `--old-datadir`, `--new-datadir` | Select the two cluster directories |
+| `--copy`, `--jobs=1` | Use independent files and limit concurrent work |
+| `vacuumdb --all --analyze-in-stages` | Collect planner statistics for this PostgreSQL 17 target |
+
+**Rules:** use the target utility; rehearse a restore; stop both servers for actual `pg_upgrade`; keep only one production write destination; follow target-specific repair and statistics instructions.
+
+**Interview checks:** Why can `--check` pass while checkout fails? It does not test the application's contract. Why does link mode change recovery? Both cluster paths name shared files. Why compare behavior instead of exact plans? A new planner may choose a different valid strategy.
+
+Connect this to [point-in-time recovery](/learn/4-databases/postgres-operations/wal-and-pitr/): a recoverable old-version backup is valuable, but does not automatically include target-only changes or become a target-version physical backup.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the PostgreSQL 17 references for this rehearsal. Use the actual target's documentation when planning a different destination. All five reference URLs and their cited sections were checked on December 15, 2026.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Classify a version change and explain why its upgrade procedure fits.
+- Rehearse a checked migration and validate data, generated IDs, and application behavior.
+- Draw the write boundary and explain recovery before and after new target writes.
+</Checkpoint>
+
+<MasteryChecklist />

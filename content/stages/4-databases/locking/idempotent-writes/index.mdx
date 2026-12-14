@@ -1,0 +1,744 @@
+---
+id: s4/locking/idempotent-writes
+code: "4.10.06"
+title: "Idempotent writes: safe retries with keys and upserts"
+description: "Make database writes safe to retry by choosing stable request keys, enforcing uniqueness, and committing the effect and saved result together."
+stage: 4
+module: locking
+slug: idempotent-writes
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-14
+syllabusItems: [S4-M02-I051]
+prerequisites: [s4/locking/long-transactions]
+related: [s4/locking/optimistic-locking, s4/locking/deadlocks]
+usedLater:
+  - s4/indexing/what-is-an-index
+  - s5/rest-api-design/idempotency-keys
+  - s5/background-processing/outbox-pattern
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [idempotency, retries, upsert, transactions, sqlite, postgresql]
+objectives:
+  - "Distinguish a repeated delivery from a new business operation."
+  - "Choose an idempotency key and reject reuse with different input."
+  - "Explain why an upsert can still apply an effect twice."
+  - "Implement a receipt and database change in one transaction."
+  - "Diagnose failures before commit, after commit, and during concurrent retries."
+mastery:
+  recognize:
+    - "Identify increments, appends, and generated identifiers that repeat an effect on retry."
+  explain:
+    - "Explain why a lost response leaves the client uncertain about commit."
+  implement:
+    - "Write a transaction that stores one result per scoped request key."
+  debug:
+    - "Reproduce a duplicate effect and locate the missing uniqueness check or transaction boundary."
+  design:
+    - "Specify key scope, payload comparison, retention, and external-effect boundaries."
+  evaluate:
+    - "Decide whether an upsert's conflict branch preserves the intended business result on retry."
+references:
+  - title: "PostgreSQL 17: INSERT"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/sql-insert.html#SQL-ON-CONFLICT
+    section: "ON CONFLICT Clause; RETURNING; Examples"
+    version: "PostgreSQL 17"
+    why: "Defines conflict targets, excluded values, and the rows returned by an insert or update."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 17: Transaction Isolation"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+    section: "13.2.1 Read Committed Isolation Level"
+    version: "PostgreSQL 17"
+    why: "Explains why DO NOTHING can detect a conflict absent from the statement's read snapshot."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "SQLite: UPSERT"
+    author: SQLite Project
+    type: docs
+    url: https://sqlite.org/lang_upsert.html
+    section: "2 Description; 2.1 Examples"
+    version: "SQLite 3; lab checked on 3.45.3"
+    why: "Explains the difference between ignoring a duplicate, replacing a value, and incrementing it."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "SQLite: Transaction"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/lang_transaction.html
+    section: "2.1 Read transactions versus write transactions; 2.2 DEFERRED, IMMEDIATE, and EXCLUSIVE transactions"
+    version: "SQLite 3; lab checked on 3.45.3"
+    why: "Documents the single-writer rule and the explicit transaction used in the lab."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "Python sqlite3: DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control-via-the-autocommit-attribute
+    section: "Connection objects; placeholders; transaction control via autocommit"
+    version: "Python 3.13"
+    why: "Explains parameter binding and disabling implicit BEGIN so the program controls transaction boundaries."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-12-14"
+---
+
+import retryLab from './retry_lab.py?raw';
+import contentionLab from './contention_lab.py?raw';
+
+## Why this matters
+
+A service subtracts 30 credits from Ana's balance of 100 and commits, saving the change. The reply never reaches her client. The client retries: it sends the same request again, and a second subtraction leaves her with 40 credits instead of 70. Each database transaction succeeded, but both requests meant the same purchase.
+
+## Where it fits
+
+[Long transactions](/learn/4-databases/locking/long-transactions/) taught you to keep database work short. This lesson makes those short transactions safe to retry. [Optimistic locking](/learn/4-databases/locking/optimistic-locking/) detects an edit based on an old version. Here we recognize a repeated purchase so it cannot debit the account again.
+
+An **index** helps the database find rows without reading the whole table. A unique index also prevents duplicate keys. The [next lesson](/learn/4-databases/indexing/what-is-an-index/) explains indexes in detail; here, we use one to keep a single record for each purchase.
+
+<Figure caption="From short transactions to safe retries" alt="Short transactions lead to safe retries, unique keys, and indexes.">
+
+```mermaid alt="Short transactions lead to safe retries, unique keys, and indexes."
+flowchart TB
+  T["Short transactions"] -->|can finish without a reply| R["Safe retries"]
+  R -->|recognize the same operation| K["Unique request keys"]
+  K -->|enforced and found through| I["Indexes"]
+```
+
+<Fragment slot="guide">
+
+- **Components:** transaction duration, retry protocol, identity, and storage.
+- **How information moves:** follow the arrows downward.
+- **What each step means:** each box supplies the next dependency.
+- **Why it is drawn this way:** short transactions still need durable identity for safe retries.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a club ledger where one page records a member's balance and numbered purchase receipts. The clerk drafts a replacement page, subtracting 30 and writing receipt K1 with the new balance. Publishing the whole page is commit; discarding the draft is rollback. A repeated K1 reads the published receipt. K1 with a different amount is rejected; a new purchase gets a new number.
+
+The receipt number is an **idempotency key**: a stable identifier for one intended operation. The ledger maps to database tables and the draft to a transaction. The analogy assumes publishing a page is indivisible, just as commit publishes the related database changes together.
+
+Start with a simpler distinction. Setting a value twice can preserve the result. Adding to it twice usually cannot.
+
+```python run title="set_or_add.py"
+balance = 100
+for _ in range(2):
+    balance -= 30
+print("subtract twice:", balance)
+
+balance = 100
+for _ in range(2):
+    balance = 70
+print("set twice:", balance)
+```
+
+```output
+subtract twice: 40
+set twice: 70
+```
+
+**Common mistake.** Replacing a debit with “set balance to 70” is not a general fix. Another legitimate purchase may have changed the balance. We must identify the purchase, not overwrite everyone else's work.
+
+## Core explanation
+
+### What must stay the same?
+
+Setting the balance to 70 twice still leaves 70. An operation is **idempotent** when repeating it has the same intended effect as applying it once. If `f` changes the state, the rule is `f(f(state)) = f(state)`. For our debit, the intended effect is one subtraction for one purchase.
+
+> While its key is retained for that account, the same key and input may produce at most one committed debit.
+
+This prevents duplicates; it does not guarantee eventual success. Saving the original response is an additional promise made by this protocol.
+
+A **retry** is another attempt at the same operation. A new purchase is a new operation even when its amount matches an earlier purchase. A **timeout** means the caller stopped waiting; it does not prove that the database rolled back.
+
+Ana's second request for K1 finds K1's saved result and returns 70. **Deduplication** means recognizing a repeated request and skipping its business change. A **receipt** stores the original input and result. It lets us both skip another debit and return the first answer.
+
+### Give the operation a stable identity
+
+Create K1 before sending the purchase. Keep K1 when the reply is lost. If the client can resume after restarting, save K1 with its pending purchase. Generating a new random key for every attempt makes every attempt look like a new purchase. AWS describes this approach in [Making retries safe with idempotent APIs](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/).
+
+Ana can use K1 and Ben can use K1 without referring to the same purchase. A **scope** is the boundary within which keys must be unique. Our lab offers only debits, so `(account, request_key)` identifies an operation. A service with several operations may also include the operation type. The service must verify the caller's account before using it; knowing K1 is not permission to debit Ana.
+
+Save the amount beside K1. A retry of K1 for 30 credits matches. A request using K1 for 40 credits is an error. For other operations, also compare values such as currency or destination when they change the work being requested.
+
+<Callout type="deeper" title="Comparing larger requests">
+A **fingerprint** is a fixed-size value computed from the request fields you need to compare. First choose one consistent representation: for example, sort field names and represent amounts in whole cents. Document which fields count, including the operation version when it changes the meaning. Different inputs can produce the same fingerprint, a **collision**, so the algorithm and collision risk matter. This lab stores and compares the amount directly.
+</Callout>
+
+### Commit the effect and its receipt together
+
+A **uniqueness constraint** forbids two stored rows with the same key. An **atomic transaction** commits all its changes together or rolls them all back. Use both, and make every identity column `NOT NULL`: [SQL uniqueness rules](https://sqlite.org/lang_createtable.html#unique_constraints) can otherwise permit repeated null values.
+
+1. Begin a short transaction and try to insert the scoped key.
+2. If the key is new, perform the business change and save its result.
+3. If the key already exists, compare the input and read the saved result.
+4. Commit before reporting success. On failure, roll back the transaction.
+
+Only the attempt that inserts the new key performs the debit. If you commit the debit first, a crash can leave no receipt and a retry can debit again. If you commit the receipt first, a retry can report success for a debit that never happened. Every writer must follow the same steps and finish the receipt before committing.
+
+### An upsert can add the amount again
+
+Suppose the `theme` row already exists when we try to insert `theme = dark`. An **upsert** inserts a missing row or handles a duplicate key. In PostgreSQL and SQLite, `ON CONFLICT` chooses the uniqueness rule to handle. `DO NOTHING` skips the duplicate insertion. `DO UPDATE` changes the existing row; `excluded` holds the proposed values. We must inspect that update to decide whether repeating it is safe. [PostgreSQL INSERT](https://www.postgresql.org/docs/17/sql-insert.html), [SQLite UPSERT](https://sqlite.org/lang_upsert.html).
+
+| Goal | Common wrong way | Suitable approach |
+|---|---|---|
+| Record one debit | Check for a key, then insert without a unique constraint | Enforce the key in the database and gate the debit on inserting it |
+| Set a preference | Assume any conflict update is safe | Upsert the same desired value; inspect the update expression |
+| Count one event | Increment in the conflict branch | Save a unique event key; increment only for a new event |
+| Return the original answer | Read today's account balance | Return the result saved for that key |
+
+## Diagrams and flows
+
+### The receipt belongs to the account
+
+<Figure caption="One account, many uniquely identified operations" alt="Accounts have an account primary key and balance. Receipts belong to one account and have a composite primary key of account and request key, plus amount and saved balance.">
+
+```mermaid alt="An account has zero or more receipts; each receipt stores one request and its result."
+erDiagram
+  direction TB
+  ACCOUNTS ||--o{ RECEIPTS : owns
+  ACCOUNTS {
+    text account PK
+    integer balance
+  }
+  RECEIPTS {
+    text account PK,FK
+    text request_key PK
+    integer amount
+    integer balance_after
+  }
+```
+
+<Fragment slot="guide">
+
+- **Components:** accounts and their receipts; PK marks a primary key, FK a foreign key.
+- **How information moves:** an account owns many receipts, each identified by both key fields.
+- **What each step means:** a new purchase adds a receipt; a retry reads it.
+- **Why it is drawn this way:** the saved result belongs to an operation, not today's balance.
+- **Simplification:** one operation type and one credit unit.
+</Fragment>
+</Figure>
+
+### Two requests meet at the same key
+
+Two database connections try to insert Ana's K1. This PostgreSQL example uses **READ COMMITTED**, an isolation level where each statement sees changes committed before that statement began. That view is its **snapshot**.
+
+<Figure caption="PostgreSQL 17: concurrent attempts for K1" alt="Session A inserts K1 and changes the balance. Session B tries K1 and waits. A commits. B skips its insertion and reads A's receipt with a new statement.">
+
+```mermaid alt="Two database sessions compete for one unique key; the second reads the first result after commit."
+sequenceDiagram
+  participant A as A
+  participant DB as Database
+  participant B as B
+  A->>DB: BEGIN then insert K1
+  DB-->>A: K1 inserted
+  B->>DB: BEGIN
+  B->>DB: Insert K1, DO NOTHING
+  Note over B,DB: B waits for A
+  A->>DB: Debit and save result 70
+  A->>DB: COMMIT
+  DB-->>B: No row inserted
+  B->>DB: New SELECT for K1
+  DB-->>B: Amount 30, result 70
+  B->>DB: COMMIT
+```
+
+<Fragment slot="guide">
+
+- **Components:** sessions A and B share one database.
+- **How information moves:** time runs downward; arrows carry statements and results.
+- **What each step means:** A claims K1; B waits; A commits; B reads with a fresh statement.
+- **Why it is drawn this way:** uniqueness coordinates writers before B can replay.
+- **Simplification:** successful commit with no deletion or lock timeout.
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="Other conflict outcomes">
+The diagram assumes both connections complete their statements and nobody deletes the receipt. If A rolls back, B can insert K1 and perform the debit. A lock timeout or transaction error instead ends the attempt without a success response. The SQLite lab below takes its write transaction at `BEGIN IMMEDIATE`, before it reaches the key insert.
+</Callout>
+
+Follow the steps to compare the committed account and receipt after rollback, commit, and a lost reply.
+
+<Stepper title="Predict the durable state after each boundary">
+<Step title="1. Before commit">
+
+A has inserted K1 and changed its local transaction's balance to 70. Other sessions cannot read those uncommitted changes. The committed state remains **balance 100, no receipt**. Predict the state if A rolls back now.
+</Step>
+<Step title="2. After rollback or commit">
+
+Rollback leaves **balance 100, no receipt**. Commit publishes **balance 70, receipt K1 → 70** together. There is no committed “debited but forgotten” state in this protocol.
+</Step>
+<Step title="3. The reply disappears">
+
+The client has no answer, but the committed state remains **balance 70, receipt K1 → 70**. Another attempt with K1 reads the saved answer. A new key would identify a new debit.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Outputs were produced with **CPython 3.13.1 and SQLite 3.45.3**. The runnable cells and lookup program also produced identical output in **Pyodide**, the course's Python runtime (**Python 3.14.2, SQLite 3.39.0**), tested from Node without a browser. They need only the standard library; strict mypy 2.4.1 checks pass. Use Python 3.13 for the lab. Its SQL needs SQLite 3.35 or later for [`RETURNING`](https://sqlite.org/lang_returning.html), which reports rows actually inserted or updated.
+
+### 1. Minimal: two kinds of upsert
+
+The first loop sets a desired value. The second loop repeats an event-like increment. Predict both rows before running.
+
+```python run title="upsert_is_not_enough.py"
+import sqlite3
+
+with sqlite3.connect(":memory:") as db:
+    db.execute("CREATE TABLE settings (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
+    db.execute("CREATE TABLE counters (name TEXT PRIMARY KEY NOT NULL, total INTEGER NOT NULL)")
+    for _ in range(2):
+        db.execute("""
+            INSERT INTO settings VALUES ('theme', 'dark')
+            ON CONFLICT (name) DO UPDATE SET value = excluded.value
+        """)
+        db.execute("""
+            INSERT INTO counters VALUES ('visits', 1)
+            ON CONFLICT (name) DO UPDATE SET total = counters.total + excluded.total
+        """)
+    print(db.execute("SELECT name, value FROM settings").fetchall())
+    print(db.execute("SELECT name, total FROM counters").fetchall())
+db.close()
+```
+
+```output
+[('theme', 'dark')]
+[('visits', 2)]
+```
+
+**Execution flow.** Each insert encounters a duplicate on the second loop iteration. One conflict branch sets `dark` again. The other adds another visit. Both statements finish successfully, but only the setting keeps the same value.
+
+<Callout type="deeper" title="Count every intended effect">
+A **trigger** is code the database runs automatically on a specified write event. Setting the same value can still run an update trigger and add another audit row. Decide which effects must happen once. A diagnostic log entry for each attempt may be acceptable, while a second debit is not.
+</Callout>
+
+### 2. Intermediate debugging: two checks both say absent
+
+This reproduces a possible schedule: A checks, B checks, then each writes. One connection schedules those steps explicitly. Predict the total before running; the unique-key version should record one event.
+
+```python run title="check_then_insert.py"
+import sqlite3
+
+for safe in (False, True):
+    db = sqlite3.connect(":memory:", autocommit=True)
+    try:
+        constraint = "PRIMARY KEY" if safe else ""
+        db.execute(f"CREATE TABLE events (key TEXT NOT NULL {constraint}, amount INTEGER NOT NULL)")
+        # Both checks happen before either write, as overlapping requests can do.
+        absent = [
+            db.execute("SELECT 1 FROM events WHERE key = 'k1'").fetchone() is None
+            for _ in range(2)
+        ]
+        for missing in absent:
+            if missing:
+                sql = "INSERT INTO events VALUES ('k1', 30)"
+                if safe:
+                    sql += " ON CONFLICT (key) DO NOTHING"
+                db.execute(sql)
+        total = db.execute("SELECT sum(amount) FROM events").fetchone()[0]
+        print("unique key:" if safe else "check only:", total)
+    finally:
+        db.close()
+```
+
+```output
+check only: 60
+unique key: 30
+```
+
+**Debugging procedure.** Freeze the two reads before either insert, observe the duplicate, add database uniqueness, and repeat the same schedule. The preliminary reads remain redundant; the constraint provides protection. Here the event row is the entire effect. A separate debit needs the transaction below.
+
+### 3. Advanced: debit once and remember the answer
+
+The program creates Ana's account with 100 whole credits. K1 debits 30 and saves 70. The helper accepts positive integers up to `2**63 - 1`, SQLite's [signed 64-bit maximum](https://sqlite.org/datatype3.html) and rejects booleans. A new receipt starts with `NULL`, meaning its result is not yet set. The helper fills it before commit. An intentional exception interrupts the gap between the debit and the completed receipt.
+
+```python run title="receipt_transaction.py"
+import sqlite3
+
+
+def connect(path: str) -> sqlite3.Connection:
+    db = sqlite3.connect(path, autocommit=True, timeout=1.0)
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def initialize(db: sqlite3.Connection) -> None:
+    db.executescript("""
+        CREATE TABLE accounts (
+            account TEXT PRIMARY KEY NOT NULL,
+            balance INTEGER NOT NULL CHECK (balance >= 0)
+        );
+        CREATE TABLE receipts (
+            account TEXT NOT NULL REFERENCES accounts(account),
+            request_key TEXT NOT NULL,
+            amount INTEGER NOT NULL CHECK (amount > 0),
+            balance_after INTEGER,
+            PRIMARY KEY (account, request_key)
+        );
+        INSERT INTO accounts VALUES ('ana', 100);
+    """)
+
+
+def debit(
+    db: sqlite3.Connection,
+    account: str,
+    key: str,
+    amount: int,
+    *,
+    fail_before_commit: bool = False,
+) -> int:
+    if not key or type(amount) is not int or not 0 < amount <= 2**63 - 1:
+        raise ValueError("key and positive 64-bit integer amount required")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        claimed = db.execute(
+            """INSERT INTO receipts (account, request_key, amount)
+               VALUES (?, ?, ?)
+               ON CONFLICT (account, request_key) DO NOTHING
+               RETURNING request_key""",
+            (account, key, amount),
+        ).fetchall()
+        if not claimed:
+            saved = db.execute(
+                """SELECT amount, balance_after FROM receipts
+                   WHERE account = ? AND request_key = ?""",
+                (account, key),
+            ).fetchone()
+            if saved is None or saved[1] is None:
+                raise RuntimeError("incomplete receipt")
+            if saved[0] != amount:
+                raise ValueError("key reused with different amount")
+            result = int(saved[1])
+        else:
+            changed = db.execute(
+                """UPDATE accounts SET balance = balance - ?
+                   WHERE account = ? AND balance >= ? RETURNING balance""",
+                (amount, account, amount),
+            ).fetchall()
+            if not changed:
+                raise ValueError("insufficient balance")
+            result = int(changed[0][0])
+            if fail_before_commit:
+                # Fail in the dangerous gap: debit applied, receipt unfinished.
+                raise RuntimeError("simulated failure before commit")
+            db.execute(
+                """UPDATE receipts SET balance_after = ?
+                   WHERE account = ? AND request_key = ?""",
+                (result, account, key),
+            )
+        db.execute("COMMIT")
+        return result
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+db = connect(":memory:")
+try:
+    initialize(db)
+    print("first:", debit(db, "ana", "k1", 30))
+    print("retry:", debit(db, "ana", "k1", 30))
+    try:
+        debit(db, "ana", "k2", 20, fail_before_commit=True)
+    except RuntimeError:
+        print("rolled back k2")
+    print("after failure:", db.execute("SELECT balance FROM accounts").fetchone()[0])
+    print("retry k2:", debit(db, "ana", "k2", 20))
+finally:
+    db.close()
+```
+
+```output
+first: 70
+retry: 70
+rolled back k2
+after failure: 70
+retry k2: 50
+```
+
+**Execution flow.** `autocommit=True` leaves transaction control to SQLite. Without an explicit `BEGIN`, SQLite commits each completed statement. Here, `BEGIN IMMEDIATE` starts a write transaction and SQL `COMMIT` saves all its changes together. SQLite allows one writer at a time per database. Other writers wait or receive a lock error. [Python transaction control](https://docs.python.org/3.13/library/sqlite3.html#transaction-control-via-the-autocommit-attribute), [SQLite transactions](https://www.sqlite.org/lang_transaction.html).
+
+`fetchall()` consumes every `RETURNING` row so the write statement finishes before commit; these writes return at most one row. The insert returns a row only for a new key. A duplicate follows the branch that reads the saved result. The exception handler rolls back both the receipt and debit. The `?` placeholders bind values as data instead of inserting them into SQL text. Call this helper with an authorized, existing account, a connection from `connect()`, and no transaction already open.
+
+<Callout type="deeper" title="Transaction controls">
+With `autocommit=True`, Python's `db.commit()` and `db.rollback()` methods do nothing. This helper uses SQL `COMMIT` and `ROLLBACK`. `BEGIN IMMEDIATE` can fail before the helper starts a transaction; later failures enter its rollback handler. The one-second connection timeout limits waits for SQLite locks; it is not an overall request deadline. PostgreSQL can let unrelated rows be written concurrently, so its timeline differs from SQLite's single-writer rule.
+</Callout>
+
+**Alternative implementation.** For “create order,” a stable client-supplied order ID can be the business table's unique key. You may not need a separate receipt table if that row stores enough immutable input and result to validate and replay the request.
+
+### 4. Real world and debugging: lose the reply, restart the process
+
+Save these complete companion files together in an empty working directory outside the lesson source. `retry_lab.py` contains the same transaction plus a two-process demonstration. The commands create `demo.sqlite3`; use a fresh database path for another full run.
+
+<details>
+<summary>Copy `retry_lab.py`</summary>
+<CodeBlock code={retryLab} lang="python" title="retry_lab.py" />
+</details>
+
+<details>
+<summary>Copy `contention_lab.py`</summary>
+<CodeBlock code={contentionLab} lang="python" title="contention_lab.py" />
+</details>
+
+```sh title="Two separate Python processes"
+python3 retry_lab.py demo.sqlite3 first
+python3 retry_lab.py demo.sqlite3 retry
+```
+
+```output
+k1 committed; response discarded
+retry k1: 70
+mismatch: key reused with different amount
+rollback: simulated failure before commit
+after rollback: 70
+new k2: 50
+old k1: 70
+current balance: 50
+receipts: 2
+```
+
+The first process commits and discards the response. The second opens the same file, recovers K1, rejects changed input, rolls back a failed K2, and retries K2 successfully. K1 still returns **70**, although the current balance is **50**. The saved answer describes that operation, not today's account state.
+
+To debug a double debit:
+
+1. Compare the keys and account scopes from both attempts. A changed key means the server saw two operations.
+2. Inspect whether a unique constraint covers that full identity. Two prior `SELECT` results saying “absent” prove nothing about a later insert.
+3. Identify the exact commit boundary. Inject failure between the debit and completed receipt; check both the balance and absence of the failed key.
+4. Discard a successful response and retry from a new process. Verify one effect and the same saved result.
+
+<Callout type="deeper" title="What the restart proves">
+The injected failure rolls back the debit and unfinished receipt. The two processes show that a committed receipt survives a normal process exit. Neither test simulates power loss. This lab saves successful results only. Invalid input and insufficient balance leave no receipt. An **API**, an interface programs use to request work, may promise to replay failures too; that requires deliberately saving those outcomes.
+</Callout>
+
+### 5. Real world: overlapping writers
+
+Run this companion with a fresh database path. It deliberately pauses connection A with uncommitted changes, then calls the real `debit` helper on B. B uses [`busy_timeout = 0`](https://sqlite.org/pragma.html#pragma_busy_timeout) so contention is reported immediately. Two connections reproduce the overlap without sleeps or scheduler-dependent output.
+
+```sh title="Observe both outcomes of a competing write"
+python3 contention_lab.py contention.sqlite3
+```
+
+```output
+k1: B blocked at BEGIN; no transaction: True
+k1: A COMMIT; B retry: 70
+k2: B blocked at BEGIN; no transaction: True
+k2: A ROLLBACK; B retry: 50
+current balance: 50
+receipts: 2
+```
+
+**Execution flow.** After A commits K1, B replays its receipt. After A rolls back K2, B claims K2 and performs the debit. SQLite blocks B at the database write boundary; PostgreSQL can instead wait at the conflicting unique key. This checks SQLite contention, not the PostgreSQL timeline.
+
+## Mental model
+
+**One intended operation gets one receipt number; the balance and receipt are published together.**
+
+This is a simplification: the receipt protects only effects in that transaction and only while its identity is retained. It cannot reach across the network and undo a second charge by another service.
+
+## How it works underneath
+
+### Inspect the lookup (tool output)
+
+A **query plan** describes how the database will answer a query. Run this standalone program to see whether the receipt lookup searches its index. The empty table is enough to inspect the chosen access method.
+
+```python title="receipt_plan.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+try:
+    db.execute("""
+        CREATE TABLE receipts (
+            account TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            balance_after INTEGER NOT NULL,
+            PRIMARY KEY (account, request_key)
+        )
+    """)
+    plan = db.execute("""
+        EXPLAIN QUERY PLAN SELECT balance_after FROM receipts
+        WHERE account = ? AND request_key = ?
+    """, ("ana", "k1"))
+    for row in plan:
+        print(row[3])
+finally:
+    db.close()
+```
+
+```text title="Query plan output, SQLite 3.45.3"
+SEARCH receipts USING INDEX sqlite_autoindex_receipts_1 (account=? AND request_key=?)
+```
+
+**Execution flow.** This table's two-column primary key creates a unique lookup index, ordered first by account, then by request key. `SEARCH` uses both equality conditions to find a receipt. The output above is from SQLite 3.45.3. SQLite's [query-plan documentation](https://sqlite.org/eqp.html) explains why the wording can change between versions.
+
+### A uniqueness check also coordinates writers
+
+A reads “no K1.” B also reads “no K1.” Those reads do not reserve the key. When both try to insert it, the unique constraint decides which attempt can create the row. If the first transaction is still open, the conflicting attempt waits for its outcome or fails with a lock error.
+
+In PostgreSQL 17 at `READ COMMITTED`, B's insert can start before A commits K1. B waits, then skips its insert after A commits. Yet B's original snapshot can still lack K1. A separate `SELECT` gets a new snapshot and sees the receipt. A fallback query inside the same statement can miss it. [Transaction Isolation, §13.2.1](https://www.postgresql.org/docs/17/transaction-iso.html).
+
+<Callout type="deeper" title="Cleanup and isolation">
+The follow-up read assumes nobody deletes the receipt. Cleanup must respect the supported retry interval. At stronger isolation levels, a **serialization failure** can require restarting the whole transaction. This error means the database could not safely complete the concurrent work under that isolation level. Keep the same operation key when restarting.
+</Callout>
+
+### Replay is different from recomputation
+
+K1 saved 70. K2 later leaves 50. Reading the account now would return the wrong answer for a replay of K1. Save the original result, or save enough information that cannot change to reconstruct it. Send success only after commit succeeds.
+
+If the connection disappears during commit, the application may not know whether the commit happened. Reconnect and resolve the same key through the normal protocol. A connection error is not permission to invent a new operation.
+
+## Misconceptions
+
+<Callout type="misconception" title="The request timed out, so the write failed">
+The reply may have been lost after commit. Retry with the original identity so either outcome is safe.
+</Callout>
+
+<Callout type="misconception" title="A transaction prevents duplicate requests">
+It groups the statements in one attempt. Without a stable unique key, a second transaction can perform the same business action again.
+</Callout>
+
+<Callout type="misconception" title="Every upsert is idempotent">
+A conflict branch that increments a counter repeats the effect. Judge the entire write and any triggers, not the presence of `ON CONFLICT`.
+</Callout>
+
+<Callout type="misconception" title="Identical payloads must be the same request">
+Ana may buy two identical items intentionally. Distinct intentions need distinct keys; a payload comparison only validates reuse of an existing key.
+</Callout>
+
+<Callout type="misconception" title="Keeping keys in a Python set is enough">
+A set disappears on restart and is not shared by independent workers. Store the identity beside the durable change and enforce uniqueness there.
+</Callout>
+
+<Callout type="still-confused" title="Track two facts instead of one">
+Draw two columns: “effect committed?” and “receipt committed?” Both are no before the transaction and yes after it. A retry reads the receipt when both are yes, and performs the work when both are no. For failed K2, check balance 70 and no K2 receipt: both columns remain no for K2. A yes/no pair identifies an unsafe commit gap.
+</Callout>
+
+## In practice
+
+Test success replays, changed input, rollback, concurrent attempts, and process restarts. The companion scripts exercise these boundaries without a server; both were run on CPython 3.13.1 with SQLite 3.45.3.
+
+If clients can retry for seven days, deleting K1 after one day allows a duplicate debit on day three. A **retention window** is how long the system remembers a key. Cover the full supported retry interval, including delayed messages. If a purchase must remain unique forever, keep its identifier permanently even after removing a large saved response.
+
+Limit key length and stored response size. Verify the caller's identity and account access before reading a receipt. Keep secrets out of keys and logs. Count new operations, replays, mismatches, and lock waits to spot repeated traffic without recording private request values.
+
+Receipts need storage and index lookups. Two different purchases can still wait for the same account row. Keep transactions short and set a waiting limit. Retry temporary lock errors with the same key, a maximum attempt count, and longer delays between attempts. A mismatched amount needs correction, not another automatic retry.
+
+**When not to add a receipt table.** Setting a theme may already be safe to repeat. A permanent order ID may already identify one purchase. Check whether the existing row can store everything needed to validate a retry and recover its answer.
+
+<Callout type="deeper" title="Retries can be stale">
+An old retry of “theme = dark” can arrive after a newer “theme = light” and overwrite it. Idempotency does not detect this ordering problem. A version check, as used in optimistic locking, can reject the old edit.
+</Callout>
+
+## Design perspective
+
+| Approach | Fits | Cost or limitation |
+|---|---|---|
+| Set desired state | Repeatable configuration writes | A stale retry may overwrite a newer change |
+| Unique business ID | Create one identifiable resource | Must validate duplicate input and recover the original result |
+| Receipt plus transaction | Debit, append, or several database changes | Extra storage, retention policy, and conflict handling |
+| External service key | A remote effect such as a charge | Depends on that service's scope and retention contract |
+
+<Figure caption="Choose a retry mechanism" alt="Local effects use desired state, business identity, or a receipt. Remote effects need receiver cooperation.">
+
+```mermaid alt="Choose desired state, business identity, a receipt, or receiver cooperation."
+flowchart TB
+  A{"All effects local?"} -->|yes| B{"Safe desired-state write?"}
+  A -->|no| E["Receiver key + recovery"]
+  B -->|yes| S["Check versions and triggers"]
+  B -->|no| C{"Stable business ID?"}
+  C -->|yes| U["Unique business row"]
+  C -->|no| R["Receipt + transaction"]
+```
+
+<Fragment slot="guide">
+
+- **Components:** three decisions and four possible mechanisms.
+- **How information moves:** follow yes/no branches downward.
+- **What each step means:** first locate the effect, then choose its identity.
+- **Why it is drawn this way:** costs grow when identity or atomicity must be added.
+- **Simplification:** all leaves still require a retry and retention policy.
+</Fragment>
+</Figure>
+
+The desired-state leaf leads to [optimistic locking](/learn/4-databases/locking/optimistic-locking/) for stale edits. The business-row and receipt leaves rely on [indexes](/learn/4-databases/indexing/what-is-an-index/). The receiver leaf leads to [API idempotency keys](/learn/5-backend/rest-api-design/idempotency-keys/), a public contract for recognizing repeated requests over HTTP, the web's request/response protocol.
+
+**Architectural boundary.** A process can commit an order and crash before sending its email. An **outbox** is a table of messages saved with the business change for a worker to deliver later. It preserves the intent to send. The worker may deliver twice, so the receiver still needs deduplication or an idempotent operation. AWS's [transactional outbox guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html) explains this failure gap. The [outbox lesson](/learn/5-backend/background-processing/outbox-pattern/) develops the protocol.
+
+<Callout type="design" title="The design-review question">
+“For this key, which committed effect can happen twice, and what evidence survives a lost reply?” Name the database boundary, the retained identity, and any remote effect before claiming that retries are safe.
+</Callout>
+
+## Exercises
+
+Start with classification, then repair an upsert, implement duplicate validation, and review failure boundaries. The exercises use Python and in-memory SQLite; none requires a server.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+An idempotency key names an intention. Its scope separates unrelated callers or operations. A receipt records that intention's input and original result. Deduplication suppresses repeated delivery; a transaction keeps that decision consistent with the effect.
+
+| Syntax | Meaning in this lesson |
+|---|---|
+| `PRIMARY KEY (account, request_key)` | One receipt per operation within the account |
+| `ON CONFLICT (account, request_key) DO NOTHING` | A duplicate does not claim another execution |
+| `RETURNING request_key` | Reports the key only if the insert occurred |
+| `excluded.value` | The proposed value, not the previously stored value |
+| `BEGIN IMMEDIATE` | SQLite-specific start of a write transaction |
+| `COMMIT` / `ROLLBACK` | Publish / discard the effect and receipt together |
+
+### Review rules and interview questions
+
+- Never change the operation key merely because a response was lost.
+- Keep payload validation, the effect, and receipt handling in the same protocol.
+- Ask: “Why is `SELECT` then `INSERT` unsafe?” Two sessions can observe absence; uniqueness must arbitrate the insert.
+- Ask: “Why can a replay return 70 when the balance is 50?” It returns the first operation's saved result.
+- Ask: “Does this guarantee exactly one network delivery?” No. Multiple deliveries can produce one committed effect within the stated scope and retention window.
+
+The later [API idempotency-key lesson](/learn/5-backend/rest-api-design/idempotency-keys/) extends this database mechanism into a public HTTP contract.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain what a timeout does and does not tell you about commit.
+- Run a repeated operation with the same key, reject changed input, and verify one committed effect.
+- Review a design's transaction boundary, retention window, and external effects before allowing automatic retries.
+</Checkpoint>
+
+<MasteryChecklist />

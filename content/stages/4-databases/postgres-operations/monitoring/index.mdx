@@ -1,0 +1,564 @@
+---
+id: s4/postgres-operations/monitoring
+code: "4.14.08"
+title: "Monitoring with pg_stat_activity and pg_stat_statements"
+description: "Diagnose current PostgreSQL waits, rank statement workloads, and compare valid measurement intervals without confusing accumulated time with current activity."
+stage: 4
+module: postgres-operations
+slug: monitoring
+order: 8
+origin: roadmap
+awareness: false
+status: draft
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M02-I079]
+prerequisites: [s4/postgres-operations/read-replicas-and-failover]
+related: [s4/postgres-operations/configuration-basics, s4/postgres-operations/users-roles-grants]
+usedLater: [s4/postgres-operations/upgrades]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [postgresql, monitoring, pg-stat-activity, pg-stat-statements, locks, statistics]
+objectives:
+  - "Choose the correct view for a current wait or an accumulated workload."
+  - "Interpret session state, wait events, and three different age measurements."
+  - "Identify a blocking session without confusing the waiter with the cause."
+  - "Compute interval execution time and calls from comparable counter samples."
+  - "Design monitoring access, collection intervals, and alerts around actionable evidence."
+mastery:
+  recognize:
+    - "Distinguish active, idle, and idle-in-transaction sessions in a supplied snapshot."
+  explain:
+    - "Explain why a query can be active while waiting for a lock."
+    - "Explain why a cumulative mean cannot describe the last minute."
+  implement:
+    - "Run the activity and statement reports on a disposable PostgreSQL database."
+    - "Calculate an interval mean from differences in total time and calls."
+  debug:
+    - "Trace a waiting update to an idle-in-transaction blocker using pg_blocking_pids."
+  design:
+    - "Specify a monitoring role, sample identity, retention policy, and actionable alert."
+  evaluate:
+    - "Reject a comparison across resets, missing entries, or different servers."
+references:
+  - title: "The Cumulative Statistics System"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/monitoring-stats.html#PG-STAT-ACTIVITY-VIEW
+    section: "28.2.2 Viewing Statistics; 28.2.3 pg_stat_activity"
+    version: "PostgreSQL 16"
+    why: "Defines activity fields, independent state and wait information, and transaction-scoped statistics snapshots."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "pg_stat_statements — track statistics of SQL planning and execution"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/pgstatstatements.html
+    section: "F.32.1–F.32.4: view columns, collection health, functions, and configuration"
+    version: "PostgreSQL 16"
+    why: "Explains normalized statement groups, millisecond counters, startup requirements, resets, and entry eviction."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "System Information Functions and Operators"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/functions-info.html#FUNCTIONS-INFO-SESSION-TABLE
+    section: "9.26.1 Session Information Functions: pg_blocking_pids and pg_backend_pid"
+    version: "PostgreSQL 16"
+    why: "Documents blocking relationships, prepared-transaction edge cases, and the cost of frequent lock inspection."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Predefined Roles"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/predefined-roles.html
+    section: "22.5: pg_read_all_stats, pg_monitor, and pg_signal_backend"
+    version: "PostgreSQL 16"
+    why: "Separates statistics visibility from broader monitoring access and permission to interrupt sessions."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Using EXPLAIN"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/using-explain.html
+    section: "14.1.1 EXPLAIN Basics; 14.1.2 EXPLAIN ANALYZE"
+    version: "PostgreSQL 16"
+    why: "Connects a costly statement to its plan tree and distinguishes estimated costs from measured execution."
+    free: true
+    offline: true
+    license: "PostgreSQL License; retain copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A checkout update waits thirty seconds while the database's processor does little work. Another connection may have changed the same account and left its changes unfinished. Monitoring helps you find the connection holding up checkout and, later, the statements that consume the most execution time.
+
+## Where it fits
+
+[Read replicas and failover](/learn/4-databases/postgres-operations/read-replicas-and-failover/) established which server handles each request. Start there: inspect the server handling the slow checkout. Monitoring shows its current work and adds up work over time. An **upgrade** replaces PostgreSQL software with a newer version. The [next lesson](/learn/4-databases/postgres-operations/upgrades/) uses before-and-after measurements to check that change.
+
+<Figure caption="Place measurements between a symptom and a change" alt="A user symptom leads to choosing a server, observing its activity and counters, and validating a change.">
+```mermaid alt="Four boxes connect a user symptom to server selection, monitoring, and validation."
+flowchart TB
+  S["Slow checkout"] -->|locate request| N["Choose server and database"]
+  N -->|collect evidence| M["Activity and statement counters"]
+  M -->|compare before and after| C["Validate a change"]
+```
+<Fragment slot="guide">
+**Components:** the boxes are investigation stages. **How information moves:** follow the arrows downward. **What each step means:** locate the request, collect database evidence, then compare the outcome. **Why it is drawn this way:** measuring the wrong server can make a real stall look invisible. **Simplification:** requests may contact several servers.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a repair shop. A board says which mechanic is working, waiting for a part, or waiting for the next job. A ledger adds up time spent on each kind of repair. Looking at the ledger cannot tell you who is waiting right now; looking at the board cannot recover every repair completed yesterday.
+
+PostgreSQL provides both tools. `pg_stat_activity` is the board. A **session** is a client's connection, served by a database process called a **backend**. `pg_stat_statements` is the ledger: it groups similar SQL statements and adds up their execution counts and times.
+
+Each mechanic corresponds to a client backend, each board row to its current state, and each repair category to a statement group. Here is the smallest board inspection; `pg_backend_pid()` selects your own connection. Run it in psql, PostgreSQL's terminal client:
+
+```sql title="Observe the connection executing this query"
+SELECT state, backend_type
+FROM pg_stat_activity
+WHERE pid = pg_backend_pid();
+```
+
+With activity tracking enabled, expect `active` and `client backend`. The laboratory explains setup; this SQL observation is not a verified transcript.
+
+Consider two updates to account 10. Session A changes its balance inside a **transaction**, a group of statements ended by committing or rolling back. Committing accepts the changes; rolling back undoes them. A finishes its update but leaves the transaction open. A **lock** prevents a conflicting change while A's transaction is unfinished.
+
+Session B tries to update the same account and waits for A. A can be `idle in transaction` while B is `active`. B is the **waiter**, the session waiting for a lock. A is its **blocker**, the session preventing it from acquiring that lock. The quiet-looking row can explain the busy-looking row's delay.
+
+Later, suppose account lookups take 2 milliseconds each but run 100,000 times. They accumulate 200 seconds of execution time. A report that runs once for 4 seconds is slower per call, yet consumes much less total execution time.
+
+> Activity answers what is happening now; counter differences answer how much completed work was recorded between comparable observations.
+
+## Core explanation
+
+### Read activity as state plus wait plus age
+
+Start with B's activity row. It says `active`, and its `wait_event_type` says `Lock`. Those two fields answer different questions: is a statement in progress, and what is it waiting for?
+
+`pg_stat_activity` is a **view**, a table-shaped result you can query. It reports one row per server process, including workers that perform internal tasks. Filter `backend_type = 'client backend'` to focus on client connections.
+
+A **wait event** names what a process is waiting for. `wait_event_type` groups events into categories such as `Lock` and `IO` (input/output). State and wait information are independent in the [activity view](https://www.postgresql.org/docs/16/monitoring-stats.html#PG-STAT-ACTIVITY-VIEW).
+
+| Observation | Interpretation | Useful next check |
+|---|---|---|
+| `active`, `Lock` wait | A statement is in progress but waiting for a lock | Find its blockers |
+| `active`, `IO` wait | A statement is waiting for input or output | Compare storage and query evidence |
+| `active`, no reported wait | The observation reports no tracked wait | Check plans and CPU (processor) usage separately |
+| `idle` | The session awaits a new command, outside a transaction | Check connection usage if capacity is tight |
+| `idle in transaction` | A transaction remains open between commands | Inspect transaction age and ownership |
+| `idle in transaction (aborted)` | A statement failed inside the transaction | Have the application roll back |
+
+The **PID** is the operating system's process identifier. It identifies a backend during that process's lifetime. `application_name` is a client-provided label, useful for finding an owner but not proof of identity.
+
+Suppose A began its transaction ten minutes ago and finished its last update one minute ago. Its transaction is ten minutes old, but it has been idle for only one minute. Use `xact_start` for the start of the active transaction and `state_change` for entry into the current state.
+
+Use `query_start` for a running statement only when state is `active`. In other states, it records the last statement's start. `backend_start` records the connection's start. These timestamps measure different things; an old connection does not imply an old running query.
+
+### Read statement statistics as accumulated measurements
+
+Look up accounts 10, 20, and 30 with the same SELECT. Those calls normally appear in one statement group with a count of three. `pg_stat_statements` is an **extension**, an installed addition to PostgreSQL. It uses **normalization** to group statements by structure. A literal value such as `10` usually becomes a placeholder such as `$1` in the displayed text.
+
+A **counter** adds up a measurement over time. `calls` counts successful executions; `total_exec_time` adds up execution milliseconds. `mean_exec_time` is their ratio when calls are positive. A **reset** clears collected statistics. `rows` counts rows returned or affected, not every row examined. Execution time differs from CPU time. For plannable statements such as SELECT, planning is measured separately; application connection waits are outside these times. A lock wait during execution can contribute time once the statement succeeds.
+
+Save the group's **key**, the fields that identify it: `(dbid, userid, queryid, toplevel)`. These identify the database, executing role, normalized query, and whether the statement came directly from a client. A **role** is PostgreSQL's identity for assigning permissions. Include the server identity when saving samples outside PostgreSQL. [The extension documentation](https://www.postgresql.org/docs/16/pgstatstatements.html) defines the fields.
+
+Collection spans all databases on that server; installing the extension exposes access from one database. Filter `dbid` for a database-specific report. `application_name` is not part of the key: services sharing a role can contribute to one group. With nested collection enabled, outer and inner statement times can overlap; filtering `toplevel` avoids adding both layers together.
+
+Suppose calls increase from 100 to 140 and total time increases from 1,000 to 1,600 milliseconds. The new 40 calls used 600 milliseconds: 15 milliseconds each on average. A **delta** is the later value minus the earlier one. Subtract each counter, then divide the time delta by the call delta. Never subtract the two means.
+
+| Goal | Common wrong way | Better way |
+|---|---|---|
+| Find a live stall | Sort historical totals | Inspect activity and blocking relationships |
+| Find frequent expensive work | Rank only by mean duration | Compare total time, calls, and mean together |
+| Measure this minute | Read a lifetime average | Calculate deltas for that interval |
+| Judge a quiet session | Treat every idle state alike | Distinguish idle from idle in transaction |
+| Explain a recent regression | Reset shared statistics immediately | Preserve two samples and check comparability |
+
+## Diagrams and flows
+
+### Two observations, two meanings
+
+<Figure caption="Current activity and completed-work counters follow different paths" alt="A statement in progress is visible through activity. After successful execution it adds to a statement group's counters, which a collector samples over time.">
+```mermaid alt="A vertical pipeline separates observing work in progress from sampling completed statement counters."
+flowchart TB
+  Q["Statement in progress"] -->|observe state and wait| A["Activity snapshot"]
+  Q -->|successful execution ends| C["Add to group counters"]
+  C -->|sample with server and key| B["Earlier and later readings"]
+  B -->|check continuity, subtract| D["Interval calls and time"]
+```
+<Fragment slot="guide">
+**Components:** activity describes a process; counters describe a statement group. **How information moves:** the first branch observes current work; the downward path records completed executions. **What each step means:** capture two readings, validate their identity and continuity, then subtract. **Why it is drawn this way:** a waiting query is visible before its completed duration is counted. **Simplification:** counters do not retain individual executions.
+</Fragment>
+</Figure>
+
+### A transaction interleaving
+
+Predict the two session states before reading the next box. Finishing a statement and ending its transaction are separate operations.
+
+<Figure caption="The blocker becomes idle before the waiter becomes active" alt="A updates account 10 and retains its lock while idle in transaction. B becomes active waiting on Lock. The observer follows B's blocking PID to A. A rolls back and B can finish.">
+```mermaid alt="Four vertically stacked states explain lock acquisition, waiting, diagnosis, and release."
+flowchart TB
+  A["1. A updates account 10<br/>A: idle in transaction, lock held"]
+  B["2. B tries the same row<br/>B: active, waiting on Lock"]
+  O["3. Observer checks B<br/>blocking PID points to A"]
+  R["4. A rolls back<br/>B can finish, then roll back"]
+  A -->|transaction stays open| B
+  B -->|follow dependency| O
+  O -->|owner ends transaction| R
+```
+<Fragment slot="guide">
+**Components:** A holds the lock, B waits, and the observer diagnoses. **How information moves:** read downward in time. **What each step means:** A's update finishes, B waits, the observer identifies A, then rollback releases the lock. **Why it is drawn this way:** the quiet-looking session explains the active one's delay. **Simplification:** there is one blocker; real incidents can contain chains of dependencies.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The SQL targets **PostgreSQL 16**. On **2026-12-15**, initialization of the installed **16.14** server failed: the sandbox denied `shmget`, a shared-memory allocation. SQL execution, lock behavior, and query-plan output remain unverified here; expected observations below are predictions, not captured output. Python outputs match on **CPython 3.13.1** and **Pyodide's CPython 3.14.2**. Both exercise solutions pass all 12 tests; both starters fail tests. Cells, the quiz snippet, and exercise solutions/tests pass **mypy 2.4.1 `--strict`**. Their input measurements are invented examples.
+
+SQL here runs in **psql**, PostgreSQL's terminal client. The site's SQL playground uses SQLite, a different database engine without these PostgreSQL views. Use a disposable PostgreSQL server with its client tools and `pg_stat_statements` extension files installed. Run commands from this lesson's folder. Keep psql in **autocommit** mode: it ends each standalone statement's transaction unless you explicitly open one with `BEGIN`.
+
+### 1. Minimal: enable collection and inspect yourself
+
+First prepare the disposable server with its administrator:
+
+1. Add `pg_stat_statements` to `shared_preload_libraries`, keeping existing entries. This setting loads libraries at server startup.
+2. Set `compute_query_id` to `auto` or `on`, then restart the server. Reloading configuration alone cannot load this library.
+3. Keep `track_activities` enabled and `pg_stat_statements.track` set to `top` or `all`. These settings enable activity reporting and statement collection.
+
+For a fresh server with no other preloaded libraries, these are the settings in `postgresql.conf`. [Configuration basics](/learn/4-databases/postgres-operations/configuration-basics/) explains locating that file and restarting the server.
+
+```ini title="postgresql.conf settings for this disposable lab"
+shared_preload_libraries = 'pg_stat_statements'
+compute_query_id = auto
+track_activities = on
+pg_stat_statements.track = top
+```
+
+Use the same PostgreSQL **superuser**, an administrator with unrestricted database privileges, in all three terminals. Set `PGHOST`, `PGPORT`, and `PGUSER` to the disposable server's host, port, and administrator role in each terminal, or pass `-h`, `-p`, and `-U` on every client command. `CREATE EXTENSION` exposes SQL objects inside the database; it cannot replace loading the library at server startup.
+
+The supplied `setup.sql` checks collection, then creates three accounts in one transaction so a failure leaves no partial setup. Run it once in a fresh database. `createdb` creates the database; `-d` selects it; `-f` reads a SQL file. `-X` ignores local psql startup customization. `ON_ERROR_STOP` makes errors stop the script. `monitoring_lab.accounts` means the `accounts` table inside the `monitoring_lab` schema, a namespace for database objects.
+
+```bash title="Terminal: create and prepare the disposable database"
+createdb monitoring_lesson
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f setup.sql
+```
+
+{/* <!-- RUN-OUTSIDE: createdb monitoring_lesson && psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f setup.sql --> */}
+
+Check setup before proceeding: `preload` must include `pg_stat_statements`, `query_ids` must be `auto` or `on`, `activity_tracking` must be `on`, and `statement_tracking` must be `top` or `all`. Missing extension files require installing the server's matching extension package; a preload error requires checking the setting and restart. Neither is fixed by resetting counters.
+
+The first query in `activity.sql` repeats the self-inspection from the intuition section:
+
+```bash title="Terminal: inspect activity"
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f activity.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -c 'SELECT state, backend_type FROM pg_stat_activity WHERE pid = pg_backend_pid();' --> */}
+
+**Execution flow.** `pg_backend_pid()` identifies the connection running the query. Its activity row should say `active` and `client backend`. The second query in `activity.sql` excludes the observer and lists active or idle-in-transaction clients in this database. It calculates `query_age` only for active sessions. **NULL** means no value; do not read a blank age as zero seconds.
+
+<Callout type="deeper" title="When activity fields are missing">
+`xact_start` is null when no transaction is active. Permissions can also hide other sessions' fields. Read the state alongside the timestamp, and check the monitoring role's visibility before concluding that there is no transaction. Disabling `track_activities` also prevents normal activity reporting.
+</Callout>
+
+### 2. Intermediate: diagnose a blocker
+
+Use three terminals connected to the same disposable database. Terminal A runs the holder script:
+
+```bash title="Terminal A"
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f blocker.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f blocker.sql --> */}
+
+It updates account 10 inside `BEGIN`, then pauses at a client-side prompt. Leave that prompt open. Terminal B starts another update:
+
+```bash title="Terminal B"
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f waiter.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f waiter.sql --> */}
+
+B has a two-minute lock timeout. While B waits, terminal C collects both reports; `-x` displays one field per line for these wide reports:
+
+```bash title="Terminal C"
+psql -X -x -v ON_ERROR_STOP=1 -d monitoring_lesson -f activity.sql
+psql -X -x -v ON_ERROR_STOP=1 -d monitoring_lesson -f blockers.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f activity.sql && psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f blockers.sql --> */}
+
+The core blocking query is:
+
+```sql title="Identify both ends of a wait"
+SELECT w.application_name AS waiter, w.state AS waiter_state,
+       w.wait_event_type, p.blocking_pid,
+       b.application_name AS blocker, b.state AS blocker_state
+FROM pg_stat_activity AS w
+CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS p(blocking_pid)
+LEFT JOIN pg_stat_activity AS b ON b.pid = p.blocking_pid
+WHERE w.datname = current_database()
+  AND w.application_name = 'monitoring-waiter';
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -c "SELECT w.application_name AS waiter, w.state AS waiter_state, w.wait_event_type, p.blocking_pid, b.application_name AS blocker, b.state AS blocker_state FROM pg_stat_activity AS w CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS p(blocking_pid) LEFT JOIN pg_stat_activity AS b ON b.pid = p.blocking_pid WHERE w.datname = current_database() AND w.application_name = 'monitoring-waiter';" --> */}
+
+`pg_blocking_pids` returns an array of blocking PIDs. `unnest` turns that list into rows. `LATERAL` lets the function use each waiting row's PID. The left join adds the blocker's activity details when available and keeps the dependency when they are missing. PIDs and ages vary on every run.
+
+<Callout type="deeper" title="Blocking relationships have edge cases">
+A blocker can hold a conflicting lock or be ahead in the lock queue. A **prepared transaction** has finished its work but awaits a later commit or rollback decision; it can hold locks without a live backend. The function represents it with PID `0`, so the left join has no matching activity row. Parallel queries can produce repeated PIDs. See the [function's rules](https://www.postgresql.org/docs/16/functions-info.html#FUNCTIONS-INFO-SESSION-TABLE) before building an automated responder.
+</Callout>
+
+**Debugging procedure.** Find B's `Lock` wait. Follow its blocking PID to A, then inspect A's transaction age and application label. Expect A to be `idle in transaction`, B to be `active`, and A's `query_age` to be null. Return to A and press Enter. Its script rolls back, allowing B to finish and roll back too. If B timed out, `ON_ERROR_STOP` closes that psql session and its transaction rolls back; release A and restart both scripts.
+
+Run the reports again after both scripts exit:
+
+```bash title="Terminal C: check that the dependency disappeared"
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f activity.sql
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f blockers.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f activity.sql && psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f blockers.sql --> */}
+
+The blocking report should now have no rows. Reuse this procedure: observe the wait, follow its dependency, identify ownership, resolve the transaction, then recheck. Adding an index cannot release A's lock. Both rollbacks preserve the starting balances.
+
+### 3. Advanced: group calls and choose a ranking
+
+Run the workload once, then inspect statement statistics:
+
+```bash title="Terminal C, after both transactions end"
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f workload.sql
+psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f statements.sql
+```
+
+{/* <!-- RUN-OUTSIDE: psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f workload.sql && psql -X -v ON_ERROR_STOP=1 -d monitoring_lesson -f statements.sql --> */}
+
+The three account lookups should share a normalized entry with three calls after one fresh run. Repeating the workload adds calls. Timings, query IDs, and the order of other entries vary. The monitoring queries also contribute work.
+
+`statements.sql` ranks by `total_exec_time` and keeps the complete statement key. It reports `stats_reset`, the last full reset time, and `dealloc`. **Eviction** means removing entries to make room for new statement groups. `dealloc` counts eviction events, not individual removed entries. An increase warns that some groups lost their history. The final query isolates the account lookups by their displayed text; use the full key when storing samples.
+
+The workload also runs plain `EXPLAIN` for the balance sum. A **query plan** is the tree of operations chosen to produce a result. Expect an `Aggregate` summing rows supplied by a `Seq Scan`, a **sequential scan** through the table's pages. Reading all three rows can be cheaper than using an index. Plain `EXPLAIN` does not execute this SELECT; `EXPLAIN ANALYZE` does. [Using EXPLAIN](https://www.postgresql.org/docs/16/using-explain.html) explains the distinction.
+
+Compare two invented workload groups:
+
+```python run title="Rank total work and individual duration"
+groups: list[tuple[str, int, float]] = [
+    ("account lookup", 100_000, 200_000.0),
+    ("monthly report", 1, 4_000.0),
+]
+for name, calls, total_ms in sorted(groups, key=lambda row: row[2], reverse=True):
+    print(f"{name}: total={total_ms / 1000:.1f}s mean={total_ms / calls:.1f}ms")
+```
+
+```output
+account lookup: total=200.0s mean=2.0ms
+monthly report: total=4.0s mean=4000.0ms
+```
+
+**Alternative rankings.** Total time helps prioritize aggregate execution cost. Mean time highlights slow calls, but check their count and user impact. A rarely used report and a checkout request have different consequences even with the same duration.
+
+### 4. Real world: compare an interval
+
+A **baseline** is the earlier measurement used for comparison. These samples represent the same statement key on the same server, with uninterrupted counters:
+
+```python run title="Calculate a 60-second interval"
+before = {"calls": 100, "total_ms": 1_000.0}
+after = {"calls": 140, "total_ms": 1_600.0}
+elapsed_seconds = 60.0
+new_calls = after["calls"] - before["calls"]
+new_ms = after["total_ms"] - before["total_ms"]
+print(f"calls={new_calls}, total={new_ms:.0f}ms")
+print(f"interval mean={new_ms / new_calls:.1f}ms")
+print(f"rate={new_calls / elapsed_seconds:.2f} calls/s")
+print(f"later lifetime mean={after['total_ms'] / after['calls']:.2f}ms")
+```
+
+```output
+calls=40, total=600ms
+interval mean=15.0ms
+rate=0.67 calls/s
+later lifetime mean=11.43ms
+```
+
+**Execution flow.** Forty new calls consumed 600 milliseconds, giving 15 milliseconds per new call. Dividing the later totals mixes those calls with the old hundred. Summed execution times can exceed the observation's wall-clock duration when sessions execute concurrently.
+
+Before subtracting, check that both samples describe the same server and statement key. If the counters reset, the entry disappeared, or either counter decreased, discard the comparison. Zero new calls means there is no interval mean. Report a missing observation instead of zero duration.
+
+<Callout type="deeper" title="Increasing counters can hide lost history">
+Suppose a reset clears 100 calls, then 150 new calls arrive. Subtracting the samples would incorrectly report 50 new calls. PostgreSQL 16's global `stats_reset` does not reveal every targeted reset. Coordinate resets with the collector. If `dealloc` increased, some entries were evicted, but it does not identify which ones. Reject uncertain windows and start with a fresh baseline. The interval exercise makes the caller confirm continuity explicitly.
+</Callout>
+
+## Mental model
+
+**Use the board for now, the ledger for totals, and two comparable ledger readings for an interval.** Before interpreting a number, name its server, scope, unit, and time window.
+
+The simplification is that the board is sampled and the ledger is bounded. A short query may finish between activity samples, and a statement group may disappear. Neither tool is a complete historical record.
+
+## How it works underneath
+
+A dashboard shows the same waiting query after it has finished. Check whether the dashboard left its own transaction open. PostgreSQL keeps an activity **snapshot**, the observations captured when first requested in that transaction. End the transaction to read fresh activity. `pg_stat_clear_snapshot()` can also discard the saved observations. This is why the lab uses short observer transactions.
+
+These observations are not an atomic snapshot of all monitoring sources. The lock manager can change between reading activity and calling `pg_blocking_pids`; a dependency may disappear during diagnosis. Recheck contradictory evidence. The extension's counters use their own shared storage, separate from the cached activity observations.
+
+With `track_activities` enabled, each backend reports its current command and state. `pg_stat_statements` follows a different path: it updates counters after successful execution. A query still waiting has not yet contributed its completed execution time. Successful execution does not require the surrounding transaction to commit; rolling back the lab's updates does not erase their execution statistics.
+
+<Callout type="deeper" title="An interval counts completed work">
+A two-minute query that finishes during a one-minute collection interval can add its full execution time to that interval. The delta describes executions recorded between samples, not time spent strictly inside the sampling window. Concurrent sessions can also accumulate more execution time than elapsed wall-clock time. Failed executions do not update these execution counters; use errors and logs to investigate failures.
+</Callout>
+
+<Callout type="deeper" title="What the extra counters and identifiers mean">
+The report counts **blocks**, fixed-size units of data. `shared_blks_hit` counts blocks found in PostgreSQL's shared memory cache. `shared_blks_read` counts blocks read into it; the operating system's own cache may supply them without reading a physical disk. `temp_blks_written` counts blocks written to temporary files. Planning counters require `pg_stat_statements.track_planning`; I/O timing requires `track_io_timing`. Zero timing can mean collection was disabled.
+
+A query identifier is a numeric **hash**, a compact fingerprint of the analyzed statement and referenced objects. Rare collisions can combine distinct statements. Dropping and recreating a table or upgrading a major PostgreSQL version can change identifiers. Keep server identity and version with samples. Bound collection with `pg_stat_statements.max`; more entries consume more shared memory, while too few cause eviction and lost history.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="If it says active, it must be using CPU">
+Active means a statement is in progress. Inspect its wait event: an active update can spend its time waiting for a lock.
+</Callout>
+
+<Callout type="misconception" title="An idle connection cannot block anything">
+Ordinary idle and idle in transaction are different states. A transaction can retain locks after its latest command finishes.
+</Callout>
+
+<Callout type="misconception" title="The largest average is the biggest workload problem">
+A cheap statement called frequently can accumulate more execution time. Choose a ranking that answers the incident or capacity question, then connect it to user impact.
+</Callout>
+
+<Callout type="misconception" title="Statement statistics contain every past query">
+They add up measurements for a limited number of statement groups. They cannot reconstruct an individual request or a duration percentile such as p95, the duration below which 95 percent of observations fall.
+</Callout>
+
+<Callout type="misconception" title="Resetting counters gives everyone a clean measurement">
+A reset destroys someone else's baseline. Capture intervals without resetting shared statistics, and record deliberate resets as measurement boundaries.
+</Callout>
+
+<Callout type="still-confused" title="Label the denominator">
+Write “600 milliseconds / 40 new calls” on paper. Then write “1,600 milliseconds / 140 lifetime calls.” The first describes new work; the second describes all retained work. An average without its population and time window is incomplete.
+</Callout>
+
+## In practice
+
+When checkout stalls, record the affected request and time. Select its database server, inspect activity, and follow any lock dependency. Save the observation before changing anything. A **runbook** is a written response procedure. It names the evidence to collect, the application owner, and the actions the responder may take.
+
+For recurring investigations, save counter samples and timestamps on a schedule. Try 60 seconds initially, then measure the collection cost and whether it answers the team's questions. Faster sampling can reveal shorter changes but costs more work. Calling `pg_blocking_pids` frequently can slow other activity because it briefly needs exclusive access to shared lock information.
+
+Use a dedicated monitoring login. `pg_read_all_stats` exposes other users' activity details, statement text, and query IDs across databases; filtering a report does not restrict that privilege. `pg_monitor` includes it plus additional monitoring privileges. `pg_signal_backend` permits interrupting other users' sessions, but only superusers can signal superuser backends. Observation alone does not require that intervention role. [Predefined roles](https://www.postgresql.org/docs/16/predefined-roles.html) describes the boundaries.
+
+An SQL statement can contain a customer's address or a secret. Restrict who can read query text and exported reports. Normalization does not guarantee that sensitive text disappears. Prefer counter-only exports, and keep diagnostic text only as long as needed. The lab's shortened query excerpts still need access controls.
+
+As an alternative to the text-bearing report, query the extension function with `showtext := false`; it avoids retrieving representative SQL text:
+
+```sql title="Counter-only collection in the current database"
+SELECT clock_timestamp() AS captured_at,
+       s.dbid, s.userid, s.queryid, s.toplevel,
+       s.calls, s.total_exec_time, i.stats_reset, i.dealloc
+FROM pg_stat_statements(false) AS s
+CROSS JOIN pg_stat_statements_info AS i
+WHERE s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND s.toplevel;
+```
+
+Add the configured server identity when storing these rows. Capture all groups for deltas, then rank them; collecting only the current top ten loses baselines when groups move into or out of that list. Check reset/eviction metadata around collection and coordinate resets; one SELECT cannot prove uninterrupted history.
+
+`pg_cancel_backend` cancels a current query; `pg_terminate_backend` ends a session. A is idle between statements, so canceling a query cannot end its transaction. Ask the application owner to commit or roll back, or follow the runbook for authorized intervention. Reading a monitoring report does not authorize terminating its sessions.
+
+For a one-time development question, these psql reports may be enough. Build a collector when you need repeated comparisons or retained history. If database execution looks normal but the application remains slow, check connection waits, network delay, and application work. Compare database measurements with request **latency**, the time a user waits for a response, and errors.
+
+## Design perspective
+
+| Evidence | Good question | Main limitation |
+|---|---|---|
+| Activity snapshot | Who is running or waiting now? | Misses work between samples |
+| Statement counters | Which groups accumulate execution time? | Needs comparable intervals; no individual requests |
+| Statement logs | Which recorded call was slow? | Storage cost and sensitive SQL text |
+| Application measurements | How long did users wait? | Need database evidence to explain the database portion |
+
+<Figure caption="Choose evidence from the question" alt="Current stalls lead to activity and blockers; repeated workload cost leads to counter deltas; individual requests lead to logs and application measurements.">
+```mermaid alt="A decision flowchart selects activity, counter deltas, or request evidence."
+flowchart TB
+  Q{"What needs explaining?"} -->|stall now| A["Activity<br/>and blockers"]
+  Q -->|work over time| S["Counter<br/>deltas"]
+  Q -->|one request| R["Request timing<br/>and logs"]
+  A -->|verify impact| V["Compare equivalent<br/>workload windows"]
+  S -->|verify impact| V
+  R -->|verify impact| V
+```
+<Fragment slot="guide">
+**Components:** the decision names a question and three evidence sources. **How information moves:** choose its matching branch, then validate the outcome. **What each step means:** investigate a current wait, accumulated work, or an individual request. **Why it is drawn this way:** no source answers every question. **Simplification:** incidents often require several branches. Revisit [server selection](/learn/4-databases/postgres-operations/read-replicas-and-failover/) for activity, [upgrade comparisons](/learn/4-databases/postgres-operations/upgrades/) for counter baselines, and [configuration](/learn/4-databases/postgres-operations/configuration-basics/) for logging settings.
+</Fragment>
+</Figure>
+
+Give the collector enough access to read its measurements. Keep session intervention in a separate response procedure. Store identity fields and counters routinely; retrieve detailed SQL when an investigation needs it. Extra history can explain older incidents, but it costs storage and requires access controls.
+
+For example, alert when checkout lock waits appear in two consecutive 10-second observations while request latency exceeds the service's agreed target. Include the server, owning team, and runbook. Validate these initial thresholds against normal traffic and collection cost. One old query alone does not establish an incident; a scheduled report may normally run for minutes.
+
+**The review question:** “What decision will this measurement support, and can we prove that its two samples describe the same population?”
+
+## Exercises
+
+Start with view selection, then diagnose a supplied incident and implement interval arithmetic. The Python exercises operate on monitoring data so they can run without a database server.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to retain
+
+| Term or expression | Meaning |
+|---|---|
+| Session / backend | A client connection / the server process handling it |
+| `state` with `wait_event_type` | Overall activity with the current kind of wait |
+| `clock_timestamp() - xact_start` | Open-transaction age at observation time |
+| `pg_blocking_pids(pid)` | Processes preventing that backend from acquiring a lock |
+| `total_exec_time` / `calls` | Lifetime average execution milliseconds per call |
+| Delta total time / delta calls | Average for a comparable interval with new calls |
+| Baseline / reset / eviction | Earlier sample / cleared counters / removed entry |
+
+Keep null distinct from zero. Keep milliseconds distinct from seconds. Keep accumulated elapsed execution distinct from CPU consumption and end-to-end request latency. Read activity in short transactions, and preserve the complete statement key in stored samples.
+
+Interview checks: Why can low CPU coexist with slow updates? A lock wait needs little CPU. Why can a lifetime mean improve during a bad minute? Its earlier population can dominate. Why can two equal SQL strings have different identifiers? Their analyzed meanings or referenced objects can differ.
+
+The connection to the previous lesson is server identity: a failover changes where observations come from. The connection to upgrades is baseline validity: record the software version and establish a new comparison boundary when identifiers or collection behavior change.
+
+<KeyPoints />
+
+## Go deeper
+
+Read the activity field definitions when interpreting an unfamiliar wait or state. Read the extension's collection and reset rules before building a sampler. The linked PostgreSQL 16 documentation is versioned; newer major releases can add fields or change behavior.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain why the waiting update is active while its blocker is idle in transaction, then reproduce the dependency in the disposable lab.
+- Calculate an interval mean and call rate, rejecting missing or discontinuous samples.
+- Choose monitoring evidence and access privileges for one concrete operational question.
+</Checkpoint>
+
+<MasteryChecklist />

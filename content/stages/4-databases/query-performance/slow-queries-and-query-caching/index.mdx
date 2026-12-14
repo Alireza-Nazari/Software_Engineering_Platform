@@ -1,0 +1,660 @@
+---
+id: s4/query-performance/slow-queries-and-query-caching
+code: "4.12.08"
+title: "Finding slow queries with logging, and query result caching"
+description: "Find the queries that cost your database the most with the slow query log, auto_explain and pg_stat_statements, then decide whether to fix, cache or leave each one."
+stage: 4
+module: query-performance
+slug: slow-queries-and-query-caching
+order: 8
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.0"
+updated: 2026-12-14
+syllabusItems: [S4-M02-I067, S4-M02-I068]
+prerequisites: [s4/query-performance/connection-overhead]
+related:
+  - s4/indexing/explain-and-explain-analyze
+  - s4/query-performance/scan-nodes
+  - s4/query-performance/costs-and-estimates
+usedLater:
+  - s4/query-performance/table-partitioning
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [postgresql, slow-query-log, pg-stat-statements, auto-explain, caching, materialized-view, cache-invalidation]
+objectives:
+  - "Turn on slow query logging in PostgreSQL with log_min_duration_statement and read a slow log line."
+  - "Use auto_explain to capture the plan of a slow query, and pg_stat_statements to rank queries by total time."
+  - "Explain why the slowest single query is not always the one that costs the most."
+  - "Build a cache-aside cache with a time to live (TTL) and name the three ways its data goes stale."
+  - "Choose between fixing the query, a materialized view, an application cache or doing nothing."
+mastery:
+  recognize:
+    - "Tell a slow log line, an auto_explain plan and a pg_stat_statements row apart, and say what each shows."
+  explain:
+    - "Explain why PostgreSQL's shared buffers do not make a query free, and why a result cache differs from a page cache."
+  implement:
+    - "Write a TTL cache with invalidation, and a parser that ranks slow statements from a log."
+  debug:
+    - "Find why a cached value is stale or never expires."
+  design:
+    - "Decide, for a hot query, whether to index it, cache it, precompute it or leave it, and say how stale the answer may be."
+  evaluate:
+    - "Judge whether a proposed cache is worth its invalidation cost."
+references:
+  - title: "PostgreSQL 16 Documentation: 19.8. Error Reporting and Logging"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/runtime-config-logging.html
+    section: "log_min_duration_statement, log_min_duration_sample"
+    version: "PostgreSQL 16"
+    why: "The official definition of the slow query log setting: units, the 0 and -1 values and who may change it."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 16 Documentation: F.3. auto_explain"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/auto-explain.html
+    section: "Whole page; see auto_explain.log_min_duration and auto_explain.log_analyze"
+    version: "PostgreSQL 16"
+    why: "How to log the plan of slow statements, and the warning that log_analyze adds timing cost to every statement."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 16 Documentation: F.30. pg_stat_statements"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/pgstatstatements.html
+    section: "The pg_stat_statements view; Configuration Parameters"
+    version: "PostgreSQL 16"
+    why: "Lists every column of the view, explains how literal values become $1 placeholders, and says the module must be preloaded."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PostgreSQL 16 Documentation: 41.3. Materialized Views"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/rules-materializedviews.html
+    section: "Whole page"
+    version: "PostgreSQL 16"
+    why: "The database's own form of a result cache: stored results that stay stale until you run REFRESH MATERIALIZED VIEW."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-14"
+---
+
+## Why this matters
+
+A database rarely gets slow all at once. One report query takes 40 ms today, 400 ms after the table grows, and one night it holds up the whole application. You cannot fix a query you have not found. The first skill in performance work is therefore finding the right query.
+
+The second skill is knowing when not to run a query at all. If 10,000 users ask for the same dashboard number each minute, running the query 10,000 times is wasteful. Storing the answer for a short time is often the cheapest fix. That is **query result caching**. It also brings a new kind of bug: the stored answer can be wrong.
+
+## Where it fits
+
+In [Reading plans I](/learn/4-databases/query-performance/scan-nodes/) you learned to read a plan once you had a slow query in hand. This lesson answers the question that comes before: which query? The previous lesson on [connection overhead](/learn/4-databases/query-performance/connection-overhead/) showed that some cost lives outside the query. Here we look at the cost inside it, and at the option of skipping it.
+
+```mermaid caption="From a slow system to a decision, step by step" alt="Flowchart, left to right. Slow query log and pg_stat_statements find the costly query. EXPLAIN shows why it is slow. Then one of four decisions: fix the query or add an index, precompute with a materialized view, cache the result in the application, or leave it alone."
+flowchart LR
+  F["Find it<br/>slow log, pg_stat_statements"] --> W["Explain why<br/>auto_explain, EXPLAIN"]
+  W --> D{"Decide"}
+  D --> X["Fix query<br/>or add index"]
+  D --> M["Precompute<br/>materialized view"]
+  D --> C["Cache result<br/>in the app"]
+  D --> N["Leave it"]
+```
+
+## Intuitive explanation
+
+Picture a restaurant kitchen. Two problems make the kitchen slow.
+
+- **One dish takes 45 minutes.** Every customer who orders it waits. The head chef notices it by looking at the order slips: "this one took 45 minutes". That is the **slow query log**. It writes down any query that took longer than a limit you choose.
+- **One dish takes 20 seconds, but 3,000 people order it every night.** No single order looks bad. Add them up and it eats an hour and a half of the kitchen each evening. The head chef only sees this by keeping a tally per dish. That is **pg_stat_statements**, a running total per query shape.
+
+Now suppose the 3,000 people all want the same soup, made the same way. The kitchen can cook a big pot at five o'clock and ladle from it all night. That is a **cache**. It is fast. But at nine o'clock the soup is four hours old. If the recipe changes at seven, the pot still holds the old one until someone empties it.
+
+Everything in this lesson is a version of that story: find the dish that costs the most, then decide to speed it up, pre-cook it, or leave it alone.
+
+## Core explanation
+
+### Setting up the practice table
+
+All outputs come from PostgreSQL 16.14 on a laptop. The table is the same one used in the scan nodes lesson, built from arithmetic so you get the same rows.
+
+```sql
+CREATE TABLE orders (
+    id          integer PRIMARY KEY,
+    customer_id integer NOT NULL,
+    status      text    NOT NULL,
+    amount      integer NOT NULL,
+    created_on  date    NOT NULL,
+    note        text    NOT NULL
+);
+
+INSERT INTO orders
+SELECT i,
+       (i * 7919) % 5000,
+       CASE WHEN i % 20 = 0 THEN 'pending' ELSE 'shipped' END,
+       (i * 37) % 1000,
+       DATE '2024-01-01' + (i / 550),
+       repeat('x', 40)
+FROM generate_series(1, 200000) AS i;
+
+CREATE INDEX orders_customer_idx ON orders (customer_id);
+VACUUM ANALYZE orders;
+```
+
+The `sql` blocks on this page are PostgreSQL-specific. Run them in `psql`. Timings differ on every machine, so read the pattern, not the exact numbers.
+
+### The slow query log
+
+PostgreSQL can write a line to its log for every statement that finishes slower than a limit. The setting is `log_min_duration_statement`. The default is `-1`, which means off. A value of `0` logs every statement. Any other value is a threshold, in milliseconds unless you add a unit.
+
+```sql
+-- Log every statement in this database that takes 20 ms or longer.
+ALTER DATABASE shop SET log_min_duration_statement = '20ms';
+```
+
+Only a superuser, or a user with the `SET` privilege on that setting, can change it. `ALTER DATABASE` takes effect for new connections. You can also put the setting in `postgresql.conf` for the whole server and reload.
+
+We then ran three statements. One was a fast lookup by primary key. Two were deliberately heavy: a self-join and a `LIKE '%...%'` search that cannot use an index. Only the heavy ones reached the log:
+
+```text title="server log (timings vary)"
+2026-12-14 21:11:02.803 +0330 [2015] LOG:  duration: 37.695 ms  statement: SELECT count(*) FROM orders a JOIN orders b ON a.amount = b.amount WHERE a.customer_id = 7;
+2026-12-14 21:11:02.850 +0330 [2015] LOG:  duration: 47.280 ms  statement: SELECT count(*) FROM orders WHERE note LIKE '%xy%';
+```
+
+Read one line from left to right: a timestamp, the process id in brackets (`[2015]`, one per connection), `LOG:`, the duration, and the full SQL text. That is enough to know what ran and how long it took. It is not enough to know why. For that you need the plan.
+
+The log has two limits. It shows only statements above the threshold, so a query that runs 10,000 times at 5 ms never appears. And logging a very low threshold, such as `0`, on a busy server writes huge logs and slows the server down. Pick a threshold near the slowest 1 percent of what you expect.
+
+### auto_explain: the plan, in the log
+
+When a slow line appears, the next step is usually to paste the query into `EXPLAIN ANALYZE`. But the problem may only happen under real load, with real parameters. **auto_explain** is a bundled extension that writes the plan into the log for you, at the moment the query is slow.
+
+```sql
+LOAD 'auto_explain';                         -- this session only; needs superuser
+SET auto_explain.log_min_duration = '20ms';  -- plans for statements this slow
+SET auto_explain.log_analyze = on;           -- include actual times and row counts
+SELECT count(*) FROM orders WHERE note LIKE '%xy%';
+```
+
+```text title="server log (timings vary)"
+LOG:  duration: 47.733 ms  plan:
+	Query Text: SELECT count(*) FROM orders WHERE note LIKE '%xy%';
+	Aggregate  (cost=4970.00..4970.01 rows=1 width=8) (actual time=47.727..47.727 rows=1 loops=1)
+	  ->  Seq Scan on orders  (cost=0.00..4970.00 rows=1 width=0) (actual time=47.723..47.724 rows=0 loops=1)
+	        Filter: (note ~~ '%xy%'::text)
+	        Rows Removed by Filter: 200000
+```
+
+You can read this plan with what you learned in the scan nodes lesson: a Seq Scan that threw away all 200,000 rows. The reason is that a pattern starting with `%` cannot use a normal B-tree index.
+
+One warning from the official documentation: with `log_analyze` on, PostgreSQL measures the time of every plan node for every statement, not only the slow ones. The docs say this can have an extremely negative effect on performance. On a busy production server, turn `log_analyze` on briefly, or leave it off and log plain plans.
+
+### pg_stat_statements: the total, not the worst
+
+The slow log finds single slow runs. **pg_stat_statements** finds the queries that cost the most in total. It keeps one row per query shape. Two queries that differ only in their literal values, such as `customer_id = 7` and `customer_id = 8`, count as one shape. The values are replaced by placeholders like `$1`.
+
+Unlike auto_explain, it needs a server restart to enable. Add it to `postgresql.conf` and restart, then create the extension once in each database:
+
+```sql
+-- postgresql.conf (then restart the server):
+--   shared_preload_libraries = 'pg_stat_statements'
+
+CREATE EXTENSION pg_stat_statements;
+```
+
+We reset the counters and ran a made-up workload: 200 quick lookups by customer, 5 runs of the heavy self-join, and 3 `LIKE` searches. Then we asked where the time went:
+
+```sql
+SELECT calls,
+       round(total_exec_time::numeric, 1) AS total_ms,
+       round(mean_exec_time::numeric, 3)  AS mean_ms,
+       rows,
+       left(query, 70)                    AS query
+FROM pg_stat_statements
+WHERE query NOT LIKE '%pg_stat_statements%'
+ORDER BY total_exec_time DESC
+LIMIT 5;
+```
+
+```text title="pg_stat_statements (timings vary)"
+ calls | total_ms | mean_ms | rows |                                 query                                  
+-------+----------+---------+------+------------------------------------------------------------------------
+     5 |    219.1 |  43.828 |    5 | SELECT count(*) FROM orders a JOIN orders b ON a.amount = b.amount WHE
+     3 |    162.0 |  54.011 |    0 | SELECT * FROM orders WHERE note LIKE $1
+   200 |      1.9 |   0.010 |  200 | SELECT count(*) FROM orders WHERE customer_id = $1
+     2 |      0.1 |   0.033 |  205 | SELECT format($1, i) FROM generate_series($2, $3) AS i
+     1 |      0.0 |   0.009 |    3 | SELECT format($1, $2 || i || $3) FROM generate_series($4, $5) AS i
+(5 rows)
+```
+
+The last two rows are only the `psql` helper statements that generated our workload; ignore them. Look at the 200 quick lookups: 1.9 ms in total. They are the busiest query in this workload and the cheapest. The heavy self-join ran only five times and took the most time. If you sort by `calls`, you chase the wrong query. Sort by `total_exec_time` to find where the database spends its day, and by `mean_exec_time` to find the individually slow ones. The columns `calls`, `total_exec_time`, `mean_exec_time` and `rows` come from the PostgreSQL docs for the view.
+
+<Callout type="deeper" title="Other tools in the same job">
+`pgBadger` is a separate tool that reads the log files and builds a report of the slowest and most frequent queries. MySQL has its own slow query log, switched on with `slow_query_log` and `long_query_time`. The idea is the same in every database: write down what ran slow, then read the list.
+</Callout>
+
+### Caching a query result
+
+You found the costly query. You looked at its plan. You may be able to fix it with an index or a rewrite. Sometimes you cannot, or the work is real: summing 200,000 rows to show a dashboard number takes time no index removes. Then the other question is: do we need to run it again so soon?
+
+A **query result cache** stores the answer to a query and returns it without running the query again. A **cache hit** is a request answered from the stored copy. A **cache miss** is one that has to run the query. A cache is useful when the same answer is asked for many times and it is fine if the answer is a little old.
+
+First, what a database already caches for you. PostgreSQL keeps recently used table pages in memory, in an area called shared buffers. That saves disk reads. It does not save the work of aggregating the rows. We ran the same grouped query twice after a restart:
+
+```text title="EXPLAIN (ANALYZE, BUFFERS), excerpt (timings vary)"
+-- first run, cold
+               ->  Seq Scan on orders (actual time=0.006..10.591 rows=200000 loops=1)
+                     Buffers: shared read=2470 dirtied=1
+ Execution Time: 30.881 ms
+-- second run, warm
+               ->  Seq Scan on orders (actual time=0.006..7.446 rows=200000 loops=1)
+                     Buffers: shared hit=2470
+ Execution Time: 29.881 ms
+```
+
+The second run read all 2,470 pages from memory (`shared hit`) instead of from disk (`shared read`). The total barely changed: 30.9 ms versus 29.9 ms. The table was small enough for the operating system to hold it too, and the time is dominated by counting and adding 200,000 rows. A **page cache** helps reads. It does not remember answers. PostgreSQL has no built-in query result cache. MySQL once had one and removed it in version 8.0, partly because every write to a table threw away that table's cached results.
+
+So result caching is something you add. There are two common places.
+
+**Inside the database: a materialized view.** A materialized view is a query whose result is stored like a table. You read it like a table, and you refresh it yourself:
+
+```sql
+CREATE MATERIALIZED VIEW customer_totals AS
+  SELECT customer_id, count(*) AS orders, sum(amount) AS revenue
+  FROM orders GROUP BY customer_id;
+CREATE UNIQUE INDEX customer_totals_pk  ON customer_totals (customer_id);
+CREATE INDEX customer_totals_rev ON customer_totals (revenue DESC, customer_id);
+
+-- later, on a schedule or after big changes:
+REFRESH MATERIALIZED VIEW CONCURRENTLY customer_totals;
+```
+
+The unique index is required for `CONCURRENTLY`, which lets readers keep reading while the refresh runs. Here is the top-3 customers by revenue, from the base table and from the view. The timings are `\timing` output from psql:
+
+```text title="psql \timing output (timings vary)"
+-- from the base table
+ customer_id | revenue
+-------------+---------
+         813 |   39960
+        1813 |   39960
+        2813 |   39960
+Time: 19.800 ms
+
+-- from the materialized view
+ customer_id | revenue
+-------------+---------
+         813 |   39960
+        1813 |   39960
+        2813 |   39960
+Time: 0.269 ms
+```
+
+Same answer, about 70 times faster. The view paid for that once, in a 27 ms build, and it pays again on every refresh.
+
+**In the application: cache-aside.** The application checks a fast store first, such as a Python dict, Redis or Memcached. On a miss it asks the database, then stores the answer. This pattern is called **cache-aside** because the cache sits beside the database, and the application decides when to use it. This runs on plain Python and SQLite, so you can run it in the page:
+
+```python run title="cache_aside.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT, amount INT)")
+db.executemany("INSERT INTO orders VALUES (?, ?, ?)",
+               [(i, i % 5, 10 * (i % 7)) for i in range(1, 101)])
+
+db_calls = 0
+
+def revenue(customer_id):
+    global db_calls
+    db_calls += 1
+    row = db.execute("SELECT SUM(amount) FROM orders WHERE customer_id = ?", (customer_id,)).fetchone()
+    return row[0]
+
+cache = {}
+
+def cached_revenue(customer_id):
+    if customer_id not in cache:           # miss: ask the database
+        cache[customer_id] = revenue(customer_id)
+    return cache[customer_id]              # hit: reuse the stored answer
+
+for _ in range(3):
+    print(cached_revenue(2), end=" ")
+print()
+print("database calls:", db_calls)
+
+db.execute("INSERT INTO orders VALUES (101, 2, 500)")
+print("cached:", cached_revenue(2), "| real:", revenue(2))
+```
+
+```output
+590 590 590 
+database calls: 1
+cached: 590 | real: 1090
+```
+
+Three requests, one database call. That is the win. The last line is the cost. After a new order, the cache still says 590 while the real answer is 1090. The cache is **stale**, meaning its answer is older than the data.
+
+### When cached data goes stale
+
+A cache is only correct if you decide when to throw its answers away. There are three standard ways.
+
+1. **Time to live (TTL).** Each entry expires after a fixed time, such as 30 seconds. Simple. The data can be up to 30 seconds old.
+2. **Explicit invalidation.** The code that writes the data also deletes the cache entry. The cache is fresh, but every write path must remember to do it. Miss one path and you have a stale bug that is hard to find.
+3. **Refresh on a schedule or event.** A job rebuilds the answer every minute, or after a batch import. This is how a materialized view is usually used.
+
+Most real systems combine a TTL with explicit invalidation on the main write path. The TTL is the safety net for the paths you forgot.
+
+```python run title="ttl_cache.py"
+class TTLCache:
+    """Cache-aside with a time to live (TTL) and explicit invalidation."""
+
+    def __init__(self, ttl, clock):
+        self.ttl = ttl
+        self.clock = clock          # a function that returns "now" in seconds
+        self.items = {}             # key -> (value, expires_at)
+        self.hits = 0
+        self.misses = 0
+
+    def get_or_load(self, key, loader):
+        entry = self.items.get(key)
+        if entry is not None and entry[1] > self.clock():
+            self.hits += 1
+            return entry[0]
+        self.misses += 1
+        value = loader()
+        self.items[key] = (value, self.clock() + self.ttl)
+        return value
+
+    def invalidate(self, key):
+        self.items.pop(key, None)
+
+
+now = [0.0]                                  # a fake clock we control
+cache = TTLCache(ttl=30, clock=lambda: now[0])
+database = {"revenue": 100}
+
+def load():
+    return database["revenue"]
+
+print(cache.get_or_load("revenue", load))    # miss, loads 100
+database["revenue"] = 150                    # the database changes
+now[0] = 10
+print(cache.get_or_load("revenue", load))    # still inside the TTL: stale 100
+now[0] = 31
+print(cache.get_or_load("revenue", load))    # expired: reloads 150
+cache.invalidate("revenue")                  # a write path can drop the key early
+database["revenue"] = 175
+print(cache.get_or_load("revenue", load))    # miss again: 175
+print("hits:", cache.hits, "misses:", cache.misses)
+```
+
+```output
+100
+100
+150
+175
+hits: 1 misses: 3
+```
+
+Walk through it. The first call is a miss and loads 100. The database changes to 150, but at time 10 the entry is still inside its 30-second TTL, so the cache returns the stale 100. At time 31 the entry has expired, and the cache reloads 150. Then `invalidate` drops the entry early, so the next read sees 175 at once. One hit and three misses.
+
+## Diagrams and flows
+
+<Figure caption="Cache-aside: what happens on a hit and on a miss" alt="Sequence diagram with three participants: the application, the cache and the database. On a hit, the application asks the cache and gets the value back. On a miss, the application asks the cache and gets nothing, queries the database, stores the result in the cache with a time to live, and returns the value.">
+```mermaid alt="Sequence diagram of cache-aside, hit path and miss path."
+sequenceDiagram
+  participant A as Application
+  participant C as Cache
+  participant D as Database
+  Note over A,D: Hit
+  A->>C: get("revenue:7")
+  C-->>A: 590
+  Note over A,D: Miss
+  A->>C: get("revenue:7")
+  C-->>A: nothing
+  A->>D: SELECT SUM(amount) ...
+  D-->>A: 590
+  A->>C: set("revenue:7", 590, ttl=30)
+```
+<Fragment slot="guide">
+**Components.** The application, a fast cache, and the database.
+
+**How information moves.** The application always asks the cache first. Only a miss reaches the database.
+
+**What each step means.** The `set` call stores the new answer with a time to live, so it expires by itself.
+
+**Why it is built this way.** The database stays the source of truth. The cache can be emptied at any time and nothing is lost.
+</Fragment>
+</Figure>
+
+The stepper follows one cached value through a write, to show how it goes stale and recovers.
+
+<Stepper title="One cached value, and how it goes stale">
+<Step title="1. First read: miss">
+The cache is empty. The app queries the database, gets 100 and stores it with a 30-second TTL, expiring at time 30.
+</Step>
+<Step title="2. Second read: hit">
+At time 5 the app asks again. The entry has not expired, so the cache answers with 100. The database is not touched.
+</Step>
+<Step title="3. A write happens">
+Another request changes the real value to 150. Nothing tells the cache. It still holds 100. This is the stale window.
+</Step>
+<Step title="4. Third read: still stale">
+At time 10 the app reads 100 from the cache. It is wrong by 50, and within the allowed 30 seconds. This is the price of the hit.
+</Step>
+<Step title="5. Expiry or invalidation">
+At time 31 the TTL has passed, so the next read is a miss. The app loads 150 and stores it. Calling `invalidate` on the write path would have fixed it at step 3.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+### Minimal: turn on logging and find one slow line
+
+In `psql`, set a threshold, run one fast and one slow statement, then read the log file.
+
+```sql
+SET log_min_duration_statement = '20ms';   -- needs privilege; or ALTER DATABASE as above
+SELECT * FROM orders WHERE id = 42;                     -- fast, not logged
+SELECT count(*) FROM orders WHERE note LIKE '%xy%';     -- slow, logged
+```
+
+The log shows only the second statement with a duration near 47 ms on our machine. If nothing appears, check where your server writes its log and that `log_min_duration_statement` is not `-1`.
+
+### Intermediate: rank statements by total time
+
+Run the `pg_stat_statements` query from the core section after a representative period of traffic, not after a test of two queries. Compare the order you get when you sort by `total_exec_time` with the order when you sort by `calls`. Name the query that moved most. That one is the busy-but-cheap query you should leave alone, or the rare-but-heavy one you should fix.
+
+### Advanced: cache versus view
+
+Use the materialized view above. Insert one large order and read the top customer from both sources before and after the refresh:
+
+```sql
+INSERT INTO orders VALUES (200001, 7, 'pending', 100000, DATE '2025-01-01', 'new');
+```
+
+The base query now returns customer 7 first with revenue 134,440. The view still returns customer 813 first until `REFRESH MATERIALIZED VIEW CONCURRENTLY customer_totals` runs. After it runs, the view agrees (`7 | 134440`). This is the same stale window as the Python TTL cache, with the refresh playing the role of the expiry. The refresh took about 43 ms on our machine and the query it replaces took about 20 ms, so a refresh per read would be a loss. A refresh per minute, with many reads between, is a win.
+
+### Real-world: a cache with a clear owner
+
+A common team rule is to write a cache helper with the TTL and the key format in one place, so invalidation code can find the key. The `TTLCache` class above is that helper. In production the dict would be Redis or Memcached, so that every application server sees the same cache, but the three operations stay the same: get, load on miss, invalidate.
+
+### Debugging demonstration
+
+Symptom: the dashboard shows yesterday's total after a bulk import. Work through the causes in this order.
+
+1. Is the number cached at all? Look for a cache layer in the code path.
+2. What is the TTL? If it is 24 hours, the answer can be a day old by design.
+3. Does the bulk import call `invalidate`? Imports often write with raw SQL and skip the application code that invalidates.
+4. Is it a materialized view? Check when it was last refreshed. PostgreSQL does not record this for you, so teams add a refresh timestamp table or log the job.
+
+The fix is usually to invalidate or refresh at the end of the import, and to shorten the TTL.
+
+### Alternative approaches
+
+Before you cache, try the cheaper fixes first. Add an index, rewrite the query, or `ANALYZE` the table. Fix the real work and you have nothing to invalidate. Cache when the work is real, the answer can be a little old, and the same question comes often.
+
+## Mental model
+
+Three tools, three questions. The **slow query log** answers "which single run was slow?". **pg_stat_statements** answers "which query shape costs the most overall?". **auto_explain** answers "why was that run slow?". After that, a cache is a trade: you swap freshness for speed, and the invalidation rule is the price tag.
+
+This is a simplification. A real system has many layers, such as browser caches, a CDN and the operating system's page cache, and each has its own staleness rules.
+
+## How it works underneath
+
+**The log.** After each statement finishes, the backend process compares its elapsed time with `log_min_duration_statement`. If it is at least the threshold, it writes one line. This costs almost nothing for fast statements, which is why a sensible threshold is safe to leave on.
+
+**auto_explain.** It hooks into the executor. With `log_analyze` off it only logs the plan the planner made. With it on, the executor must time every plan node of every statement, because it cannot know in advance which statement will be slow. That is the overhead the docs warn about.
+
+**pg_stat_statements.** It is loaded at server start because it keeps a table of counters in shared memory. Each statement is parsed, its literal values are replaced by placeholders and a hash of the result (`queryid`) picks the row to update. The counters live until you reset them or the server restarts with `pg_stat_statements.save` off.
+
+**Shared buffers.** A fixed area of memory holding 8 KB table and index pages. A page that is in it is a `shared hit`. A page that is not is read from the operating system, which may or may not have it in its own cache. Nothing here stores query results.
+
+**Materialized views.** `CREATE MATERIALIZED VIEW` runs the query once and stores the rows in a table-like file. `REFRESH` replaces the contents. Between refreshes the stored rows do not change, whatever happens to the base tables.
+
+## Misconceptions
+
+<Callout type="misconception" title="If a query never shows up in the slow log, it is not a problem">
+The slow log only shows runs above the threshold. A 5 ms query that runs 50,000 times an hour is invisible to it and can still use more database time than any slow query. Check `pg_stat_statements` sorted by `total_exec_time`.
+</Callout>
+
+<Callout type="misconception" title="The database already caches queries, so my repeated query is free">
+PostgreSQL caches table pages, not answers. Our grouped query read every page from memory on the second run and still took about 30 ms, because the aggregation work repeated. A repeated query costs nearly as much as the first.
+</Callout>
+
+<Callout type="misconception" title="Caching is always a performance win">
+A cache with a low hit rate adds a lookup to every request and still needs the database on a miss. A cache with no invalidation plan returns wrong answers. A cache is a win when the same answer is requested many times and a slightly old answer is acceptable.
+</Callout>
+
+<Callout type="misconception" title="A materialized view updates itself when the table changes">
+It does not. In PostgreSQL, the stored rows stay as they were until `REFRESH MATERIALIZED VIEW` runs. In our test, the view kept returning the old top customer after the insert, until the refresh.
+</Callout>
+
+<Callout type="still-confused" title="Still confused about slow log versus pg_stat_statements?">
+Think of a bank. The slow log is the security camera that records one bad event: "this customer waited 40 minutes". pg_stat_statements is the monthly report: "customers withdrawing small cash made 90,000 visits and used the most teller hours". The first finds an outlier. The second finds the biggest load. You need both.
+</Callout>
+
+## In practice
+
+**What teams do.** Turn on `log_min_duration_statement` at a threshold that gives a few lines an hour, such as 200 ms to 1 s. Install `pg_stat_statements` and look at the top ten by total time each week. Fix the top item. Consider a cache only if the query is already as fast as it can reasonably be.
+
+**Commands you will type.**
+
+```sql
+SHOW log_min_duration_statement;
+ALTER DATABASE shop SET log_min_duration_statement = '200ms';
+SELECT pg_reload_conf();                         -- after editing postgresql.conf
+SELECT pg_stat_statements_reset();               -- start a fresh measurement window
+REFRESH MATERIALIZED VIEW CONCURRENTLY customer_totals;
+```
+
+**When not to bother.** A prototype with a few hundred rows does not need a cache or a log threshold. Do not cache data that must be exact: balances, stock levels at checkout, anything a person pays against.
+
+**Performance and safety.** Queries in the log contain literal values, which may include personal data such as emails. Limit who reads the log. Do not leave a threshold of `0` on a busy server. Remember that a cache needs a key per variation of the question, so caching "orders for customer X" means one entry per customer. Memory use and the hit rate follow from that.
+
+## Design perspective
+
+<Comparison
+  caption="Four ways to deal with a costly query"
+  columns={['What it changes', 'Freshness', 'Cost to maintain', 'Best when']}
+  rows={[
+    { label: 'Fix the query / add an index', cells: ['Makes the work cheaper', 'Always fresh', 'Slower writes, disk space', 'The plan wastes work'] },
+    { label: 'Materialized view', cells: ['Precomputes the result in the database', 'As old as the last refresh', 'A refresh job and its cost', 'Heavy aggregates read often by many clients'] },
+    { label: 'Application cache (TTL)', cells: ['Skips the database on a hit', 'Up to the TTL old', 'Keys, TTL, invalidation code', 'The same answer is requested again and again'] },
+    { label: 'Leave it', cells: ['Nothing', 'Always fresh', 'None', 'Rarely run, or fast enough'] },
+  ]}
+/>
+
+**Trade-offs.** Every cache converts correctness into speed, and the rate of exchange is the TTL. A 5-second TTL is nearly always safe and removes most of a traffic spike. A 1-day TTL is cheap and may be wrong.
+
+**Alternatives.** Order of preference: fix the query, then precompute, then cache in the application. Each step adds code you must keep correct.
+
+**A common pattern.** A home page shows "orders today". It is asked by every visitor, and nobody needs it exact to the second. A 30-second TTL cache takes the database from 100 queries per second to 1 per 30 seconds for that number.
+
+<Callout type="design" title="The design-review question">
+"If this cached value is wrong for the full TTL, who is harmed and how badly?" If the answer is "nobody" or "a person sees yesterday's count", cache it. If the answer is "a customer is charged the wrong amount", do not.
+</Callout>
+
+## Exercises
+
+Work through these from recall to design. Hints appear one at a time and solutions stay hidden until you have tried.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology
+
+- **Slow query log**: log lines for statements slower than a threshold.
+- **log_min_duration_statement**: PostgreSQL's threshold setting; `-1` is off and `0` logs all.
+- **auto_explain**: an extension that logs the plans of slow statements.
+- **pg_stat_statements**: an extension that keeps counters per normalized query.
+- **Normalized query**: SQL with literal values replaced by `$1`, `$2` and so on.
+- **Cache hit / miss**: a request answered from the cache / one that needs the source.
+- **TTL**: time to live, how long a cached entry is allowed to be used.
+- **Invalidation**: removing or replacing a cache entry because its source changed.
+- **Stale**: older than the data it stands for.
+- **Materialized view**: a stored query result you refresh yourself.
+
+### Syntax reference
+
+| Command | What it does |
+|---|---|
+| `SET log_min_duration_statement = '200ms'` | Log statements of 200 ms or more in this session |
+| `ALTER DATABASE d SET log_min_duration_statement = '200ms'` | Same, for new connections to database `d` |
+| `LOAD 'auto_explain'` | Load auto_explain for this session (superuser) |
+| `CREATE EXTENSION pg_stat_statements` | Create the view in this database; needs a preloaded library |
+| `SELECT pg_stat_statements_reset()` | Clear all counters |
+| `CREATE MATERIALIZED VIEW v AS q` | Run `q` once and store the rows |
+| `REFRESH MATERIALIZED VIEW [CONCURRENTLY] v` | Recompute `v`; `CONCURRENTLY` needs a unique index |
+
+### Rules and pitfalls
+
+- Sort `pg_stat_statements` by `total_exec_time` first. Sort by `mean_exec_time` second.
+- `log_analyze` in auto_explain adds overhead to every statement.
+- Never cache without deciding how stale the answer may be.
+- Include every variation of the question in the cache key.
+- Invalidate on every write path, and keep a TTL as a safety net.
+
+### Interview questions
+
+1. How do you find the query that hurts your database most? *(pg_stat_statements sorted by total time, confirmed with the slow log and EXPLAIN.)*
+2. Why might a query that runs in 3 ms be your biggest problem? *(It runs so often that its total time dominates.)*
+3. What are the ways a cache entry goes stale, and how do you handle each? *(Time passes: TTL. A write elsewhere: invalidate. A bulk change: refresh or flush.)*
+4. How is a materialized view like a cache? *(It stores a result and is stale until refreshed.)*
+
+### Connections
+
+Once the slow log names a query, [reading plans](/learn/4-databases/query-performance/scan-nodes/) tells you why it is slow. The cost of connections is in [connection overhead](/learn/4-databases/query-performance/connection-overhead/). Splitting a big table so queries read less is in [table partitioning](/learn/4-databases/query-performance/table-partitioning/).
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Turn on slow query logging and explain what a log line tells you and what it leaves out.
+- Explain why the query with the most calls may not be the one to fix first.
+- Describe the three ways a cache goes stale and how you would handle each.
+- Decide, for a given costly query, whether to fix, precompute, cache or leave it.
+</Checkpoint>
+
+<MasteryChecklist />

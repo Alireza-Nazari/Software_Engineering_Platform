@@ -606,3 +606,5 @@ Next: remaining Stage 1 lessons, finish Stage 0, then Stage 2 and the rest of St
 - 2026-12-08 06:54 merged 4 lesson(s): 4-databases/locking/for-update-skip-locked-advisory, 4-databases/locking/deadlocks, 4-databases/locking/optimistic-locking, 4-databases/locking/long-transactions
 
 - 2026-12-14 17:48 merged 5 lesson(s): 6-design/behavioral-patterns/iterator-pattern, 6-design/behavioral-patterns/mediator, 6-design/behavioral-patterns/strategy, 6-design/patterns-beyond-gof/dependency-injection, 6-design/patterns-beyond-gof/di-containers
+
+- 2026-12-14 17:49 merged 1 lesson(s): 6-design/behavioral-patterns/memento

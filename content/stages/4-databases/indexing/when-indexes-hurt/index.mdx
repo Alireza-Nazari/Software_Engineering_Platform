@@ -1,0 +1,624 @@
+---
+id: s4/indexing/when-indexes-hurt
+code: "4.11.08"
+title: "When indexes hurt: slower writes and extra storage"
+description: "Measure an index's write and storage costs and decide whether its read benefit or correctness role justifies keeping it."
+stage: 4
+module: indexing
+slug: when-indexes-hurt
+order: 8
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-14
+syllabusItems: [S4-M02-I060]
+prerequisites: [s4/indexing/partial-expression-unique-indexes]
+related:
+  - s4/indexing/btree-indexes
+  - s4/indexing/explain-and-explain-analyze
+  - s4/transactions/mvcc
+  - s4/transactions/vacuum-and-bloat
+usedLater:
+  - s4/indexing/index-types
+  - s4/storage-internals/buffer-pool
+  - s4/storage-internals/wal-and-crash-recovery
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [indexes, write-cost, storage, sqlite, postgresql, hot, performance]
+objectives:
+  - "Explain why inserts, updates and deletes can create index maintenance work."
+  - "Measure allocated and reusable database pages before and after an index change."
+  - "Compare insert batches with identical data and transaction boundaries."
+  - "Identify duplicate-index candidates without discarding constraints or rare critical queries."
+  - "Choose an index set using read needs, write costs and storage limits."
+mastery:
+  recognize:
+    - "Identify an unnecessary duplicate index and distinguish it from a uniqueness constraint."
+  explain:
+    - "Trace the extra work caused by inserting a row into a table with three secondary indexes."
+  implement:
+    - "Run a controlled before-and-after insert experiment and record storage as well as time."
+  debug:
+    - "Find duplicate index definitions and verify a retained access path after removing the duplicate in a disposable database."
+  design:
+    - "Propose a small index set for a queue table and name the queries and constraints each index serves."
+  evaluate:
+    - "Explain why zero recorded scans and one fast SELECT are each insufficient evidence for an index decision."
+references:
+  - title: "Indexes: Introduction"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/indexes-intro.html#INDEXES-INTRO
+    section: "11.1 Introduction"
+    version: "PostgreSQL 16"
+    why: "Explains automatic index maintenance and the planner's choice between an index and a table scan."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "Heap-Only Tuples (HOT)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/storage-hot.html#STORAGE-HOT
+    section: "73.7 Heap-Only Tuples"
+    version: "PostgreSQL 16"
+    why: "States the conditions under which an update can avoid creating new ordinary index entries."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "The Cumulative Statistics System"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/monitoring-stats.html#MONITORING-PG-STAT-ALL-INDEXES-VIEW
+    section: "28.2.1 Statistics Collection Configuration; 28.2.2 Viewing Statistics; 28.2.19 pg_stat_all_indexes"
+    version: "PostgreSQL 16"
+    why: "Defines index scan counters and explains the collection delays and reset behavior that limit an unused-index audit."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "PRAGMA Statements"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/pragma.html#pragma_page_count
+    section: "page_size, page_count, freelist_count, auto_vacuum, index_list and index_info"
+    version: "Living documentation; examples executed with SQLite 3.45.3"
+    why: "Documents the page accounting and index inventory commands used in the experiments."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-14"
+  - title: "Query Planning"
+    author: SQLite Project
+    type: docs
+    url: https://www.sqlite.org/queryplanner.html#covidx
+    section: "1.3 Lookup By Index; 1.6 Multi-Column Indices; 1.7 Covering Indexes"
+    version: "Living documentation; examples executed with SQLite 3.45.3"
+    why: "Shows how index entries locate rows and why some index definitions overlap."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-14"
+---
+
+## Why this matters
+
+A checkout service adds an **index**, a lookup structure, for each dashboard filter. Finding orders gets faster, but creating orders gets slower and backups get larger. Each index takes space and needs updates when its table changes. A useful review measures those costs alongside the searches and data rules the index supports.
+
+## Where it fits
+
+[Partial, expression and unique indexes](/learn/4-databases/indexing/partial-expression-unique-indexes/) tailor an index: a partial index keeps a subset of rows; an expression index stores a calculated value; a unique index rejects duplicate keys, with engine-specific rules for missing (`NULL`) values. What do these structures cost to maintain?
+
+A [B-tree](/learn/4-databases/indexing/btree-indexes/) organizes sorted keys in a tree of storage blocks. [EXPLAIN](/learn/4-databases/indexing/explain-and-explain-analyze/) shows a query plan: the steps the database chooses to find an answer. An **access path** is a way to find rows, such as scanning a table or searching an index.
+
+<Figure caption="From an access path to an index budget" alt="EXPLAIN and index definitions feed a workload review, which leads to choosing index types.">
+
+```mermaid alt="Read benefits and index definitions feed a cost review, then a choice of index type."
+flowchart TB
+  P["EXPLAIN: observe reads"] -->|measure benefit| R["Review read, write and storage costs"]
+  I["Index definitions"] -->|identify maintained data| R
+  R -->|choose a suitable structure| T["Other index types"]
+```
+
+<Fragment slot="guide">
+**Components:** evidence, review, choice. **How information moves:** downward. **What each step means:** establish benefits and maintained data before choosing. **Why it is drawn this way:** both inputs matter.
+</Fragment>
+</Figure>
+
+The next lesson introduces [other index types](/learn/4-databases/indexing/index-types/), structures that support different kinds of searches. The experiments here use SQLite; PostgreSQL-specific behavior is labeled **PostgreSQL 16**.
+
+## Intuitive explanation
+
+Imagine a warehouse with one order ledger and three card catalogs: by customer, status and shipping date. Finding a customer's orders is quick because their cards sit together. Adding an order requires writing the ledger and adding a card to each catalog.
+
+The ledger is the table. Each catalog is an index. A card holds a **key**, the value used for lookup, and a **row locator**, information that leads back to the row. Shelves are storage. The clerk's work is **index maintenance**: keeping the catalogs consistent with the ledger.
+
+Here is the smallest insert with one catalog. Run it here, or save it as `intro.py` and run `python3 intro.py` locally. Python's built-in `sqlite3` needs no server; `:memory:` creates a disposable database.
+
+```python run title="intro.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)")
+db.execute("CREATE INDEX orders_status ON orders(status)")
+db.execute("INSERT INTO orders VALUES (7, 'pending')")
+print(db.execute("SELECT id FROM orders WHERE status = 'pending'").fetchall())
+db.close()
+```
+
+```output
+[(7,)]
+```
+
+The application inserts only into the table; SQLite also adds the index entry. `fetchall()` returns rows as tuples inside a list.
+
+An unread catalog still needs maintenance. Otherwise its next reader would get stale answers. The **query planner** chooses how to answer each query. Its decision to skip an index for a read does not switch off index maintenance.
+
+## Core explanation
+
+### The bill follows changes
+
+> A read may skip an index; a write must keep every affected index correct.
+
+Suppose the service creates 10,000 orders and looks up 100 customers each minute. Those operations and their frequencies form its **workload**.
+
+In our SQLite tables, the table itself stores rows by their integer ID. An additional customer lookup structure is a **secondary index**. It stores customer keys and row locators alongside the original table. Both structures need space. A **page** is a fixed-size storage block used to hold that data.
+
+For an insert into a table with three ordinary secondary indexes, the logical work is:
+
+1. Store the new row in the table.
+2. Derive a key for each index and locate its destination page.
+3. Add each entry, reorganizing pages if necessary.
+4. Record enough information to recover the changes after a failure.
+
+These steps change four structures, not necessarily in that execution order. They do not count disk writes: entries share pages, and changed pages can stay in memory. [PostgreSQL index introduction](https://www.postgresql.org/docs/16/indexes-intro.html)
+
+| Change | Why an index adds work |
+|---|---|
+| Insert | Each applicable index needs an entry. A partial index includes rows matching its **predicate**, the condition that selects its subset. |
+| Change an indexed value | The access path must represent the new value and stop exposing the old value as current. |
+| Change another column | Some engines still need index entries for a new row version; PostgreSQL has an exception described below. |
+| Delete | Entries must eventually stop referring to a live row; physical cleanup can happen later. |
+
+An index can also accelerate the search that locates rows for an `UPDATE` or `DELETE`. Measure the complete operation: finding one row faster can outweigh maintaining its indexes.
+
+### Space changes read performance too
+
+Long email keys take more bytes than small customer numbers, leaving fewer entries per page. PostgreSQL's **included columns** store extra values outside the search key, potentially avoiding table fetches; these values take space too.
+
+Space holding useful entries is expected. **Bloat** is excess space from dead entries or inefficient space use. Partly filled pages contribute overhead, but some free space also leaves room for future changes.
+
+If the database loads more index pages, fewer other pages may fit in memory. A later read may then fetch a page from storage again. The **buffer cache** is the memory that holds database pages for reuse. [Buffer pools](/learn/4-databases/storage-internals/buffer-pool/) examine this memory budget in detail.
+
+### Compare the whole workload
+
+Suppose an index saves 2 milliseconds on each of 100 reads per minute. It adds 0.1 milliseconds to each of 10,000 inserts. The reads save 100 × 2 = 200 milliseconds. The inserts add 10,000 × 0.1 = 1,000 milliseconds. These invented measurements give a net cost of 800 milliseconds per minute.
+
+Now suppose a rare payment lookup must finish within 50 milliseconds. Losing its index could miss that deadline. Record such response targets alongside the time budget and storage cost. Also check **constraints**, rules the database enforces on stored data, such as unique payment tokens.
+
+<Callout type="deeper" title="Deeper dive: limits of the time budget">
+Queries can run at the same time, so adding their durations does not measure elapsed server time. Index costs also interact through memory use and competing writes. The arithmetic helps compare operation frequencies; a realistic load test is needed to predict capacity.
+</Callout>
+
+| Tempting rule | Better decision |
+|---|---|
+| Judge indexes only by SELECT speed. | Measure write time and space too (labs 2–3). |
+| Treat unchanged file size as a failed drop. | Check reusable pages (lab 2). |
+| Keep both because each once helped. | Compare full definitions and retest after removal (lab 4). |
+
+## Diagrams and flows
+
+<Figure caption="A second structure must receive the new order too" alt="A customer index root points to two leaf pages, whose entries point to order rows; a new order 8 requires an entry in the right leaf.">
+
+```mermaid alt="A root splits customer keys below 5 and from 5 upward; leaf entries for customers 3 and 9 locate orders 7 and 8."
+flowchart TB
+  R["Customer index root"] -->|customer below 5| L["Leaf: customer 3, order 7"]
+  R -->|customer 5 or above| H["Leaf: customer 9, order 8 NEW"]
+  L -->|row locator| O7[("Order 7: customer 3")]
+  H -->|row locator| O8[("Order 8: customer 9 NEW")]
+```
+
+<Fragment slot="guide">
+**Components:** root (top page), leaves (bottom pages), rows. **How information moves:** keys route a lookup downward; locators reach rows. **What each step means:** inserting order 8 adds both NEW items. **Why it is drawn this way:** the extra entry is visible. **Simplification:** other pages and logging are omitted.
+</Fragment>
+</Figure>
+
+A **transaction** groups operations to commit together or roll back together. **Commit** accepts the changes; **rollback** cancels them. A **row lock** prevents another transaction from making a conflicting change to that row.
+
+<Figure caption="Index maintenance can extend another writer's wait" alt="A PostgreSQL transaction updates order 7 and maintains indexes while another transaction waits to update the same order; the second resumes after the first commits.">
+
+```mermaid alt="A time-ordered sequence with writer A, PostgreSQL and writer B shows index work before commit while writer B waits on the same row."
+sequenceDiagram
+  participant A as Transaction A
+  participant D as PostgreSQL
+  participant B as Transaction B
+  A->>D: Update order 7 and acquire row lock
+  B->>D: Try updating order 7
+  Note over D,B: B waits for the conflicting row lock
+  D->>D: Maintain indexes for A's update
+  D-->>A: Update finishes
+  A->>D: COMMIT
+  D-->>B: Lock released, B resumes
+```
+
+<Fragment slot="guide">
+**Components:** two writers and PostgreSQL. **How information moves:** requests cross horizontally; time runs downward. **What each step means:** B waits until A commits. **Why it is drawn this way:** index work can extend the wait. **Simplification:** possible ordering, not measured timing; ordinary SELECT does not wait on this row lock. [Row locks](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Executed on **CPython 3.13.1 / SQLite 3.45.3**, with **mypy 2.4.1 `--strict`** checks. Inline cells and exercise solutions also passed on **Pyodide CPython 3.14.2 / SQLite 3.39.0**. Each script creates and closes a small in-memory database. Save the blocks by filename, then run:
+
+```bash
+python3 lab1.py
+python3 lab2.py
+python3 lab3.py
+python3 lab4.py
+```
+
+These commands check maintenance, space, insert timing and duplicate removal, respectively. Version-dependent outputs are labeled; timings always vary. PostgreSQL 16 behavior is documentation-verified, not measured by these SQLite experiments.
+
+### 1. Minimal: the index follows the update
+
+Predict both searches after changing order 7. The application updates only the table.
+
+```python run title="lab1.py"
+import sqlite3
+
+with sqlite3.connect(":memory:") as db:
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL)")
+    db.execute("CREATE INDEX orders_status ON orders(status)")
+    db.execute("INSERT INTO orders VALUES (7, 'pending')")
+    print("before:", db.execute(
+        "SELECT id FROM orders WHERE status = 'pending'"
+    ).fetchall())
+    db.execute("UPDATE orders SET status = 'shipped' WHERE id = 7")
+    print("pending:", db.execute(
+        "SELECT id FROM orders WHERE status = 'pending'"
+    ).fetchall())
+    print("shipped:", db.execute(
+        "SELECT id FROM orders WHERE status = 'shipped'"
+    ).fetchall())
+db.close()
+```
+
+```output
+before: [(7,)]
+pending: []
+shipped: [(7,)]
+```
+
+**Execution flow.** Create the index, insert the row, then change its indexed status. The database keeps the access path consistent. The application does not issue a separate index update.
+
+Here `with db` commits the open transaction when the block succeeds and rolls it back on an exception. It does not close the connection; `db.close()` does that. [Python's SQLite context manager](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager)
+
+### 2. Intermediate: allocated space versus reusable space
+
+SQLite's `PRAGMA` statements inspect structures or configure settings. `page_count` counts allocated database pages; `freelist_count` counts whole reusable pages, the **freelist**. Fix pages at 4,096 bytes and disable automatic shrinking. [SQLite PRAGMA reference](https://www.sqlite.org/pragma.html#pragma_page_count)
+
+```python title="lab2.py"
+import sqlite3
+
+
+def pages(db: sqlite3.Connection) -> tuple[int, int]:
+    allocated = int(db.execute("PRAGMA page_count").fetchone()[0])
+    reusable = int(db.execute("PRAGMA freelist_count").fetchone()[0])
+    return allocated, reusable
+
+
+with sqlite3.connect(":memory:") as db:
+    db.execute("PRAGMA page_size = 4096")
+    db.execute("PRAGMA auto_vacuum = NONE")
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER)")
+    db.executemany("INSERT INTO orders VALUES (?, ?)",
+                   [(i, i % 100) for i in range(1, 6001)])
+    print("table only:", pages(db))
+    db.execute("CREATE INDEX orders_customer ON orders(customer_id)")
+    print("with index:", pages(db))
+    db.execute("DROP INDEX orders_customer")
+    print("after drop:", pages(db))
+    print("rows:", db.execute("SELECT count(*) FROM orders").fetchone()[0])
+db.close()
+```
+
+```text title="Page counts, SQLite 3.45.3"
+table only: (16, 0)
+with index: (31, 0)
+after drop: (31, 15)
+rows: 6000
+```
+
+The index added 15 pages, or **61,440 bytes**, without adding a row. Dropping it made those pages reusable; allocated pages stayed at 31. This measures the database page image in memory, not process memory or journal storage.
+
+**Common mistake.** A successful drop does not have to shrink the database. The freed pages can hold future data instead.
+
+<Callout type="deeper" title="Deeper dive: shrinking a SQLite file">
+With these settings, a disk database also retains freed pages. SQLite's `VACUUM` rebuilds it to reclaim space, requiring time and temporary storage. That separate maintenance decision is not measured here. [SQLite VACUUM](https://www.sqlite.org/lang_vacuum.html)
+</Callout>
+
+### 3. Advanced: measure the insert batch fairly
+
+Each trial inserts the same 5,000 rows into a fresh table, with zero or three extra indexes. Creation precedes timing; the timer covers inserts and commit. Measure allocated bytes afterward. The **median** is the middle of seven sorted durations; minimum and maximum show their spread.
+
+```python title="lab3.py"
+import sqlite3
+from statistics import median
+from time import perf_counter
+
+ROWS = [(i, i % 100, 'pending' if i % 10 == 0 else 'shipped')
+        for i in range(1, 5001)]
+INDEXES = (
+    "CREATE INDEX by_customer ON orders(customer_id)",
+    "CREATE INDEX by_status ON orders(status)",
+    "CREATE INDEX by_customer_status ON orders(customer_id, status)",
+)
+
+
+def insert_trial(index_count: int) -> tuple[float, int]:
+    db = sqlite3.connect(":memory:")
+    db.execute("PRAGMA page_size = 4096")
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, "
+               "customer_id INTEGER, status TEXT)")
+    for statement in INDEXES[:index_count]:
+        db.execute(statement)
+    start = perf_counter()
+    with db:
+        db.executemany("INSERT INTO orders VALUES (?, ?, ?)", ROWS)
+    elapsed = (perf_counter() - start) * 1000
+    assert db.execute("SELECT count(*) FROM orders").fetchone()[0] == len(ROWS)
+    allocated = int(db.execute("PRAGMA page_count").fetchone()[0]) * 4096
+    db.close()
+    return elapsed, allocated
+
+
+samples: dict[int, list[float]] = {0: [], 3: []}
+sizes: dict[int, int] = {}
+for count in (0, 3):
+    insert_trial(count)  # Warm up both paths; exclude these samples.
+for repeat in range(7):
+    order = (0, 3) if repeat % 2 == 0 else (3, 0)
+    for count in order:
+        elapsed, allocated = insert_trial(count)
+        samples[count].append(elapsed)
+        sizes[count] = allocated
+for count in (0, 3):
+    times = samples[count]
+    print(f"{count} extra indexes: median {median(times):.3f} ms, "
+          f"range {min(times):.3f}-{max(times):.3f} ms; "
+          f"allocated {sizes[count]} bytes")
+```
+
+```text title="One measured run, CPython 3.13.1 / SQLite 3.45.3; timings vary"
+0 extra indexes: median 2.370 ms, range 2.359-2.483 ms; allocated 94208 bytes
+3 extra indexes: median 7.312 ms, range 7.295-7.725 ms; allocated 344064 bytes
+```
+
+**Execution flow.** Warm up, alternate cases, compare medians and allocated bytes. Space includes the table and indexes, not process memory. Even zero extra indexes retains SQLite's table B-tree; `INTEGER PRIMARY KEY` names its row identifier.
+
+<Callout type="deeper" title="Deeper dive: what this benchmark measures">
+These timings include Python's call overhead and SQLite's in-memory insert work. They do not measure writing data safely to disk or many clients writing at once. The result describes all three added indexes together. To evaluate one candidate, vary only that index and use data and storage like your application's.
+</Callout>
+
+### 4. Real world: debug an accidental duplicate
+
+After two **migrations** (schema-changing scripts), checkout inserts slowed and storage grew. Suspect duplicate indexes. `cached_statements=0` disables Python's prepared-statement cache, ensuring fresh plan inspection after removal. A **covering index** supplies every value a query needs; here SQLite's customer index includes the integer ID.
+
+```python title="lab4.py"
+import sqlite3
+
+with sqlite3.connect(":memory:", cached_statements=0) as db:
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER)")
+    db.executemany("INSERT INTO orders VALUES (?, ?)",
+                   [(i, i % 100) for i in range(1, 1001)])
+    db.execute("CREATE INDEX orders_customer ON orders(customer_id)")
+    db.execute("CREATE INDEX orders_customer_copy ON orders(customer_id)")
+    query = "SELECT id FROM orders WHERE customer_id = ? ORDER BY id"
+    before = db.execute(query, (7,)).fetchall()
+    assert before == [(i,) for i in range(7, 1001, 100)]
+    print("before:", sorted(row[1] for row in db.execute("PRAGMA index_list('orders')")))
+    for row in db.execute("SELECT sql FROM sqlite_schema WHERE type = 'index' "
+                          "AND tbl_name = 'orders' ORDER BY name"):
+        print("definition:", row[0])
+    for row in db.execute("EXPLAIN QUERY PLAN " + query, (7,)):
+        print("plan before:", row[3])
+    print("same keys:",
+          db.execute("PRAGMA index_info('orders_customer')").fetchall() ==
+          db.execute("PRAGMA index_info('orders_customer_copy')").fetchall())
+    db.execute("DROP INDEX orders_customer_copy")
+    print("after:", sorted(row[1] for row in db.execute("PRAGMA index_list('orders')")))
+    print("same results:", db.execute(query, (7,)).fetchall() == before)
+    for row in db.execute("EXPLAIN QUERY PLAN " + query, (7,)):
+        print("plan after:", row[3])
+db.close()
+```
+
+```text title="Index audit and query plans, SQLite 3.45.3"
+before: ['orders_customer', 'orders_customer_copy']
+definition: CREATE INDEX orders_customer ON orders(customer_id)
+definition: CREATE INDEX orders_customer_copy ON orders(customer_id)
+plan before: SEARCH orders USING COVERING INDEX orders_customer_copy (customer_id=?)
+same keys: True
+after: ['orders_customer']
+same results: True
+plan after: SEARCH orders USING COVERING INDEX orders_customer (customer_id=?)
+```
+
+**Debugging procedure.** (1) Inspect definitions and constraints. (2) Record expected rows and the plan. (3) Remove the duplicate in a disposable database. (4) Recheck rows and access path. (5) Remeasure writes and space. Prevent recurrence by comparing proposed definitions with existing indexes during migration review.
+
+**Alternative implementations.** Keep one customer index here. For a queue, compare a **composite index** (a key spanning multiple columns) on status and creation time with a pending-only partial index. The coding exercise implements that alternative.
+
+<Callout type="deeper" title="Deeper dive: matching columns is not enough">
+`index_info` alone misses uniqueness, predicates, expressions, ordering and **collation** (text comparison rules). Read [stored SQL](https://www.sqlite.org/schematab.html) too; SQLite-generated constraint indexes can have `NULL` SQL. PostgreSQL audits must also compare included columns and index types. Plan text can change between releases. [SQLite EXPLAIN QUERY PLAN](https://www.sqlite.org/eqp.html)
+</Callout>
+
+## Mental model
+
+**A read may skip a catalog; a write must keep its affected cards correct.**
+
+Attach four notes to each index: the queries it helps, the rules it enforces, the writes it affects and its size. This is a review checklist, not a runtime formula. Two indexes can compete for the same memory or help the same query.
+
+## How it works underneath
+
+SQLite compiles SQL into **bytecode**, instructions for its execution engine. Save and run `python3 internals.py` to inspect one insert without executing it:
+
+```python title="internals.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)")
+db.execute("CREATE INDEX orders_status ON orders(status)")
+for instruction in db.execute("EXPLAIN INSERT INTO orders VALUES (7, 'pending')"):
+    if instruction[1] in ("OpenWrite", "IdxInsert", "Insert"):
+        print(instruction[1], instruction[2])
+db.close()
+```
+
+```text title="Selected bytecode instructions, SQLite 3.45.3"
+OpenWrite 0
+OpenWrite 1
+IdxInsert 1
+Insert 0
+```
+
+`OpenWrite` opens a numbered cursor (an access handle): 0 for the table, 1 for the index. `IdxInsert` adds the index entry; `Insert` adds the row. This is maintenance even without a SELECT. These version-specific instructions do not count disk writes. [SQLite bytecode](https://www.sqlite.org/opcode.html)
+
+Suppose a leaf has no room for order 8's entry. A **page split** divides entries between pages and updates the links from their parent. Most inserts change a small part of the tree. They do not rebuild the entire index. [PostgreSQL B-tree implementation](https://www.postgresql.org/docs/16/btree-implementation.html)
+
+One inserted order changes table pages, index pages and recovery records. This extra storage work is **write amplification**. In PostgreSQL's ordinary logged tables, **write-ahead logging (WAL)** saves recovery records before the changed data pages reach durable storage. A **dirty page** has changes in memory that have not yet reached its data file. [WAL introduction](https://www.postgresql.org/docs/16/wal-intro.html)
+
+Changing order 7's status creates a new row version in PostgreSQL. [Multiversion concurrency control (MVCC)](/learn/4-databases/transactions/mvcc/) keeps versions so transactions can read data according to their visibility rules. The new version may need new index entries even where the indexed value stayed the same.
+
+For example, changing an unindexed shipping note may leave the existing index entries usable. **Heap-only tuple updates (HOT)** are PostgreSQL's shortcut for this case. With ordinary B-tree indexes, the columns referenced by indexes must stay unchanged, and the new version must fit on the same table page. Indexing the shipping note can remove that shortcut. [HOT requirements](https://www.postgresql.org/docs/16/storage-hot.html)
+
+<Callout type="deeper" title="Deeper dive: HOT dependencies">
+Included columns and columns used in index expressions or predicates also count. PostgreSQL 16 makes an exception for summarizing indexes, which describe groups of pages. BRIN, short for block range index, is one example. Such an index can still need maintenance during a HOT update.
+</Callout>
+
+Old row versions can remain while a transaction still needs them. PostgreSQL's **vacuum** process cleans up versions that are no longer needed and their dead index entries. More indexes can give cleanup more work. Standard vacuum usually makes space reusable inside the database. [Routine vacuuming](https://www.postgresql.org/docs/16/routine-vacuuming.html)
+
+## Misconceptions
+
+**“If nobody reads the index, it costs nothing.”** Writes still maintain applicable entries. Otherwise the next reader could miss new data.
+
+**“Adding three indexes makes every write exactly four times slower.”** Page reuse, key width, caching and update shortcuts change the cost. Count structures to explain work; measure to estimate time.
+
+**“Changing an unindexed column never touches indexes.”** PostgreSQL can avoid ordinary index entries with HOT. It also needs room for the new version on the same page.
+
+**“Zero scans means safe to drop.”** The counter measures observed scans, not business value. A uniqueness rule or rare urgent lookup may still justify the index.
+
+**“A sequential scan proves the index is bad.”** A sequential scan reads through the table. That can suit a query returning most rows. Another query that needs only a few rows may benefit from the same index.
+
+<Callout type="still-confused" title="Separate the two decisions">
+Use a two-column ledger: **read chosen? / maintenance required?** For an export of all orders, the status index may read **no**. For changing order 7 from pending to shipped, it reads **yes** under maintenance: the pending lookup must stop returning it. Different questions explain the different answers.
+</Callout>
+
+## In practice
+
+Inventory operations and their frequencies and response targets. Use representative values; compare returned rows and rejected inputs alongside speed. Lab 4's parameter placeholders (`?`) bind values separately from SQL text, avoiding SQL injection from those values.
+
+The lab commands exercise documented SQLite inventory, plan and page-inspection tools. None measures PostgreSQL's logging or lock waits.
+
+In PostgreSQL 16, `pg_stat_user_indexes.idx_scan` counts scans started on an index. Zero scans during Monday's checkout traffic says nothing about a monthly reconciliation query. Observe a full business cycle and check each server that handles the relevant reads. [Cumulative statistics](https://www.postgresql.org/docs/16/monitoring-stats.html)
+
+<Callout type="deeper" title="Deeper dive: scan counters have gaps">
+Statistics collection must be enabled. Reports can lag behind running queries, and counters can reset. Values read within one transaction may also remain cached. Record the observation period and reset history before comparing counter snapshots; an incomplete window cannot establish that an index is unused.
+</Callout>
+
+Before removing an index, check constraints and any queries or database objects that depend on it. A standalone unique index can enforce a business rule too. Save the definition, test removal with realistic traffic and measure how long restoration takes.
+
+**Competing writes.** If extra index work delays order 7's update, another writer waiting for that row waits longer too. Measure waiting time as well as the update itself.
+
+<Callout type="deeper" title="Deeper dive: building an index on a busy table">
+Normal PostgreSQL index creation blocks writes while it runs. Concurrent creation allows writes to continue, but scans the table twice and waits for relevant transactions. Plan the rebuild as an operation with its own time and storage budget. [PostgreSQL CREATE INDEX](https://www.postgresql.org/docs/16/sql-createindex.html)
+</Callout>
+
+**Correctness and privacy.** An order token marked `NOT NULL` and `UNIQUE` rejects missing tokens and repeated tokens. Keep that guarantee when measuring faster writes. Use invented customer data for experiments. [PostgreSQL constraints](https://www.postgresql.org/docs/16/ddl-constraints.html)
+
+**When not to bother.** Leave a tiny table alone when scans already meet its response target. Likewise, a write-heavy staging table may need only correctness indexes while it receives a bulk load. Additional indexes should solve an observed access problem.
+
+## Design perspective
+
+| Choice | Benefit | Cost or condition |
+|---|---|---|
+| Keep the current index | Preserves an important query or constraint | Continued write, space and cleanup costs |
+| Remove a true duplicate | Fewer maintained structures | Verify full definitions and dependent queries |
+| Narrow or partially index | Smaller entries or fewer indexed rows | Must still serve the target queries |
+| Keep no extra index | Simplest write path | Accept scans where response targets allow them |
+
+<Figure caption="Review an index before changing it" alt="Protect correctness, require workload evidence, then retain, narrow or test removal based on costs.">
+
+```mermaid alt="Correctness and workload evidence gate a decision to retain, narrow or remove an index."
+flowchart TB
+  A{"Required for correctness?"} -->|yes| K["Preserve the guarantee"]
+  A -->|no| B{"Representative workload observed?"}
+  B -->|no| O["Collect evidence"]
+  B -->|yes| C{"Read benefit justifies costs?"}
+  C -->|yes| R["Retain and monitor"]
+  C -->|uncertain| N["Test narrower alternatives"]
+  C -->|no| D["Test removal and recovery"]
+```
+
+<Fragment slot="guide">
+**Components:** questions and actions. **How information moves:** follow labeled branches downward. **What each step means:** protect guarantees before comparing costs. **Why it is drawn this way:** insufficient evidence leads to measurement, not deletion.
+
+For preserve/narrow, revisit [partial and unique indexes](/learn/4-databases/indexing/partial-expression-unique-indexes/). For collect/retain/remove, use [EXPLAIN](/learn/4-databases/indexing/explain-and-explain-analyze/) alongside these write and storage experiments.
+</Fragment>
+</Figure>
+
+A dashboard and checkout service may share the orders table. Adding a dashboard index then adds work to checkout inserts too. Review the change with both teams. Compare their response targets before spending more write time or storage.
+
+<Callout type="design" title="The review question">
+“Which query or rule pays for this index, what does it cost our writes and storage, and what evidence would make us change it?”
+</Callout>
+
+## Exercises
+
+Trace maintenance, interpret storage, migrate a queue index, debug a review helper, critique measurements, then defend a design.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain:** workload is the operation mix; maintenance keeps access paths correct; write amplification is extra physical work per logical write; reusable pages are allocated pages available for future data; HOT can avoid new ordinary index entries in PostgreSQL.
+
+| Inspection | Question answered |
+|---|---|
+| SQLite `PRAGMA index_list('orders')` | Which indexes exist? |
+| SQLite `PRAGMA index_info('orders_customer')` | Which columns form this key? |
+| SQLite `page_count` and `freelist_count` pragmas | How many pages are allocated and reusable? |
+| PostgreSQL `idx_scan` | How many index scans were recorded in the observed period? |
+
+Keep one variable different in a comparison. Check primary keys and uniqueness before proposing removal. Do not equate aggregate query time with system throughput, the number of operations completed per unit time.
+
+**Interview checks:** Why can an unused index slow inserts? Why can a faster `SELECT` still be a poor workload trade? Why can dropping an index leave allocated space unchanged? Answer with maintenance, operation frequency and reusable pages, respectively.
+
+The recovery cost connects this lesson to [WAL and crash recovery](/learn/4-databases/storage-internals/wal-and-crash-recovery/), where logged changes let the database recover after a crash.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Run the space experiment and explain the allocated-versus-reusable page counts.
+- Compare equal insert batches and state what the timing experiment cannot establish.
+- Defend an index decision using query needs, correctness, write costs and storage evidence.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,599 @@
+---
+id: s4/postgres-operations/read-replicas-and-failover
+code: "4.14.07"
+title: "Read replicas, replication lag and failover (and logical replication)"
+description: "Route reads by freshness requirements, diagnose replica lag, and plan a failover that preserves one authoritative writer."
+stage: 4
+module: postgres-operations
+slug: read-replicas-and-failover
+order: 7
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-15
+syllabusItems: [S4-M02-I077, S4-M02-I078, S4-M02-I077-04, S4-M02-I077-05]
+prerequisites: [s4/postgres-operations/streaming-replication]
+related: [s4/postgres-operations/wal-and-pitr, s4/postgres-operations/pgbouncer]
+usedLater: [s4/postgres-operations/monitoring]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [postgresql, replication, read-replicas, lag, failover, logical-replication]
+objectives:
+  - "Choose a read destination for an order confirmation and a reporting query."
+  - "Distinguish received, flushed, and replayed WAL when diagnosing stale results."
+  - "Implement and test a conservative read-routing decision."
+  - "Order fencing, promotion, reconnection, and replica rebuilding in a failover plan."
+  - "Explain when logical replication fits and why it is not a complete standby."
+mastery:
+  recognize:
+    - "Identify a stale read even when the replica connection is healthy."
+  explain:
+    - "Trace a committed order from the primary through WAL receipt to replica visibility."
+  implement:
+    - "Write a read gate that rejects unknown progress and incompatible WAL history."
+  debug:
+    - "Use receive and replay positions to distinguish transport delay from replay delay."
+  design:
+    - "Specify a failover sequence that fences the old writer before exposing a new one."
+  evaluate:
+    - "Compare asynchronous and synchronous replication against stated data-loss and downtime targets."
+references:
+  - title: "PostgreSQL 16: Log-Shipping Standby Servers"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/warm-standby.html
+    section: "27.2.5 Streaming Replication; 27.2.8 Synchronous Replication"
+    version: "16"
+    why: "Connects the replication transport from the prerequisite to read freshness and commit acknowledgments."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16: Failover"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/warm-standby-failover.html
+    section: "27.3 Failover"
+    version: "16"
+    why: "Explains the old-primary hazard, external failure detection, promotion, and rebuilding redundancy."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16: The Cumulative Statistics System"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW
+    section: "28.2.4 pg_stat_replication"
+    version: "16"
+    why: "Defines the WAL progress columns and explains why lag intervals can become NULL on an idle system."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16: Logical Replication"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/logical-replication.html
+    section: "Chapter 31 overview; 31.1 Publication; 31.2 Subscription"
+    version: "16"
+    why: "Introduces table-level publication and subscription and their migration and integration uses."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16: Logical Replication Restrictions"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/logical-replication-restrictions.html
+    section: "31.6 Restrictions"
+    version: "16"
+    why: "Lists the schema and sequence gaps that make a subscriber different from a physical standby."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A customer pays for order 42, then refreshes the confirmation page and sees “order not found.” The write succeeded, but the page read from a server that had not applied it yet. If the primary fails before the required WAL reaches another durable copy, failover can turn a temporary missing result into permanent data loss.
+
+## Where it fits
+
+[Streaming replication](/learn/4-databases/postgres-operations/streaming-replication/) explained how a **primary**, the server accepting writes, sends its write-ahead log (**WAL**, a record of changes) to another server. Here we decide which requests that second server may answer and when it may take over. [Monitoring](/learn/4-databases/postgres-operations/monitoring/) comes next: it means collecting database activity and query statistics to explain operational problems.
+
+<Figure caption="One writer, two application routes" alt="The application sends writes and fresh reads to the primary, and delay-tolerant reads to a replica on another host. WAL flows from primary to replica.">
+
+```mermaid alt="Application routing and physical replication topology"
+flowchart TB
+  A["Application"] -->|writes and fresh reads| P[("Primary · host A")]
+  A -->|delay-tolerant reads| R[("Replica · host B")]
+  P -.->|WAL stream| R
+```
+
+<Fragment slot="guide">
+**Components:** application, primary, replica. **How information moves:** solid arrows carry requests; the dashed arrow carries WAL. **What each step means:** choose a read destination separately from copying changes. **Why it is drawn this way:** separate hosts isolate machine failures. **Simplification:** routing and failover management are omitted.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shop with one order ledger at the counter and a copied ledger in the packing room. The counter records “42: paid,” then sends the next page to packing. A packer who checks before that page arrives finds nothing. A packer who has received the page but has not filed it also finds nothing in the ledger.
+
+The counter is the primary. The copied ledger is a **read replica**, a database copy used to answer read-only requests. Sending pages corresponds to transferring WAL; filing them corresponds to **replay**, applying the logged changes to the replica. **Replication lag** is how far the copy trails its source in progress or time.
+
+The analogy explains two separate promises. “The shop accepted your order” does not imply “every copy already shows it.” And giving the packer the counter key does not bring back pages that never arrived. That second problem is **failover**: replacing a failed primary with another server.
+
+Two dictionaries represent the ledgers. Predict the lookup before filing the copied page. The laboratory below states the checked runtimes.
+
+```python run title="The packing-room ledger"
+primary: dict[int, str] = {42: "paid"}
+replica: dict[int, str] = {}
+print(replica.get(42, "missing"))
+replica.update(primary)  # Model replay reaching the commit.
+print(replica[42])
+```
+
+```output
+missing
+paid
+```
+
+**Execution flow:** the copy changes only at `update`; real replay applies WAL incrementally.
+
+## Core explanation
+
+### Read capacity and read correctness
+
+Put yesterday's sales report on the second server. The primary then has more capacity for checkouts. That second server is a **physical standby**: it stays in **recovery**, rebuilding database state by replaying the primary's WAL. Physical replication works at the scope of the **PostgreSQL cluster**, the databases and shared objects managed by one server instance. It copies logged database changes, not every file: configuration-file edits and data in **unlogged tables**, whose contents bypass WAL, need separate handling. See the [unlogged-table restrictions](https://www.postgresql.org/docs/16/sql-createtable.html).
+
+A **hot standby** allows read-only SQL during recovery. It can answer the report while replay continues. It cannot accept normal application writes. PostgreSQL's [hot-standby documentation](https://www.postgresql.org/docs/16/hot-standby.html) lists the allowed operations.
+
+After saving order 42, send its confirmation read to the current primary using a fresh **snapshot**, a view of which row versions are visible. This provides **read-your-writes**: a client's later read includes its successful earlier write, assuming that commit survived any failover. Keep the whole checkout flow on that server. Waiting two seconds before switching to a replica is a guess; a network interruption can last longer.
+
+Route the whole operation together. A **transaction** groups database operations into one commit or rollback. For example, a stock check that locks a row belongs on the primary with the stock update. Starting the SQL with `SELECT` does not make it safe for a standby. Two connections also do not share one transaction.
+
+| Request | Tempting mistake | Safer rule |
+|---|---|---|
+| Show the order just placed | Send every `SELECT` to a replica | Read the current primary, or establish replay progress first |
+| Show yesterday's sales | Require the freshest server for every report | Use a replica if its measured freshness meets the report's contract |
+| Check whether a commit is visible | Compare receipt with the required position | Compare replay, then start a fresh read |
+| Handle missing or incompatible progress | Treat an unknown value as zero lag | Wait or fall back to the current primary |
+
+Retries after a lost connection need **idempotency**: repeating a request with the same identity does not create another business effect. The database may have committed even if the reply never reached the client. A separate “does it exist?” query is insufficient: two concurrent retries can both see no row. Store the request ID under a unique constraint with the order and return the existing result on a retry.
+
+### Four positions, several kinds of lag
+
+Suppose the primary is at `0/3000` and the replica has replayed through `0/2800`. The gap is 2,048 bytes of WAL. It does not tell us how many orders are missing or how many seconds replay needs.
+
+A **log sequence number (LSN)** identifies a byte position in WAL. PostgreSQL writes it as two hexadecimal groups separated by a slash. Hexadecimal is base 16: its digits run from `0` through `9`, then `A` through `F`. Each group holds 32 bits; the high group counts units of 2³² bytes. The [LSN type reference](https://www.postgresql.org/docs/16/datatype-pg-lsn.html) defines this format. Compare the numbers only within the same cluster and compatible history: a record at that position must refer to the same sequence of changes on both servers.
+
+Follow one commit:
+
+1. The primary produces WAL and sends it.
+2. The replica receives and writes it into its local WAL files.
+3. The replica **flushes** WAL, making it durable on storage.
+4. Replay applies the changes through their commit record. A new query snapshot can then see them.
+
+The default isolation level, [**read committed**](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED), takes a new snapshot for each statement. Start the confirmation read after checking replay.
+
+On the primary, `pg_stat_replication` reports four positions for each directly connected standby. `sent_lsn` is what the primary sent. `write_lsn`, `flush_lsn`, and `replay_lsn` are the standby's reported write, durable flush, and replay progress. Compare these positions to find the stage falling behind. The [statistics reference](https://www.postgresql.org/docs/16/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW) defines them.
+
+| Growing gap | First area to investigate |
+|---|---|
+| Primary WAL write position to sent | Sender progress or a disconnected replication stream |
+| Sent to written | Network transfer or the standby receiving WAL |
+| Written to flushed | Making WAL durable on standby storage |
+| Flushed to replayed | Applying WAL, including replay pauses and query conflicts |
+
+The `replay_lag` interval measures the time from the primary flushing recent WAL to receiving the standby's replay acknowledgment. It describes recent work, not how long future catch-up will take. `NULL` means no interval is available; it can appear after a fully caught-up system becomes idle.
+
+To check one confirmation read, capture a **token**, a saved WAL position that includes the completed commit. The lab captures it on the primary after committing. Concurrent work can push that token beyond our own commit: reaching it proves replay, but falling short does not prove our row is missing. Wait until the chosen replica has replayed through that token. Then start the read with a fresh snapshot on that same replica. Set a deadline and use the primary if the wait expires. Do the check and data read in separate statements: a statement's snapshot can predate the replay check performed within it.
+
+> A successful read connection is fresh enough only when its history, replay progress, and query snapshot include the changes the request requires.
+
+<Callout type="deeper" title="Progress checks have limits">
+The gaps above are clues, not diagnoses of a particular device. Reported positions can trail actual progress. Time since `pg_last_xact_replay_timestamp()` also grows on an idle primary; the timestamp alone cannot prove a backlog.
+
+**Repeatable read** keeps a transaction's snapshot stable across queries. Such an older snapshot can still hide order 42 after replay catches up. End that transaction before the gated read. The token check establishes a minimum replay position; it does not select an exact historical database version. Recheck both the chosen server and its history if roles change.
+</Callout>
+
+### Asynchronous and synchronous promises
+
+The primary saves order 42 and returns success while the standby is still behind. That is **asynchronous replication**: the primary need not wait for a standby acknowledgment. If the primary is lost before sending the commit, the standby cannot recover that order.
+
+To require a second durable copy before returning success, configure **synchronous replication**. It makes commits wait for acknowledgments from the required standbys. With those standbys configured, `synchronous_commit = on` waits for their durable flush. `remote_apply` waits for replay too. The [WAL configuration reference](https://www.postgresql.org/docs/16/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT) defines these settings.
+
+This adds a wait to checkout. If the required standby cannot answer, commits can keep waiting. Choose the setting together with the service's data-loss and recovery targets.
+
+<Callout type="deeper" title="Local and remote promises">
+Setting `remote_apply` without selecting synchronous standbys adds no remote guarantee. Even with them selected, the guarantee covers the required participants, not every replica or an older snapshot.
+
+The lab leaves `synchronous_standby_names` empty and uses `synchronous_commit = on`. Commits flush locally but do not wait for the replica. Its later `pg_current_wal_lsn()` therefore includes the flushed commit. Do not copy that token recipe with `synchronous_commit = off`: success may precede the local WAL write or flush. The [WAL-position functions](https://www.postgresql.org/docs/16/functions-admin.html#FUNCTIONS-ADMIN-BACKUP) distinguish insertion, writing, and flushing.
+</Callout>
+
+### Failover is a handover of authority
+
+The primary stops answering the application. Before letting the standby accept orders, prevent the old primary from writing. Powering it off through an independent control system and disabling automatic restart is one example of **fencing**.
+
+**Promotion** changes a standby into a primary. A planned role change while the old primary is available is a **switchover**; failover responds to failure. If both servers accept new orders as the primary, the system has **split brain**. Fencing prevents that competing-writer problem.
+
+A timeout proves only that one observer could not reach a server. It does not prove the server stopped serving other clients. Changing an address alone is not fencing: existing connections may still reach the old writer.
+
+“Lose no acknowledged orders” is a data-loss target. “Restore checkout within 60 seconds” is a recovery-time target. The **recovery point objective (RPO)** limits acceptable data loss, often as a time window. The **recovery time objective (RTO)** limits the time to restore service. Define both before automating failover. Yesterday's small lag does not establish today's loss bound.
+
+The handover procedure is:
+
+1. Stop or gate application writes and establish who controls the decision.
+2. Fence the old primary and verify that the fence holds.
+3. Check the candidate's health and WAL history. Account for durable WAL it can still replay; replay delay alone is not data loss. Determine which acknowledged writes might be missing. Proceed only if the service's data-loss policy permits that candidate.
+4. Promote it and confirm that it has left recovery.
+5. Redirect clients and replace existing connections to the old primary. Verify an application write followed by its read.
+6. Rebuild a standby and keep the old primary fenced until it can safely follow the new history.
+
+PostgreSQL supplies promotion, but failure detection and coordinated routing require external management. See the [failover reference](https://www.postgresql.org/docs/16/warm-standby-failover.html). A one-command promotion is one step in this procedure.
+
+### Logical replication: awareness
+
+Suppose reporting needs only `orders` and `order_lines`. Copying the whole cluster would also copy unrelated databases. **Logical replication** sends changes for selected tables to a destination database. It usually starts by copying the existing rows, then applies later changes. You will meet it in reporting integrations and migrations between PostgreSQL major versions. See the [logical-replication overview](https://www.postgresql.org/docs/16/logical-replication.html).
+
+A **publication** names the source tables and changes to send. A **subscription** connects the destination database, the **subscriber**, to those publications. For updates and deletes, **replica identity** identifies the existing row to change. The source table's primary key, which uniquely identifies each row, is the usual choice. See the [publication](https://www.postgresql.org/docs/16/logical-replication-publication.html) and [subscription](https://www.postgresql.org/docs/16/logical-replication-subscription.html) references.
+
+A subscriber is a separate writable database, so local writes to replicated rows can conflict with incoming changes. Treat the subscribed tables as owned by their source unless you have an explicit conflict strategy. Built-in logical replication is not an automatic multi-writer conflict resolver.
+
+Order 42 can arrive at the subscriber while its ID generator still plans to issue 42. A **sequence** generates values such as order IDs; an **identity column** gets its default value from a sequence. PostgreSQL 16 replicates the inserted column value, but not the sequence's state.
+
+It also omits changes to the **schema**, the definitions of tables, columns, and other database objects. Those commands are called **DDL**, or data definition language. Prepare the schema and reconcile sequences before **cutover**, the switch of application traffic to the destination. A logical subscriber needs this extra work before it can replace the source. The [restrictions](https://www.postgresql.org/docs/16/logical-replication-restrictions.html) explain these gaps.
+
+## Diagrams and flows
+
+<Figure caption="The order being read has a small relational shape" alt="An order has zero or more order lines. Each line references one order using order_id.">
+
+```mermaid alt="Entity relationship diagram for the laboratory tables"
+erDiagram
+  ORDERS ||--o{ ORDER_LINES : contains
+  ORDERS {
+    integer order_id PK
+    text status
+  }
+  ORDER_LINES {
+    integer order_id PK,FK
+    integer line_no PK
+    text item
+  }
+```
+
+<Fragment slot="guide">
+**Components:** orders and order lines; `PK` means primary key and `FK` means foreign key, a reference to another table's row. **How information moves:** the relationship joins rows locally. **What each step means:** one order has zero or more lines. **Why it is drawn this way:** the lab commits both rows together, isolating replica delay from incomplete application writes. **Simplification:** replication is not an edge in this schema.
+</Fragment>
+</Figure>
+
+<Figure caption="A commit acknowledgment can arrive before replay" alt="The application commits order 42, the replica receives WAL, and an application read finds no order until replay finishes.">
+
+```mermaid alt="Transaction interleaving between application, primary and replica"
+sequenceDiagram
+  participant A as App
+  participant P as Primary
+  participant R as Replica
+  A->>P: Commit order 42 + line
+  P-->>A: Success
+  P-->>R: WAL arrives
+  Note over R: Received, not yet replayed
+  A->>R: Read order 42
+  R-->>A: No row
+  R->>R: Replay through commit
+  A->>R: New snapshot, read 42
+  R-->>A: Paid
+```
+
+<Fragment slot="guide">
+**Components:** app and two servers. **How information moves:** arrows are requests, replies, or WAL. **What each step means:** time runs downward; receipt precedes replay. **Why it is drawn this way:** the middle read exposes the stale result. **Simplification:** this is one asynchronous ordering; WAL can also arrive before success reaches the app.
+</Fragment>
+</Figure>
+
+<Figure caption="The candidate's lifecycle includes an explicit safety gate" alt="A standby becomes a candidate after a failure suspicion, remains blocked until fencing and loss policy permit promotion, and becomes the primary only after recovery ends.">
+
+```mermaid alt="Standby-to-primary lifecycle"
+stateDiagram-v2
+  direction TB
+  [*] --> Standby: start in recovery
+  Standby --> Candidate: suspect primary failure
+  Candidate --> Standby: abort handover safely
+  Candidate --> Blocked: fence or loss policy unresolved
+  Blocked --> Candidate: evidence resolves uncertainty
+  Candidate --> Promoting: fence and loss policy verified
+  Promoting --> Primary: recovery ended
+  Primary --> Redundant: new standby verified
+```
+
+<Fragment slot="guide">
+**Components:** operational states, not PostgreSQL status strings. **How information moves:** evidence permits transitions. **What each step means:** suspicion creates a candidate; verified fencing and acceptable loss permit promotion. **Why it is drawn this way:** the blocked branch makes uncertainty explicit. **Simplification:** restored redundancy still requires application verification and monitoring.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The Python cells, including the introductory example, were executed with **CPython 3.13.1** and rechecked with **Pyodide's CPython 3.14.2 under Node**. They model decisions, not PostgreSQL crash recovery. Their output is deterministic. The separate database lab targets **PostgreSQL 16**, with local tools reporting **16.14**; database execution remains blocked as detailed below. Python examples and exercise solutions pass `mypy --strict` with mypy 2.4.1.
+
+### 1. Minimal: choose a read by its contract
+
+The confirmation requires this customer's write. The report deliberately permits the older copy in this small model; a real time limit also needs evidence of freshness.
+
+```python run title="Route by the read contract"
+def route(needs_own_write: bool) -> str:
+    return "primary" if needs_own_write else "replica"
+
+print("confirmation:", route(True))
+print("delay-tolerant report:", route(False))
+```
+
+```output
+confirmation: primary
+delay-tolerant report: replica
+```
+
+**Common mistake.** Routing by the word `SELECT` loses the distinction between these requests. A stock reservation also needs a protected primary transaction even though its first statement reads.
+
+### 2. Intermediate: diagnose the wrong freshness test
+
+An application checks whether the replica has *received* the required WAL. Watch that test approve a stale read.
+
+```python run title="Receipt is not replay"
+required = 120
+received = 160
+replayed = 100
+
+def buggy_ready(receive_position: int, required_position: int) -> bool:
+    return receive_position >= required_position
+
+def ready(replay_position: int, required_position: int) -> bool:
+    return replay_position >= required_position
+
+print("buggy gate:", buggy_ready(received, required))
+print("replay gate:", ready(replayed, required))
+print("after catch-up:", ready(120, required))
+```
+
+```output
+buggy gate: True
+replay gate: False
+after catch-up: True
+```
+
+**Debugging procedure.** First confirm which host answered the stale read. Then compare its receive and replay positions with a position captured after the write committed. If receipt is ahead but replay is behind, inspect replay pause, query conflicts, and resource pressure. Fix the gate and test the gap deliberately; sleeping longer hides the bug.
+
+### 3. Advanced: make uncertainty choose the primary
+
+The routing gate requires token 120. Progress 100 is insufficient evidence; progress 120 reaches the token. This function takes LSNs already converted to integers. The caller checks connection health and starts a fresh snapshot after the gate passes. `same_history` means the system managing server roles has verified compatible WAL history.
+
+```python run title="Conservative routing"
+def read_target(required: int, replayed: int | None, same_history: bool) -> str:
+    if not same_history or replayed is None:
+        return "primary"
+    return "replica" if replayed >= required else "primary"
+
+observations: list[tuple[int | None, bool]] = [
+    (100, True), (120, True), (None, True), (900, False)
+]
+for progress, compatible in observations:
+    print(read_target(120, progress, compatible))
+```
+
+```output
+primary
+replica
+primary
+primary
+```
+
+**Common mistake.** The final case uses progress 900 but still chooses the primary. That number belongs to incompatible history, so it cannot prove the order is present.
+
+<Callout type="deeper" title="Fallback during an outage">
+Discard an earlier routing decision when roles change. If the primary is unavailable, fallback means waiting or reporting unavailable according to the service policy. If failover lost an acknowledged write, no routing choice can recreate it.
+</Callout>
+
+**Alternative implementations.** Keep checkout reads on the primary; wait for replay on one selected replica; or explicitly allow stale results for a reporting route. Choose the simplest contract that meets the product's needs.
+
+### 4. Real world: a disposable physical replica
+
+The sibling file `postgres_lab.py` creates two small local clusters, seeds the two tables above, pauses replica replay, commits order 42, and compares receipt with visibility. It then resumes replay, stops the old primary, promotes the replica, and verifies a new write. This is a controlled switchover with no concurrent clients or restart manager, not a production failure detector.
+
+Run the following from the repository root as an ordinary user on macOS or Linux with Python 3.13 and PostgreSQL 16's `initdb`, `pg_ctl`, `pg_basebackup`, and `psql` on `PATH`. A **Unix socket** connects local processes through a filesystem path. This lab uses private sockets with no network listener and removes its clusters after stopping both servers. If shutdown fails, keep the folder until its servers have stopped.
+
+```bash title="Disposable PostgreSQL lab"
+bash -c '
+work=$(mktemp -d /tmp/sea-pg.XXXXXX) || exit 1
+python3 content/stages/4-databases/postgres-operations/read-replicas-and-failover/postgres_lab.py "$work/lab"
+result=$?
+rmdir "$work" || exit 1
+exit "$result"
+'
+```
+
+**Verification limit, December 15, 2026:** a rerun with PostgreSQL 16.14 stopped at `initdb`: `could not create shared memory segment: Operation not permitted`. SQL, replay, and promotion have therefore not been verified here; the following stepper describes assertions to test, not captured output. The script checks every labeled observation before printing it and prints `lab_passed=true` only after all checks succeed.
+
+<Stepper title="Predict each lab observation before running it">
+<Step title="1. Replay is paused">
+The primary contains order 42; the replica has received and flushed its WAL but still has zero orders. The receive comparison can pass while the replay comparison fails. The script waits for `pg_get_wal_replay_pause_state()` to report `paused` before writing.
+</Step>
+<Step title="2. Replay resumes">
+The replica reaches the post-commit position. A new connection can read “paid.” Progress is checked with a deadline, not a fixed delay followed by an assumption.
+</Step>
+<Step title="3. The old primary stops">
+Only the standby process remains. No lab client can add another order to the stopped server. In production, also prevent an automatic restart from undoing the fence.
+</Step>
+<Step title="4. Promotion finishes">
+The former replica leaves recovery and accepts order 43. It is now the sole writer, but has no standby until one is rebuilt. The script stops it before cleaning up.
+</Step>
+</Stepper>
+
+**Execution flow:** the stepper follows the helper's checked transitions. [Recovery-control functions](https://www.postgresql.org/docs/16/functions-admin.html#FUNCTIONS-RECOVERY-CONTROL) distinguish requesting a pause from reaching it, and requesting promotion from completing it. In production, the symptom is an intermittent missing confirmation; this deterministic pause test makes that race reproducible before a routing change is released.
+
+## Mental model
+
+**A replica has two permissions to earn: enough replay to answer this read, and exclusive authority to become the writer.**
+
+This is a simplification. Replay progress does not override an old query snapshot, and writer authority comes from the surrounding operating procedure. Neither permission follows from a successful network connection.
+
+## How it works underneath
+
+WAL receipt stores recovery material. Replay uses that material to change database pages and advance transaction visibility. The table and its index are both local to the server answering the query. Replay can install row and index changes before reaching their transaction's commit record; those changes remain invisible until replay establishes the commit and a suitable snapshot is taken.
+
+<Figure caption="A fast lookup still searches the local copy" alt="A schematic query-plan tree leads to an index scan. A separate B-tree drawing shows the root selecting a leaf containing order 42 and then its table row.">
+
+```mermaid alt="Schematic query plan and B-tree access for order 42"
+flowchart TB
+  subgraph PLAN["Possible plan · schematic"]
+    RESULT["Return status"] -->|child operation| SCAN["Index Scan on orders"]
+    SCAN -->|condition| KEY["order_id = 42"]
+  end
+  subgraph INDEX["Local B-tree · schematic"]
+    ROOT["Root separator 40"] -->|keys below 40| LEFT["Leaf: 10, 20, 30"]
+    ROOT -->|keys at least 40| RIGHT["Leaf: 40, 42, 50"]
+    RIGHT -->|row pointer for 42| ROW[("Local orders row")]
+  end
+```
+
+<Fragment slot="guide">
+**Components:** a possible plan and a local B-tree index. **How information moves:** the index directs lookup to a row. **What each step means:** lookup uses this server's pages and snapshot. **Why it is drawn this way:** fast lookup cannot repair missing replay. **Simplification:** these are schematic, not measured `EXPLAIN` output; a tiny table may use a sequential scan.
+</Fragment>
+</Figure>
+
+A report that runs for ten minutes can still need old row versions. Meanwhile, replay may need to apply a primary cleanup that removes those versions. PostgreSQL can delay replay or cancel the conflicting query. Read traffic also competes with replay for processor time, storage access, and memory. Adding reports can therefore increase lag.
+
+<Callout type="deeper" title="Retaining old rows">
+`hot_standby_feedback` asks the primary to retain row versions needed by standby queries. It reduces cleanup conflicts but can increase **bloat**, extra storage occupied by old versions. It does not prevent every kind of conflict. See [handling query conflicts](https://www.postgresql.org/docs/16/hot-standby.html#HOT-STANDBY-CONFLICT).
+</Callout>
+
+Promotion creates a new **timeline**, a branch of WAL history. If both servers create order 43, PostgreSQL does not merge their histories. Keep the old server fenced. Rebuild it as a standby, or use `pg_rewind`, which discards its divergent changes. Rewind needs checksums or `wal_log_hints` enabled beforehand, `full_page_writes` enabled, and the necessary old WAL. Preserve evidence of potentially lost orders before rebuilding. See [timelines](https://www.postgresql.org/docs/16/continuous-archiving.html#BACKUP-TIMELINES) and [rewind requirements](https://www.postgresql.org/docs/16/app-pgrewind.html).
+
+## Misconceptions
+
+<Callout type="misconception" title="If the replica answers, its data must be current">
+Connection health says that a server can answer. Freshness says that it has replayed the changes this request needs. Check both.
+</Callout>
+
+<Callout type="misconception" title="Synchronous means all replicas show my write">
+The guarantee depends on the commit setting and participating standbys. Durable flush is different from replay, and unrelated replicas can still lag.
+</Callout>
+
+<Callout type="misconception" title="The timeout proves the old primary is dead">
+It may still serve another part of the network. A failover procedure needs a verified fence before the replacement accepts authoritative writes.
+</Callout>
+
+<Callout type="misconception" title="A replica is my backup">
+An accidental deletion normally replicates too. Backups and point-in-time recovery preserve earlier states; replication maintains another current copy. Keep the [WAL and PITR](/learn/4-databases/postgres-operations/wal-and-pitr/) recovery plan.
+</Callout>
+
+<Callout type="misconception" title="Logical replication gives me a complete spare primary">
+Selected rows are only part of the system. Schema, sequence state, unselected tables, and connection cutover need their own plan.
+</Callout>
+
+<Callout type="still-confused" title="Separate the two questions">
+Check two facts independently. With token 120 and replay 100, the freshness check fails. At replay 120 it passes for a new snapshot. Failing the check means insufficient evidence, not proof of a missing row. Now ask whether the old writer is fenced: if not, neither position authorizes promotion. Being current does not confer writer authority; promotion does not recreate a lost order.
+</Callout>
+
+## In practice
+
+An application may keep using an open connection after its database hostname changes. A **connection pool** reuses such connections across requests. During handover, stop lending out the old connections and replace them. Keep explicit read and write connection paths so the application can choose the right server.
+
+<Callout type="deeper" title="Selecting a writable connection">
+**libpq**, PostgreSQL's C client library, supports `target_session_attrs=read-write` when choosing among hosts. It rejects a hot standby or a server whose sessions default to read-only. This helps select a connection, but cannot detect two writable primaries. See [connection selection](https://www.postgresql.org/docs/16/libpq-connect.html#LIBPQ-CONNECT-TARGET-SESSION-ATTRS).
+</Callout>
+
+Use the copyable lab command above to practice; its helper selects each server explicitly and stops on SQL errors. `initdb` creates the disposable primary; `pg_basebackup -R -X stream` seeds its standby with connection settings and WAL; `pg_ctl` starts and stops those processes; `psql -X -v ON_ERROR_STOP=1` ignores personal startup scripts and fails on SQL errors. These options were checked against the [base-backup reference](https://www.postgresql.org/docs/16/app-pgbasebackup.html) and their tool help; database execution remains blocked as stated above. Keep monitoring and promotion privileges separate in deployments; the lab superuser is local and disposable.
+
+Measure the whole recovery path in rehearsals: detection, fencing, promotion, reconnection, and the first verified application request. Test the uncertain case where a commit succeeds but its acknowledgment is lost. During outages, never turn “unknown lag” into “zero lag” to make a dashboard green.
+
+Replication adds ongoing WAL transfer, replay work, and another copy of sensitive data. Limit replication access, encrypt network connections in deployments, and monitor storage consumption. A **replication slot**, a server-side record retaining WAL for a consumer, can keep accumulating WAL when that consumer stops advancing. Capacity alerts must cover this failure path too.
+
+Do not add read replicas to fix one missing index or an oversized query. Improve the query first and measure again. A small service with modest read traffic may be easier to operate with primary reads and a tested standby reserved for recovery.
+
+## Design perspective
+
+Consider two contracts: confirmations must include the customer's order; a dashboard may trail by 30 seconds. Route confirmations to the primary. For the dashboard, periodically capture `pg_current_wal_insert_lsn()` on the primary, including all WAL inserted so far. Timestamp just before requesting the token, using one observer's **monotonic clock**, which measures elapsed time without wall-clock adjustments. Before starting a fresh read, require replay through a token whose timestamp is at most 30 seconds old; include network and polling delays. Missing tokens or changed history mean unknown freshness. This proves a recent lower bound even on an idle primary; `replay_lag` alone cannot. Choose fallback, a stale label, or unavailability when the check fails.
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| Primary reads | Simple read-your-writes path | All those reads share primary capacity |
+| Asynchronous physical replica | Offloads suitable reads; possible failover candidate | Stale reads and possible lost acknowledged writes |
+| Synchronous physical standby | Stronger commit durability for selected failures | Extra commit delay; unavailable acknowledgments can block writes |
+| Logical subscriber | Select tables and support migration or integration | Schema, sequence state, and conflicts require coordination |
+
+<Figure caption="Choose the read path before adding machinery" alt="A decision flow first asks whether the read must include a particular write, then chooses primary, replay-gated replica, or a replica governed by a staleness policy.">
+
+```mermaid alt="Read-routing decision flow"
+flowchart TB
+  NEED{"Must include a<br/>particular write?"} -->|yes| GATE{"Reliable replay gate<br/>and fresh snapshot?"}
+  GATE -->|yes| WAIT["Bounded wait on chosen replica"]
+  GATE -->|no| PRIMARY["Read current primary"]
+  WAIT -->|deadline or uncertainty| PRIMARY
+  WAIT -->|progress verified| READ["Read that replica"]
+  NEED -->|no| POLICY["Apply explicit staleness policy"]
+```
+
+<Fragment slot="guide">
+**Components:** requirement, gate, and routes. **How information moves:** follow the labeled decisions. **What each step means:** verify replay or fall back within a deadline. **Why it is drawn this way:** uncertainty has an explicit destination. **Simplification:** the current primary may also be unavailable. For the primary leaf, review the acknowledgment guarantees in [streaming replication](/learn/4-databases/postgres-operations/streaming-replication/). Both replica leaves need [monitoring](/learn/4-databases/postgres-operations/monitoring/) to enforce their freshness policy.
+</Fragment>
+</Figure>
+
+Now suppose checkout permits zero lost acknowledged orders and must recover within 60 seconds. “The standby usually catches up quickly” cannot establish zero loss. Require the needed acknowledgment before reporting a successful checkout, and promote only a candidate that preserves that guarantee. Rehearse the full recovery path against the 60-second target.
+
+If no suitable copy survives, the targets can conflict. The **runbook**, the written recovery procedure, must say what to do. Waiting may miss the time target; promoting a copy with missing orders violates the zero-loss target. Do not silently substitute one promise for the other.
+
+<Callout type="design" title="The review question">
+“Which exact observation makes this read fresh enough, and what prevents the old primary from writing when this server takes over?” Require separate answers, evidence, and failure handling for each.
+</Callout>
+
+## Exercises
+
+Work from classifying the promises to implementing a gate and designing a recovery decision. The numeric examples use compatible WAL history unless the prompt says otherwise.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+Keep three terms separate: **receipt** brings WAL to the server, **flush** makes it durable, and **replay** applies it. Keep two operations separate too: **promotion** changes the server's role, while **failover** restores the application's service around that role change. The glossary records the other terms defined here.
+
+| Lab syntax | Meaning |
+|---|---|
+| `SELECT pg_is_in_recovery()` | Whether this server is still in recovery |
+| `SELECT pg_current_wal_lsn()` | Current WAL write position; the lab captures it after a locally flushed commit |
+| `SELECT pg_last_wal_receive_lsn()` | Standby streaming position received and synced to disk |
+| `SELECT pg_last_wal_replay_lsn()` | Standby position already replayed |
+| `SELECT count(*) FROM pg_stat_replication` | Number of connected sender rows; no row is not zero lag |
+| `SELECT pg_wal_replay_pause()` / `SELECT pg_wal_replay_resume()` | Request a replay pause or resume; a pause request may take time to take effect |
+| `SELECT pg_get_wal_replay_pause_state()` | Distinguish a requested pause from the actual `paused` state |
+| `SELECT pg_promote(true, 20)` | Wait up to 20 seconds for promotion; inspect its result |
+
+For an interview, explain why an order can be missing after a successful commit, why a missing heartbeat cannot authorize a second writer, and why replicated identity-column values do not synchronize a logical subscriber's sequence. A useful answer names the mechanism and a test that would expose the mistake.
+
+Operational rules: compare progress within compatible history, put a deadline on waits, treat missing observations as unknown, and test reconnecting clients as part of recovery. The next [monitoring lesson](/learn/4-databases/postgres-operations/monitoring/) expands the observation tools beyond replication.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain and reproduce a stale read where WAL receipt succeeds before replay.
+- Implement a routing gate that falls back when progress or history is unknown.
+- Draw a failover sequence that verifies fencing, evaluates possible loss, and reconnects clients before declaring recovery complete.
+</Checkpoint>
+
+<MasteryChecklist />

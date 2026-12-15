@@ -1,0 +1,800 @@
+---
+id: s4/storage-internals/lsm-memtables-sstables
+code: "4.22.04"
+title: "LSM trees: memtables and SSTables"
+description: "Trace writes, flushes, reads, and deletes through memtables and SSTables, and diagnose stale reads without confusing visibility with durability."
+stage: 4
+module: storage-internals
+slug: lsm-memtables-sstables
+order: 4
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I001-03, S4-M10-I001-04]
+prerequisites: [s4/storage-internals/wal-and-crash-recovery]
+related: [s4/storage-internals/page-layout, s4/storage-internals/buffer-pool]
+usedLater:
+  - s4/storage-internals/compaction-and-write-amplification
+  - s4/storage-internals/btree-vs-lsm
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [lsm, memtable, sstable, storage-engines, tombstones, flush]
+objectives:
+  - "Distinguish a write-ahead log, an active memtable, a frozen memtable, and an SSTable by their jobs."
+  - "Trace a key through writes, rotation, flushing, and a read that overlaps a flush."
+  - "Implement sorted-run lookup and select the newest record without resurrecting deleted values."
+  - "Explain how an SSTable index locates data blocks and why file age cannot establish record age."
+  - "Evaluate memory and flush capacity using an explicit workload and durability requirement."
+mastery:
+  recognize:
+    - "Label RAM structures and persistent files in an LSM drawing, including a tombstone."
+  explain:
+    - "Explain why a read must include a frozen memtable until its replacement SSTable is published."
+  implement:
+    - "Implement a non-mutating sorted flush and a lookup that distinguishes missing from deleted."
+  debug:
+    - "Reproduce a deleted-value resurrection, identify the mistaken fallthrough, and pass the regression tests."
+  design:
+    - "Specify the flush handoff, acknowledgment policy, and memory limit for a small key-value service."
+  evaluate:
+    - "Calculate backlog growth and explain why increasing memory cannot fix sustained insufficient flush capacity."
+references:
+  - title: "LevelDB implementation notes"
+    author: The LevelDB Authors
+    type: docs
+    url: https://github.com/google/leveldb/blob/1.23/doc/impl.md
+    section: "Files; Sorted tables; Manifest; Level 0"
+    version: "LevelDB 1.23"
+    why: "Connects the log, memtable, table files, and file-set metadata in a real engine."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; preserve the repository license and notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "LevelDB table file format"
+    author: The LevelDB Authors
+    type: docs
+    url: https://github.com/google/leveldb/blob/1.23/doc/table_format.md
+    section: "File layout, data blocks, index block, and footer"
+    version: "LevelDB 1.23"
+    why: "Shows how a sorted file can locate a block without loading the entire table."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; preserve the repository license and notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "LevelDB documentation"
+    author: The LevelDB Authors
+    type: docs
+    url: https://github.com/google/leveldb/blob/1.23/doc/index.md
+    section: "Synchronous Writes; Iteration; Snapshots"
+    version: "LevelDB 1.23"
+    why: "Separates synchronous durability from asynchronous writes and explains stable read views."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; preserve the repository license and notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "MemTable"
+    author: RocksDB contributors
+    type: docs
+    url: https://github.com/meta/rocksdb/wiki/Memtable
+    section: "MemTable; Skiplist MemTable; Flush"
+    version: "Wiki revision dated September 15, 2021; accessed December 15, 2026"
+    why: "Explains alternative memtable representations and why a flush can start before a table is full."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "LevelDB internal key definitions"
+    author: The LevelDB Authors
+    type: repo
+    url: https://github.com/google/leveldb/blob/1.23/db/dbformat.h
+    section: "ParsedInternalKey and InternalKeyComparator"
+    version: "LevelDB 1.23"
+    why: "Makes the distinction between application keys, sequence numbers, and record types explicit."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; preserve the repository license and notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A catalog service changes the stored color of `apple` from `green` to `red`, but an older file still contains `green`. Reading that old value shows the wrong color. Ignoring a deletion can even bring a removed product back. To prevent both bugs, the database must find the newest record wherever it lives: in memory or in a file.
+
+## Where it fits
+
+[Write-ahead logging and crash recovery](/learn/4-databases/storage-internals/wal-and-crash-recovery/) explained how a **write-ahead log (WAL)** records changes so the database can replay them after a crash. Here, the log accompanies two searchable forms: memory and sorted files. A **memtable** holds recent updates in RAM, the process's working memory. An **SSTable**, short for *sorted string table*, stores records in key order in an immutable file: its records do not change after creation.
+
+For `apple = red`, `apple` is the **key** used to find the stored **value**, `red`. A **record** combines a key with a value or deletion and its ordering information. The [buffer pool](/learn/4-databases/storage-internals/buffer-pool/) caches existing disk pages. A memtable can hold an update that has never been in a table file.
+
+**Compaction** merges sorted files and can discard records that are no longer needed. Its policies and costs belong to [Compaction and write amplification](/learn/4-databases/storage-internals/compaction-and-write-amplification/). A **Bloom filter** can rule out some files that do not contain a key; filters and the broader engine comparison follow in [B-tree vs LSM](/learn/4-databases/storage-internals/btree-vs-lsm/).
+
+<Figure caption="Recovery, searchable records, then maintenance" alt="WAL recovery leads to memtables and SSTables, then compaction and engine selection.">
+
+```mermaid alt="Course path: WAL recovery, this lesson's memory and files, then compaction and B-tree versus LSM."
+flowchart TB
+  W["WAL: recover changes"] --> M["Memtables and SSTables:<br/>find records"]
+  M --> C["Compaction: maintain runs"]
+  C --> B["B-tree vs LSM:<br/>choose an engine"]
+```
+
+<Fragment slot="guide">
+**Components:** lesson topics. **How information moves:** arrows show learning order. **What each step means:** recover, locate, maintain, choose. **Why this way:** read correctness comes before tuning. **Simplification:** these are dependencies, not data transfers.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shop with a working product sheet and a stack of sealed, alphabetized product booklets. A change goes on the working sheet. When that sheet fills, the clerk seals it, starts another, and prints a new booklet from the sealed sheet. Existing booklets stay untouched.
+
+To answer a product question, the clerk needs the latest instruction for that product. A note saying “remove apple” counts as an instruction. Ignoring it and opening an older booklet would bring apple back.
+
+The working sheet is the **active memtable**, which accepts writes. The sealed sheet is a **frozen memtable**, which accepts no more writes but still answers reads. A printed booklet is an SSTable. Printing the sheet is a **flush**. The WAL is a separate journal that records changes in order for recovery.
+
+Consider this history before learning the machinery:
+
+| Action | Working sheet | Printed booklet | Answer for apple |
+|---|---|---|---|
+| Write apple = green | apple = green | none | green |
+| Flush the sheet | empty | apple = green | green |
+| Write apple = red | apple = red | apple = green | red |
+| Delete apple | apple = DELETE | apple = green | absent |
+
+Notice that a flush changes **where** a record lives. A write or delete changes **which** record should answer the question. Those are different events.
+
+The smallest model checks the working sheet before the older booklet. Here `None` represents a deletion, and key membership distinguishes it from no instruction:
+
+```python run title="working_sheet.py"
+booklet = {"apple": "green"}
+working: dict[str, str | None] = {"apple": None}
+answer = working["apple"] if "apple" in working else booklet.get("apple")
+print(answer)
+```
+
+```output
+None
+```
+
+## Core explanation
+
+### The parts and their promises
+
+The apple example leaves a recent update in memory and an older one in a file. The **storage engine**, the database component that stores and retrieves records, manages both. A **log-structured merge tree (LSM tree)** collects updates in memory, writes sorted runs, and merges runs over time. A **run** is a sequence of records sorted by key. The name describes this storage organization; it need not look like a binary search tree.
+
+A record is **durable** when it survives the failures the engine promises to handle. This lesson focuses on loss of process memory and machine restarts, assuming the storage device still works.
+
+| Part | Job | Can its contents change? | Survives loss of RAM? |
+|---|---|---|---|
+| WAL | Record changes in arrival order for replay | New records append | Only the durable portion is guaranteed |
+| Active memtable | Make recent updates searchable | Yes, it accepts writes | No |
+| Frozen memtable | Supply reads while a flush runs | No more writes | No |
+| Published SSTable | Store a sorted run persistently | Its records stay fixed | Yes, under the storage durability contract |
+
+An SSTable is not the WAL sorted in place. The engine writes a new file from memory. Keys and values can be arbitrary bytes; “string” does not require readable text. In LevelDB 1.23, a **manifest** records the live table set and its key ranges; see the [implementation notes](https://github.com/google/leveldb/blob/1.23/doc/impl.md).
+
+Insert `pear`, then `apple`. A memtable must make both searchable and eventually supply them in key order. One implementation keeps them ordered as they arrive. A **skip list** does this with linked records and extra links that skip groups of keys. Another implementation collects keys first and sorts later. Our lab uses that approach with a Python dictionary. The [RocksDB MemTable documentation](https://github.com/meta/rocksdb/wiki/Memtable) describes several real implementations.
+
+### Write, rotate, flush, publish
+
+Write `apple = green` as record 1, then `apple = red` as record 2. These **sequence numbers** establish which write came later. They are engine-assigned numbers, not clock times. A **current read** asks for the latest value when the read starts.
+
+1. Assign a sequence number and append the record to the WAL.
+2. If success must survive a machine restart, synchronize the log: wait for the storage system to make it persistent.
+3. Install the record in the active memtable and acknowledge the write, meaning report success to the caller.
+4. At a memory threshold, **rotate**: stop writing to this memtable and direct new writes to a fresh one. Readers still include the frozen table.
+5. Write the frozen records in key order into a new SSTable, including lookup **metadata**, information that locates records.
+6. Make the file durable and publish it in the engine's live file set. New reads can now use the file. Release the frozen copy when existing readers finish with it. Remove an old WAL segment only when recovery no longer needs its records.
+
+Suppose the new file exists but contains only half of `apple`'s record. Readers cannot use it yet. **Publication** installs a completed file in the set that readers can search. Until that handoff succeeds, the frozen table must remain available. Clearing it early could make a key disappear during a flush.
+
+The write can succeed at step 3 before its table file exists. With a synchronized WAL, recovery can reconstruct it. An acknowledgment reports success under the selected policy; a flush creates a sorted file. [LevelDB 1.23's synchronous-write documentation](https://github.com/google/leveldb/blob/1.23/doc/index.md) explains that policy choice.
+
+<Callout type="deeper" title="Durability and publication">
+The steps describe successful ordinary writes in a LevelDB-like engine. [LevelDB 1.23's write implementation](https://github.com/google/leveldb/blob/1.23/db/db_impl.cc) synchronizes a synchronous write's log before inserting it into the memtable. Other engines may coordinate these steps differently. Publication also needs durable metadata so recovery can find the new file. A failed flush must retain recovery protection, and an engine may stop accepting writes after an error. Synchronization does not promise survival of a destroyed storage device.
+</Callout>
+
+### Read the newest record, including deletes
+
+Ask for `apple`. This is a **point read**: a request for one exact key. If memory holds `apple@2 = red` and a file holds `apple@1 = green`, sequence 2 wins. The notation `@2` means “at sequence 2.” Our current-read model picks the matching record with the largest sequence number across its sources.
+
+A file created today can contain yesterday's records copied by a merge. Its creation time therefore cannot tell you which record is newest.
+
+A **tombstone** is a record saying that the key was deleted. It participates in ordering just like a value. There are three internal outcomes:
+
+| Lookup outcome | Meaning | Next action |
+|---|---|---|
+| No record in this source | This source has no information | Continue searching |
+| Value record | A candidate answer exists | Compare it with other eligible records |
+| Tombstone record | A candidate deletion exists | Compare it too; if newest, return absent |
+
+Suppose one file has `apple@1 = green` and another has `apple@4 = DELETE`. Selecting sequence 4 and then reporting absence is correct. Discarding the tombstone first and selecting sequence 1 is wrong. The public API may report absence for both “never existed” and “deleted,” but the internal search must distinguish them.
+
+<Callout type="deeper" title="When can a read stop early?">
+Real engines use key ranges and known record ordering to skip work. Returning the first match is safe when no unsearched source can contain a newer record for that read. LevelDB's active and frozen generations supply such an order. An arbitrary list of filenames does not. A snapshot is a stable read view of an earlier state; its sequence boundary also limits which records can answer.
+</Callout>
+
+### Why sort the files?
+
+Put `apple`, `pear`, and `plum` in order. **Binary search** repeatedly halves the possible positions using a middle key. Sorting enables this search and places nearby keys together for scans and merges. An SSTable typically groups records into **data blocks**, chunks read together. Its **index** maps key boundaries to block locations.
+
+Ask for all keys from `apple` through `pear`. This is a **range read**. It finds a starting position in each relevant run and merges the ordered results. For duplicate keys, it keeps the newest record allowed by the read. A winning tombstone removes that key from the result. Simply joining runs end to end would leave duplicates and could break key order.
+
+| Goal | Common wrong way | Correct approach |
+|---|---|---|
+| Read during a flush | Search only the new active memtable and old files | Include frozen memtables until publication |
+| Delete a stored key | Remove it only from RAM | Write an ordered tombstone |
+| Find the latest value | Pick the newest filename | Use record order and visibility rules |
+| Store another update | Patch an old SSTable | Add a record to the current write path |
+
+## Diagrams and flows
+
+### Files carry lookup structure
+
+The **footer** is a small record at the file's end that locates its index. Follow a search for `pear`:
+
+<Figure caption="An index chooses a candidate block, not a guaranteed match" alt="The footer locates an index. Searching for pear selects the block containing pear and plum; searching for peach selects that block too but finds no match.">
+
+```mermaid alt="Footer to index to data block: a query for pear follows the plum boundary, then checks the key inside the block."
+flowchart TB
+  Q["Seek pear"] --> F["Footer at file end"]
+  F -->|locates| I["Index boundaries:<br/>mango, plum"]
+  I -->|mango| A["Block 1:<br/>apple, mango"]
+  I -->|plum| B["Block 2:<br/>pear, plum"]
+  B -->|check equality| R["pear found;<br/>peach would be absent"]
+```
+
+<Fragment slot="guide">
+**Components:** footer, index, blocks. **How information moves:** choose the first boundary at least as large as the target. **What each step means:** locate, choose, check equality. **Why this way:** avoid a full scan. **Simplification:** boundaries use actual keys; versions, compression, and caching are omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="An LSM write path separates recovery from sorted storage" alt="A write appends to the WAL and updates the active memtable; rotation freezes the table, and a flush produces a new SSTable beside an older one.">
+
+```mermaid alt="Writes update the WAL and active RAM table. A frozen RAM table flushes into a new file; old files remain unchanged."
+flowchart TB
+  W([Write apple = red]) -->|1 append| L[(WAL)]
+  L -->|2 sync, then install| A["Active memtable · RAM"]
+  A -->|3 freeze| F["Frozen memtable · RAM"]
+  A -->|3 switch new writes| R["Fresh active table · RAM"]
+  F -->|4 flush and publish| N[(New SSTable)]
+  N -.- O[(Older SSTable)]
+```
+
+<Fragment slot="guide">
+**Components:** log, RAM generations, files. **How information moves:** numbered arrows trace one record. **What each step means:** protect, install, rotate, publish. **Why this way:** recovery and search have separate jobs. **Simplification:** sync follows the chosen policy; the dotted line means coexistence. Failures and reader lifetimes are omitted.
+</Fragment>
+</Figure>
+
+### Predict the state after each operation
+
+The following objects are a model of memory and file contents, not Python objects inside a real database. `@n` means sequence number n. Every reference arrow means “the engine can find this representation.” Predict the answer for apple before advancing.
+
+<Stepper title="Insert, freeze, update, and delete">
+<Step title="Insert apple@1 = green">
+<Figure caption="The first record is in the active table" alt="The active RAM table contains apple at sequence 1 with value green.">
+<MemoryDiagram
+  alt="Engine active refers to a RAM table containing apple@1 green."
+  frames={[{ label: 'Engine', names: [{ name: 'active', ref: 'a' }] }]}
+  objects={[{ id: 'a', type: 'RAM', value: 'apple@1 green', state: 'new' }]}
+/>
+<Fragment slot="guide">**Components:** engine and active RAM. **How information moves:** `active` locates green. **What each step means:** sequence 1 answers. **Why this way:** identify the first readable source. **Simplification:** WAL omitted.</Fragment>
+</Figure>
+</Step>
+<Step title="Freeze the first generation">
+<Figure caption="Rotation preserves the old record and creates a writable generation" alt="The new active table is empty; frozen memory contains apple at sequence 1 green.">
+<MemoryDiagram
+  alt="Engine active points to empty RAM; frozen points to apple@1 green."
+  frames={[{ label: 'Engine', names: [{ name: 'active', ref: 'a' }, { name: 'frozen', ref: 'f' }] }]}
+  objects={[
+    { id: 'a', type: 'RAM', value: 'empty', state: 'new' },
+    { id: 'f', type: 'RAM frozen', value: 'apple@1 green', state: 'changed' },
+  ]}
+/>
+<Fragment slot="guide">**Components:** active and frozen RAM. **How information moves:** writes switch to active. **What each step means:** green remains readable in frozen memory. **Why this way:** rotation must not lose reads. **Simplification:** WAL omitted.</Fragment>
+</Figure>
+</Step>
+<Step title="Insert apple@2 = red">
+<Figure caption="A frozen record remains readable beside a newer write" alt="The active table contains apple at sequence 2 red; the frozen table still contains apple at sequence 1 green.">
+<MemoryDiagram
+  alt="Active points to apple@2 red in RAM; frozen points to apple@1 green in RAM."
+  frames={[{ label: 'Engine', names: [{ name: 'active', ref: 'a' }, { name: 'frozen', ref: 'f' }] }]}
+  objects={[
+    { id: 'a', type: 'RAM', value: 'apple@2 red', state: 'new' },
+    { id: 'f', type: 'RAM frozen', value: 'apple@1 green' },
+  ]}
+/>
+<Fragment slot="guide">**Components:** two RAM generations. **How information moves:** reads compare both. **What each step means:** sequence 2 wins. **Why this way:** frozen records remain searchable while writes continue. **Simplification:** only apple is shown.</Fragment>
+</Figure>
+</Step>
+<Step title="Publish the frozen table as an SSTable">
+<Figure caption="Publication changes location without changing the answer" alt="Active RAM still contains apple at sequence 2 red; a published SSTable contains apple at sequence 1 green.">
+<MemoryDiagram
+  alt="Active points to red at sequence 2; file points to immutable green at sequence 1."
+  frames={[{ label: 'Engine', names: [{ name: 'active', ref: 'a' }, { name: 'file', ref: 's' }] }]}
+  objects={[
+    { id: 'a', type: 'RAM', value: 'apple@2 red' },
+    { id: 's', type: 'SSTable', value: 'apple@1 green', state: 'new' },
+  ]}
+/>
+<Fragment slot="guide">**Components:** active RAM and a file. **How information moves:** the file replaces frozen memory. **What each step means:** red still wins. **Why this way:** location changes, order does not. **Simplification:** no existing reader retains frozen memory.</Fragment>
+</Figure>
+</Step>
+<Step title="Delete apple at sequence 3, then read">
+<Figure caption="The newest record suppresses an older value" alt="An active tombstone at sequence 3 hides green at sequence 1 in the SSTable.">
+<MemoryDiagram
+  alt="Active points to apple@3 DELETE, while the file retains apple@1 green."
+  frames={[{ label: 'Engine', names: [{ name: 'active', ref: 'a' }, { name: 'file', ref: 's' }] }]}
+  objects={[
+    { id: 'a', type: 'RAM', value: 'apple@3 DELETE', state: 'changed' },
+    { id: 's', type: 'SSTable', value: 'apple@1 green' },
+  ]}
+/>
+<Fragment slot="guide">**Components:** tombstone and old value. **How information moves:** reads compare sequences. **What each step means:** sequence 3 reports absence. **Why this way:** deletion suppresses history. **Simplification:** the model retains no snapshot of red.</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+### A read plan and an overlapping flush
+
+<Figure caption="A conceptual point-read plan resolves records before returning a value" alt="A query-plan tree probes memory and candidate SSTables, resolves the newest record, then interprets a value or deletion.">
+
+```mermaid alt="Memory and file probes feed newest-record selection, which feeds the public read result."
+flowchart TB
+  A["Probe active and frozen RAM"] -->|candidate records| V["Select newest eligible record"]
+  I["Choose files by key range"] -->|candidate files| S["Seek via each file index"]
+  S -->|candidate records| V
+  V -->|value or tombstone| R["Return value or absent"]
+```
+
+<Fragment slot="guide">
+**Components:** memory and file probes, resolver, result. **How information moves:** follow arrows downward. **What each step means:** gather, compare, interpret. **Why this way:** a tombstone must participate before returning. **Simplification:** this is a conceptual read plan; real engines can prune work.
+</Fragment>
+</Figure>
+
+<Figure caption="A read overlaps an older generation's flush" alt="A client writes apple red and reads red before a background flush publishes an older green record.">
+
+```mermaid alt="Time flows downward: a write and read complete while the flusher prepares an older generation."
+sequenceDiagram
+  participant C as Client
+  participant E as Engine
+  participant F as Flusher
+  E->>F: Frozen apple@1 green
+  C->>E: Put apple = red
+  E->>E: Protect and install @2
+  E-->>C: Success
+  C->>E: Get apple
+  E-->>C: red at @2
+  F-->>E: Complete file with @1
+  E->>E: Publish then retire
+```
+
+<Fragment slot="guide">
+**Components:** client, engine, flusher. **How information moves:** time runs downward. **What each step means:** write, read, then publish the older generation. **Why this way:** completion time cannot define freshness. **Simplification:** success follows the chosen synchronization policy; multi-key transactions are outside scope.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Example outputs match **CPython 3.13.1** and **Pyodide (CPython 3.14.2)**; all seven cells and both exercise solutions pass **mypy 2.4.1 `--strict`**. Each cell is independent and uses only the standard library; local execution requires Python 3.12+ for the `type` alias syntax. “SSTables” here are immutable Python tuples. `None` means deletion; live values must be strings, including the empty string.
+
+<Callout type="deeper" title="What the models leave out">
+These cells model record ordering and publication. They keep one record per key per memtable and run one operation at a time. They implement no file storage, WAL, recovery, locks, or snapshots; all model data disappears at exit.
+</Callout>
+
+### 1. Minimal: flush into key order
+
+Arrival order and key order differ. Predict both printed lines.
+
+```python run title="sorted_flush.py"
+memtable: dict[str, str] = {}
+memtable["pear"] = "yellow"
+memtable["apple"] = "green"
+sstable = tuple(sorted(memtable.items()))
+memtable["apple"] = "red"
+print(sstable)
+print(memtable["apple"])
+```
+
+```output
+(('apple', 'green'), ('pear', 'yellow'))
+red
+```
+
+**Execution flow.** Sorting creates a separate ordered representation. Updating the dictionary afterward leaves that representation unchanged. A real engine freezes the source during a flush instead of letting the writer race with this copy.
+
+### 2. Intermediate: search one sorted run
+
+Looking for `peach` lands at `pear`, the next larger key. That position is useful, but it does not prove that `peach` exists. This binary search finds the first position whose key is at least the target, then checks equality. The run has at most one row per key and contains only live string values.
+
+```python run title="seek_run.py"
+type Row = tuple[str, str]
+
+def seek(rows: tuple[Row, ...], key: str) -> str | None:
+    low, high = 0, len(rows)
+    while low < high:
+        middle = (low + high) // 2
+        if rows[middle][0] < key:
+            low = middle + 1
+        else:
+            high = middle
+    if low < len(rows) and rows[low][0] == key:
+        return rows[low][1]
+    return None
+
+rows = (("apple", "green"), ("pear", "yellow"), ("plum", "purple"))
+print(seek(rows, "pear"))
+print(seek(rows, "peach"))
+print(seek((), "apple"))
+print("edges:", seek(rows, "apple"), seek(rows, "plum"))
+print("outside:", seek(rows, "aardvark"), seek(rows, "zebra"))
+```
+
+```output
+yellow
+None
+None
+edges: green purple
+outside: None None
+```
+
+**Execution flow.** Each comparison discards about half the remaining search interval. The equality check rejects missing keys between stored keys. The bounds check handles an empty run or a target beyond the last key. The standard-library alternative is [`bisect_left`](https://docs.python.org/3.13/library/bisect.html#bisect.bisect_left), used below; it also requires an equality check. A disk index first narrows the search to a block; this tuple model performs no file reads.
+
+### 3. Advanced: keep frozen data readable
+
+Write green, freeze that table, then write red. A read should return red even while the old green record waits to flush. In this model, `freeze` starts a fresh active dictionary. `finish_flush` publishes a tuple, and `get` compares sequences across memory and tuples. `Record` is a named tuple: an immutable row with readable field names.
+
+```python run title="mini_lsm.py"
+from bisect import bisect_left
+from typing import NamedTuple
+
+class Record(NamedTuple):
+    key: str
+    sequence: int
+    value: str | None
+
+class MiniLSM:
+    def __init__(self) -> None:
+        self.sequence = 0
+        self.active: dict[str, Record] = {}
+        self.frozen: dict[str, Record] | None = None
+        self.tables: list[tuple[Record, ...]] = []
+
+    def write(self, key: str, value: str | None) -> None:
+        self.sequence += 1
+        self.active[key] = Record(key, self.sequence, value)
+
+    def freeze(self) -> None:
+        if self.frozen is not None:
+            raise RuntimeError("finish the pending flush first")
+        self.frozen = self.active
+        self.active = {}
+
+    def finish_flush(self) -> None:
+        if self.frozen is None:
+            return
+        table = tuple(sorted(self.frozen.values(), key=lambda row: row.key))
+        if table:
+            self.tables.append(table)  # Publish before dropping the frozen source.
+        self.frozen = None
+
+    def get(self, key: str) -> str | None:
+        candidates: list[Record] = []
+        for memory in (self.active, self.frozen):
+            if memory is not None and key in memory:
+                candidates.append(memory[key])
+        for table in self.tables:
+            index = bisect_left(table, key, key=lambda row: row.key)
+            if index < len(table) and table[index].key == key:
+                candidates.append(table[index])
+        if not candidates:
+            return None
+        newest = max(candidates, key=lambda row: row.sequence)
+        return newest.value  # A winning tombstone is an answer, not a miss.
+
+db = MiniLSM()
+db.write("apple", "green")
+db.write("pear", "yellow")
+db.freeze()
+db.write("apple", "red")
+print("during flush:", db.get("apple"), db.get("pear"))
+db.finish_flush()
+db.write("pear", None)
+db.freeze()
+db.finish_flush()
+print("after delete:", db.get("apple"), db.get("pear"))
+print("old table:", db.tables[0][0].value, db.tables[0][1].value)
+db.tables.reverse()
+print("reordered files:", db.get("apple"), db.get("pear"))
+```
+
+```output
+during flush: red yellow
+after delete: red None
+old table: green yellow
+reordered files: red None
+```
+
+**Execution flow.** During the pending flush, apple comes from active memory and pear from frozen memory. Later, the newer file contains red and a pear tombstone. Reversing the file list preserves the answers because the model compares record sequences. No WAL is implemented here: the entire model is lost if the process exits.
+
+### 4. Debugging: the deleted product reappears
+
+The following bug confuses a deletion with “keep looking.” Both functions assume sources are already ordered from newer to older, with one record per key per source.
+
+```python run title="resurrection.py"
+def broken_get(layers: list[dict[str, str | None]], key: str) -> str | None:
+    for layer in layers:
+        value = layer.get(key)
+        if value is not None:
+            return value
+    return None
+
+def fixed_get(layers: list[dict[str, str | None]], key: str) -> str | None:
+    for layer in layers:
+        if key in layer:
+            return layer[key]
+    return None
+
+layers: list[dict[str, str | None]] = [{"pear": None}, {"pear": "yellow"}]
+print("bug:", broken_get(layers, "pear"))
+print("fixed:", fixed_get(layers, "pear"))
+print("evidence:", "pear" in layers[0], layers[0]["pear"])
+```
+
+```output
+bug: yellow
+fixed: None
+evidence: True None
+```
+
+**Debugging procedure.** Debug it in this order: reproduce the delete followed by a read; inspect whether the newest source contains the key; inspect its record kind; then locate the branch that continues searching. Add a regression test with a tombstone over an older value. Also test an empty string, which is a valid value even though Python treats it as false.
+
+### 5. Real world: size the waiting area
+
+Suppose 12 MiB of memtable data arrives each second and flushes remove 8 MiB. The waiting data grows by 4 MiB each second. This waiting work is the **backlog**. A **MiB**, or mebibyte, is 1,048,576 bytes. Treat these rates as constant for the calculation.
+
+```python run title="flush_budget.py"
+from math import isfinite
+
+def seconds_to_limit(incoming: float, drain: float, free_mib: float) -> float | None:
+    if not all(isfinite(x) for x in (incoming, drain, free_mib)):
+        raise ValueError("inputs must be finite")
+    if incoming < 0 or drain < 0 or free_mib <= 0:
+        raise ValueError("rates must be nonnegative and free budget positive")
+    growth = incoming - drain
+    return free_mib / growth if growth > 0 else None
+
+print("overload:", seconds_to_limit(12, 8, 64))
+print("double budget:", seconds_to_limit(12, 8, 128))
+print("balanced:", seconds_to_limit(8, 8, 64))
+print("spare capacity:", seconds_to_limit(6, 8, 64))
+```
+
+```output
+overload: 16.0
+double budget: 32.0
+balanced: None
+spare capacity: None
+```
+
+**Common mistake.** An incident calculator that divides by arrival minus drain can crash at equal rates or report a negative deadline. Here `None` means no finite fill time under constant rates. Rejecting invalid measurements and testing all three rate relationships prevents that bug. More memory only delays sustained overload.
+
+<Callout type="deeper" title="Backlog is not a RAM measurement">
+Rates use matching memtable-data units and continuous draining. Real frozen memory is released in steps after publication and readers finish. Reserve room for that delay, active tables, caches, and overhead. Compressed disk bytes are not interchangeable with memtable bytes.
+</Callout>
+
+### Costs and alternative implementations
+
+Doubling a sorted run adds roughly one binary-search comparison. We write that growth as `O(log n)`. Let `m` count memtable records, `r` count candidate runs, and `n` be the largest run's record count. Here, `O(1)` means roughly constant work, and `O(m)` means work proportional to the record count.
+
+| Operation | Dictionary-based lab | Ordered memtable / indexed SSTable |
+|---|---|---|
+| Insert into active memory | Expected O(1) | Expected O(log m) for a skip list |
+| Produce sorted records | O(m log m) sorting plus O(m) output | O(m) ordered traversal and output |
+| Search one run | O(log n) comparisons | Index lookup plus candidate block access |
+| Search all lab runs | O(r log n), plus memory lookups | File ranges and other metadata can reduce work |
+
+<Callout type="deeper" title="What the cost table counts">
+These bounds count comparisons or record operations, treating key length as bounded. Expected costs describe typical hash-table or randomized skip-list behavior, not a guarantee for every input. Sorting also needs temporary memory. None of these bounds measures storage latency: cached blocks and device reads have different costs.
+</Callout>
+
+Python's `dict`, `sorted`, and `bisect` supply the lab's building blocks. They do not collectively provide a durable LSM engine. For an application, a maintained storage library supplies recovery, file formats, synchronization, and background maintenance that this teaching model deliberately omits.
+
+## Mental model
+
+> Write a newer instruction; read the newest applicable instruction; move instructions without changing their meaning.
+
+A delete is an instruction too.
+
+For separate sheets that have never been merged, “check the newest sheet first” is a useful simplification. After merging files, use record sequences to establish age. For an older read view, also apply its sequence boundary. Moving a record never makes it a new write.
+
+## How it works underneath
+
+### The two orders inside the engine
+
+Consider `apple@9`, `apple@4`, then `pear@8`. Apple's records sit together, newest first. The application asks for the **user key**, `apple`. An **internal key** adds the sequence number and record kind, such as value or deletion. LevelDB 1.23 orders user keys with a **comparator**, a function that decides which key comes first. It orders versions of the same key by decreasing sequence number. See [its internal key definitions](https://github.com/google/leveldb/blob/1.23/db/dbformat.h).
+
+Key order groups records for search. Sequence order identifies newer instructions inside each group. Sorting the entire file by sequence instead would scatter neighboring application keys.
+
+Read this history at sequence 5. Apple at sequence 9 is too new, so apple at sequence 4 answers. A **snapshot** preserves such a stable read view of an earlier state. LevelDB exposes this through [its snapshot API](https://github.com/google/leveldb/blob/1.23/doc/index.md).
+
+<Callout type="deeper" title="History must still exist">
+The lab overwrites history. Adding a sequence parameter to `get` cannot restore it; snapshots require retaining needed versions. [LevelDB's comparator](https://github.com/google/leveldb/blob/1.23/db/dbformat.cc) also breaks sequence ties by record kind; ordinary writes receive distinct sequences.
+</Callout>
+
+LevelDB 1.23 appends an eight-byte **trailer** to the user key: sequence in the upper 56 bits, kind in the lower eight. The packed integer uses **little-endian** byte order, least significant byte first. This Python probe reproduces [the encoding](https://github.com/google/leveldb/blob/1.23/util/coding.h); it does not open a database:
+
+```python run title="inspect_internal_key.py"
+sequence, kind = 9, 1  # LevelDB 1.23: 1 is a value; 0 is a deletion.
+encoded = b"apple" + ((sequence << 8) | kind).to_bytes(8, "little")
+packed = int.from_bytes(encoded[-8:], "little")
+print("hex:", encoded.hex(" "))
+print("decoded:", encoded[:-8].decode("ascii"), packed >> 8, packed & 255)
+```
+
+```output
+hex: 61 70 70 6c 65 01 09 00 00 00 00 00 00
+decoded: apple 9 1
+```
+
+**Execution flow.** Shift left to reserve eight bits, pack, then decode. The comparator interprets this trailer; raw byte order is insufficient. Other engines or versions may encode keys differently.
+
+### Finding bytes without reading the whole file
+
+Imagine one block covering `apple` through `mango` and another covering `pear` through `plum`. A lookup for `pear` selects the second block, then searches inside it. A lookup for `peach` can select a candidate block but find no matching key. Selecting a block does not prove that a key exists.
+
+The [LevelDB 1.23 table format](https://github.com/google/leveldb/blob/1.23/doc/table_format.md) puts a fixed-size **footer**, a small record at the file's end, after its blocks. The footer locates the index. Each index entry identifies a data block by its **byte offset**, its distance from the file's start, and its size. A **separator key** marks a boundary between neighboring blocks and guides the search.
+
+Real tables also encode record boundaries and may compress blocks. **Compression** represents the same data with fewer bytes, so reading a compressed block requires decoding it. A **checksum** is a stored error-detection value used to detect damaged data. Neither is part of the tuple model. Caching recently read blocks can avoid physical reads, which is why comparison counts alone cannot predict latency.
+
+### The handoff invariant
+
+Pear exists only in frozen memory. A flush writes pear to a file, then publishes that file. At every step, a reader must have access to pear. This rule is an **invariant**: a condition that stays true through every allowed transition.
+
+During publication, the engine changes which sources new readers use. A reader already using frozen memory may keep it alive until that read finishes. Temporary overlap is safe because both copies carry the same record order. A gap could make pear disappear. Recovery needs the same care: finish the durable replacement and its metadata before deleting the protecting log.
+
+## Misconceptions
+
+<Callout type="misconception" title="A memtable is just a cache of an SSTable">
+A cache usually duplicates an existing stored representation. A memtable can contain the only searchable representation of an update that has never been in an SSTable. Its recovery copy may be in the WAL instead.
+</Callout>
+
+<Callout type="misconception" title="A successful write must already be in an SSTable">
+A write can be acknowledged while its record is still in memory. The selected log synchronization policy determines the durability promise; flushing can happen later.
+</Callout>
+
+<Callout type="misconception" title="Deleting means removing the key from the memtable">
+That would leave older values eligible to answer. Store a tombstone with an order newer than those values, and retain it until removing it cannot expose obsolete data or violate required read views.
+</Callout>
+
+<Callout type="misconception" title="The newest file always has the newest value">
+A newly created file can contain old records copied during maintenance. Compare record versions under the engine's read rules, not filesystem timestamps.
+</Callout>
+
+<Callout type="misconception" title="Sorted files make every read one disk access">
+A key can have records in several runs, and a missing key may require several checks. Index and data blocks may be cached or require separate reads. Sorting makes each run searchable; it does not eliminate the cost of having many runs.
+</Callout>
+
+<Callout type="still-confused" title="Use an evidence table">
+Ignore storage names and write three rows: `file: apple@1 green`, `frozen: apple@4 DELETE`, `active: no apple record`. Cross out “no record” because it supplies no evidence. Of the remaining rows, 4 is newest, and its instruction is DELETE, so the answer is absent. Moving that row from frozen memory to a file changes no sequence number and therefore changes no answer. Now add `active: apple@5 red`: the answer becomes red because a later write can intentionally recreate a key.
+</Callout>
+
+## In practice
+
+Suppose pending frozen tables climb from one to four while writes slow down. Those tables still occupy RAM. The engine may delay new writes to keep memory bounded. This is **backpressure**: slowing or refusing incoming work when the system cannot keep up. First identify what is falling behind before changing a limit.
+
+Compare incoming bytes, memtable memory, pending flushes, flush duration, live file count, and write stalls in engine metrics and logs. A **write stall** is a period when the engine delays new writes because a resource limit or maintenance backlog has been reached. Measure a sustained workload long enough to include background work; a short burst can fit entirely in RAM and hide the bottleneck.
+
+Increasing a memtable limit can absorb a short burst and reduce flush frequency. It also consumes more memory and can leave more recent work to replay after a crash.
+
+<Callout type="deeper" title="A table need not be full">
+RocksDB also documents flushes triggered by total memory use or WAL size. A table can therefore flush before reaching its own size limit. The resulting file can also be smaller because of compression. Check the [MemTable documentation](https://github.com/meta/rocksdb/wiki/Memtable) against your deployed version before tuning limits.
+</Callout>
+
+For a reproducible capacity check, save the complete `flush_budget.py` cell to that filename, then run these commands from its directory. Both were run with CPython 3.13.1; [Python's command-line documentation](https://docs.python.org/3.13/using/cmdline.html#interface-options) describes script execution.
+
+```bash
+python3 --version
+python3 flush_budget.py
+```
+
+The first records the runtime; the second reproduces the lab's four results. Replace the three function arguments with measured rates and free budget. This estimates exhaustion; it does not measure engine throughput. If files accumulate while memory drains normally, investigate compaction capacity too.
+
+**Concurrency**, or overlapping operations, still needs coordination. Two writers cannot assign record order independently, and readers need a consistent set of sources. Immutable files simplify reads; they do not remove the need to coordinate memory updates and publication. The lab runs operations one at a time.
+
+**Security.** Logical deletion hides a key from ordinary reads; it does not immediately erase bytes in old files, logs, or backups. Do not equate an absent query result with physical erasure. An application's retention and backup policy must account for those additional copies.
+
+**When not to tune this.** If the dataset is small and the existing engine meets latency and durability needs, leave its write-buffer settings alone. First verify the symptom with measurements. An unneeded storage-engine migration adds operational work without fixing an observed problem.
+
+## Design perspective
+
+Consider a catalog that updates prices frequently and sometimes lists keys starting with `fruit/`. That listing is a **prefix scan**. Sorted batches support this workload, but the service must reserve memory and storage bandwidth for background work. Test reads during flushes, deletes over old values, and recovery under the chosen acknowledgment policy.
+
+| Choice | What it buys | What it costs |
+|---|---|---|
+| Larger memtable allowance | More room for bursts | More RAM; potentially more replay work |
+| Smaller memtables | Less memory per active generation | More frequent flushes and potentially more files |
+| Ordered memtable | Efficient ordered iteration without a full sort | Per-write ordering work |
+| Dictionary then sort | Simple expected constant-time insert | Sorting work and temporary memory at flush |
+| Synchronous log policy | Stronger acknowledgment durability | Synchronization latency; a batch can share that cost |
+
+Checking three files to answer one key does extra read work. This is **read amplification**; the measurement must say whether it counts bytes, block reads, or another unit. Copying an update again during a later merge adds **write amplification**, extra physical writing relative to application updates. The next lesson examines how compaction changes these costs and space use.
+
+<Figure caption="Decide what to investigate before increasing memory" alt="A decision flow checks whether the problem is data loss, a short write burst, or sustained insufficient drain capacity.">
+
+```mermaid alt="Check the symptom first: durability requires log-policy review; short bursts may justify memory; sustained backlog requires throughput or load changes."
+flowchart TB
+  S{"What fails?"} -->|acknowledged writes lost| D["Review log durability policy"]
+  S -->|write stalls| Q{"Does backlog drain<br/>between bursts?"}
+  Q -->|yes| M["Measure available memory<br/>and burst size"]
+  Q -->|no| C["Increase sustainable capacity<br/>or reduce arrival rate"]
+```
+
+<Fragment slot="guide">
+**Components:** symptom, burst check, actions. **How information moves:** follow measured evidence. **What each step means:** lost writes → [WAL policy](/learn/4-databases/storage-internals/wal-and-crash-recovery/); bursts → [this lesson's budget](#5-real-world-size-the-waiting-area); persistent backlog → [compaction costs](/learn/4-databases/storage-internals/compaction-and-write-amplification/). **Why this way:** memory buys time, not throughput. **Simplification:** validate the bottleneck before selecting an [engine](/learn/4-databases/storage-internals/btree-vs-lsm/).
+</Fragment>
+</Figure>
+
+**Architectural consequence.** Fast writes create later flush and merge work. A service must drain memory and maintain files while serving reads. Measure that combined workload before promising a sustained write rate.
+
+<Callout type="design" title="The design-review question">
+“Which representation makes this record readable and recoverable at each point, and what happens if the next flush cannot finish?” A useful answer names the active table, frozen table, log policy, publication boundary, and bounded response to a backlog.
+</Callout>
+
+## Exercises
+
+Start with the roles and trace. Then fix a deletion bug, implement a sorted flush, inspect a handoff, evaluate benchmark evidence, and design for a burst. Use the hints progressively; predict the results before running the code.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and operation reference
+
+**Memtable:** searchable recent records in RAM. **SSTable:** an immutable sorted file. **Rotation:** freezing one memtable and replacing it with a writable one. **Flush:** producing a sorted file from memory. **Publication:** installing that file in the readable set. **Tombstone:** an ordered deletion record. **Sequence:** record order within the engine, not a wall-clock time.
+
+| Lab operation | Meaning |
+|---|---|
+| `write(key, value)` | Install a newer value record |
+| `write(key, None)` | Install a newer tombstone |
+| `freeze()` | Preserve the old table and start a fresh active one |
+| `finish_flush()` | Publish the sorted run before releasing its source |
+| `get(key)` | Interpret the highest-sequence matching record |
+
+Keep missing and deleted distinct until search resolution. Keep the frozen source readable through publication. Never infer record age from file age. State whether a performance figure measures comparisons, memory bytes, disk bytes, or elapsed time.
+
+### Interview checks and connections
+
+1. Why keep both a WAL and a memtable? The log supports replay; the memtable supports indexed access to recent updates.
+2. Why can a delete increase storage temporarily? It adds a tombstone while older records still exist.
+3. Why is doubling memory not a throughput fix? It delays exhaustion without changing the rate deficit.
+4. What makes a flush safe for readers? The source remains available until a replacement is published, and existing readers retain any representation they still need.
+
+The link back to WAL is recovery; the link forward to compaction is maintenance of the growing file set. The shared idea is to preserve the logical answer while changing its physical representation.
+
+<KeyPoints />
+
+## Go deeper
+
+The LevelDB references are pinned to **1.23** for reproducible implementation details, not presented as a latest-version claim. The RocksDB wiki reference is a dated explanation of memtable choices; check your deployed version before using its configuration names or defaults. All examples and figures here are original teaching models.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a write, flush, update, and delete, naming the readable and recoverable representations at each step.
+- Implement and test a lookup that preserves tombstones and a sorted flush that leaves its input unchanged.
+- Explain whether more memory fixes a given backlog, using arrival and drain rates in matching units.
+</Checkpoint>
+
+<MasteryChecklist />

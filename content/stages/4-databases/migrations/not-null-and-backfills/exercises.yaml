@@ -1,0 +1,372 @@
+exercises:
+  - id: order-the-rollout
+    title: Put the gates in order
+    kind: conceptual
+    bloom: remember
+    difficulty: beginner
+    prompt: |
+      A large orders table needs a required delivery tier derived from each order's purchase choice.
+      Put these actions in a safe order: validate the check, backfill, add a nullable column,
+      set NOT NULL, deploy compatible writers, install a NOT VALID check.
+      State what compatible writers must do when updating a legacy row whose tier is still NULL.
+    hints:
+      - "Separate preventing new violations from repairing historical ones."
+      - "The guard checks updated rows too. New inserts are only one of the write paths."
+    answer: |
+      Add the nullable column and commit; deploy writers that supply the tier on inserts and
+      repair it on updates to unfinished rows; install and commit the NOT VALID check;
+      backfill in independent committed batches; validate the check; set NOT NULL while the
+      validated check remains in place. Drop the redundant check in a later statement.
+      If writers cannot repair legacy rows on update, do most backfill first, deploy that
+      repair behavior, install the guard, and clean up any remaining violations before validation.
+    explanation: "The order keeps the schema compatible while new writers and historical data catch up. The guard cannot safely be treated as disabled."
+
+  - id: default-or-backfill
+    title: Choose truthful historical values
+    kind: conceptual
+    bloom: understand
+    difficulty: beginner
+    prompt: |
+      Compare two new required columns on a populated PostgreSQL 16 table:
+      (A) `reviewed`, where every old row truthfully starts as false;
+      (B) `delivery_tier`, where old purchases include both express and standard shipping.
+      Which one is a candidate for adding a constant default? Explain why that option
+      still needs a lock review, and why using an empty string for B is insufficient.
+    hints:
+      - "First ask whether one value tells the truth for every historical row."
+      - "Avoiding a table rewrite and avoiding a table lock are different properties."
+    answer: |
+      A is a candidate for adding the column with a constant false default and NOT NULL.
+      PostgreSQL 16 can represent a constant default for old rows without immediately
+      rewriting them, but the schema change still needs a strong table lock.
+      B needs a mapping from each purchase's data. An empty string is not NULL and can
+      satisfy the presence rule while failing to describe the actual shipping choice.
+    explanation: "A faster migration helps only if the stored values tell the truth."
+
+  - id: fill-one-range
+    title: Implement a repeatable range batch
+    kind: coding
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      Implement `fill_range(db, lower, upper)` for a SQLite table named `orders` with columns
+      `id`, `expedited` (0 or 1), and nullable `delivery_tier`.
+      Fill only NULL tiers where `lower < id <= upper`, using `express` for 1 and `standard`
+      for 0. Preserve every populated tier, commit the batch on success, and return the
+      number of changed rows. Use SQL parameters for the boundaries.
+      If an update fails, roll back the entire batch and let the error reach the caller.
+      The caller provides a connection with no unrelated pending transaction.
+      This exercise tests data correctness, not PostgreSQL lock behavior.
+    starter: |
+      import sqlite3
+
+      def fill_range(db: sqlite3.Connection, lower: int, upper: int) -> int:
+          return 0
+    solution: |
+      import sqlite3
+
+      def fill_range(db: sqlite3.Connection, lower: int, upper: int) -> int:
+          with db:
+              cursor = db.execute("""
+                  UPDATE orders
+                  SET delivery_tier = CASE WHEN expedited THEN 'express' ELSE 'standard' END
+                  WHERE id > ? AND id <= ? AND delivery_tier IS NULL
+              """, (lower, upper))
+          return cursor.rowcount
+    tests: |
+      def fixture() -> sqlite3.Connection:
+          db = sqlite3.connect(":memory:")
+          db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, expedited INTEGER NOT NULL, delivery_tier TEXT)")
+          db.executemany("INSERT INTO orders VALUES (?, ?, ?)", [
+              (1, 0, None), (2, 1, None), (3, 0, 'pickup'), (8, 1, None)
+          ])
+          db.commit()
+          return db
+
+      def test_mapping_boundaries_and_commit() -> None:
+          db = fixture()
+          try:
+              assert fill_range(db, 1, 3) == 1
+              assert not db.in_transaction
+              assert db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall() == [
+                  (1, None), (2, 'express'), (3, 'pickup'), (8, None)
+              ]
+          finally:
+              db.close()
+
+      def test_retry_and_completed_values() -> None:
+          db = fixture()
+          try:
+              assert fill_range(db, 0, 8) == 3
+              assert fill_range(db, 0, 8) == 0
+              assert db.execute("SELECT delivery_tier FROM orders ORDER BY id").fetchall() == [
+                  ('standard',), ('express',), ('pickup',), ('express',)
+              ]
+          finally:
+              db.close()
+
+      def test_application_filled_value_before_retry() -> None:
+          db = fixture()
+          try:
+              with db:
+                  db.execute("UPDATE orders SET delivery_tier = 'courier' WHERE id = 2")
+              assert fill_range(db, 0, 3) == 1
+              assert db.execute("SELECT delivery_tier FROM orders WHERE id = 2").fetchone() == ('courier',)
+              assert fill_range(db, 3, 7) == 0
+          finally:
+              db.close()
+
+      def test_failed_batch_rolls_back() -> None:
+          db = fixture()
+          try:
+              db.execute("""
+                  CREATE TRIGGER reject_order_8 BEFORE UPDATE ON orders
+                  WHEN NEW.id = 8
+                  BEGIN SELECT RAISE(ABORT, 'simulated failure'); END
+              """)
+              db.commit()
+              try:
+                  fill_range(db, 0, 8)
+              except sqlite3.IntegrityError:
+                  pass
+              else:
+                  raise AssertionError("the failed batch must raise")
+              assert not db.in_transaction
+              assert db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall() == [
+                  (1, None), (2, None), (3, 'pickup'), (8, None)
+              ]
+          finally:
+              db.close()
+    hints:
+      - "The destination predicate matters as much as the key interval. Which rows belong to the application already?"
+      - "Use CASE WHEN expedited THEN 'express' ELSE 'standard' END and delivery_tier IS NULL."
+      - "Use `with db:` around one UPDATE, bind `(lower, upper)` as parameters, and return the cursor's rowcount after the context exits."
+    explanation: "Both bounds and the NULL guard live on the UPDATE itself. The deterministic mapping and guard make retries preserve populated values; the transaction context provides the commit boundary."
+
+  - id: fix-shrinking-pagination
+    title: Repair the worker that leaves gaps
+    kind: debugging
+    bloom: analyze
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      `repair_all(db, batch_size)` should fill every missing tier and return the total number
+      changed, committing each batch. Instead, it stops successfully with NULLs remaining.
+      Diagnose the pagination bug and repair it. Preserve populated values, handle gaps in
+      IDs, and make running the worker again harmless. The caller has no unrelated pending transaction.
+      A positive batch size is required. The fixture has one worker and no concurrent writers.
+      If a batch fails, roll back that batch and raise the error. Earlier committed batches
+      must remain available so a later run can resume.
+    starter: |
+      import sqlite3
+
+      def repair_all(db: sqlite3.Connection, batch_size: int) -> int:
+          if batch_size <= 0:
+              raise ValueError("batch_size must be positive")
+          offset = 0
+          total = 0
+          while True:
+              selected = db.execute("""
+                  SELECT id FROM orders WHERE delivery_tier IS NULL
+                  ORDER BY id LIMIT ? OFFSET ?
+              """, (batch_size, offset)).fetchall()
+              if not selected:
+                  return total
+              with db:
+                  for (key,) in selected:
+                      cursor = db.execute("""
+                          UPDATE orders
+                          SET delivery_tier = CASE WHEN expedited THEN 'express' ELSE 'standard' END
+                          WHERE id = ? AND delivery_tier IS NULL
+                      """, (key,))
+                      total += cursor.rowcount
+              offset += batch_size
+    solution: |
+      import sqlite3
+
+      def repair_all(db: sqlite3.Connection, batch_size: int) -> int:
+          if batch_size <= 0:
+              raise ValueError("batch_size must be positive")
+          total = 0
+          while True:
+              selected = db.execute("""
+                  SELECT id FROM orders WHERE delivery_tier IS NULL
+                  ORDER BY id LIMIT ?
+              """, (batch_size,)).fetchall()
+              if not selected:
+                  return total
+              with db:
+                  for (key,) in selected:
+                      cursor = db.execute("""
+                          UPDATE orders
+                          SET delivery_tier = CASE WHEN expedited THEN 'express' ELSE 'standard' END
+                          WHERE id = ? AND delivery_tier IS NULL
+                      """, (key,))
+                      total += cursor.rowcount
+    tests: |
+      def fixture() -> sqlite3.Connection:
+          db = sqlite3.connect(":memory:")
+          db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, expedited INTEGER NOT NULL, delivery_tier TEXT)")
+          db.executemany("INSERT INTO orders VALUES (?, ?, ?)", [
+              (1, 0, None), (3, 1, None), (4, 0, None), (8, 1, None),
+              (10, 0, 'pickup'), (20, 1, None)
+          ])
+          db.commit()
+          return db
+
+      def test_every_missing_row_is_repaired() -> None:
+          db = fixture()
+          try:
+              assert repair_all(db, 2) == 5
+              assert db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall() == [
+                  (1, 'standard'), (3, 'express'), (4, 'standard'),
+                  (8, 'express'), (10, 'pickup'), (20, 'express')
+              ]
+              assert not db.in_transaction
+          finally:
+              db.close()
+
+      def test_resume_and_repeat() -> None:
+          db = fixture()
+          try:
+              with db:
+                  db.execute("UPDATE orders SET delivery_tier = 'courier' WHERE id = 3")
+              assert repair_all(db, 1) == 4
+              assert repair_all(db, 1) == 0
+              assert db.execute("SELECT delivery_tier FROM orders WHERE id = 3").fetchone() == ('courier',)
+          finally:
+              db.close()
+
+      def test_empty_and_invalid_batch_size() -> None:
+          db = fixture()
+          try:
+              with db:
+                  db.execute("DELETE FROM orders")
+              assert repair_all(db, 3) == 0
+              for invalid_size in (0, -1):
+                  try:
+                      repair_all(db, invalid_size)
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError("nonpositive batch size must be rejected")
+          finally:
+              db.close()
+
+      def test_large_batch_and_all_populated() -> None:
+          db = fixture()
+          try:
+              assert repair_all(db, 100) == 5
+              assert repair_all(db, 100) == 0
+              assert db.execute("SELECT delivery_tier FROM orders WHERE id = 10").fetchone() == ('pickup',)
+          finally:
+              db.close()
+
+      def test_failure_keeps_prior_batch_and_resume_finishes() -> None:
+          db = fixture()
+          try:
+              db.execute("""
+                  CREATE TRIGGER reject_order_8 BEFORE UPDATE ON orders
+                  WHEN NEW.id = 8
+                  BEGIN SELECT RAISE(ABORT, 'simulated failure'); END
+              """)
+              db.commit()
+              try:
+                  repair_all(db, 2)
+              except sqlite3.IntegrityError:
+                  pass
+              else:
+                  raise AssertionError("the failed batch must raise")
+              assert not db.in_transaction
+              # Batch 1 survived; every change in batch 2 rolled back.
+              assert db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall() == [
+                  (1, 'standard'), (3, 'express'), (4, None),
+                  (8, None), (10, 'pickup'), (20, None)
+              ]
+              db.execute("DROP TRIGGER reject_order_8")
+              db.commit()
+              assert repair_all(db, 2) == 3
+              assert repair_all(db, 2) == 0
+              assert db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall() == [
+                  (1, 'standard'), (3, 'express'), (4, 'standard'),
+                  (8, 'express'), (10, 'pickup'), (20, 'express')
+              ]
+          finally:
+              db.close()
+    hints:
+      - "Write down the result of the SELECT after the first batch commits. Are row positions unchanged?"
+      - "Completed rows leave the NULL result set. Incrementing OFFSET skips unfinished rows that moved toward its start."
+      - "Remove OFFSET and always take the first remaining batch, or implement a stable keyset boundary. Retain the NULL guard on UPDATE."
+    explanation: "The fix repeatedly asks for the first unfinished rows instead of using positions in a shrinking result. It favors simple restart behavior; a keyset approach may reduce repeated scanning on a large table."
+
+  - id: audit-the-checkpoint
+    title: Find two holes in the completion claim
+    kind: conceptual
+    bloom: evaluate
+    difficulty: intermediate
+    prompt: |
+      A worker captures MAX(id) = 900, processes all visible keys through 900, and saves its
+      checkpoint before committing the last batch. It then crashes. An older transaction
+      commits a new row with id 17 and a NULL tier. The operator claims that a checkpoint
+      of 900 proves the backfill is finished. Identify the two separate failures and their repairs.
+    hints:
+      - "Does a saved checkpoint prove that its associated database changes committed?"
+      - "Does an upper key boundary prove that no lower key can become visible later?"
+    answer: |
+      First, progress was saved before its batch committed. A restart can skip changes that
+      rolled back. Store checkpoint and batch in one transaction, or commit the batch first
+      and tolerate repetition before an external checkpoint is saved.
+      Second, the high-water mark bounds traversal but does not prevent a late low-key row.
+      Complete writer deployment, install an enforcing guard, run a whole-table NULL check,
+      repair remaining violations, and validate the constraint. Do not equate a cursor with proof.
+    explanation: "Crash ordering and concurrent visibility are different risks. Fixing either one alone leaves the other hole."
+
+  - id: design-the-rollout
+    title: Design a repair that can pause for a day
+    kind: design
+    bloom: create
+    difficulty: advanced
+    prompt: |
+      A busy orders table has 80 million rows and an already-added nullable delivery_tier column.
+      Delivery tier depends on an unchanging purchase flag, and a few recent orders already
+      have explicit pickup values. Old importers still
+      omit the new field. Design a rollout that can pause halfway for a day without breaking
+      reads, discarding progress, or overwriting pickup. Compare a constant default,
+      a maintenance window, and a staged backfill. Include completion evidence and what
+      happens if replica lag rises or application code is rolled back.
+    hints:
+      - "Separate the writer inventory, the historical mapping, and the transaction boundaries."
+      - "Specify how every update to an unfinished row can satisfy an early NOT VALID guard."
+      - "A pause should leave committed batches intact; completion needs both truthful data and an enforcing rule."
+    answer: |
+      Reject a universal constant default because purchase flags differ. A maintenance
+      window could simplify execution only if its measured interruption is acceptable;
+      a busy 80-million-row table favors a staged rollout after rehearsal.
+
+      Confirm the nullable column's schema change has committed. Keep readers compatible with NULL. Inventory and
+      update the application, importers, and scheduled jobs so inserts supply the tier and
+      updates repair missing tiers. Retire old writer processes before installing the
+      NOT VALID non-null check; if update compatibility is not ready, defer the guard and
+      plan a cleanup pass after installing it.
+
+      Process bounded key ranges using a deterministic mapping and an UPDATE-level IS NULL
+      guard. Preserve pickup values. Commit each batch, persist checkpoints with the batch
+      when possible, and allow repeated ranges after uncertain commits. Use short lock
+      waits and measured statement limits. Slow or pause on rising replica lag, application
+      latency, or cleanup pressure. During a day-long pause, readers still tolerate missing
+      values and compatible writers keep supplying correct ones.
+
+      Confirm the historical mapping, search globally for remaining NULLs, repair exceptions,
+      validate the check, then set NOT NULL while the proof remains present. Drop the redundant
+      check afterward. Review final schema and committed progress. Keep application rollback
+      versions compatible with the current guard; do not blindly run an old importer or drop
+      the populated column. A failed worker is paused and resumed, not reversed by deleting data.
+    rubric:
+      - "Rejects a false universal historical default and compares all three approaches."
+      - "Inventories insert and update paths, including importers, and handles legacy-row updates under the guard."
+      - "Uses deterministic NULL-guarded batches with independent commits and crash-safe checkpoint ordering."
+      - "Preserves pickup values and maintains reader compatibility throughout a long pause."
+      - "Defines monitoring, throttling or pause conditions, and compatible application rollback."
+      - "Requires a global completeness check and successful validation before final NOT NULL enforcement."
+    explanation: "The plan must show what readers and writers see during repair, how a failed batch resumes, and how the team proves the final rule holds."

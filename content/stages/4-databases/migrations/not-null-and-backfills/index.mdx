@@ -1,0 +1,731 @@
+---
+id: s4/migrations/not-null-and-backfills
+code: "4.20.05"
+title: "Safe migrations I: adding NOT NULL columns to big tables, and backfills"
+description: "Add a required column without a long blocking scan, backfill historical rows in restartable batches, and prove that the migration is finished."
+stage: 4
+module: migrations
+slug: not-null-and-backfills
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-15
+syllabusItems: [S4-M03-I019-01, S4-M03-I019-02]
+prerequisites: [s4/migrations/django-migrations]
+related: [s4/migrations/data-migrations]
+usedLater: [s4/migrations/expand-contract]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [postgresql, migrations, not-null, backfills, locking, batching]
+objectives:
+  - "Distinguish a default for future inserts from a repair of historical rows."
+  - "Order schema changes, writer deployment, backfill, validation, and final enforcement."
+  - "Implement a bounded, repeatable batch that preserves existing application values."
+  - "Diagnose skipped rows, premature validation, and blocking migration transactions."
+  - "Choose between a constant default, a staged backfill, and a maintenance window."
+mastery:
+  recognize:
+    - "Identify the historical-data and concurrent-writer risks in a proposed NOT NULL migration."
+  explain:
+    - "Explain why NOT VALID skips the initial scan but still rejects violating inserts and updates."
+  implement:
+    - "Write and test a batch with a stable key boundary and a destination IS NULL predicate."
+  debug:
+    - "Reproduce an OFFSET omission and replace it with a traversal that cannot skip shrinking results."
+  design:
+    - "Specify writer compatibility, batch commits, completion evidence, and a safe pause point."
+  evaluate:
+    - "Decide whether a constant default represents truthful historical data and justify its locking risk."
+references:
+  - title: "ALTER TABLE"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/sql-altertable.html
+    section: "ALTER COLUMN SET NOT NULL; ADD table_constraint; VALIDATE CONSTRAINT; Notes"
+    version: "PostgreSQL 16"
+    why: "Check the staged CHECK constraint technique, scan avoidance, and exact lock requirements."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Modifying Tables"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/ddl-alter.html
+    section: "5.6.1 Adding a Column; 5.6.5 Changing a Column's Default Value"
+    version: "PostgreSQL 16"
+    why: "Distinguish adding a constant-default column from setting a default on an existing column."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Explicit Locking"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/explicit-locking.html
+    section: "13.3.1 Table-Level Locks; 13.3.2 Row-Level Locks"
+    version: "PostgreSQL 16"
+    why: "Read the lock compatibility table before predicting whether readers and writers can continue."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Transaction Isolation"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/transaction-iso.html
+    section: "13.2.1 Read Committed Isolation Level"
+    version: "PostgreSQL 16"
+    why: "Understand how UPDATE waits for another writer and rechecks its WHERE condition."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "EXPLAIN"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/sql-explain.html
+    section: "Description; ANALYZE option; Notes"
+    version: "PostgreSQL 16"
+    why: "Inspect the batch access path and distinguish planning an UPDATE from executing it."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A customer paid for express shipping last year. Today you add a required `delivery_tier` column, but that old order has no value for it. Adding `NOT NULL`, the rule that rejects missing values, fails until you fill those gaps. Updating millions of orders at once can also make checkout requests wait, so the repair needs small, restartable steps.
+
+## Where it fits
+
+The [previous lesson](/learn/4-databases/migrations/django-migrations/) covered Django's migrations: recorded changes to a database. Here you change the **schema**, the definition of its tables and columns, and repair the old orders. A **writer** is any program that inserts or updates rows. Writers must learn about the new column before it becomes required.
+
+**Expand/contract** means adding a compatible representation before retiring the old one. The [next lesson](/learn/4-databases/migrations/expand-contract/) applies that deployment pattern to broader changes.
+
+<Figure caption="Separate the deployment from the historical repair" alt="A recorded schema change leads to compatible writers, historical repair, and final enforcement.">
+```mermaid alt="Read downward from schema change to writers, repair, and enforcement."
+flowchart TB
+  S["Add nullable column"] -->|deploy| W["Writers supply values"]
+  W -->|repair history| B["Committed batches"]
+  B -->|prove completeness| N["Enforce NOT NULL"]
+```
+<Fragment slot="guide">
+**Components:** boxes are rollout phases. **How information moves:** follow the arrows downward. **What each step means:** add storage, prepare writers, repair history, enforce the rule. **Why this way:** each phase has a safe pause point. **Simplification:** the guard and validation are expanded below.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine adding a required delivery box to a warehouse's order forms. New staff can fill the new box immediately. Old forms still need someone to read the original shipping choice and fill it in. Declaring the box mandatory does not reveal what belongs on those old forms.
+
+The forms are rows. The new box is a column. **NULL** marks an absent value; it differs from an empty string. A **nullable** column allows NULL. A **backfill** fills old records with newly required data. A **constraint** is a rule the database checks, such as `NOT NULL`.
+
+Our orders already record `expedited`: true means express shipping was purchased. The new `delivery_tier` should be `express` or `standard`, unless a newer application has already supplied a deliberate value such as `pickup`. We treat the recorded purchase choice as fixed historical evidence.
+
+This small example uses Python's built-in SQLite database to show the data transition. Python prints SQL NULL as `None`. It does not demonstrate PostgreSQL locking.
+
+```python run title="A new field leaves historical work"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, expedited INTEGER NOT NULL)")
+db.executemany("INSERT INTO orders VALUES (?, ?)", [(1, 0), (2, 1)])
+db.execute("ALTER TABLE orders ADD COLUMN delivery_tier TEXT")
+print(db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall())
+db.execute("""
+    UPDATE orders
+    SET delivery_tier = CASE WHEN expedited THEN 'express' ELSE 'standard' END
+    WHERE delivery_tier IS NULL
+""")
+print(db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall())
+db.close()
+```
+
+```output
+[(1, None), (2, None)]
+[(1, 'standard'), (2, 'express')]
+```
+
+**Execution flow.** Adding the column exposes missing values. The update derives each replacement from that row's purchase choice. A large table needs the same work spread across smaller **transactions**: groups of database changes that succeed or fail together. A **commit** makes a transaction's changes permanent. A **rollback** cancels them.
+
+## Core explanation
+
+### Separate presence, meaning, and timing
+
+Order 2 paid for express shipping. Giving it `standard` would pass `NOT NULL` but describe the purchase incorrectly. An empty string would pass too. `NOT NULL` checks presence; your mapping from old data to new data must establish meaning.
+
+A SQL **CHECK** rejects false, but accepts true or unknown (NULL). Thus `CHECK (delivery_tier IN ('standard', 'express'))` alone permits NULL. The guard deliberately uses `IS NOT NULL`, which is false for a missing tier. The minimal lab tests this distinction. See [Check Constraints](https://www.postgresql.org/docs/16/ddl-constraints.html#DDL-CONSTRAINTS-CHECK-CONSTRAINTS).
+
+Suppose new orders usually start as `standard`. A **default** supplies that value when an insert omits the column. Explicit NULL stays NULL. An INSERT or UPDATE can also request the default by assigning `DEFAULT`.
+
+Adding a new column with a default gives old rows that value. Setting a default on a column that already exists leaves its stored values unchanged. The PostgreSQL lab below runs both cases side by side. See [Modifying Tables](https://www.postgresql.org/docs/16/ddl-alter.html).
+
+| Situation | Tempting mistake | Better action |
+|---|---|---|
+| Old rows lack a value | Set a default and assume history is repaired | Inspect and backfill the old NULLs |
+| Value depends on each purchase | Use one placeholder everywhere | Derive it from trusted purchase data |
+| Writers still omit the field | Finish the repair and hope it stays finished | Fix every writer before relying on completeness |
+| Application already supplied a value | Update every row in the range | Update only where the destination is NULL |
+| Table has millions of rows | Put the entire repair in one transaction | Commit a bounded batch at a time |
+
+For a new `reviewed` flag, every old order might truthfully start as false. PostgreSQL 16 can add that constant default without rewriting each old row. A **table rewrite** replaces the stored table contents. A **scan** reads rows to inspect them. Avoiding a rewrite can save substantial work.
+
+<Callout type="deeper" title="Changing defaults">
+A **volatile** expression can return a different result on each call. Adding a column with the volatile default `clock_timestamp()` rewrites old rows. The constant-default shortcut does not apply to it. Check the expression before estimating the work. See [Adding a Column](https://www.postgresql.org/docs/16/ddl-alter.html#DDL-ALTER-ADDING-A-COLUMN).
+</Callout>
+
+A checkout transaction may still be using the table when the migration starts. The schema change must wait for a conflicting **lock**, which prevents incompatible operations from running together. Even a fast column addition needs a lock. Choose truthful data first, then check how long the schema change can wait.
+
+### A sequence with explicit gates
+
+For our populated PostgreSQL 16 orders table:
+
+1. **Add the column as nullable.** Commit this schema change promptly. Readers must tolerate missing values during the transition.
+2. **Deploy compatible writers.** Inserts provide the new value. Updates to a legacy row also fill its missing value. Include importers, scheduled jobs, and old application processes.
+3. **Install the guard.** Here a **guard** means a temporary database check: `CHECK (delivery_tier IS NOT NULL) NOT VALID`. It rejects violating writes without first scanning old rows. All writers must be ready to satisfy it.
+4. **Backfill in committed batches.** Preserve values already written by the application. Record progress and make retries safe.
+5. **Validate the guard.** **Validation** scans old rows to confirm that they satisfy the check. Once the backfill finishes, run `VALIDATE CONSTRAINT` in its own transaction.
+6. **Set the column's `NOT NULL` flag.** Keep the validated check through that command, then remove the redundant check in a separate statement.
+
+An old order still has a NULL tier. A support worker changes only its note. With this guard installed, that update fails: the resulting row still violates the check. In PostgreSQL 16, `NOT VALID` skips the first historical scan but enforces subsequent inserts and updates. See [ALTER TABLE](https://www.postgresql.org/docs/16/sql-altertable.html).
+
+<Callout type="deeper" title="Unready writers">
+Delay the guard if updates cannot fill legacy NULLs. Do most of the backfill, deploy the repair behavior, then install the guard and clean up remaining gaps. Finish with validation. A NULL count taken before the guard is installed is only a snapshot: an old writer can create another gap afterward. This sequence covers an ordinary table; partitioned and inherited tables need their own lock review.
+</Callout>
+
+### What a batch promises
+
+Repair orders 1 and 2, then commit. That is one **batch**: a limited piece of work committed as a unit. Run it again and both tiers stay unchanged. This is **idempotence**: repeating the work has the same final effect as doing it once.
+
+The condition `delivery_tier IS NULL` selects only gaps. SQL calls a condition like this a **predicate**. Our mapping is **deterministic**: the same purchase flag always produces the same tier. Together, the mapping and predicate make retries safe and preserve values the application already supplied.
+
+Suppose the first batch examines IDs through 100. Start the next batch after 100, even if some IDs are missing. This is **keyset traversal**: resume after a stable key. The **primary key**, `id`, uniquely identifies each row. Keep it unchanged during the repair.
+
+SQL's `OFFSET` skips a number of result rows instead. That is dangerous when completed rows disappear from the result. If the largest ID at startup is 900, you can use 900 as a **high-water mark**, the upper boundary for this pass. A **checkpoint** records committed progress so a restarted worker knows where to resume.
+
+Select a limited number of ordered keys, update through the last key, and commit the data and checkpoint together. Advance through the last *examined* key even when no rows needed changes. Otherwise a repaired range could leave the worker stuck. The PostgreSQL lab uses fixed intervals: IDs 1–2, then 3–5. Missing IDs make those batches smaller; a numeric interval bounds row count only because this key is a unique integer.
+
+Suppose you save checkpoint 100 and crash before committing those rows. A restart begins after 100 and skips unfinished work. Save the checkpoint in the batch transaction when possible. If it lives elsewhere, commit first and save progress second. A crash between those steps repeats safe work instead of skipping it.
+
+<Callout type="deeper" title="Late rows and uncertain commits">
+A transaction can reserve ID 17, wait, and commit after your worker has passed 17. A high-water mark does not prevent this. Control writers, install the guard, and search the whole table for remaining NULLs before validation.
+
+A lost commit response leaves you unsure whether the batch committed. Replay the idempotent batch. If a batch also sends messages or increments counters, design separate retry protection for those effects.
+</Callout>
+
+## Diagrams and flows
+
+Take order 2: its ID identifies it, `expedited = true` records the purchase, and `delivery_tier = express` records the new value. The **entity diagram** below lists those fields for an order.
+
+<Figure caption="The old purchase fact and the new required value" alt="An order entity contains its primary key, historical expedited flag, and new delivery tier.">
+```mermaid alt="One order entity shows the source and destination columns."
+erDiagram
+  ORDERS {
+    bigint id PK "stable traversal key"
+    boolean expedited "historical purchase choice"
+    text delivery_tier "nullable during repair"
+  }
+```
+<Fragment slot="guide">
+**Components:** the three order fields. **How information moves:** the purchase flag determines a missing tier. **What each step means:** locate by ID, read the flag, fill the gap. **Why this way:** one entity shows that no join is needed. **Simplification:** unrelated order fields are omitted.
+</Fragment>
+</Figure>
+
+To find IDs 4–6, the database can use an **index**, a lookup structure that points to table rows. A **B-tree** keeps ordered keys in a branching index. Follow the right branch below to reach those IDs.
+
+<Figure caption="A simplified B-tree locates the next key range" alt="A root splits keys into two leaf groups, whose entries point to order rows.">
+```mermaid alt="A B-tree root routes a range lookup through leaves to table rows."
+flowchart TB
+  R["Root: separator 4"] -->|keys below 4| L["Leaf: 1, 2, 3"]
+  R -->|keys from 4| H["Leaf: 4, 5, 6"]
+  L -->|row locations| A[("Orders 1, 2, 3")]
+  H -->|row locations| B[("Orders 4, 5, 6")]
+```
+<Fragment slot="guide">
+**Components:** root, leaves, and table rows. **How information moves:** follow the right branch for IDs 4–6. **What each step means:** narrow keys, then fetch rows. **Why this way:** the key index cannot tell us which tiers are NULL. **Simplification:** disk pages and leaf links are omitted.
+</Fragment>
+</Figure>
+
+A **query plan** lists the steps the database chooses to execute a statement. An index scan finds candidates through the index. A sequential scan reads the table directly. The drawing below shows one possible plan; the lab's EXPLAIN command prints the plan its database actually chooses.
+
+<Figure caption="One possible batch query plan, drawn as a tree" alt="An Update node receives candidate rows from an Index Scan that reads index entries and table rows.">
+```mermaid alt="Read the possible execution tree upward from table and index to Index Scan and Update."
+flowchart TB
+  I["Primary-key B-tree"] -->|range entries| S["Index Scan: test NULL"]
+  H[("Table row versions")] -->|row values| S
+  S -->|matching rows| U["Update delivery_tier"]
+```
+<Fragment slot="guide">
+**Components:** storage, scan, and update. **How information moves:** candidate rows flow upward. **What each step means:** find keys, test NULL, write matches. **Why this way:** it separates locating from changing rows. **Simplification:** this is one possible plan; the captured lab plan uses a bitmap scan instead.
+</Fragment>
+</Figure>
+
+<Figure caption="Two transactions reach the same order" alt="An application writes pickup while a backfill waits, then the backfill rechecks NULL and skips the row after the application commits.">
+```mermaid alt="Time flows downward as an application transaction commits before a waiting backfill rechecks its condition."
+sequenceDiagram
+  participant A as Application
+  participant D as PostgreSQL
+  participant B as Backfill
+  A->>D: BEGIN, write pickup to order 2
+  B->>D: UPDATE order 2 WHERE tier IS NULL
+  D-->>B: Wait for the row's writer
+  A->>D: COMMIT
+  D->>D: Recheck tier IS NULL on updated row
+  D-->>B: Zero matching rows, preserve pickup
+  B->>D: COMMIT
+```
+<Fragment slot="guide">
+**Components:** two clients and PostgreSQL. **How information moves:** time flows downward. **What each step means:** application writes, backfill waits, application commits, backfill rechecks. **Why this way:** the recheck explains why pickup survives. **Simplification:** this assumes Read Committed and a successful application commit; timings are not measured.
+</Fragment>
+</Figure>
+
+The application writes `pickup` before the backfill gets its turn. After waiting, the backfill checks `delivery_tier IS NULL` again and leaves `pickup` alone. Keep that predicate on the UPDATE itself, even if an earlier SELECT found a gap.
+
+An **isolation level** controls which concurrent changes a transaction can see. At PostgreSQL's default, **Read Committed**, each statement starts with committed data plus its own transaction's changes. A waiting UPDATE rechecks its condition against the competing writer's committed row. See [Transaction Isolation](https://www.postgresql.org/docs/16/transaction-iso.html).
+
+Other isolation levels can require retrying the transaction after a concurrent update.
+
+## Code laboratory
+
+The Python outputs were produced with CPython 3.13.1 and SQLite 3.45.3, and matched Pyodide's CPython 3.14.2 with SQLite 3.39.0 in Node. Cells and exercise solutions pass mypy 2.4.1 with `--strict`. SQLite tests the data algorithm. The PostgreSQL lab ran with psql 16.14 against embedded PostgreSQL 16.3; its limits are stated below.
+
+### Minimal: distinguish unknown from false
+
+Predict whether this CHECK rejects NULL, and whether either query finds that row. SQLite and PostgreSQL share these NULL rules.
+
+```python run title="A value check does not require presence"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("""CREATE TABLE orders (
+    delivery_tier TEXT CHECK (delivery_tier IN ('standard', 'express'))
+)""")
+db.execute("INSERT INTO orders VALUES (NULL)")
+print("equals NULL:", db.execute(
+    "SELECT COUNT(*) FROM orders WHERE delivery_tier = NULL"
+).fetchone()[0])
+print("IS NULL:", db.execute(
+    "SELECT COUNT(*) FROM orders WHERE delivery_tier IS NULL"
+).fetchone()[0])
+db.close()
+```
+
+```output
+equals NULL: 0
+IS NULL: 1
+```
+
+**Common mistake.** Equality with NULL yields unknown. WHERE selects only true; CHECK rejects only false. Use `IS NULL` to find gaps and `IS NOT NULL` to reject them.
+
+### Intermediate: repeat a bounded repair
+
+This self-contained example always takes the first two remaining missing rows. It never advances an OFFSET into a result set that it is changing.
+
+```python run title="Commit one batch at a time"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("""CREATE TABLE orders (
+    id INTEGER PRIMARY KEY, expedited INTEGER NOT NULL, delivery_tier TEXT
+)""")
+db.executemany("INSERT INTO orders VALUES (?, ?, ?)", [
+    (1, 0, None), (2, 1, None), (3, 0, "pickup"), (4, 1, None)
+])
+db.commit()
+
+def batch(connection: sqlite3.Connection) -> int:
+    with connection:
+        cursor = connection.execute("""
+            UPDATE orders
+            SET delivery_tier = CASE WHEN expedited THEN 'express' ELSE 'standard' END
+            WHERE delivery_tier IS NULL AND id IN (
+                SELECT id FROM orders WHERE delivery_tier IS NULL ORDER BY id LIMIT 2
+            )
+        """)
+    return cursor.rowcount
+
+for _ in range(3):
+    print("changed:", batch(db))
+print(db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall())
+db.close()
+```
+
+```output
+changed: 2
+changed: 1
+changed: 0
+[(1, 'standard'), (2, 'express'), (3, 'pickup'), (4, 'express')]
+```
+
+**Execution flow.** The first call fills orders 1 and 2. The second fills order 4. The third changes nothing. Order 3 keeps `pickup` because the outer NULL predicate excludes it. With these connection settings, `with connection` commits the batch on success and rolls it back on failure.
+
+<Callout type="deeper" title="Python transaction settings">
+These examples use Python 3.13's default sqlite3 transaction mode. The connection context manager commits or rolls back an open transaction; it does not open one itself or close the connection. The UPDATE starts the transaction here. Commit the fixture first, keep unrelated work out of the connection, and call `close()` when finished. See the [sqlite3 connection context manager](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager).
+</Callout>
+
+<Figure caption="State after each committed batch and retry" alt="Four tables show delivery tiers before repair, after each batch, and after a harmless retry.">
+<Stepper title="State after each committed batch">
+<Step title="Before the first batch">
+
+| Order | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Tier | NULL | NULL | pickup | NULL |
+
+Predict which two rows the first call will change before pressing Next.
+</Step>
+<Step title="After batch 1">
+
+| Order | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Tier | standard | express | pickup | NULL |
+
+Orders 1 and 2 changed; order 3 keeps the application's value. Predict the next changed ID before pressing Next.
+</Step>
+<Step title="After batch 2">
+
+| Order | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Tier | standard | express | pickup | express |
+
+Only order 4 changes. Every row now has a value. Predict the retry count before pressing Next.
+</Step>
+<Step title="After retry">
+
+| Order | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Tier | standard | express | pickup | express |
+
+Zero rows change. The state table remains identical, which is the intended retry behavior.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components:** IDs and tiers after each commit. **How information moves:** advance one batch at a time. **What each step means:** fill two gaps, fill the last gap, then change nothing. **Why this way:** unchanged pickup and retry states show preservation. **Simplification:** no concurrent writers appear.
+</Fragment>
+</Figure>
+
+**Alternative implementation.** Always taking the first missing rows makes restart simple. On a large table, finding that batch may repeatedly scan already completed rows. Keyset traversal advances through the primary key instead. Compare the plans before choosing a worker strategy.
+
+<Callout type="deeper" title="Indexing unfinished rows">
+A **partial index** contains only rows matching a predicate. An index limited to missing tiers may help the worker find its next batch. It also costs storage and work to build and maintain. Check the actual plan and index-build locking before adding one. See [Partial Indexes](https://www.postgresql.org/docs/16/indexes-partial.html).
+</Callout>
+
+### Advanced: run the PostgreSQL constraint lifecycle
+
+The adjacent lesson file `postgres-lab.sql` is a complete script for **psql**, PostgreSQL's command-line client. Run it from the repository root with your connection settings pointing to a disposable PostgreSQL 16 database. The script creates **temporary tables**, visible only to this connection. They disappear when the session ends, so you can rerun it in a fresh session.
+
+Your PostgreSQL server must already be running. Set `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER` for that database using your local setup. These environment variables select the server, port, database, and login role. The command below uses those settings; it does not create a server or database.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -A -t -q -f content/stages/4-databases/migrations/not-null-and-backfills/postgres-lab.sql
+```
+
+```text title="Captured psql output, PostgreSQL 16.3; final plan may vary"
+direct NOT NULL rejected
+guard validated|f
+guard checks passed
+first batch|2
+retry|0
+second batch|2
+remaining NULLs|0
+guard validated|t
+final checks passed
+1|standard
+2|express
+3|standard
+4|express
+5|pickup
+column not null|t
+value check allowed NULL|1
+1|queued
+1|<NULL>
+2|new
+3|<NULL>
+1|new
+2|new
+3|<NULL>
+Update on migration_orders
+  ->  Bitmap Heap Scan on migration_orders
+        Recheck Cond: ((id > 0) AND (id <= 2))
+        Filter: (delivery_tier IS NULL)
+        ->  Bitmap Index Scan on migration_orders_pkey
+              Index Cond: ((id > 0) AND (id <= 2))
+```
+
+`-X` ignores personal startup configuration. `-v ON_ERROR_STOP=1` stops the script on an unexpected error. `-A` removes column padding, `-t` hides headings and row-count footers, `-q` suppresses command tags, and `-f` reads the named file. See [psql](https://www.postgresql.org/docs/16/app-psql.html). The final plan can vary with the PostgreSQL version, statistics, and planner settings.
+
+The script runs the lifecycle in separate transactions. Assertions prove that direct `SET NOT NULL` fails before repair, and that the guard rejects both a NULL insert and an unrelated update to an unfinished row. Validation also fails before repair. Unexpected success raises an exception instead of silently passing.
+
+The batches change two rows, then zero on retry, then two more. The whole-table NULL count is zero. Final assertions check the mapping, preservation of `pickup`, and rejection of NULL after removing the temporary guard.
+
+In the labeled output, `t` means true and `f` means false. The **catalog**, PostgreSQL's stored object metadata, records validation and nullability separately. A value-list CHECK still accepts NULL. The defaults table shows row 1 retaining NULL after SET DEFAULT, row 2 receiving `new` by omission, and row 3 inserting NULL explicitly. Only UPDATE to DEFAULT changes row 1.
+
+<Callout type="deeper" title="Verification scope">
+This output was captured from the shown psql command through a local protocol adapter to [PGlite](https://pglite.dev/docs/) 0.2.0, an embedded PostgreSQL 16.3 runtime. The native PostgreSQL 16.14 installation could not initialize a disposable cluster because host shared-memory resources were exhausted. All SQL statements and assertions ran in the embedded engine. Multi-session locking, replication load, and production throughput were not measured; the locking explanation was checked against PostgreSQL 16's documentation.
+</Callout>
+
+### Real world: make the phases independently operable
+
+The script compresses deployments into one session for learning. A production rollout separates the schema migrations from the long-running worker. Do not copy its temporary-table setup into a production migration or wrap the entire file in one transaction.
+
+The lab gives each repair batch a one-second lock wait limit and a five-second statement limit. `SET LOCAL` keeps a setting only until the transaction ends. `lock_timeout` limits each attempt to acquire a lock; `statement_timeout` limits a statement's total duration. Choose production values from acceptable request delays and measured batch times. See [Client Connection Defaults](https://www.postgresql.org/docs/16/runtime-config-client.html).
+
+After a timeout, roll back that batch before trying again. Retry the same range after a delay; do not advance its checkpoint. Stop or slow the worker when application latency or database load exceeds your agreed limits. Report committed rows and the checkpoint separately: neither an attempted row count nor the largest attempted key proves completion.
+
+A production symptom is a worker reporting progress beyond rows it never committed. This single-worker SQLite example persists the checkpoint in the batch transaction. An injected failure occurs after both writes; the restart reads the old checkpoint and repeats that range. The fixed high-water mark is 7, and all IDs are positive.
+
+```python run title="Commit data and progress together"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, expedited INTEGER NOT NULL, delivery_tier TEXT);
+    INSERT INTO orders VALUES (1, 0, NULL), (3, 0, 'pickup'), (7, 1, NULL);
+    CREATE TABLE progress (job TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
+    INSERT INTO progress VALUES ('tiers', 0);
+""")
+
+def advance(connection: sqlite3.Connection, fail: bool = False) -> int:
+    with connection:
+        last_id = connection.execute(
+            "SELECT last_id FROM progress WHERE job = 'tiers'"
+        ).fetchone()[0]
+        keys = connection.execute("""
+            SELECT id FROM orders WHERE id > ? AND id <= 7 ORDER BY id LIMIT 2
+        """, (last_id,)).fetchall()
+        if not keys:
+            return 0
+        upper = keys[-1][0]
+        connection.execute("""
+            UPDATE orders
+            SET delivery_tier = CASE WHEN expedited THEN 'express' ELSE 'standard' END
+            WHERE id > ? AND id <= ? AND delivery_tier IS NULL
+        """, (last_id, upper))
+        connection.execute(
+            "UPDATE progress SET last_id = ? WHERE job = 'tiers'", (upper,)
+        )
+        if fail:
+            raise RuntimeError("simulated worker failure")
+    return len(keys)
+
+try:
+    advance(db, fail=True)
+except RuntimeError:
+    print("rolled back:", db.execute("SELECT last_id FROM progress").fetchone()[0])
+print("missing:", db.execute(
+    "SELECT COUNT(*) FROM orders WHERE delivery_tier IS NULL"
+).fetchone()[0])
+while advance(db):
+    print("committed through:", db.execute("SELECT last_id FROM progress").fetchone()[0])
+print(db.execute("SELECT id, delivery_tier FROM orders ORDER BY id").fetchall())
+print("retry examined:", advance(db))
+db.close()
+```
+
+```output
+rolled back: 0
+missing: 2
+committed through: 3
+committed through: 7
+[(1, 'standard'), (3, 'pickup'), (7, 'express')]
+retry examined: 0
+```
+
+**Execution flow.** The function returns examined keys, not changed rows, so populated ranges still advance. This tests rollback and restart logic, not process-crash durability. Multiple workers need coordinated ownership of progress; this example assumes one worker. Global validation remains necessary for late rows.
+
+### Debugging demonstration: a shrinking OFFSET
+
+The following in-memory model isolates a database pagination bug. It intentionally keeps the faulty algorithm so you can inspect the symptom.
+
+```python run title="Why OFFSET skips unfinished rows"
+pending = [1, 2, 3, 4, 5, 6]
+offset = 0
+visited: list[int] = []
+while True:
+    selected = pending[offset:offset + 2]
+    if not selected:
+        break
+    visited.extend(selected)
+    pending = [key for key in pending if key not in selected]
+    offset += 2
+print("visited:", visited)
+print("still missing:", pending)
+```
+
+```output
+visited: [1, 2, 5, 6]
+still missing: [3, 4]
+```
+
+Debug it in four steps. First, inspect the remaining NULLs instead of trusting the worker's exit status. Second, log the keys selected by two consecutive batches. Third, compare the result set before and after the first commit: completed rows disappear, so position two now refers to a different key. Finally, use a stable key boundary or repeatedly select the first remaining batch, then rerun the completion query.
+
+## Mental model
+
+> Close the source of new gaps, repair the old gaps, then prove there are none.
+
+Writers control incoming data, the backfill repairs history, and the constraint turns the final condition into an ongoing database promise.
+
+<Callout type="deeper" title="Model limits">
+These phases explain who fills and prevents gaps. They do not promise zero waiting. Installing the guard still needs a strong table lock, and updates to old rows must satisfy it.
+</Callout>
+
+## How it works underneath
+
+### Why transaction boundaries matter
+
+Suppose one transaction adds the column, repairs every old order, and commits two hours later. The column addition's lock remains held throughout that work. In PostgreSQL 16, adding this column and installing the check need `ACCESS EXCLUSIVE`, a table lock that conflicts even with ordinary reads. Commit those schema changes promptly. See [Explicit Locking](https://www.postgresql.org/docs/16/explicit-locking.html).
+
+Validation uses `SHARE UPDATE EXCLUSIVE`, a lock mode that allows ordinary reads and writes. After validation, `SET NOT NULL` uses the valid check as proof and skips another scan. It still needs `ACCESS EXCLUSIVE`. Keep the check until that statement finishes, then drop it separately. See [ALTER TABLE](https://www.postgresql.org/docs/16/sql-altertable.html).
+
+<Callout type="deeper" title="Lock lifetime">
+Locks normally last until the transaction ends. Rolling back to a **savepoint**, a named point inside the transaction, can release locks acquired after that point. Validation also conflicts with some maintenance and schema operations, including another validation on the same table. Allowing ordinary writes does not mean every operation can run alongside it.
+</Callout>
+
+The lab reads two catalog flags. `pg_constraint.convalidated` records historical proof; `pg_attribute.attnotnull` records the column rule. This excerpt shows their transitions:
+
+```text title="Catalog output excerpt, PostgreSQL 16.3"
+guard validated|f
+guard validated|t
+column not null|t
+```
+
+The first flag is false while new writes are already checked. Validation establishes proof without changing stored tiers. Final enforcement changes the column flag. These catalog details and lock modes are checked for PostgreSQL 16; other major versions can differ.
+
+### Why small transactions help without making the work free
+
+**MVCC**, multiversion concurrency control, keeps row versions so readers and writers can coexist. An UPDATE creates a new row version; old versions need eventual reclamation. PostgreSQL's [storage documentation](https://www.postgresql.org/docs/16/storage-hot.html) explains why updates can also require new index entries.
+
+On ordinary durable tables, changes produce **WAL**, the [write-ahead log](https://www.postgresql.org/docs/16/wal-intro.html) used for recovery and replication. A **replica** is another database server following changes from the primary server. **Replication lag** measures how far behind it is. A backfill can pressure storage, cleanup, and replicas even when requests rarely wait on locks. The temporary-table lab does not reproduce those costs.
+
+Batch commits limit the duration of held row locks and the amount of work lost on failure. They do not eliminate the total number of rows to transform. Pauses between batches reduce the average load at the cost of a longer rollout. Measure both changed rows and examined rows: a batch that updates ten rows can still scan millions.
+
+## Misconceptions
+
+### "A default fixes every old NULL."
+
+Setting a default on an existing column leaves stored NULLs alone. It supplies omitted insert values or an explicit assignment to DEFAULT in an INSERT or UPDATE. Adding a new column with a default is a different operation.
+
+### "NOT VALID means the check is switched off."
+
+It postpones the historical scan. New inserts and updates must satisfy the check, including updates to unrelated columns of an unfinished row.
+
+### "One transaction is safer because everything is atomic."
+
+**Atomic** means all changes in that transaction commit or none do. For a huge repair, that promise can hold locks too long and make restart expensive. Atomic batches plus an explicit incomplete state give you smaller failure units.
+
+### "Zero rows updated means the whole migration is done."
+
+It may mean only that this range contains no missing values. A skipped range, a late writer, or a stale checkpoint can leave work elsewhere. Search the entire table and validate the database constraint.
+
+### "A short ALTER TABLE cannot cause an outage."
+
+It may wait to acquire a conflicting lock, and later requests can queue behind it even before it acquires that lock. Keep the transaction short and give lock acquisition a bounded wait.
+
+<Callout type="still-confused" title="Use two separate ledgers">
+Write one ledger for historical gaps and another for incompatible writers. For example: IDs 1 and 2 are missing tiers; the importer omits tiers. Backfilling both IDs clears the first ledger, but one import creates a new gap. Update the importer, install the guard, repair remaining gaps, then validate. Both ledgers must be empty.
+</Callout>
+
+## In practice
+
+Check several old express purchases against their receipts before writing the worker. Agree that the purchase flag is trustworthy and fixed. Record missing or ambiguous source data for investigation. A placeholder that makes validation pass can still charge or ship incorrectly.
+
+<Callout type="deeper" title="Changing source data">
+Our purchase flag never changes. If your source can change during repair, decide which moment's value the new field should represent. You may need to coordinate source updates with the backfill. The NULL predicate protects populated destinations; it does not decide which source value is correct.
+</Callout>
+
+Choose a conservative batch size, measure duration, then adjust. Watch application latency, lock waits, storage growth, cleanup progress, and replica lag. Pause on worsening symptoms. Plan sufficient free storage for row versions and WAL rather than assuming a small new column means a small migration.
+
+Use an ordinary application connection with only the needed read and update permissions for the worker. Schema changes need a separately controlled migration role. Keep customer data and connection secrets out of progress logs; ranges, counts, and error categories are usually enough.
+
+The lab's `EXPLAIN (COSTS OFF)` inspects the update strategy without executing the update. **EXPLAIN ANALYZE** actually executes it, even for an UPDATE. Use a disposable fixture when measuring a mutating statement. A tiny fixture verifies behavior, not the production planner's choices or throughput. See [EXPLAIN](https://www.postgresql.org/docs/16/sql-explain.html).
+
+For Django 5.2 projects, review generated SQL and transaction boundaries. Django documents [non-atomic migrations](https://docs.djangoproject.com/en/5.2/howto/writing-migrations/#non-atomic-migrations), which allow separate batch transactions instead of one migration-wide transaction. Keep a huge repair separate from the schema change. When using database-specific SQL, keep [Django's recorded model state](https://docs.djangoproject.com/en/5.2/ref/migration-operations/#django.db.migrations.operations.RunSQL) consistent with the final column definition. Rehearse deployment and application rollback on a representative test database.
+
+A safe pause leaves the new nullable field in place and preserves committed data. Rolling back application code is safe only if that version obeys the current guard. Do not automatically drop a populated column as the worker's rollback procedure. Removing a restriction and discarding recorded data are different decisions.
+
+**When not to build a batch system.** A small table during an acceptable maintenance window may need only a simple transactional change. If every historical row truthfully shares one value, investigate a constant default. The purpose of staging is to control a demonstrated compatibility or operational risk, not to maximize the number of migrations.
+
+## Design perspective
+
+| Approach | Best fit | Main cost | Evidence needed |
+|---|---|---|---|
+| Constant default plus required column | One truthful value for all old rows | Strong lock, potentially delayed by other work | Correct meaning and rehearsed schema change |
+| Nullable column plus batched repair | Values differ across a busy large table | Worker operation, intermediate states, cleanup | Writer compatibility, complete mapping, validation |
+| Maintenance-window migration | Small table or accepted downtime | Planned interruption | Measured duration and recovery plan |
+
+<Figure caption="Choose the smallest migration that meets the data and availability requirements" alt="A decision flow chooses a constant default, a maintenance window, or staged backfill.">
+```mermaid alt="Follow the yes or no answers to a migration approach."
+flowchart TB
+  U{"One truthful historical value?"} -->|yes| C["Rehearse adding a default"]
+  U -->|no| W{"Small table and acceptable downtime?"}
+  W -->|yes| M["Use a measured maintenance window"]
+  W -->|no| B["Deploy writers and batch repair"]
+```
+<Fragment slot="guide">
+**Components:** two questions and three choices. **How information moves:** follow yes/no edges downward. **What each step means:** decide meaning before availability. **Why this way:** performance cannot justify false data. **Simplification:** every leaf still needs lock and duration checks.
+</Fragment>
+</Figure>
+
+For the default or maintenance-window leaves, revisit [recorded schema migrations](/learn/4-databases/migrations/django-migrations/). For the staged leaf, continue to [expand/contract deployments](/learn/4-databases/migrations/expand-contract/).
+
+During a pause, order 1 might have `standard` while order 4 still has NULL. Readers must handle both. In exchange, the team can stop the repair without undoing completed batches. Document this temporary state so the next feature does not assume every order already has a tier.
+
+<Callout type="design" title="The review question">
+"If this worker stops halfway through and an old writer runs once more, which rule still holds, which rows remain unfinished, and what lets us resume without overwriting newer values?"
+</Callout>
+
+## Exercises
+
+Start with the ordering problem, then test the worker and diagnose omissions. The Python exercises use small in-memory databases so the correctness checks do not need PostgreSQL infrastructure.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to retain
+
+Backfill means repairing historical rows; validation means checking that a rule already holds. Idempotence makes retries safe, while a checkpoint records committed progress. These are separate properties: saving the last ID does not prevent an update from overwriting valid data.
+
+| Syntax | Purpose |
+|---|---|
+| `IS NULL` | Test whether a value is absent |
+| `CHECK (delivery_tier IS NOT NULL) NOT VALID` | Enforce writes while deferring the historical check |
+| `VALIDATE CONSTRAINT` | Prove that the historical rows satisfy the guard |
+| `ALTER COLUMN delivery_tier SET NOT NULL` | Mark the column as required |
+| `SET LOCAL lock_timeout` | Bound lock waiting within the current transaction |
+| `WHERE id > last_id AND id <= upper_id` | Describe a stable traversal interval |
+
+**Interview practice.** Explain why a zero-NULL count without writer control is insufficient. Then explain why validation can allow writes while a direct unproven `SET NOT NULL` can require a scan under a stronger lock. Finally, describe the crash between a batch commit and a separate checkpoint save.
+
+**Connection to earlier work.** A backfill is a [data migration](/learn/4-databases/migrations/data-migrations/) whose operational requirements become visible at scale. Its transaction boundary is part of the design, not just a framework setting.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the versioned references to check the exact server you operate. The diagrams and exercises are original teaching models; they do not substitute for measuring the access plan and lock behavior of your workload.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain when the writer deployment, historical repair, and database validation each become complete.
+- Repair a seeded table in repeatable batches while preserving a preexisting delivery tier.
+- Review a rollout for skipped rows, excessive transaction duration, and a safe pause or restart.
+</Checkpoint>
+
+<MasteryChecklist />

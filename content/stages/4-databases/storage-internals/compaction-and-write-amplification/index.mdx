@@ -1,0 +1,736 @@
+---
+id: s4/storage-internals/compaction-and-write-amplification
+code: "4.22.05"
+title: "Compaction and write amplification"
+description: "Trace an LSM compaction, calculate its write amplification, and choose a policy that preserves reads while fitting a storage budget."
+stage: 4
+module: storage-internals
+slug: compaction-and-write-amplification
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I001-01, S4-M10-I001-02]
+prerequisites: [s4/storage-internals/lsm-memtables-sstables]
+related: [s4/transactions/mvcc, s4/transactions/vacuum-and-bloat]
+usedLater: [s4/storage-internals/btree-vs-lsm]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [lsm, compaction, write-amplification, tombstones, storage-engines]
+objectives:
+  - "Trace a merge of sorted files and identify which versions and deletion markers must survive."
+  - "Calculate write amplification with an explicit byte boundary and observation window."
+  - "Explain how snapshots and unmerged older values constrain reclamation."
+  - "Compare leveled and tiered compaction against write, read, and space budgets."
+  - "Diagnose an accumulating compaction backlog using an ingest budget."
+mastery:
+  recognize:
+    - "Distinguish a flush, a compaction, compression, and deletion-marker removal."
+  explain:
+    - "Explain why compaction can shrink the live data set while increasing cumulative writes."
+  implement:
+    - "Compute aggregate SST write amplification from logical, flush, and compaction byte counters."
+  debug:
+    - "Repair a compaction model that resurrects deleted values by dropping tombstones too early."
+  design:
+    - "Choose a compaction policy and reserve space for overlapping inputs and outputs."
+  evaluate:
+    - "Reject a throughput estimate that ignores compaction work or uses mismatched counter windows."
+references:
+  - title: "LevelDB implementation notes"
+    author: The LevelDB Authors
+    type: docs
+    url: https://github.com/google/leveldb/blob/1.23/doc/impl.md
+    section: "Sorted tables; Manifest; Compactions; Garbage collection of files"
+    version: "LevelDB 1.23 tag"
+    why: "Connects overlapping key ranges, merge outputs, and the metadata describing the serving files."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the copyright notice, conditions, and disclaimer."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "LevelDB compaction implementation"
+    author: The LevelDB Authors
+    type: repo
+    url: https://github.com/google/leveldb/blob/1.23/db/db_impl.cc
+    section: "DBImpl::DoCompactionWork; smallest_snapshot and deletion-marker drop conditions"
+    version: "LevelDB 1.23 tag"
+    why: "Shows the actual snapshot boundary and the check for older values outside the merge."
+    free: true
+    offline: true
+    license: "BSD-3-Clause; retain the copyright notice, conditions, and disclaimer."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "RocksDB: Leveled Compaction"
+    author: RocksDB contributors
+    type: docs
+    url: https://github.com/meta/rocksdb/wiki/Leveled-Compaction
+    section: "Structure of the files; Compactions"
+    version: "Unversioned wiki, checked 2026-12-15"
+    why: "Illustrates nonoverlapping ranges within levels and merging into overlapping destination files."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "RocksDB: Universal Compaction"
+    author: RocksDB contributors
+    type: docs
+    url: https://github.com/meta/rocksdb/wiki/Universal-Compaction
+    section: "Conceptual Basis"
+    version: "Unversioned wiki, checked 2026-12-15"
+    why: "Explains the tiered family and its trade between rewriting, read work, and space."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "RocksDB: Write Stalls"
+    author: RocksDB contributors
+    type: docs
+    url: https://github.com/meta/rocksdb/wiki/Write-Stalls
+    section: "Causes of Write Stalls; Write Stall Mitigation"
+    version: "Unversioned wiki, checked 2026-12-15"
+    why: "Relates pending flushes, level-zero file accumulation, and compaction debt to foreground delays."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+An application submits 100 megabytes (MB) of updates, yet its database writes 500 MB to storage. Later, writes pause while the database finishes merging files, even though the current data still fits on disk. Compaction explains both the extra writes and why a careless cleanup can make deleted data reappear. One MB is 1,000,000 bytes.
+
+## Where it fits
+
+The [previous lesson](/learn/4-databases/storage-internals/lsm-memtables-sstables/) introduced the **log-structured merge tree (LSM tree)**. Updates collect in a **memtable**, an in-memory write buffer. A **flush** writes that buffer into an **SSTable**, or sorted string table: a file of records ordered by key. These files are **immutable**: once written, their contents stay unchanged. This lesson asks how the growing collection of files stays manageable.
+
+The [next lesson](/learn/4-databases/storage-internals/btree-vs-lsm/) compares this approach with B-tree storage, which organizes data into ordered pages, and introduces Bloom filters, compact tests that can rule out a key's presence in a file.
+
+<Figure caption="From accepting updates to paying for their storage" alt="Memtables and SSTables lead to compaction and byte accounting, which lead to comparing storage engines.">
+
+```mermaid alt="Read downward from creating sorted files to maintaining them and comparing storage engines."
+flowchart TB
+  A["Memtables and SSTables"] -->|produce sorted files| B["Compaction and byte accounting"]
+  B -->|exposes costs| C["B-tree vs LSM choices"]
+```
+
+<Fragment slot="guide">
+**Components:** three lessons. **How information moves:** downward along the arrows. **What each step means:** create files, account for maintenance, compare engines. **Why it is drawn this way:** storage choices build on the cost of maintaining files.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine keeping account changes on sorted paper sheets. Yesterday's sheet says `a = old` and `b = live`. Today's sheet says `a = new` and `b = deleted`. You can answer a question by checking the newest relevant entry, but the pile keeps growing.
+
+You periodically copy the useful entries onto a replacement sheet. You copy `a = new` and can omit `a = old` if nobody needs yesterday's view. You may still need `b = deleted`: another sheet outside this cleanup might say `b = live`.
+
+The sheets correspond to immutable files. Merging their useful entries into replacement files is **compaction**. The crossed-out entry is a **tombstone**, a record saying that a key was deleted. A tombstone is information, even though the application sees an absent value.
+
+Notice the cost: writing the replacement sheet is another write. Keeping fewer sheets can require copying the same surviving account repeatedly. Compaction reduces future search and storage work by spending work now.
+
+For one account with no historical readers, the replacement keeps the latest entry. Here, `None` means deleted; keeping that entry preserves the deletion evidence.
+
+```python run title="one_account.py"
+entries: list[tuple[int, str | None]] = [(1, "live"), (3, None)]
+replacement = [max(entries, key=lambda entry: entry[0])]
+print(replacement)
+```
+
+```output
+[(3, None)]
+```
+
+**Execution flow:** compare update numbers, then copy the newest record, even when it represents deletion.
+
+## Core explanation
+
+### Merge files without changing answers
+
+Before a merge, reading account `a` returns `new`. After the merge, the same read must still return `new` unless an application write changes it.
+
+> Compaction alone must preserve every supported read's answer.
+
+Here, supported reads include latest-value reads and active snapshots. Compare them at the same logical point so concurrent application writes do not confuse the check.
+
+Each example record has a key, a **sequence number** that orders updates, and either a value or a tombstone. Larger sequence numbers mean newer updates. The notation `a@2=new` means key `a`, sequence 2, value `new`. Sequence numbers record order; they do not measure elapsed time.
+
+If `a@1=old` and `a@2=new` exist, the latest read returns `new`. A **snapshot** at sequence 1 still returns `old`. A snapshot fixes the read at one sequence number. It selects the newest version at or before that number. A selected tombstone, or no eligible version, means the key is absent. [Multiversion concurrency control (MVCC)](/learn/4-databases/transactions/mvcc/) uses this idea to let readers keep different historical views.
+
+A **sorted run** is a key-ordered sequence of records that can span several files. Compaction merges selected runs and writes new ones. **Publication** makes the replacement file set available to new reads. **Reclamation** removes obsolete files and frees their space.
+
+A simplified compaction follows these steps:
+
+1. Select input files, including the overlapping ranges required by the policy.
+2. Read their records in key order, with newer versions first within a key.
+3. Keep the records needed by current reads and active snapshots.
+4. Write replacement files; publish the new file set only after its outputs are ready.
+5. Reclaim obsolete inputs when readers no longer depend on them.
+
+One file covers keys `a` through `d`; another covers `c` through `f`. Both can contain `c` and `d`. This intersection of key ranges is **overlap**. A merge policy must account for it when selecting files. An overlapping destination file can contain unchanged keys that get copied too.
+
+### The three amplification costs
+
+Suppose 100 MB of updates cause 100 MB of flush output and 300 MB of compaction output. The database writes 400 MB of SST data for 100 MB of input: a ratio of 4. **Write amplification** is bytes written at a chosen storage boundary divided by application input bytes. A boundary states which writes you count, such as SST output alone.
+
+**Logical bytes** are the application bytes you count as input. For example, writing a 10-byte value ten times contributes 100 logical bytes under a values-only convention. It still counts when each write replaces the same key. Declare whether your convention also includes keys and deletion requests.
+
+For this lesson, define **SST write amplification** as:
+
+**WA_SST = (flush-output bytes + compaction-output bytes) / logical bytes.**
+
+A flush creates the first SST copy. Every replacement SST contributes compaction-output bytes, including copies of unchanged values. Compaction input bytes are reads, so they do not belong in this numerator. A ratio of 4 means four total SST bytes written per logical byte, not four extra bytes.
+
+A **write-ahead log (WAL)** records changes for recovery before the corresponding data files become durable. Durable means they survive a crash under the engine's storage guarantees. If the WAL also receives 100 MB, the WAL-plus-SST ratio is `(100 + 100 + 300) / 100 = 5`. Label the boundary so readers know why the ratio changed.
+
+| Cost | What it describes | Example consequence |
+|---|---|---|
+| Write amplification | Total bytes written at the chosen boundary per logical byte | More storage bandwidth and device wear |
+| Read amplification | Files, blocks, or bytes examined per query; specify the unit | A lookup checks several candidate files |
+| Space amplification | Stored bytes divided by live logical bytes at a chosen instant | Old versions and replacement outputs occupy space |
+
+Space amplification describes bytes currently stored. Write amplification counts traffic over a time interval. A database can shrink today while its total bytes written keeps increasing.
+
+<Callout type="deeper" title="What the ratio leaves out">
+**Compression** encodes data in fewer bytes. It can reduce SST output without changing which versions survive. Buffered writes, compression, and repeated overwrites before a flush can produce an SST ratio below 1. The WAL-plus-SST model still excludes filesystem metadata and writes made inside a storage device. Ratios from different boundaries are not interchangeable.
+</Callout>
+
+### Removing history requires proof
+
+The merge selects `b@3=DELETE`, but another file still holds `b@1=live`. Remove the marker and a latest read can return `live` again. This is **resurrection**: a successful delete appears to undo itself.
+
+A **partial compaction** selects only some stored files. Our simple model keeps tombstones during partial merges because it cannot inspect the other files. To remove a marker and the values it hides, prove two things: all snapshot answers remain unchanged, and no older value left elsewhere can reappear. A snapshot seeing absence does not require the marker itself if removing it and all hidden values still yields absence.
+
+| Goal | Wrong shortcut | Correct reasoning |
+|---|---|---|
+| Measure write cost | Divide by the increase in database size | Divide by logical bytes submitted over the same window |
+| Clean up a delete | Remove every tombstone | Preserve snapshot answers and rule out exposed older values |
+| Remove old versions | Keep only the newest in every case | Preserve versions needed by supported snapshots |
+| Recover disk space | Delete inputs before writing outputs | Keep the serving data safe until replacement is published |
+
+## Diagrams and flows
+
+### One logical account, several stored versions
+
+<Figure caption="Entity relationship: account identity and retained history" alt="One account key can have zero or many stored versions, identified by account key and sequence number.">
+
+```mermaid alt="An account key relates to zero or many stored versions; each version carries a sequence number and a value or deletion marker."
+erDiagram
+  direction TB
+  ACCOUNT_KEY ||--o{ STORED_VERSION : "has retained history"
+  ACCOUNT_KEY {
+    string key PK
+  }
+  STORED_VERSION {
+    string key PK, FK
+    int sequence PK
+    string value_or_delete
+  }
+```
+
+<Fragment slot="guide">
+**Components:** account keys and stored versions; `PK` identifies a record and `FK` links it to an account. **How information moves:** the relationship connects one key to its history. **What each step means:** key plus sequence identifies a version. **Why it is drawn this way:** one account can need many versions. **Simplification:** these are logical records, not extra SQL tables or physical copies.
+</Fragment>
+</Figure>
+
+### Follow a merge through three states
+
+Assume there are no active historical snapshots. Predict the output before opening the second step. `DEL` represents a tombstone. L0 and L1 are numbered storage levels, groups of files in the tree. Other levels may hold older values, so this partial merge keeps the marker.
+
+<Stepper title="Replace files while preserving the visible values">
+<Step title="Select two sorted inputs">
+
+<Figure caption="Before compaction: five records in two files" alt="A recent L0 file holds a at sequence 2 and a deletion for b at sequence 3. An overlapping L1 file holds a, b, and c at sequence 1.">
+
+```mermaid alt="The selected recent and older files feed a merge, while any deeper files are outside this selection."
+flowchart TB
+  N[("L0 recent<br/>a@2=new<br/>b@3=DEL")] -->|newer records| M["Selected merge"]
+  O[("L1 overlapping<br/>a@1=old<br/>b@1=live<br/>c@1=keep")] -->|older records| M
+  D[("Deeper files<br/>outside this merge")]
+```
+
+<Fragment slot="guide">
+**Components:** two selected files and deeper files. **How information moves:** arrows carry five records into the merge. **What each step means:** select overlapping ranges; leave deeper files untouched. **Why it is drawn this way:** disconnected files explain why deletion evidence must survive. **Simplification:** sequence labels model visibility, not an engine's actual batch numbering.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="Write the replacement">
+
+<Figure caption="Merge output: three records, including the tombstone" alt="For a, sequence 2 replaces sequence 1. For b, the sequence 3 deletion survives. The unchanged c value is copied.">
+
+```mermaid alt="Comparisons for a, b, and c produce one sorted output containing a new, b deleted, and c keep."
+flowchart TB
+  A["a: 2 beats 1"] -->|retain a@2| OUT[("New SSTable<br/>a@2=new<br/>b@3=DEL<br/>c@1=keep")]
+  B["b: keep delete at 3"] -->|retain b@3| OUT
+  C["c: keep 1"] -->|copy c@1| OUT
+```
+
+<Fragment slot="guide">
+**Components:** three key decisions and one output. **How information moves:** each arrow copies a retained record. **What each step means:** replace old `a`, retain deleted `b`, copy unchanged `c`. **Why it is drawn this way:** even unchanged data costs a write. **Simplification:** original inputs still exist but are omitted here.
+</Fragment>
+</Figure>
+
+</Step>
+<Step title="Publish, then reclaim">
+
+<Figure caption="After publication: reads use the replacement" alt="The current file-set metadata refers to the replacement file. Old inputs become reclaimable after readers release them.">
+
+```mermaid alt="File-set metadata now points to the replacement; old files wait for reader references to be released before reclamation."
+flowchart TB
+  V["Current file-set metadata"] -->|names active file| OUT[("Replacement SSTable")]
+  OLD[("Old input files")] -->|after readers release them| FREE["Reclaim space"]
+```
+
+<Fragment slot="guide">
+**Components:** active metadata, replacement, and old inputs. **How information moves:** metadata directs reads to the replacement. **What each step means:** publish first; reclaim after reader release. **Why it is drawn this way:** separate paths expose temporary coexistence. **Simplification:** snapshots retain needed records in outputs; iterators may retain old files themselves.
+</Fragment>
+</Figure>
+
+</Step>
+</Stepper>
+
+### The work underneath a query
+
+<Figure caption="Conceptual read path for a primary-key lookup" alt="A lookup returns the visible account value after resolving candidate versions from memory and disk.">
+
+```mermaid alt="Requests flow down to candidate sources; versions return upward for visibility resolution."
+flowchart TB
+  P["Return value or absence"] -->|request account a| R["Resolve visible version for a"]
+  R -->|probe| M["Memtable"]
+  R -->|probe candidate| N["Recent SSTable"]
+  R -->|probe candidate| O["Older SSTable"]
+```
+
+<Fragment slot="guide">
+**Components:** a lookup, visibility resolution, and three candidate sources. **How information moves:** requests go down; records return up. **What each step means:** probe, select a visible version, return its value or absence. **Why it is drawn this way:** fewer candidate files can reduce read work. **Simplification:** filters and early stopping can avoid probes; this is not measured engine output.
+</Fragment>
+</Figure>
+
+### Interleaving a snapshot and a writer
+
+<Figure caption="A snapshot survives a concurrent update and compaction" alt="Reader A fixes a snapshot at sequence 1, writer B updates at sequence 2, and compaction preserves both versions until A releases its snapshot.">
+
+```mermaid alt="Time flows downward as a snapshot reader and a writer interleave around a compaction; the reader still receives its original value."
+sequenceDiagram
+  participant A as Reader A
+  participant E as Engine
+  participant B as Writer B
+  A->>E: Snapshot at 1
+  E-->>A: Snapshot handle
+  B->>E: Write a@2=new
+  E-->>B: Write complete
+  Note over E: Compact: keep 1 and 2
+  A->>E: Read a at 1
+  E-->>A: old from a@1
+  A->>E: Release snapshot
+  Note over E: Later: may reclaim 1
+```
+
+<Fragment slot="guide">
+**Components:** reader, engine, writer. **How information moves:** messages cross lanes; time flows downward. **What each step means:** fix a view, update, compact, read the old value, release. **Why it is drawn this way:** a concurrent write changes the latest answer without changing the snapshot. **Simplification:** releasing a snapshot permits later cleanup, not immediate reclamation.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+All Python cells and exercise solutions were checked on **CPython 3.13.1** and **Pyodide's CPython 3.14.2**, using only the standard library. They model records and budgets in memory, not engine performance. Annotated examples and solutions pass **mypy 2.4.1 `--strict`**. `None` represents a tombstone and cannot be a user value here; debugging code deliberately violates retention rules.
+
+### 1. Minimal: label the write boundary
+
+Count the same 100 logical bytes under two explicit boundaries.
+
+```python run title="amplification.py"
+logical_bytes = 100
+flush_bytes = 100
+compaction_bytes = 300
+wal_bytes = 100
+sst_wa = (flush_bytes + compaction_bytes) / logical_bytes
+engine_wa = (wal_bytes + flush_bytes + compaction_bytes) / logical_bytes
+print(f"SST write amplification: {sst_wa:.1f}x")
+print(f"Including WAL: {engine_wa:.1f}x")
+```
+
+```output
+SST write amplification: 4.0x
+Including WAL: 5.0x
+```
+
+**Common mistake.** Using 300 as the numerator forgets the first SST write. Count both flush output and replacement files. The second line adds WAL traffic to that same count.
+
+### 2. Intermediate: merge the diagram's records
+
+[`heapq.merge`](https://docs.python.org/3.13/library/heapq.html#heapq.merge) reads already-sorted inputs and yields their records in order. Here the ordering key is `(key, -sequence)`. Negating the sequence puts newer versions first within each key. Assume no snapshots and no duplicate key/sequence pairs.
+
+```python run title="merge_runs.py"
+from heapq import merge
+
+Record = tuple[str, int, str | None]
+
+def compact(runs: list[list[Record]]) -> list[Record]:
+    seen: set[str] = set()
+    output: list[Record] = []
+    # Each input is sorted by key, then descending sequence number.
+    for record in merge(*runs, key=lambda row: (row[0], -row[1])):
+        key = record[0]
+        if key not in seen:
+            output.append(record)  # Keep tombstones in a partial merge.
+            seen.add(key)
+    return output
+
+older: list[Record] = [("a", 1, "old"), ("b", 1, "live"), ("c", 1, "keep")]
+newer: list[Record] = [("a", 2, "new"), ("b", 3, None)]
+result = compact([older, newer])
+print(result)
+print("records read:", len(older) + len(newer))
+print("records written:", len(result))
+```
+
+```output
+[('a', 2, 'new'), ('b', 3, None), ('c', 1, 'keep')]
+records read: 5
+records written: 3
+```
+
+**Execution flow.** The first occurrence of each key enters the output; later occurrences are skipped. The function assumes no snapshots. It deliberately keeps tombstones because it knows nothing about files outside its inputs.
+
+For `n` input records, `k` input runs, and `u` distinct keys:
+
+| Implementation | Time | Extra memory, excluding inputs |
+|---|---|---|
+| This standard-library heap merge, for at least two runs | O(k + n log k) | O(k + u), including the output and seen keys |
+| Concatenate, sort, then select versions | O(n log n) | O(n) |
+| Stream a two-run merge using two cursors | O(n) | O(1) working state, plus output buffers |
+
+**Alternative implementation.** Records for the same key arrive together. Remembering only the previous key can therefore replace the `seen` set. A two-run merge needs only a cursor, the current position, in each input. A production merge writes output in chunks rather than collecting one large Python list.
+
+<Callout type="deeper" title="Model and cost assumptions">
+The heap merge first visits all `k` runs, including empty ones, then selects the next record in O(log k) time per record. These bounds treat key comparisons and set lookups as constant-cost operations on average. For zero or one run, work is O(1 + n). Record counts represent byte traffic only when records have equal encoded sizes. Real reads can skip files or stop early; the query diagram shows candidate sources, not mandatory reads of every file.
+</Callout>
+
+### 3. Advanced: preserve a historical answer
+
+For one key, keep the versions needed by the latest read and each active snapshot. All versions of this key are present; this is a visibility exercise, not a general tombstone-removal algorithm.
+
+```python run title="snapshot_versions.py"
+Version = tuple[int, str | None]
+
+def visible(versions: list[Version], snapshot: int) -> Version | None:
+    candidates = [version for version in versions if version[0] <= snapshot]
+    return max(candidates, key=lambda version: version[0], default=None)
+
+versions: list[Version] = [(5, "new"), (3, "middle"), (1, "old")]
+active_snapshots = [1]
+# Latest reads and each active snapshot need their own visible version.
+read_points = [5] + active_snapshots
+needed: set[int] = set()
+for point in read_points:
+    version = visible(versions, point)
+    if version is not None:
+        needed.add(version[0])
+retained = [version for version in versions if version[0] in needed]
+print("retained:", retained)
+print("snapshot 1:", visible(retained, 1))
+print("latest:", visible(retained, 5))
+```
+
+```output
+retained: [(5, 'new'), (1, 'old')]
+snapshot 1: (1, 'old')
+latest: (5, 'new')
+```
+
+**Execution flow.** A read point first excludes future versions, then selects the greatest remaining sequence. Version 3 is unnecessary for these two read points. Add snapshot 4: version 3 must now survive too. The snapshot is a limit; a record need not have exactly that sequence number.
+
+### 4. Real world: budget sustained ingestion
+
+**Ingestion** means accepting new writes. **Foreground work** serves current requests; **background work** maintains storage alongside them. Both use the same device and CPU. A throughput budget must leave room for both.
+
+A **MiB** is 1,048,576 bytes. Assume each logical MiB causes one MiB of WAL writes, one of flush output, and four of compaction output. The workload numbers below are invented inputs for capacity planning, not benchmark results.
+
+```python run title="capacity.py"
+logical_mib_per_second = 20
+wal_wa = 1.0
+flush_wa = 1.0
+compaction_wa = 4.0
+write_budget_mib_per_second = 100
+required = logical_mib_per_second * (wal_wa + flush_wa + compaction_wa)
+ceiling = write_budget_mib_per_second / (wal_wa + flush_wa + compaction_wa)
+print(f"Required writes: {required:.0f} MiB/s")
+print(f"Write-only ingest ceiling: {ceiling:.2f} MiB/s")
+print("Write budget exceeded:", required > write_budget_mib_per_second)
+```
+
+```output
+Required writes: 120 MiB/s
+Write-only ingest ceiling: 16.67 MiB/s
+Write budget exceeded: True
+```
+
+**Common mistake.** Calling 16.67 MiB/s a safe operating rate. It exhausts the assumed write budget before allowing for compaction reads, foreground reads, CPU work, or bursts. A buffer can absorb a short excess; it cannot fix a sustained budget deficit.
+
+In production, this deficit appears as rising maintenance debt followed by delayed writes. Prevent recurrence by measuring a sustainable rate through complete merge cycles and limiting producers below it.
+
+### 5. Debugging: the deleted value comes back
+
+Compare the same read before and after a faulty merge. Only the deletion marker is selected; an older value remains in another file.
+
+```python run title="deletion_bug.py"
+Version = tuple[int, str | None]
+
+def lookup(versions: list[Version]) -> str | None:
+    if not versions:
+        return None
+    return max(versions, key=lambda version: version[0])[1]
+
+selected: list[Version] = [(3, None)]
+outside: list[Version] = [(1, "live")]
+# BUG: filtering out a deletion marker exposes an unmerged older value.
+buggy_output = [version for version in selected if version[1] is not None]
+print("before:", lookup(selected + outside))
+print("after buggy merge:", lookup(buggy_output + outside))
+fixed_output = selected.copy()
+print("after safe merge:", lookup(fixed_output + outside))
+```
+
+```output
+before: None
+after buggy merge: live
+after safe merge: None
+```
+
+**Debugging procedure.** Reproduce the changed read, list every version of that key, and mark which files entered the merge. Find the marker that disappeared. Restore its retention rule, then test both an older outside value and a later reinsertion. A correct fix preserves absence until a genuinely newer write changes it.
+
+### 6. Safety check: publish before reclaiming
+
+Every file named by serving metadata must exist. Test this invariant after each transition; the wrong ordering breaks it even if the output exists.
+
+```python run title="publication_order.py"
+files = {"input"}
+active = {"input"}
+files.add("output")
+print("before publication:", active <= files)
+buggy_files = files - {"input"}
+print("early input removal:", active <= buggy_files)
+active = {"output"}
+files.remove("input")
+print("publish then reclaim:", active <= files)
+```
+
+```output
+before publication: True
+early input removal: False
+publish then reclaim: True
+```
+
+**Execution flow:** `<=` tests set inclusion. The safe path publishes the output before removing inputs. This model assumes outputs are durable and readers have released inputs; it is not a filesystem crash test.
+
+## Mental model
+
+**Compaction pays to rewrite history so future reads have less history to inspect.**
+
+Keep two ledgers: bytes currently stored and bytes ever written. With equal-sized records, replacing five records with three reduces the first ledger after reclamation. It adds three records' worth of writes to the second. Before reclamation, both sets coexist: eight records occupy space. This picture simplifies real file sizes.
+
+## How it works underneath
+
+Consider 10 MiB of new records merging into an overlapping 90 MiB destination range. Assume nothing is discarded or compressed and ignore file overhead. The output is 100 MiB. This job writes ten bytes for each newly arriving byte. Most output is copied old data. Repeating jobs like this rewrites unchanged values again and again.
+
+An SSTable is immutable. Removing an obsolete value usually means writing a replacement containing the survivors. Sorted input places versions of each key together. The merge can compare them as they arrive, without loading every file into memory.
+
+A **manifest** records the active files and their key ranges. In LevelDB 1.23, a merge finishes and synchronizes its output files before recording the replacement in the manifest. Synchronizing requests that stored data become durable. Old inputs remain until no active file set needs them. This ordering gives crash recovery a valid set of files to open. See the [implementation notes](https://github.com/google/leveldb/blob/1.23/doc/impl.md) and [implementation](https://github.com/google/leveldb/blob/1.23/db/db_impl.cc).
+
+The merge must also decide which versions to copy. Our snapshot cell checks each promised read directly. LevelDB 1.23 uses the oldest active snapshot as a boundary. Its deletion-marker check also asks whether deeper levels might contain the key. Both checks protect read answers during cleanup.
+
+LevelDB's [internal-key format](https://github.com/google/leveldb/blob/1.23/db/dbformat.cc) appends an eight-byte trailer to the user key: a 56-bit sequence number and an eight-bit record type. Its comparator orders user keys first and sequences descending, as our `-sequence` does. This constructed trailer encodes sequence 5 and value type 1, using [little-endian encoding](https://github.com/google/leveldb/blob/1.23/util/coding.h), with the least significant byte first.
+
+```python run title="decode_internal_key.py"
+trailer = bytes.fromhex("0105000000000000")
+packed = int.from_bytes(trailer, "little")
+sequence, record_type = divmod(packed, 256)
+print("sequence:", sequence)
+print("record type:", record_type)
+```
+
+```output
+sequence: 5
+record type: 1
+```
+
+**Execution flow:** division separates the low byte from the sequence. Type 0 means deletion in LevelDB 1.23. This is format inspection with Python, not output from a running database; other engines may encode keys differently.
+
+<Callout type="deeper" title="Retention and accounting boundaries">
+LevelDB 1.23 can retain more versions than our exact snapshot enumeration. With versions 5, 3, 1 and oldest snapshot 1, it retains all three; our model retained only 5 and 1. After reaching a version at or before that boundary, it can discard older versions. A tombstone at or before the boundary can disappear if the deeper-level check rules out older data. With no snapshots, the boundary is the latest sequence. These rules rely on LevelDB's file selection.
+
+The 10-to-1 merge ratio counts only one job. Its incoming records may already be copies from another level. Whole-engine accounting also includes other merges and flushes, divided by application input over the matching interval. Some compactions move a file between levels without rewriting it when overlap checks permit. There is no fixed multiplier for every LSM workload.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Compaction is just compression">
+Compaction changes the organization and retained history of records. Compression changes their byte encoding. A compaction may use compression, but merging uncompressed files is still compaction.
+</Callout>
+
+<Callout type="misconception" title="An append-based engine writes each value once">
+The initial append is only one part of storage work. A surviving value can be written again during flush and later merges, even if the application never changes it.
+</Callout>
+
+<Callout type="misconception" title="Deleted means safe to erase immediately">
+A deletion marker may still hide an older value elsewhere. A historical reader may also need the value from before the delete. Logical absence and physical reclamation happen at different times.
+</Callout>
+
+<Callout type="misconception" title="Background work cannot slow my request">
+Foreground requests and background merges share storage bandwidth, CPU, and memory. If merges cannot keep up, pending work grows. The engine may slow or stop new writes so maintenance can catch up.
+</Callout>
+
+<Callout type="misconception" title="The policy with the lowest write amplification is best">
+Lower rewrite cost can leave more sorted runs to search and more old versions on disk. Choose a policy that meets the workload's read, write, and space limits together.
+</Callout>
+
+<Callout type="still-confused" title="Use a before-and-after read table">
+Build a before-and-after table, including unselected files. For `a@5=new, a@1=old`, snapshot 1 returns `old` and latest returns `new`. Keeping only `a@5` changes the snapshot answer to absent: reject that merge. Keeping both preserves both answers. Repeat for every promised read point before counting saved bytes.
+</Callout>
+
+## In practice
+
+### Measure a complete cycle
+
+At the start and end of an interval, record logical input, flush output, and compaction output counters. Subtract each starting value from its ending value. Include WAL counters when that is your chosen boundary. Also record pending work and disk usage. Stopping a measurement before merges finish can hide the cost of the writes you just accepted.
+
+Combine intervals by summing bytes before dividing. Suppose one interval accepts 100 bytes and writes 200, while another accepts 900 and writes 5,400. The combined ratio is `5,600 / 1,000 = 5.6`. Averaging the separate ratios, 2 and 6, incorrectly gives 4. The larger interval must carry more weight.
+
+Run this in a POSIX shell with Python 3.13 installed. [`python3 -`](https://docs.python.org/3.13/using/cmdline.html#cmdarg-dash) reads the script supplied between the `PY` delimiters. These are illustrative cumulative counters, not RocksDB metric names; substitute counters from the same process, database scope, and timestamps.
+
+```sh title="Check one measurement window"
+python3 - <<'PY'
+before = (1000, 1000, 3000)  # Logical, flush, compaction bytes.
+after = (1100, 1100, 3300)
+logical, flush, compaction = [end - start for start, end in zip(before, after)]
+if min(logical, flush, compaction) < 0 or logical == 0:
+    raise ValueError("Reset counter or no logical input: choose another window")
+print(f"Window SST WA: {(flush + compaction) / logical:.1f}x")
+PY
+```
+
+```text title="Command output, CPython 3.13.1"
+Window SST WA: 4.0x
+```
+
+This command was run and its Python option checked in the linked documentation. A negative delta rejects an invalid window; zero input requires a separate background-work report.
+
+<Callout type="deeper" title="Counter windows">
+Repeated overwrites still count even when live size stays unchanged. A zero-input interval has no defined ratio; report its background bytes separately or combine it with adjacent input-bearing intervals. If a restart resets counters, begin a new interval. Compare runs with similar pending work at their endpoints, or include the time needed to finish the resulting maintenance.
+</Callout>
+
+### Diagnose before tuning
+
+**Compaction debt** is pending merge work that has not yet been completed. Look for its trend alongside write delays, level-zero file count, free space, and device utilization. RocksDB's [write-stall documentation](https://github.com/meta/rocksdb/wiki/Write-Stalls) identifies pending flushes, accumulated L0 files, and estimated pending compaction bytes as causes of slowing or stopping writes. Its `LOG` and compaction statistics help identify the cause.
+
+Start with a bounded ingest rate and observe whether debt drains. If it does, compare sustainable load with your target. If it does not, investigate blocked maintenance, saturated storage, and CPU work before increasing concurrency. More merge workers help only when the constrained resource has capacity.
+
+Keep the engine version and actual configuration with each measurement. The RocksDB wiki pages linked here were checked on 2026-12-15. Check your release before using an option or threshold from those pages.
+
+### Leave room to finish the job
+
+If 80 gibibytes of inputs produce 50 gibibytes of outputs, those files can occupy 130 gibibytes before input removal. A **gibibyte (GiB)** is 1,073,741,824 bytes. The eventual 30 GiB saving cannot pay for the temporary 50 GiB allocation. **Headroom** is spare capacity reserved for work in progress. Budget for replacement files, ongoing writes, and a margin.
+
+A snapshot held for hours can require older versions to survive successive merges. An active iterator, an object that walks records, can also keep an old file set in use. These are different reasons for delayed reclamation: retained history and retained files. [RocksDB's snapshot overview](https://github.com/meta/rocksdb/wiki/RocksDB-Overview#gets-iterators-and-snapshots) explains the distinction.
+
+<Callout type="deeper" title="Deletion is not erasure">
+Compaction changes the database's active files. It does not erase copies already stored in backups. A successful delete therefore does not prove that every copy of a value is gone. Plan backup retention separately; [RocksDB checkpoints](https://github.com/meta/rocksdb/wiki/Checkpoints) illustrate how a separate file set preserves an earlier view.
+</Callout>
+
+**When not to intervene.** If the default policy meets the measured budget and debt stays bounded, leave it alone. Forcing a full compaction after every batch adds work and may compete with user requests. Consider a controlled manual compaction only for a specific measured objective, with output space and time budgeted first.
+
+## Design perspective
+
+An account service performs frequent single-key reads, called **point lookups**, and has little spare disk space. It needs control over how many files a read checks and how much old data remains. A **leveled compaction** policy merges incoming files with overlapping destination ranges. Each level after L0 holds nonoverlapping key ranges. Freshly flushed L0 files can overlap. See [RocksDB's leveled layout](https://github.com/meta/rocksdb/wiki/Leveled-Compaction).
+
+An import service writes heavily but rarely reads. It has room for more files. A **tiered compaction** policy lets several sorted runs accumulate, then merges groups, often of similar size. This can reduce rewriting while leaving more runs to search. RocksDB's **Universal Compaction** belongs to this family; its [conceptual explanation](https://github.com/meta/rocksdb/wiki/Universal-Compaction) describes the trade-off.
+
+| Choice | Write cost tendency | Read and space consequence | Candidate workload |
+|---|---|---|---|
+| Leveled compaction | More rewriting of overlapping destination data | Tighter overlap and space control after maintenance | Frequent lookups or scans with constrained storage |
+| Tiered compaction | Fewer rewrites in many write-heavy workloads | More candidate runs, retained history, and potentially large merge peaks | Heavy ingestion with measured read and space headroom |
+| Temporarily defer work | Less maintenance immediately | Debt accumulates and later catches up | A bounded burst with a planned recovery period |
+
+<Callout type="deeper" title="Compare policies on a workload">
+The table gives starting candidates. Which keys receive updates, how often values change, compression, snapshot duration, and merge scheduling all affect the result. Measure several complete maintenance cycles before choosing a policy. Lower average write traffic does not guarantee a smaller peak merge or faster reads.
+</Callout>
+
+<Figure caption="Choose a policy by the measured bottleneck" alt="Keep a successful policy, or trial a candidate against latency, debt, and peak-space limits.">
+
+```mermaid alt="Choose by current budgets and available headroom, then validate any candidate through complete cycles."
+flowchart TB
+  A{"Current budgets met?"} -->|yes| K["Keep policy and monitor debt"]
+  A -->|no| B{"Write-bound with read<br/>and space headroom?"}
+  B -->|yes| T["Evaluate tiered policy"]
+  B -->|no| L["Evaluate leveled policy<br/>or reduce load"]
+  T -->|measure full cycles| V["Check latency, debt,<br/>and peak space"]
+  L -->|measure full cycles| V
+```
+
+<Fragment slot="guide">
+**Components:** budget decisions and candidate actions. **How information moves:** follow yes/no branches downward. **What each step means:** keep a successful policy or validate a trial. **Why it is drawn this way:** no policy creates capacity. **Next steps:** review [file creation](/learn/4-databases/storage-internals/lsm-memtables-sstables/) when monitoring, or the [engine comparison](/learn/4-databases/storage-internals/btree-vs-lsm/) when validating a change.
+</Fragment>
+</Figure>
+
+For an illustrative account service, tight lookup latency and limited spare disk make leveled compaction a reasonable starting candidate. For an import service with rare reads and ample storage, tiered compaction deserves a trial. In either case, the application needs a response to overload: slow producers, queue only bounded work, or add measured capacity. Changing policy does not create bandwidth.
+
+<Callout type="design" title="The design-review question">
+Can this system absorb the peak write rate, complete its resulting maintenance, and preserve every supported read without exhausting disk space? Require the byte boundary, the observation window, the snapshot assumptions, and the peak-space estimate in the answer.
+</Callout>
+
+## Exercises
+
+Work from classification to measurement, then repair deletion handling before making a policy decision. Predict the code-reading output before running it.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and calculation reference
+
+| Term or expression | Meaning |
+|---|---|
+| `WA_SST = (flush + compaction) / logical` | SST output per logical byte; all counters use one window |
+| `required writes = logical rate × write amplification` | Write-bandwidth demand under the declared boundary |
+| `sequence <= snapshot` | A version is not in that reader's future |
+| `(key, -sequence)` | Sort keys ascending and versions newest first |
+| Tombstone | A deletion record that can hide older values |
+| Compaction debt | Pending work to restore the desired file organization |
+| Peak merge space | Inputs still retained plus new output, alongside other live files and writes |
+
+### Rules to carry into reviews
+
+Specify bytes, not just operations: rewriting one large value costs more than rewriting one tiny value. Keep reads out of a writes-only numerator. Treat reclamation as a visibility proof before treating it as an optimization. Test updates, deletes, reinsertion, and historical reads separately.
+
+### Interview checks and connections
+
+Why can a smaller database wear storage faster? It may repeatedly rewrite a small set of surviving data. Why can a delete increase file size? It initially adds a tombstone. Why do long snapshots matter? They extend the lifetime of history that compaction would otherwise reclaim.
+
+The [vacuum and bloat lesson](/learn/4-databases/transactions/vacuum-and-bloat/) addresses another form of reclaiming obsolete database state. Its page-based mechanism differs from merging SSTables; the shared constraint is that cleanup must respect visibility. The next [engine comparison](/learn/4-databases/storage-internals/btree-vs-lsm/) uses these costs to reason about read and write workloads.
+
+<KeyPoints />
+
+## Go deeper
+
+The Python models and diagrams are original teaching examples. LevelDB 1.23 provides a fixed implementation to inspect; the RocksDB wiki references explain policy families and operational symptoms. They do not imply that the models reproduce an engine's full behavior.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a merge with an overwritten value and a tombstone, and justify every retained record.
+- Calculate write amplification and a sustained-ingest ceiling with explicit units and boundaries.
+- Choose a compaction policy using read, write, snapshot, and peak-space constraints.
+</Checkpoint>
+
+<MasteryChecklist />

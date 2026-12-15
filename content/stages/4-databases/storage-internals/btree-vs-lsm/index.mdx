@@ -1,0 +1,825 @@
+---
+id: s4/storage-internals/btree-vs-lsm
+code: "4.22.06"
+title: "Bloom filters in LSM trees, and B-tree vs LSM engines compared"
+description: "Trace B-tree and LSM reads, implement a Bloom filter, and choose a storage engine using workload and amplification measurements."
+stage: 4
+module: storage-internals
+slug: btree-vs-lsm
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I001, S4-M10-I001-05]
+prerequisites: [s4/storage-internals/compaction-and-write-amplification]
+related:
+  - s4/storage-internals/page-layout
+  - s4/storage-internals/buffer-pool
+  - s4/storage-internals/wal-and-crash-recovery
+  - s4/storage-internals/lsm-memtables-sstables
+usedLater:
+  - s4/storage-internals/row-vs-column-storage
+forwardRefs:
+  - s4/storage-internals/query-optimizer
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [storage-engines, b-tree, lsm, bloom-filter, read-amplification]
+objectives:
+  - "Trace a point lookup and an update through B-tree pages and LSM components."
+  - "Explain why a Bloom filter can reject a key but cannot confirm that it exists."
+  - "Implement a Bloom filter and test that it never rejects an inserted key."
+  - "Diagnose a lookup that resurrects a deleted key by skipping its tombstone."
+  - "Compare engines using read, write, and space amplification under a stated workload."
+mastery:
+  recognize:
+    - "Identify internal pages, leaves, memtables, SSTables, filters, and tombstones in a storage diagram."
+  explain:
+    - "Trace a definite miss and a false positive through a filter and an exact lookup."
+  implement:
+    - "Implement insertion and membership probing with shared bits and matching hash functions."
+  debug:
+    - "Fix a filtered lookup that skips a newer tombstone and returns an older value."
+  design:
+    - "Propose an engine and filter memory budget for a workload with specified reads, writes, and latency limits."
+  evaluate:
+    - "Reject a benchmark conclusion that omits compaction work, durability settings, or cache conditions."
+references:
+  - title: "B-Tree Indexes"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/18/btree.html#BTREE-STRUCTURE
+    section: "65.1.4.1 B-Tree Structure"
+    version: "PostgreSQL 18 documentation"
+    why: "Shows real internal pages, leaf links, and splits; distinguishes an index from the table rows it locates."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "RocksDB Bloom Filter"
+    author: RocksDB contributors
+    type: docs
+    url: https://github.com/meta/rocksdb/wiki/RocksDB-Bloom-Filter
+    section: "What is a Bloom Filter?; Configuration basics; Life Cycle"
+    version: "Unversioned project wiki, accessed 2026-12-15"
+    why: "Connects the filter algorithm to SST files, memory budgets, and filter rebuilding."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "RocksDB Tuning Guide"
+    author: RocksDB contributors
+    type: docs
+    url: https://github.com/meta/rocksdb/wiki/RocksDB-Tuning-Guide
+    section: "Amplification factors; Tuning Flushes and Compactions"
+    version: "Unversioned project wiki, accessed 2026-12-15"
+    why: "Names measurable resource costs and explains why sustained load exposes flush and compaction limits."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Network Applications of Bloom Filters: A Survey"
+    author: Andrei Broder and Michael Mitzenmacher
+    type: paper
+    url: https://www.eecs.harvard.edu/~michaelm/NEWWORK/postscripts/BloomFilterSurvey.pdf
+    section: "2.1 Standard Bloom filters; 2.4 Counting Bloom filters"
+    version: "Authors' shortened preliminary survey, 11-page PDF"
+    why: "Derives the false-positive approximation and explains why ordinary shared bits cannot support deletion."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "EXPLAIN QUERY PLAN"
+    author: SQLite developers
+    type: docs
+    url: https://www.sqlite.org/eqp.html
+    section: "1.1 Table and Index Scans"
+    version: "Living documentation; laboratory checked with SQLite 3.45.3"
+    why: "Distinguishes SCAN from SEARCH and warns that printed plan descriptions can change between releases."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A settings service accepts updates quickly, but checking for a missing setting gets slower as files accumulate. Another service checks missing settings quickly but rewrites large chunks of data for small changes. The **storage engine**, the software that stores and retrieves records, determines where this work happens. Tracing that work helps you choose what to measure and fix.
+
+## Where it fits
+
+[Compaction and write amplification](/learn/4-databases/storage-internals/compaction-and-write-amplification/) explained how merging files creates extra writes. Here we compare that cost with the work saved by a Bloom filter, a small structure that helps rule out unsuccessful searches.
+
+<Figure caption="From storage mechanisms to an engine decision" alt="Compaction costs and page organization both feed engine comparison, which leads to row versus column organization.">
+
+```mermaid alt="Compaction costs and page organization both feed engine comparison, which leads to row versus column organization."
+flowchart TB
+  P["Pages and buffers"] -->|cost of page access| C["B-tree vs LSM plus filters"]
+  M["Memtables and compaction"] -->|cost of deferred work| C
+  C -->|next storage choice| R["Rows vs columns"]
+```
+
+<Fragment slot="guide">
+**Components:** earlier mechanisms and later choices. **How information moves:** read downward. **What each step means:** compare page and compaction costs, then choose [row versus column storage](/learn/4-databases/storage-internals/row-vs-column-storage/), grouping values by record or field. **Why it is drawn this way:** these are separate design decisions.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Suppose setting `10` changes from `red` to `blue`. The number `10` is its **key**, the identifier used to find the entry. You can keep a sorted binder and change the page containing `10`. Or record the update in a small notebook, later file a sorted batch, and merge batches when there are too many.
+
+The binder maps to **B-tree pages**: fixed-size units holding sorted entries. The notebook maps to a **memtable**, a searchable collection of recent writes in memory. A filed batch maps to an **SSTable**, short for sorted string table: a file of sorted entries. The file is **immutable**: its contents do not change after creation. Merging batches is **compaction**.
+
+Now someone asks for setting `17`, which never existed. Searching several batches just to prove absence wastes work. Put a small checklist on each batch: if a required mark is missing, skip that batch. If all marks are present, open it and check. Several settings can share marks, so the checklist cannot prove existence.
+
+That checklist is the Bloom filter. Here two inserted keys share marks, allowing an absent key to pass. The laboratory explains how keys select positions.
+
+```python run title="checklist.py"
+stored = {10, 18}
+marks = [0, 1, 1, 0, 0, 0, 0, 0]
+required_positions = (1, 2)  # Positions selected by absent key 17.
+print("filter:", all(marks[p] for p in required_positions))
+print("records:", 17 in stored)
+```
+
+```output
+filter: True
+records: False
+```
+
+> A valid negative rules out the queried key in that filter's represented set; a positive still requires an exact search.
+
+## Core explanation
+
+### Two places to pay for organization
+
+“Get setting `10`” is a **point lookup**: find one key. “Get settings `10` through `26`” is a **range scan**: retrieve entries between ordered bounds. Both engines organize keys so these requests can avoid reading every record.
+
+The **B-tree family** uses branching trees of pages. The **root** is the starting page. **Internal pages** direct searches to child pages. **Leaf pages** sit at the bottom and hold entries. The tree is **balanced**: every leaf is the same number of steps from the root. The number of children an internal page can reference is its **fanout**.
+
+We draw the common **B+ tree** arrangement, with ordered entries in linked leaves. An **index** is a lookup structure that helps locate records. Its leaf entries can hold rows or references to rows elsewhere. PostgreSQL 18's B-tree index stores row references, as its [B-Tree Structure documentation](https://www.postgresql.org/docs/18/btree.html#BTREE-STRUCTURE) explains.
+
+For key `18`, a root boundary might send keys below `18` left and all others right. That boundary is a **separator key**. Follow these boundaries until you reach a leaf. To insert a tree entry, modify its buffered leaf. If it cannot fit, a **page split** moves entries to a new page and adds a parent link. Splits can reach the root; splitting it adds a level. Changing a row's non-indexed value need not change its index key: row storage and index maintenance are separate work.
+
+An **LSM tree**, or log-structured merge tree, combines recent buffered writes with sorted files:
+
+1. In a configuration with logging enabled, append the update to a **write-ahead log (WAL)**, a recovery record written before the data files it protects. Update the memtable too.
+2. Freeze a full memtable and switch new writes to another memtable.
+3. **Flush** the frozen memtable: write its sorted contents into an SSTable while new writes continue.
+4. Compact selected files into replacement files, resolving obsolete entries when safe.
+
+This changes scattered small updates into larger batches. Flushing and compaction still write data later. Revisit [memtables and SSTables](/learn/4-databases/storage-internals/lsm-memtables-sstables/) for the full lifecycle.
+
+<Callout type="deeper" title="Deeper dive: an update must survive a crash">
+**Durability** means an acknowledged update survives the failures the database promises to handle. Changing memory alone does not provide it. With durable WAL writes, the engine persists the log before acknowledging success; it can write data pages or SSTables later. B-tree engines also need recovery work. They may keep old row versions instead of overwriting a row immediately. The binder analogy leaves out these steps.
+</Callout>
+
+### Reads must resolve versions
+
+An LSM may hold `10:red` in an old file and `10:blue` in a newer component. A **version** is one recorded state of an entry. For a latest-value read, return `blue`. If the newer entry instead marks `10` as deleted, return absence. That deletion marker is a **tombstone**. Continuing past it to `red` would bring deleted data back.
+
+Our model checks memory first, then files from newest to oldest. Every entry in an earlier component is newer than every entry in a later one. Under that rule, the first matching entry decides the answer.
+
+Before opening a file, check its smallest and largest keys. A file spanning `20` through `40` cannot contain `10`. These bounds are **metadata**: information describing the data. A file whose bounds include the requested key is a **candidate file**; it might need a search.
+
+<Callout type="deeper" title="Deeper dive: real version order and levels">
+Production engines use **sequence numbers**, increasing labels that order writes, and rules about which versions a reader can see. A file's creation time alone does not establish that order: compaction writes old records into new files.
+
+In RocksDB's **leveled compaction**, files are grouped into numbered disk levels. Level 0 can contain overlapping key ranges. Within each later level, ordinary file key ranges do not overlap. This limits a point lookup to at most one candidate per later level. The [tuning guide](https://github.com/meta/rocksdb/wiki/RocksDB-Tuning-Guide) describes this organization.
+</Callout>
+
+For a scan from `10` through `26`, a B+ tree finds the starting leaf and follows leaf links. An LSM combines entries from relevant sorted components, returning the visible version of each key. If a tree index stores row references, fetching full rows adds another step. For an LSM, more overlapping components mean more streams to combine.
+
+### Bloom filters make one-sided promises
+
+Suppose key `10` selects positions `2` and `1` in an eight-cell checklist. Inserting `10` sets those cells to one. Looking up `10` checks the same cells. Another key that needs a zero cell can be rejected immediately.
+
+Each cell is a **bit**, a value of zero or one. Eight bits make a **byte**. A **hash function** maps a key to a repeatable number; we use that number to select a bit position. A **probe** checks membership. Let `m` be the number of bits and `k` the number of hash functions. All bits start at zero:
+
+1. Insert a key by setting its `k` positions to one.
+2. Probe a key using those same positions.
+3. If any position is zero, the key is definitely absent from the represented set.
+4. If every position is one, the key is possibly present. Perform the exact lookup.
+
+A **false positive** means an absent key gets “possibly present.” A **false negative** means an inserted key gets “absent.” A correctly built and used Bloom filter has no false negatives for the keys it represents. The **false-positive rate** is the fraction of probes for absent keys that return “possibly present.”
+
+We use **whole-key filters**, which represent complete keys rather than a shared beginning of each key. Our files contain values and **point tombstones**, deletions of individual keys. A negative result skips one such file. Other files may still contain the key. Include tombstone keys when building the filter, or the reader could miss a deletion.
+
+RocksDB can store filters inside SST files and rebuild them for replacement files during compaction. Its [filter documentation](https://github.com/meta/rocksdb/wiki/RocksDB-Bloom-Filter) describes that lifecycle.
+
+<Callout type="deeper" title="Deeper dive: the guarantee has a scope">
+Insertion and probing must use the same hashes, parameters, and **key encoding**, the conversion of a key into bytes. Readers need a complete filter with intact bits. Clearing shared bits breaks the guarantee.
+
+A **range tombstone** deletes an interval of keys. A whole-key filter cannot rule out such a deletion just because it rejects the requested key. Engines must also check range-deletion metadata. RocksDB's [range-deletion design](https://rocksdb.org/blog/2018/11/21/delete-range.html) keeps those records separate from point records. Our model omits range tombstones.
+</Callout>
+
+| Tempting shortcut | Correct operation |
+|---|---|
+| Return “found” after a positive filter result | Verify the actual key and its visible version |
+| Return “missing” after one file rejects the key | Check the remaining candidate components |
+| Clear a deleted key's bits | Keep the immutable filter; rebuild for replacement data |
+| Skip the SST containing only a deletion for this key | Find the tombstone and suppress older values |
+
+### Compare costs with their units attached
+
+An application writes 100 MB, but the engine writes 600 MB to storage. That ratio, `600 / 100 = 6`, is **write amplification**. If the current records contain 400 MB but stored files occupy 600 MB, **space amplification** is `600 / 400 = 1.5`. Current records are the **live logical data**; obsolete versions and metadata add to physical storage.
+
+**Read amplification** describes the extra reading needed to answer a request. State whether you count files searched, blocks read, or bytes transferred. A **block** is a chunk of file data read together. **Latency** is the time a request takes. None of these counts alone measures latency. The [RocksDB tuning guide](https://github.com/meta/rocksdb/wiki/RocksDB-Tuning-Guide) distinguishes cached reads from physical reads.
+
+A **cache** keeps reusable data in memory. A file search can hit that cache and cause zero device reads. A filter can save searches while compaction keeps writing files.
+
+Consider a deliberately simplified B-tree page containing thirty-two 128-byte records: 4,096 bytes in all. Updating one record and writing that whole page produces `4096 / 128 = 32` times as many data-file bytes as changed record bytes. If all thirty-two records receive one update before that same page is written once, the ratio becomes `4096 / 4096 = 1`.
+
+**Locality** means accesses concentrate on nearby or repeated data. Updating thirty-two different pages can create much more page traffic than changing thirty-two records on one buffered page.
+
+<Callout type="deeper" title="Deeper dive: choose the measurement boundary">
+The page arithmetic counts record bytes only. Real pages also hold headers, and real engines perform logging, index maintenance, and splits. Record whether measured totals include these costs, compression, and temporary compaction output. Use the same inclusion rules for both engines.
+</Callout>
+
+For an LSM, compare two workloads: repeatedly update `10`, or insert a different key every time. The first creates many versions of one key. The second keeps adding distinct keys. Compaction may discard obsolete versions, but it must preserve live entries. Report which keys change alongside the update rate.
+
+## Diagrams and flows
+
+### The logical records stay the same
+
+<Figure caption="An account owns zero or more settings, independent of engine choice" alt="An entity relationship diagram connects one account to zero or more settings, each with a setting ID, account ID, and value.">
+
+```mermaid alt="An entity relationship diagram connects one account to zero or more settings, each with a setting ID, account ID, and value."
+erDiagram
+  ACCOUNT ||--o{ SETTING : owns
+  ACCOUNT {
+    int account_id PK
+  }
+  SETTING {
+    int setting_id PK
+    int account_id FK
+    string value
+  }
+```
+
+<Fragment slot="guide">
+**Components:** accounts and settings; **primary key** (`PK`) uniquely identifies a row; **foreign key** (`FK`) references another table's key. **How information moves:** the link represents ownership. **What each step means:** one account has zero or more settings. **Why it is drawn this way:** this logical schema works with either engine. **Simplification:** the laboratory omits the account table and its constraint.
+</Fragment>
+</Figure>
+
+### One search path versus several candidate components
+
+<Figure caption="A B+ tree search for key 18" alt="Root separator 18 directs keys below 18 to a leaf with key 10 and other keys to a leaf with keys 18 and 26; a next-leaf link supports ordered scans.">
+
+```mermaid alt="Root separator 18 directs keys below 18 to a leaf with key 10 and other keys to a leaf with keys 18 and 26; a next-leaf link supports ordered scans."
+flowchart TB
+  R["Root page: separator 18"] -->|key below 18| A["Leaf: 10=blue"]
+  R -->|key at least 18| B["Leaf: 18=green, 26=gold"]
+  A -.->|next leaf for a scan| B
+```
+
+<Fragment slot="guide">
+**Components:** root and leaves. **How information moves:** solid arrows route point searches; the dashed link advances a scan. **What each step means:** `18` goes right, then matches an entry. **Why it is drawn this way:** equality at the boundary matters. **Simplification:** three records, no cache or row-fetch step.
+</Fragment>
+</Figure>
+
+<Figure caption="An LSM read checks memory, then filters and exact records" alt="A lookup checks memory, selects candidate files by key bounds, then uses each file filter to either skip the file or perform an exact search before moving on or returning the visible result.">
+
+```mermaid alt="A lookup checks memory, selects candidate files by key bounds, then uses each file filter to either skip the file or perform an exact search before moving on or returning the visible result."
+flowchart TB
+  Q["Get key"] -->|check recent writes| M["Memtables"]
+  M -->|no visible result| C["Candidate SST files by bounds"]
+  C -->|candidates remain| F{"Next file's filter says maybe?"}
+  C -->|none remain| A["Return absent"]
+  F -->|no: skip this file| C
+  F -->|yes: verify| S["Exact SST search"]
+  S -->|no visible record| C
+  S -->|visible value or tombstone| V["Resolve result"]
+  M -->|visible value or tombstone| V
+```
+
+<Fragment slot="guide">
+**Components:** memory, candidates, filters, and records. **How information moves:** follow the loop. **What each step means:** reject one file or search it exactly; stop at a visible value or tombstone. **Why it is drawn this way:** file rejection is not database absence. **Simplification:** the stated newest-first model, point deletions only.
+</Fragment>
+</Figure>
+
+### Watch shared bits accumulate
+
+For this hand trace only, use eight positions numbered `0` through `7`, with `h1(x) = x % 8` and `h2(x) = (x // 8) % 8`. These intentionally weak hashes make collisions easy to inspect. Predict each next state.
+
+<Stepper title="Insert 10 and 18, then search for 17">
+<Step title="1. Start with an empty filter">
+<Figure caption="Initial state: no bits set" alt="Eight bit positions, zero through seven, all contain zero.">
+<MemoryDiagram
+  alt="Filter bits 0 through 7 are all zero."
+  frames={[{ label: 'Filter', names: [{ name: 'bits', ref: 'bits0' }] }]}
+  objects={[{ id: 'bits0', type: 'bits 0 through 7', value: '0 0 0 0 0 0 0 0' }]}
+/>
+<Fragment slot="guide">**Components:** eight bits. **How information moves:** the arrow names the array. **What each step means:** read positions 0–7 left to right. **Why it is drawn this way:** all-zero bits reject every key.</Fragment>
+</Figure>
+</Step>
+<Step title="2. Insert 10 at positions 2 and 1">
+<Figure caption="After inserting 10: bits 1 and 2 are one" alt="Positions one and two contain one; all other positions contain zero.">
+<MemoryDiagram
+  alt="Bits 1 and 2 have changed to one after inserting key 10."
+  frames={[{ label: 'Filter', names: [{ name: 'bits', ref: 'bits1' }] }]}
+  objects={[{ id: 'bits1', type: 'bits 0 through 7', state: 'changed', value: '0 1 1 0 0 0 0 0' }]}
+/>
+<Fragment slot="guide">**Components:** the same eight bits. **How information moves:** insertion changes the array. **What each step means:** set positions 2 and 1. **Why it is drawn this way:** a later probe for 10 finds no zero.</Fragment>
+</Figure>
+</Step>
+<Step title="3. Insert 18 at positions 2 and 2">
+<Figure caption="After inserting 18: the array stays the same" alt="The bit array is unchanged because both hashes for key 18 select position two, which is already one.">
+<MemoryDiagram
+  alt="Bits 1 and 2 remain one; insertion of 18 changes no bit."
+  frames={[{ label: 'Filter', names: [{ name: 'bits', ref: 'bits2' }] }]}
+  objects={[{ id: 'bits2', type: 'bits 0 through 7', value: '0 1 1 0 0 0 0 0' }]}
+/>
+<Fragment slot="guide">**Components:** unchanged bits. **How information moves:** both hashes reach position 2. **What each step means:** set it twice. **Why it is drawn this way:** setting an existing one is harmless; bits do not track ownership.</Fragment>
+</Figure>
+</Step>
+<Step title="4. Probe absent keys 17 and 4">
+<Figure caption="Search leaves the filter unchanged" alt="The same array returns maybe for 17 at positions one and two, but rejects 4 at positions four and zero.">
+<MemoryDiagram
+  alt="The unchanged array has ones at 1 and 2 and zeros at 4 and 0."
+  frames={[{ label: 'Filter', names: [{ name: 'bits', ref: 'bits3' }] }]}
+  objects={[{ id: 'bits3', type: 'bits 0 through 7', value: '0 1 1 0 0 0 0 0' }]}
+/>
+<Fragment slot="guide">**Components:** unchanged bits. **How information moves:** probes only read. **What each step means:** 17 checks ones at 1 and 2; 4 checks zeros at 4 and 0. **Why it is drawn this way:** shared marks allow false positives.</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+### Physical layout does not determine transaction visibility
+
+A **transaction** groups operations into a unit that succeeds or fails together. To **commit** is to accept its changes. Suppose a reader starts while setting `10` is still `red`. A **snapshot** fixes which committed versions that reader can see. This example keeps the same snapshot throughout the transaction.
+
+<Figure caption="A fixed-snapshot reader overlaps a committed update" alt="Reader R establishes snapshot 7, writer W commits blue at version 8, and reader R still reads red from version 7 before ending its transaction.">
+
+```mermaid alt="Reader R establishes snapshot 7, writer W commits blue at version 8, and reader R still reads red from version 7 before ending its transaction."
+sequenceDiagram
+  participant R as Reader R
+  participant E as Engine
+  participant W as Writer W
+  R->>E: Snapshot 7
+  W->>E: Put 10=blue
+  E-->>W: Commit v8
+  R->>E: Get 10, snapshot 7
+  E-->>R: red (v7)
+  R->>E: End
+```
+
+<Fragment slot="guide">
+**Components:** reader, engine, writer. **How information moves:** time runs downward. **What each step means:** establish snapshot 7, commit version 8, read version 7. **Why it is drawn this way:** the engine retains needed old versions. **Simplification:** a fixed snapshot is assumed; engine family alone does not guarantee it.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+All Python examples, including the introduction, were executed with **CPython 3.13.1** and checked with **mypy 2.4.1 --strict**. Each is self-contained and uses the standard library. Models count decisions, not device performance; they omit recovery, concurrency, and historical snapshots.
+
+### Minimal: follow a tree boundary
+
+This two-level tree matches the earlier diagram. Python's [`bisect_right`](https://docs.python.org/3.13/library/bisect.html#bisect.bisect_right) chooses the child after an equal separator, so key `18` goes right.
+
+```python run title="tree_lookup.py"
+from bisect import bisect_right
+
+separators = [18]
+leaves = [{10: "blue"}, {18: "green", 26: "gold"}]
+for key in (10, 17, 18):
+    child = bisect_right(separators, key)
+    print(key, "leaf:", child, "value:", leaves[child].get(key))
+```
+
+```output
+10 leaf: 0 value: blue
+17 leaf: 0 value: None
+18 leaf: 1 value: green
+```
+
+**Execution flow.** Select one leaf, then check equality there. `None` means no entry here. Dictionaries stand in for leaf contents; they do not model pages, splits, or disk access.
+
+### Minimal: reproduce the bit trace
+
+Run the same inputs as the Stepper. The final column is exact membership, which exposes a false positive.
+
+```python run title="shared_bits.py"
+def positions(key: int) -> tuple[int, int]:
+    return key % 8, (key // 8) % 8
+
+keys = {10, 18}
+bits = [0] * 8
+for key in sorted(keys):
+    for position in positions(key):
+        bits[position] = 1
+
+print(bits)
+for key in (18, 17, 4):
+    maybe = all(bits[position] for position in positions(key))
+    print(key, "maybe:", maybe, "present:", key in keys)
+```
+
+```output
+[0, 1, 1, 0, 0, 0, 0, 0]
+18 maybe: True present: True
+17 maybe: True present: False
+4 maybe: False present: False
+```
+
+**Execution flow.** Insertion only changes zeros to ones. Probing uses `all`, because one zero is enough to reject a key.
+
+### Intermediate: build a packed filter
+
+This implementation stores eight bits per byte. For position `10`, `10 // 8 = 1` selects byte 1 and `10 % 8 = 2` selects its third bit. `1 << 2` creates a **bit mask** with just that position set. `|=` sets it without clearing neighboring bits; `&` checks it.
+
+SHA-256 is a standard hash algorithm that gives the same result for the same input bytes. We include the probe number in each input to choose several positions. This makes the example reproducible; it is not a fast production filter design.
+
+```python run title="packed_filter.py"
+from hashlib import sha256
+
+class BloomFilter:
+    def __init__(self, bit_count: int, probes: int) -> None:
+        if bit_count <= 0 or not 1 <= probes <= bit_count:
+            raise ValueError("require positive bits and 1 <= probes <= bits")
+        self.bit_count = bit_count
+        self.probes = probes
+        self.data = bytearray((bit_count + 7) // 8)
+
+    def positions(self, key: str) -> list[int]:
+        result: list[int] = []
+        for seed in range(self.probes):
+            digest = sha256(f"{seed}:{key}".encode("utf-8")).digest()
+            result.append(int.from_bytes(digest[:8], "big") % self.bit_count)
+        return result
+
+    def add(self, key: str) -> None:
+        for position in self.positions(key):
+            self.data[position // 8] |= 1 << (position % 8)
+
+    def might_contain(self, key: str) -> bool:
+        return all(
+            self.data[position // 8] & (1 << (position % 8))
+            for position in self.positions(key)
+        )
+
+filter_ = BloomFilter(bit_count=32, probes=3)
+for key in ("10", "18"):
+    filter_.add(key)
+print("bytes:", len(filter_.data))
+for key in ("10", "18", "4"):
+    print(key, filter_.might_contain(key))
+```
+
+```output
+bytes: 4
+10 True
+18 True
+4 False
+```
+
+**Common mistake.** Save a filter built with Python's default string `hash()`, then probe it in another process. The hash may change between processes, sending the probe to different bits. Saved filters need stable hashes, key encoding, and parameters. See Python's [hash documentation](https://docs.python.org/3.13/reference/datamodel.html#object.__hash__). This class has no file format for saving filters.
+
+**Alternative implementations.** A list exposes individual bits; a packed bytearray reduces space. An exact `set` stores whole keys and avoids probabilistic answers when enough memory is available.
+
+### Advanced: count exact searches in a tiny LSM
+
+A **sorted run** is a sequence of entries ordered by key. Here each dictionary stands for one run stored in a file; the dictionary itself does not model sorted storage. Every entry in `runs[0]` is newer than every entry in `runs[1]`. `None` is a tombstone, so live values must be strings. The weak filter makes `17` a reproducible false positive.
+
+```python run title="filtered_lookup.py"
+type Run = dict[int, str | None]
+
+def positions(key: int) -> tuple[int, int]:
+    return key % 8, (key // 8) % 8
+
+def build_filter(run: Run) -> list[int]:
+    bits = [0] * 8
+    for key in run:  # Include keys whose value is a tombstone.
+        for position in positions(key):
+            bits[position] = 1
+    return bits
+
+def lookup(key: int, runs: list[Run], filters: list[list[int]],
+           use_filters: bool) -> tuple[str | None, int]:
+    searches = 0
+    for run, bits in zip(runs, filters, strict=True):
+        if not run or not min(run) <= key <= max(run):
+            continue
+        if use_filters and not all(bits[p] for p in positions(key)):
+            continue
+        searches += 1
+        if key in run:
+            return run[key], searches
+    return None, searches
+
+runs: list[Run] = [
+    {10: "blue", 18: None},
+    {10: "red", 12: "amber", 18: "green", 26: "gold"},
+]
+filters = [build_filter(run) for run in runs]
+for key in (14, 17, 18, 12, 26):
+    value, filtered = lookup(key, runs, filters, True)
+    _, unfiltered = lookup(key, runs, filters, False)
+    print(key, value, "searches:", filtered, "without:", unfiltered)
+```
+
+```output
+14 None searches: 0 without: 2
+17 None searches: 2 without: 2
+18 None searches: 1 without: 1
+12 amber searches: 1 without: 2
+26 gold searches: 1 without: 1
+```
+
+**Execution flow.** Filters save both searches for `14`, but none for false-positive `17`. The tombstone stops `18`. Rejecting the newer file for `12` still allows finding `amber` in the older file. Bounds reject the newer file for `26`. These are dictionary searches, not disk reads; real file bounds are precomputed metadata.
+
+### Debugging demonstration: deletion damages a shared bit
+
+Someone adds “delete” by clearing a key's positions. Reproduce the failure, then rebuild from the remaining keys.
+
+```python run title="unsafe_clear.py"
+def positions(key: int) -> tuple[int, int]:
+    return key % 8, (key // 8) % 8
+
+def build(keys: set[int]) -> list[int]:
+    bits = [0] * 8
+    for key in keys:
+        for position in positions(key):
+            bits[position] = 1
+    return bits
+
+bits = build({10, 18})
+print("18 before:", all(bits[p] for p in positions(18)))
+for position in positions(10):
+    bits[position] = 0  # BUG: 18 also needs position 2.
+print("18 after clear:", all(bits[p] for p in positions(18)))
+bits = build({18})
+print("18 after rebuild:", all(bits[p] for p in positions(18)))
+```
+
+```output
+18 before: True
+18 after clear: False
+18 after rebuild: True
+```
+
+**Debugging procedure.** Identify an inserted key that is wrongly rejected. List its positions and find the zero. Trace who last cleared or failed to populate that position. Remove unsafe clearing and rebuild the filter from the correct represented set. An immutable SST's filter stays with that SST until the file is replaced.
+
+### Real world: diagnose a lost B-tree access path
+
+Python's `sqlite3` provides an **embedded database**, running inside our program. An **access path** locates rows; an **execution plan** lists the chosen query steps. A query generator adds redundant arithmetic to the key: results stay correct, but the range search becomes a scan. This memory-only reproduction measures no disk traffic.
+
+```python title="sqlite_access_path.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+    CREATE TABLE settings (
+        setting_id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL,
+        value TEXT NOT NULL
+    );
+    INSERT INTO settings VALUES
+        (10, 1, 'red'), (18, 1, 'green'), (26, 1, 'gold');
+    UPDATE settings SET value = 'blue' WHERE setting_id = 10;
+    DELETE FROM settings WHERE setting_id = 18;
+""")
+for label, predicate in (
+    ("before", "setting_id + 0 BETWEEN ? AND ?"),
+    ("after", "setting_id BETWEEN ? AND ?"),
+):
+    query = f"SELECT setting_id, value FROM settings WHERE {predicate} ORDER BY setting_id"
+    rows = db.execute(query, (10, 26)).fetchall()
+    assert rows == [(10, "blue"), (26, "gold")]
+    print(label, rows)
+    for row in db.execute("EXPLAIN QUERY PLAN " + query, (10, 26)):
+        print(row[3])
+db.close()
+```
+
+```text title="Observed output: CPython 3.13.1, SQLite 3.45.3"
+before [(10, 'blue'), (26, 'gold')]
+SCAN settings
+after [(10, 'blue'), (26, 'gold')]
+SEARCH settings USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)
+```
+
+**Debugging procedure.** Reproduce the slow query, inspect its plan, remove the redundant key expression, then verify both results and access path. A scan examines the whole table; a range search can skip unrelated rows. Review representative plans after query-generator changes and test returned rows to prevent recurrence.
+
+Here the primary key aliases **rowid**, SQLite's integer row identifier. `BETWEEN` includes both endpoints despite the plan's printed `>` and `<`. The SQL structure comes only from fixed strings; values use bound parameters. SQLite's [B-tree format](https://www.sqlite.org/fileformat2.html#b_tree_pages) differs from our linked-leaf illustration; ordered traversal does not require every engine to use sibling links.
+
+<Callout type="deeper" title="Deeper dive: plan text is a debugging aid">
+[SQLite's documentation](https://www.sqlite.org/eqp.html) warns that plan text can change between versions. Do not make application logic depend on its exact wording. Our rows and printed plan were checked with SQLite 3.45.3.
+</Callout>
+
+<Figure caption="The SQLite range query as a small plan tree" alt="A query result node receives rows from a primary-key range search of settings for keys 10 through 26, with no separate sort node.">
+
+```mermaid alt="A query result node receives rows from a primary-key range search of settings for keys 10 through 26, with no separate sort node."
+flowchart TB
+  Q["Result in setting_id order"] -->|request rows| S["SEARCH settings<br/>integer primary-key range"]
+  S -->|bounds 10 through 26| B["Ordered B-tree entries"]
+```
+
+<Fragment slot="guide">
+**Components:** result, range search, entries. **How information moves:** requests go down, rows return up. **What each step means:** seek the lower bound, then traverse in order. **Why it is drawn this way:** no separate sort is needed. The [query optimizer](/learn/4-databases/storage-internals/query-optimizer/) chooses execution plans. **Simplification:** this depicts only the repaired query.
+</Fragment>
+</Figure>
+
+## Mental model
+
+**A B-tree keeps an ordered route to entries; an LSM keeps ordered batches and resolves them together. A Bloom filter closes doors that cannot contain the key. An open door still needs a search.**
+
+This simplifies real engines: caches, recovery logs, concurrent readers, and retained versions affect both. A filter changes the cost of searching, never the truth stored in a record.
+
+## How it works underneath
+
+### More filter memory buys fewer wasted probes
+
+For one million distinct keys, ten bits per key uses ten million bits: 1,250,000 bytes. With suitable hashes and seven probes, the estimated false-positive rate is about `0.82%`.
+
+Let `n` be distinct inserted keys, `m` be bits, and `k` be probes. The standard estimate is `p ≈ (1 − exp(−kn/m))^k`. Here `p` is the false-positive probability and `exp(x)` means the exponential function, e raised to x. The near-optimal probe count is `k ≈ (m/n) ln(2)`, where `ln` is the natural logarithm. [Broder and Mitzenmacher, section 2.1](https://www.eecs.harvard.edu/~michaelm/NEWWORK/postscripts/BloomFilterSurvey.pdf) derive these estimates.
+
+<Callout type="deeper" title="Deeper dive: when the estimate applies">
+The estimate assumes independent hashes that spread positions uniformly across the array. Our weak eight-bit hashes do not meet that model. Real filter formats add metadata and can use different probing strategies. The calculated percentage is an estimate, not a measurement of RocksDB or of our toy filter.
+</Callout>
+
+Adding more keys to a fixed-size filter fills more positions and makes rejection harder. Adding more hash probes also sets more bits during construction. Beyond the useful balance, more probes can increase false positives as well as CPU work. Size a filter for the set it actually represents; an arbitrarily large probe count cannot compensate for too few bits.
+
+```python run title="filter_budget.py"
+from math import exp, log
+
+keys = 1_000_000
+bits = 10 * keys
+probes = round((bits / keys) * log(2))
+probability = (1 - exp(-probes * keys / bits)) ** probes
+print("bytes:", (bits + 7) // 8)
+print("probes:", probes)
+print(f"false positives: {100 * probability:.2f}%")
+print(f"expected searches across 6 absent candidates: {6 * probability:.3f}")
+```
+
+```output
+bytes: 1250000
+probes: 7
+false positives: 0.82%
+expected searches across 6 absent candidates: 0.049
+```
+
+The last line predicts about 49 exact searches across 1,000 absent queries with six candidate files each. Individual counts are integers; filter and index reads are excluded.
+
+Use the right denominator: among 100 present and 9,900 absent probes, a 1% false-positive rate predicts 99 false positives alongside 100 true positives. Almost half the positive answers are wrong, yet the filter rejects 99% of absent probes.
+
+For an absent key, filtering costs about `F + p × S`: filter-check cost `F`, exact-search cost `S`, and false-positive probability `p`. With `F = 2`, `S = 100`, and `p = 0.01`, that is three cost units instead of 100. If caching lowers `S` to one, filtering costs 2.01 and loses. These are arithmetic illustrations, not timings.
+
+### Complexity is a starting point
+
+Here `N` is indexed entries, `B` is effective fanout, `r` is candidate sorted runs, and `k` is filter probes. Big-O notation describes how work grows with input size. For example, fanout near 100 gives a tree far fewer levels than fanout near 2. The filter estimates assume bounded key length.
+
+A **heap** is a structure that keeps the smallest item easy to select. Keeping the next entry from each stream in a heap lets a merge choose the next key without checking every stream each time.
+
+| Operation | Simplified cost | What the estimate leaves out |
+|---|---|---|
+| B+ tree point search | O(log_B N) page visits | Cached upper pages may cause no device reads |
+| B+ tree range scan | Initial search plus visited leaf pages | Separate table fetches and retained versions |
+| LSM point search without filters | Up to `r` file searches, each using an index | Memory hits, bounds, level organization |
+| Bloom insertion or probe | O(k) bit operations | Hashing long keys costs more; storage uses `m` bits |
+| Build filter for `n` keys | O(m + nk) including bit-array initialization | Temporary construction memory |
+| Merge `r` sorted streams | O(log(r + 1)) selection per examined entry using a heap | Obsolete entries can exceed returned entries |
+
+The merge must examine old versions as well as returned values. Likewise, a fast write into memory does not make all LSM write work constant. A **write stall** slows or pauses incoming writes when background work falls behind.
+
+### Recovery and visibility are separate obligations
+
+If an engine ignores a filter, it should still find the right record by searching. The filter only saves work. A **checksum** is a value computed from data to detect accidental changes; it can help detect damaged filter bits.
+
+Compaction must retain old versions needed by active snapshots. It must also keep a deletion marker while an older covered value could reappear. **Transaction isolation** defines how concurrent transactions see and affect one another. Choosing a tree family does not choose isolation or durability guarantees.
+
+## Misconceptions
+
+<Callout type="misconception" title="A positive Bloom result proves the key exists">
+Shared bits can produce a false positive. Verify the key in the actual file; a positive result only authorizes that search.
+</Callout>
+
+<Callout type="misconception" title="No false negatives means I can clear deleted keys">
+The guarantee depends on preserving bits set by inserted keys. Clearing a shared position can hide another key. Rebuild immutable filters for new file contents.
+</Callout>
+
+<Callout type="misconception" title="An LSM writes every value only once">
+The log, flush, and later compactions can write the same logical update several times. Batching can improve throughput despite that rewriting.
+</Callout>
+
+<Callout type="misconception" title="B-trees are always better at reads">
+An LSM memtable can answer a recent-key lookup without a file search. Filters help missing-key reads. Measure both engines with the reads, writes, and scans your application performs.
+</Callout>
+
+<Callout type="misconception" title="Bloom filters make every range scan cheap">
+A whole-key filter tests individual keys. Rejecting `10` and `26` does not prove that `18` is absent between them. A **prefix filter** represents shared key beginnings and can help scans restricted to those prefixes; it does not answer every range question.
+</Callout>
+
+<Callout type="still-confused" title="Separate the checklist from the evidence">
+Write two columns: “filter answer” and “exact answer.” For key 17 in the Stepper, record “maybe” and “absent.” For 18, record “maybe” and “present.” Both filter answers are correct: only a zero would promise absence. This asymmetry lets the filter be smaller than the exact key set.
+</Callout>
+
+## In practice
+
+Begin with a workload description: present and absent point reads, range lengths, update rate, key distribution, and value sizes. A **hot key** is accessed much more often than other keys. Repeated changes to one buffered page behave differently from scattered changes across a database larger than memory.
+
+Save the SQLite laboratory block as `sqlite_access_path.py`. These commands were checked with the versions above; the [Python CLI documentation](https://docs.python.org/3.13/library/sqlite3.html#command-line-interface) documents the SQLite version flag.
+
+```bash
+python3 --version
+python3 -m sqlite3 --version
+python3 sqlite_access_path.py
+```
+
+The first two report Python and SQLite versions; the third reproduces the plans. For an LSM deployment, collect read, cache, flush, compaction, and stall counters under sustained load after files accumulate.
+
+Hold memory budgets, indexes, concurrency, dataset, and durability settings constant when comparing candidates. Test a **cold cache**, where requested data is not cached, and a **warm cache**, where it can be reused. Record **throughput**, completed operations per second, and **p99 latency**, the time at or below which 99% of observed operations finish. An average can hide pauses during splits or compaction.
+
+More filter memory leaves less memory for cached data. A workload dominated by successful reads may gain less from filters than one dominated by misses. Keep temporary disk space available for compaction output alongside its input files; finishing a merge needs room before obsolete inputs can be removed.
+
+**Security and concurrency.** A positive filter result must not grant access or prove that a duplicate exists. Check authoritative records. The filter does not encrypt keys. Publish complete data and its matching filter together, so readers cannot mistake an unfinished filter's zero bits for absence.
+
+**When not to tune.** If the existing database meets latency and capacity requirements, keep its normal configuration. For a small exact in-memory membership set, Python's `set` is simpler. Adding filter machinery without a measured read bottleneck adds work and consumes memory.
+
+## Design perspective
+
+| Workload pressure | B-tree candidate | LSM candidate |
+|---|---|---|
+| Ordered scans with few extra versions | Follow an ordered leaf sequence | Merge relevant sorted streams |
+| Sustained scattered updates | Check page-cache misses, splits, and log traffic | Check batching benefit and sustained compaction capacity |
+| Many absent point reads | Follow a bounded search path | Use bounds and filters to avoid exact file searches |
+| Tight disk budget | Measure page occupancy and old versions | Measure overlapping versions and peak compaction space |
+| Strict latency target | Test hot-page contention and maintenance | Test compaction interference and write stalls |
+
+Suppose a settings service uses a B-tree database. Its requests are 90% point reads and 10% updates. Half the reads miss, so 45% of all requests ask for absent keys. Test the existing database first. Then test whether LSM filters save enough searches to improve the result. The request ratio alone cannot pick a winner; the table tells you what to measure.
+
+<Figure caption="Choose from measured bottlenecks" alt="A decision flow keeps the current engine if targets are met; otherwise it separates read problems from sustained write problems, evaluates corresponding engine behavior, and measures both under equal conditions.">
+
+```mermaid alt="A decision flow keeps the current engine if targets are met; otherwise it separates read problems from sustained write problems, evaluates corresponding engine behavior, and measures both under equal conditions."
+flowchart TB
+  A{"Existing engine meets targets?"} -->|yes| K["Keep it; monitor growth"]
+  A -->|no| B{"Measured bottleneck?"}
+  B -->|reads| R["Inspect access path,<br/>cache, scans, and misses"]
+  B -->|writes| W["Inspect page rewrites,<br/>flushes, and compaction"]
+  R -->|form candidates| T["Compare with equal budgets<br/>and durability"]
+  W -->|form candidates| T
+  T -->|sustained load| C["Choose by latency,<br/>throughput, and peak space"]
+```
+
+<Fragment slot="guide">
+**Components:** targets, bottlenecks, experiments. **How information moves:** follow the measured problem. **What each step means:** keep an adequate engine or compare candidates. **Why it is drawn this way:** measurements decide. Continue from “keep” to [buffer pools](/learn/4-databases/storage-internals/buffer-pool/) (cached pages), or from “compare” to [compaction costs](/learn/4-databases/storage-internals/compaction-and-write-amplification/) (rewriting files).
+</Fragment>
+</Figure>
+
+**Architectural impact.** Changing engines may also change transaction features, operational tooling, backup procedures, and migration requirements. Those costs can outweigh a small gain in an isolated lookup benchmark.
+
+<Callout type="design" title="The review question">
+“Which workload operation is expensive, what physical work causes it, and does the proposed change still meet latency and disk limits while background maintenance runs?”
+</Callout>
+
+## Exercises
+
+Start with the filter trace, then implement and debug the read path before proposing a workload experiment.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and notation
+
+High fanout keeps a tree shallow. Read amplification needs a declared unit. A false-positive rate counts false positives divided by absent-key probes, not all probes or all positive results. Keep those meanings attached to measurements when comparing engines.
+
+| Notation or operation | Meaning |
+|---|---|
+| `m / n` | Filter bits per inserted distinct key |
+| `all(bits[p] for p in positions)` | Every required bit is set: possibly present |
+| `bits[byte] \|= mask` | Set a bit without clearing its neighbors |
+| `EXPLAIN QUERY PLAN` | Inspect SQLite's chosen high-level access path |
+| `physical bytes / application bytes` | Write amplification at a declared measurement boundary |
+
+### Review rules and interview checks
+
+Keep file rejection separate from database absence. Preserve version ordering and deletion markers. Compare whole workloads, including background maintenance, with equal durability settings.
+
+Ask yourself: why can a filter skip a file safely but not confirm a value? Why can a B-tree also amplify writes? Why might a larger filter make a workload slower? Answers should mention shared bits, page and recovery work, and competition for memory.
+
+The next lesson's row/column choice changes which fields are stored together. That is a different axis from when an engine organizes writes. A logical schema, an access path, and a physical layout answer different design questions.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace a point read through both layouts, including a false positive and a tombstone.
+- Implement a filter whose inserted keys are never rejected, and explain why clearing bits breaks that promise.
+- Propose a fair engine comparison with a stated workload, memory budget, durability policy, and maintenance period.
+</Checkpoint>
+
+<MasteryChecklist />

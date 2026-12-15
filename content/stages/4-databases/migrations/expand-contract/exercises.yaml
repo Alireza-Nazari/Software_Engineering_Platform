@@ -1,0 +1,409 @@
+exercises:
+  - id: classify-phases
+    title: Identify the migration phases
+    kind: conceptual
+    bloom: remember
+    difficulty: beginner
+    prompt: |
+      Classify these actions as expand, migrate, or contract:
+
+      1. Add an optional replacement column.
+      2. Repair existing rows from the authoritative column.
+      3. Deploy a release that reads the replacement and writes both columns.
+      4. Remove the old column after all consumers stop using it.
+
+      Explain why the four actions cannot safely be combined into a single rolling release.
+    hints:
+      - "Separate changes to available structure from movement of data and consumers."
+      - "While old and new processes overlap, both must find every field their SQL mentions."
+    answer: |
+      1 is expand; 2 and 3 are migrate; 4 is contract. A rolling deployment leaves old
+      processes active for part of the rollout. They still require the old column, while
+      the replacement reader needs populated and current values. Separate gates preserve
+      compatibility at each intermediate state.
+    explanation: "The phases describe compatibility obligations, not a required number of migration files."
+
+  - id: trace-late-writer
+    title: Trace an old writer after the copy
+    kind: code-reading
+    bloom: understand
+    difficulty: beginner
+    prompt: |
+      Predict both output lines. Which value is authoritative while old-only writers remain?
+
+      ```python
+      row: dict[str, str | None] = {"email": "first", "contact_email": None}
+      row["contact_email"] = row["email"]
+      row["email"] = "second"
+      value = row["contact_email"]
+      print(value if value is not None else row["email"])
+      print(row["contact_email"] == row["email"])
+      ```
+    hints:
+      - "Write the two values after every assignment."
+      - "The third assignment changes only email; the fallback selects by presence."
+    answer: |
+      The output is:
+
+      ```text
+      first
+      False
+      ```
+
+      The old column remains authoritative in this phase. Its value is second, but the
+      populated replacement still says first. Keep old reads, retire old-only writers,
+      and reconcile before switching reads.
+    explanation: "A complete copy at one moment is not a continuous synchronization mechanism."
+
+  - id: repair-stale-backfill
+    title: Fix a repair that ignores stale values
+    kind: debugging
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      All old-only writers have now been retired. The remaining writers update both columns
+      atomically, and email is still authoritative. The function must repair every unequal
+      pair, including non-null stale values, and return the number of changed rows.
+      Here email may be None (SQL NULL): clear a stale replacement when email is None,
+      and leave a pair of None values untouched. Equal rows must remain untouched.
+      Repeating the repair must return zero. Use SQLite's null-safe inequality.
+      Commit all repairs together on success; roll them all back if a write fails,
+      and let that exception reach the caller.
+      Connections supplied here have autocommit=False and no unrelated uncommitted work.
+    starter: |
+      import sqlite3
+
+      def repair(con: sqlite3.Connection) -> int:
+          with con:
+              cursor = con.execute(
+                  "UPDATE customer SET contact_email = email WHERE contact_email IS NULL"
+              )
+          return cursor.rowcount
+    solution: |
+      import sqlite3
+
+      def repair(con: sqlite3.Connection) -> int:
+          with con:
+              cursor = con.execute(
+                  "UPDATE customer SET contact_email = email WHERE contact_email IS NOT email"
+              )
+          return cursor.rowcount
+    tests: |
+      def make_database() -> sqlite3.Connection:
+          con = sqlite3.connect(":memory:", autocommit=False)
+          con.execute("CREATE TABLE customer (id INTEGER PRIMARY KEY, email TEXT, contact_email TEXT)")
+          con.executemany("INSERT INTO customer VALUES (?, ?, ?)", [
+              (1, "current", "stale"),
+              (2, "missing", None),
+              (3, "equal", "equal"),
+              (4, None, "must-clear"),
+              (5, None, None),
+          ])
+          con.commit()
+          return con
+
+      def test_repairs_stale_and_missing() -> None:
+          con = make_database()
+          try:
+              assert repair(con) == 3
+              assert con.execute("SELECT contact_email FROM customer ORDER BY id").fetchall() == [
+                  ("current",), ("missing",), ("equal",), (None,), (None,)
+              ]
+          finally:
+              con.close()
+
+      def test_preserves_authority_and_row_count() -> None:
+          con = make_database()
+          try:
+              repair(con)
+              assert con.execute("SELECT id, email FROM customer ORDER BY id").fetchall() == [
+                  (1, "current"), (2, "missing"), (3, "equal"), (4, None), (5, None)
+              ]
+          finally:
+              con.close()
+
+      def test_rerun_changes_nothing() -> None:
+          con = make_database()
+          try:
+              repair(con)
+              assert repair(con) == 0
+          finally:
+              con.close()
+
+      def test_empty_database() -> None:
+          con = make_database()
+          try:
+              with con:
+                  con.execute("DELETE FROM customer")
+              assert repair(con) == 0
+          finally:
+              con.close()
+
+      def test_success_is_committed() -> None:
+          con = make_database()
+          try:
+              repair(con)
+              # Rolling back later must not undo the completed repair.
+              con.rollback()
+              assert con.execute("SELECT contact_email FROM customer ORDER BY id").fetchall() == [
+                  ("current",), ("missing",), ("equal",), (None,), (None,)
+              ]
+          finally:
+              con.close()
+
+      def test_equal_rows_are_not_written() -> None:
+          con = make_database()
+          try:
+              with con:
+                  con.execute("""CREATE TRIGGER reject_equal_write
+                      BEFORE UPDATE ON customer
+                      WHEN OLD.contact_email IS OLD.email
+                      BEGIN SELECT RAISE(FAIL, 'equal row was written'); END""")
+              assert repair(con) == 3
+          finally:
+              con.close()
+
+      def test_failure_rolls_back_every_repair() -> None:
+          con = make_database()
+          try:
+              with con:
+                  con.execute("CREATE TABLE attempted (id INTEGER)")
+                  # FAIL leaves earlier changes in the transaction intact.
+                  # The repair must roll back, not rely on statement rollback.
+                  con.execute("""CREATE TRIGGER fail_second_repair
+                      AFTER UPDATE ON customer
+                      BEGIN
+                          INSERT INTO attempted VALUES (NEW.id);
+                          SELECT RAISE(FAIL, 'injected failure')
+                          WHERE (SELECT COUNT(*) FROM attempted) = 2;
+                      END""")
+              before = con.execute("SELECT * FROM customer ORDER BY id").fetchall()
+              try:
+                  repair(con)
+              except sqlite3.IntegrityError:
+                  pass
+              else:
+                  raise AssertionError("the injected write failure must propagate")
+              assert con.execute("SELECT * FROM customer ORDER BY id").fetchall() == before
+              assert con.execute("SELECT COUNT(*) FROM attempted").fetchone()[0] == 0
+          finally:
+              con.close()
+    hints:
+      - "The bug is in row selection. What happens when the replacement is present but wrong?"
+      - "Ordinary <> does not select a null-versus-value difference. Use a comparison that includes it."
+      - "SQLite's contact_email IS NOT email selects stale values and either direction of a NULL mismatch. Use with con for the transaction."
+    explanation: "The repair must reconcile differences, not merely fill empty values. Its safety depends on the stated authority and writer policy. This tiny transaction is an exercise, not a batching plan for a large table."
+
+  - id: implement-bridge-writer
+    title: Keep bridge inserts and updates compatible
+    kind: coding
+    bloom: apply
+    difficulty: intermediate
+    lang: python
+    prompt: |
+      Implement save_customer for bridge releases B and C. Given a customer ID and address,
+      insert a missing customer or update an existing one, storing the address in both email
+      and contact_email. Preserve every other customer. Use bound SQL parameters so an address
+      containing a quote remains data. Return None.
+
+      The expanded schema still requires email (NOT NULL); contact_email rejects the synthetic
+      value blocked with a CHECK constraint. On success, commit. On failure, roll back and
+      propagate the database exception. The supplied connection uses autocommit=False and has
+      no unrelated uncommitted work. Use the upsert syntax introduced in the laboratory, or
+      separate insert/update statements in one transaction.
+    starter: |
+      import sqlite3
+
+      def save_customer(con: sqlite3.Connection, customer_id: int, address: str) -> None:
+          raise NotImplementedError
+    solution: |
+      import sqlite3
+
+      def save_customer(con: sqlite3.Connection, customer_id: int, address: str) -> None:
+          with con:
+              con.execute(
+                  """INSERT INTO customer (id, email, contact_email) VALUES (?, ?, ?)
+                     ON CONFLICT(id) DO UPDATE
+                     SET email = excluded.email, contact_email = excluded.contact_email""",
+                  (customer_id, address, address),
+              )
+    tests: |
+      def make_database() -> sqlite3.Connection:
+          con = sqlite3.connect(":memory:", autocommit=False)
+          con.execute("""CREATE TABLE customer (
+              id INTEGER PRIMARY KEY,
+              email TEXT NOT NULL,
+              contact_email TEXT CHECK (contact_email <> 'blocked')
+          )""")
+          con.execute("INSERT INTO customer VALUES (1, 'old', 'old')")
+          con.commit()
+          return con
+
+      def test_insert_supplies_old_required_column() -> None:
+          con = make_database()
+          try:
+              save_customer(con, 2, "new")
+              assert con.execute("SELECT * FROM customer ORDER BY id").fetchall() == [
+                  (1, "old", "old"), (2, "new", "new")
+              ]
+          finally:
+              con.close()
+
+      def test_update_changes_both_and_preserves_neighbors() -> None:
+          con = make_database()
+          try:
+              with con:
+                  con.execute("INSERT INTO customer VALUES (2, 'neighbor', 'neighbor')")
+              save_customer(con, 1, "current")
+              assert con.execute("SELECT * FROM customer ORDER BY id").fetchall() == [
+                  (1, "current", "current"), (2, "neighbor", "neighbor")
+              ]
+          finally:
+              con.close()
+
+      def test_success_commits_insert_and_update() -> None:
+          con = make_database()
+          try:
+              save_customer(con, 2, "new")
+              con.rollback()
+              save_customer(con, 1, "current")
+              con.rollback()
+              assert con.execute("SELECT * FROM customer ORDER BY id").fetchall() == [
+                  (1, "current", "current"), (2, "new", "new")
+              ]
+          finally:
+              con.close()
+
+      def test_repeated_delivery_does_not_duplicate_customer() -> None:
+          con = make_database()
+          try:
+              save_customer(con, 2, "repeat")
+              save_customer(con, 2, "repeat")
+              assert con.execute("SELECT * FROM customer ORDER BY id").fetchall() == [
+                  (1, "old", "old"), (2, "repeat", "repeat")
+              ]
+          finally:
+              con.close()
+
+      def test_quoted_address_is_data() -> None:
+          con = make_database()
+          try:
+              address = "o'reilly@example.test"
+              save_customer(con, 2, address)
+              save_customer(con, 1, address)
+              assert con.execute("SELECT email, contact_email FROM customer ORDER BY id").fetchall() == [
+                  (address, address), (address, address)
+              ]
+          finally:
+              con.close()
+
+      def test_rejected_insert_leaves_no_partial_row() -> None:
+          con = make_database()
+          try:
+              try:
+                  save_customer(con, 2, "blocked")
+              except sqlite3.IntegrityError:
+                  pass
+              else:
+                  raise AssertionError("the constraint failure must propagate")
+              assert con.execute("SELECT * FROM customer").fetchall() == [(1, "old", "old")]
+          finally:
+              con.close()
+
+      def test_rejected_update_preserves_both_old_values() -> None:
+          con = make_database()
+          try:
+              try:
+                  save_customer(con, 1, "blocked")
+              except sqlite3.IntegrityError:
+                  pass
+              else:
+                  raise AssertionError("the constraint failure must propagate")
+              assert con.execute("SELECT * FROM customer").fetchall() == [(1, "old", "old")]
+          finally:
+              con.close()
+    hints:
+      - "What must both an old reader and a new reader see after either kind of write?"
+      - "INSERT with ON CONFLICT(id) DO UPDATE can handle missing and existing IDs; both branches must supply both columns."
+      - "Bind (customer_id, address, address). In the conflict branch use email = excluded.email and contact_email = excluded.contact_email inside with con."
+    explanation: "A bridge is incomplete if updates maintain equality but inserts omit the old required column. These tests cover both paths, retries, quoting, commits, and rejected writes. They do not prove safety across concurrent connections or synchronize A."
+
+  - id: evaluate-rollback
+    title: Evaluate a rollback after new-only writes
+    kind: conceptual
+    bloom: analyze
+    difficulty: intermediate
+    prompt: |
+      D has updated customer 1's contact_email to final@example.test. The old email still
+      says previous@example.test. The schema contains both columns. An operator proposes
+      rolling back to B, which reads email and writes both. Explain the problem and propose
+      two recovery choices. State when C, which reads new and writes both, stops being usable.
+    hints:
+      - "Schema compatibility and data compatibility are separate questions."
+      - "Which release reads the current authority? Which repair direction would preserve the latest value?"
+    answer: |
+      B's SQL can run but its reads return stale data. One choice is a compatible repair
+      release that continues reading the new authority; C may also be a code rollback
+      target while both columns exist and its behavior remains suitable. Another choice
+      is to stop incompatible changes, reestablish synchronization from the new authority
+      into the old representation, validate it, and only then return to B. Preserve ongoing
+      writes during that repair or explicitly accept an interruption. C stops being usable
+      after email is dropped because C still writes that field. Never copy previous@example.test
+      over final@example.test merely to make the two values equal.
+    explanation: "A rollback decision must preserve current information, not just restore an old executable."
+
+  - id: design-release-runbook
+    title: Design a release runbook for a busy customer service
+    kind: design
+    bloom: create
+    difficulty: advanced
+    prompt: |
+      A customer service must replace email with contact_email while requests continue.
+      It has web processes, delayed jobs, a nightly importer, and a reporting view.
+      The original email column is NOT NULL with no default. Old-only writers cannot be
+      synchronized by a database trigger in this environment.
+
+      Design an expand/contract runbook. Include release order, authority, reconciliation,
+      insert compatibility, read-switch and contract gates, rollback targets, monitoring,
+      and stop conditions. Explain what happens if the importer cannot be upgraded yet.
+      For this exercise, the operational ceilings are 0.1% failed requests over a five-minute
+      window and 10 seconds of replica lag. Specify what you stop if either ceiling is exceeded.
+    hints:
+      - "Inventory every reader and writer, not only web instances. Use the A/B/C/D matrix."
+      - "The importer can invalidate a reconciliation result. D's inserts also omit a still-required old field."
+      - "Delay the read switch until all old-only writers are retired; remove the obsolete old-column requirement before D."
+    answer: |
+      Expand by adding an optional replacement. Keep email authoritative and deploy B,
+      which reads old and writes both, across the web service, job workers, and importer.
+      Drain old work and prevent old binaries from restarting. If the importer cannot be
+      upgraded and no synchronization mechanism is allowed, delay the read switch or
+      negotiate a period when that importer is stopped; do not pretend copying once solves it.
+
+      Reconcile existing rows in measured, restartable batches. Check missing values and
+      mismatches while the remaining writers preserve equality. Deploy C to read new and
+      write both, retaining B as the rollback target during the observation period. Upgrade
+      the reporting view and check any dependent consumers.
+
+      Before D, retire B, old-reading rollback targets, and the old-to-new repair job.
+      Declare contact_email authoritative. Safely remove the obsolete
+      NOT NULL requirement on email so new-only inserts work. Deploy D. During C/D overlap
+      both releases read new, but the old values may become stale. Stop advertising B as a
+      direct rollback target. After C and all old-field dependencies and in-flight work are
+      gone, choose a D-compatible rollback release and drop email as a separate operation.
+
+      Assign an owner to every gate. Observe errors, latency, lock waits, storage growth,
+      and replica lag. Pause copying and further rollout steps if failed requests exceed
+      0.1% over five minutes or replica lag exceeds 10 seconds; investigate and recover
+      below those ceilings before resuming. Keep the currently safe reader. Delay read switching
+      if mismatches remain; postpone contraction if any consumer is unknown. Rehearse failure
+      and recovery with synthetic data before production. A backup supports recovery but
+      does not restore service without a plan for writes made since the backup.
+    rubric:
+      - "Preserves old authority until compatible writers and reconciliation establish the new representation."
+      - "Includes web, worker, importer, reporting-view, queued-work, and rollback dependencies."
+      - "Handles the old NOT NULL requirement before new-only inserts."
+      - "Separates the read-switch gate from removal of all old-field references."
+      - "States rollback limits after new-only writes and after contraction."
+      - "Stops old-to-new repair before changing authority to the replacement."
+      - "Uses the supplied numeric stop conditions and delays the read switch if the importer remains incompatible."

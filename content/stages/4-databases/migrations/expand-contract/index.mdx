@@ -1,0 +1,804 @@
+---
+id: s4/migrations/expand-contract
+code: "4.20.06"
+title: "Safe migrations II: expand/contract and zero-downtime changes"
+description: "Plan and test a column replacement that keeps overlapping application versions working, preserves data, and makes rollback limits explicit."
+stage: 4
+module: migrations
+slug: expand-contract
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M03-I019, S4-M03-I019-03, S4-M03-I019-04]
+prerequisites: [s4/migrations/not-null-and-backfills]
+related: [s4/migrations/data-migrations, s4/migrations/django-migrations]
+usedLater: [s4/migrations/schema-versioning-in-ci]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [migrations, expand-contract, compatibility, zero-downtime, rollback]
+objectives:
+  - "Explain why a direct column rename breaks a deployment with overlapping application versions."
+  - "Build a compatibility matrix for old, bridge, and final application releases."
+  - "Implement atomic dual writes and reconcile missing or stale replacement values."
+  - "Diagnose why a completed backfill and a null count cannot prove a safe read switch."
+  - "Specify evidence for switching reads, retiring old writes, and contracting the schema."
+mastery:
+  recognize:
+    - "Identify a rename, drop, or new required input that breaks an active consumer."
+  explain:
+    - "Trace a late old-version write that leaves a non-null replacement value stale."
+  implement:
+    - "Run a column replacement through expansion, reconciliation, read switch, and contraction."
+  debug:
+    - "Reproduce a stale fallback read and repair it using the declared authoritative column."
+  design:
+    - "Produce a release plan covering web processes, workers, constraints, and rollback targets."
+  evaluate:
+    - "Reject a contract step until all readers and writers are independent of the old field."
+references:
+  - title: "Expand-and-contract migrations (Prisma ORM v7)"
+    author: Prisma
+    type: docs
+    url: https://www.prisma.io/docs/guides/v7/database/data-migration#introduction
+    section: "Introduction; expand and contract workflow"
+    version: "Prisma ORM 7 guide, accessed 2026-12-15"
+    why: "Compare the additive-change pattern with a concrete migration-framework workflow."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 19: ALTER TABLE"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-COLUMN
+    section: "Description; ADD COLUMN, DROP COLUMN, and Notes"
+    version: "PostgreSQL 19"
+    why: "Check the lock requirements and dependencies of the exact schema operation before deployment."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 19: Explicit Locking"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/explicit-locking.html#LOCKING-TABLES
+    section: "13.3.1 Table-Level Locks; 13.3.2 Row-Level Locks"
+    version: "PostgreSQL 19"
+    why: "Distinguish logical compatibility from the locks that can still block requests."
+    free: true
+    offline: true
+    license: "PostgreSQL License"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#sqlite3-transaction-control
+    section: "Transaction control; How to use the connection context manager"
+    version: "Python 3.13; examples run on CPython 3.13.1"
+    why: "Explain the explicit autocommit setting, transaction context, and parameter binding used in the lab."
+    free: true
+    offline: true
+    license: "PSF License Version 2; code examples also Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite: ALTER TABLE"
+    author: SQLite developers
+    type: docs
+    url: https://www.sqlite.org/lang_altertable.html#alter_table_add_column
+    section: "RENAME COLUMN; ADD COLUMN; DROP COLUMN"
+    version: "Living documentation; lab behavior checked on SQLite 3.45.3"
+    why: "Check the SQLite schema operations used in the executable examples and their limitations."
+    free: true
+    offline: true
+    license: "Public domain"
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+You rename `customer.email` to `customer.contact_email` while half your application processes still run the previous release. The new processes work, but the old ones fail whenever they select or update `email`. A safe migration must preserve both the stored information and the operations that still-running software expects.
+
+## Where it fits
+
+[Safe migrations I](/learn/4-databases/migrations/not-null-and-backfills/) explains how to populate existing rows and introduce required values safely. Populating existing rows is called a **backfill**. Here several application releases may use one database at once. A small backfill will show why the release order matters.
+
+Next, [schema versioning and migration checks in CI](/learn/4-databases/migrations/schema-versioning-in-ci/) turns these compatibility checks into automated pre-release checks. **Continuous integration**, or CI, runs checks when code changes are proposed.
+
+<Figure caption="From safe data changes to safe release sequences" alt="Safe backfills lead to expand/contract, which leads to automated migration checks.">
+
+```mermaid alt="Safe backfills lead to expand/contract, which leads to automated migration checks."
+flowchart TB
+  B["Safe backfills"] -->|populate existing rows| E["Expand/contract"]
+  E -->|test every transition| C["Migration checks in CI"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are lessons. **How information moves:** arrows carry prerequisite knowledge downward. **What each step means:** prepare values, coordinate consumers, then automate checks. **Why it is drawn this way:** data readiness and deployment readiness build on each other.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shop replacing its paper order form. The old form has an “Email” box; the new form calls it “Contact email.” Some cashiers still have old forms. Throwing those forms away at one counter does not replace the forms at every counter.
+
+During the transition, the office keeps both boxes in its master record. Updated cashiers fill both; old cashiers still fill only “Email.” A clerk repairs those mismatches after the old cashiers change forms. The office then switches which box it reads and eventually removes the old one. Boxes represent columns; cashiers represent writers; the clerk represents reconciliation. This is the application dual-write approach used below.
+
+For customer 1, the starting value is `email = ada@example.test`. Adding `contact_email` creates room for the replacement but does not make old software write it. Copying today's address also does not copy tomorrow's address change. Compatibility therefore depends on behavior as well as structure.
+
+A database can update both columns in one **transaction**, a group of changes you can commit or roll back together. To **commit** is to accept those changes; to **roll back** is to undo the uncommitted changes. This gives our database clerk a reliable way to keep the entries together.
+
+Run this tiny expansion on Python 3.12 or newer. `:memory:` creates a disposable SQLite database, and `fetchone()` returns one result row. The second value is Python's `None`, representing a missing SQL value: adding a column has not copied the address.
+
+```python run title="expand.py"
+import sqlite3
+
+con = sqlite3.connect(":memory:", autocommit=True)
+con.execute("CREATE TABLE customer (email TEXT)")
+con.execute("INSERT INTO customer (email) VALUES ('ada@example.test')")
+con.execute("ALTER TABLE customer ADD COLUMN contact_email TEXT")
+print(con.execute("SELECT email, contact_email FROM customer").fetchone())
+con.close()
+```
+
+```output
+('ada@example.test', None)
+```
+
+## Core explanation
+
+### Three phases, several releases
+
+Adding `contact_email` changes the table's **schema**, its structure. The schema includes columns and **constraints**, rules the database enforces. A **migration** is a controlled change to that structure or its stored data.
+
+A background job that sends email still needs the old column until someone updates its code. That job is a **consumer**: a program that reads or writes the affected data. Web requests and reporting scripts are consumers too.
+
+**Expand/contract** introduces a compatible structure, moves consumers and data to it, then removes the obsolete structure. The middle phase is often called **migrate**. The [Prisma guide](https://www.prisma.io/docs/guides/v7/database/data-migration#introduction) illustrates this pattern with a replacement field; the release plan below is our own worked example.
+
+> Advance only when every permitted reader gets the current value and every permitted writer preserves the next phase's assumptions.
+
+1. **Expand:** add `contact_email` while keeping `email` usable.
+2. **Migrate:** deploy compatible writers, reconcile existing values, then switch reads.
+3. **Contract:** remove `email` only after every relevant reader and writer stops referencing it.
+
+A **rolling deployment** replaces application processes gradually. During it, two releases overlap. A deployment finishing does not prove that scheduled workers, delayed jobs, or manually launched scripts have also changed.
+
+**Zero downtime** means users can keep completing operations throughout the change. Set measurable limits for request failures and delays. Pause migration work when it exceeds those limits.
+
+### Name the authority before copying
+
+Suppose `email` says `new@example.test` but `contact_email` still says `ada@example.test`. Copy from `email`. It is the **authoritative column**: its value wins when the columns disagree. **Reconciliation** checks and repairs those differences, including values that are present but stale.
+
+A **dual write** writes both representations for one business change. Within one database, use one statement or one transaction so the writes succeed or fail together. This does not synchronize an older program that writes only `email`.
+
+After old-only writers leave and reconciliation finishes, both columns must hold the same value throughout the dual-write phase. This is our **invariant**, a condition the system must maintain. Until then, mismatches can occur and all customer-facing reads still use `email`.
+
+<Callout type="deeper" title="When meaning changes">
+Here both columns mean the same thing and accept the same values. Splitting a full name or changing money units needs a conversion rule. If the conversion loses information, you need a separate way to preserve anything an older release would need during recovery.
+</Callout>
+
+### A release plan you can audit
+
+The letters below name application releases. The expanded schema has both columns. A **rollback target** is an older application release you keep ready to run again if a deployment fails. This code rollback is separate from rolling back an uncommitted database transaction.
+
+| Release | Reads | Writes, including inserts | Required schema |
+|---|---|---|---|
+| A: original | `email` | `email` | Original or expanded |
+| B: bridge | `email` | Both columns | Expanded |
+| C: read switch | `contact_email` | Both columns | Expanded |
+| D: final | `contact_email` | `contact_email` | Expanded or contracted |
+
+B is a **bridge release**: temporary software that supports the transition. A **gate** is an evidence requirement that must be met before advancing. These steps form a compatibility protocol:
+
+1. Expand before deploying B. A continues working while B rolls out.
+2. Retire A everywhere, including in-flight transactions: work that started but has not finished. Reconcile from `email` until the values agree. Our lab requires an address for every customer, so missing values must also reach zero. If A returns, repeat this gate.
+3. Deploy C. B and C can overlap because both write matching values. Keeping dual writes makes B a valid rollback target.
+4. Retire B and explicitly give up rollback to old-reading releases. Deploy D, which mentions only `contact_email`. C and D can overlap because both read the new column.
+5. Retire C, wait for its work to finish, and remove it from rollback choices. Contract only with D-compatible consumers remaining.
+
+Declare `contact_email` authoritative before D starts. D's first new-only write may make `email` stale, so stop the old-to-new reconciliation job too. Returning to B can now serve incorrect data even though the old column still exists. C still reads correctly before contraction, but its dual writes fail after the column is dropped.
+
+The lab's original `email` column allows SQL **`NULL`**, the marker for an absent or unknown value. That lets D insert without supplying `email`. A **`NOT NULL` constraint** rejects that missing value. A **default** supplies a value when an insert omits a column. If the old column requires a value and has no suitable default, D's inserts fail. Remove that obsolete requirement before deploying D.
+
+<Callout type="deeper" title="Missing and required values">
+Our sample customers all have addresses, even though the lab schema permits `NULL`. If your product allows a customer without an address, two `NULL` values can be a correct match. Check that the columns agree and that the data meets your product's rules; do not require zero missing addresses in that case.
+
+A default does not automatically copy another column's value. Requiring the replacement too early can also break A's inserts. Wait until old-only insert paths are retired or synchronized. Removing an old constraint needs an engine-specific migration. On SQLite 3.45.3, use the [documented table-rebuild procedure](https://www.sqlite.org/lang_altertable.html#otheralter) to remove `NOT NULL`.
+</Callout>
+
+### The wrong order and the workable order
+
+| Tempting shortcut | Failure | Workable approach |
+|---|---|---|
+| Rename first, deploy later | A references a missing name | Add the replacement before changing consumers |
+| Backfill once, then trust non-null values | A can change a copied row afterward | Retire A, reconcile, and keep dual writes |
+| Stop writing `email` as soon as C works | Rollback to B reads stale values | Keep both current until B is retired |
+| Drop when nobody reads `email` | C still writes it | Remove every read and write dependency |
+
+<Callout type="deeper" title="When adding a column breaks code">
+An insert without a column list supplies values by position. Adding a column changes how many values it needs. Likewise, `SELECT *` returns every column; code expecting exactly two results can fail when it gets three. Use explicit column lists and test the existing consumers before expansion.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="The expanded customer entity keeps its identity and relationships" alt="A customer has an id, email, and contact_email. Each customer can have many purchases through customer_id.">
+
+```mermaid alt="Customer has two email representations; purchases still reference the same customer id."
+erDiagram
+  CUSTOMER ||--o{ PURCHASE : places
+  CUSTOMER {
+    integer id PK
+    text email "old authority"
+    text contact_email "replacement"
+  }
+  PURCHASE {
+    integer id PK
+    integer customer_id FK
+  }
+```
+
+<Fragment slot="guide">
+**Components:** this **entity-relationship diagram** shows tables and their links. `PK` is a **primary key**, a row's unique identifier; `FK` is a **foreign key**, constrained to reference a key. **How information moves:** follow `customer_id` to its customer. **What each step means:** each purchase belongs to one customer; a customer may have many purchases. **Why it is drawn this way:** changing email storage need not change identity. **Simplification:** purchases are omitted from the lab.
+</Fragment>
+</Figure>
+
+<Figure caption="One row through the release gates" alt="Five states show expansion, a stale replacement, reconciliation, new-only writes invalidating old reads, and contraction." download={false}>
+<Stepper title="Predict the safe reader at each step">
+<Step title="Expand while A still runs">
+
+| `email` | `contact_email` | Safe read |
+|---|---|---|
+| `ada@example.test` | `NULL` | Old column |
+
+The new column exists, but nothing has copied this row yet.
+</Step>
+<Step title="A changes a row after it was copied">
+
+| `email` | `contact_email` | Safe read |
+|---|---|---|
+| `new@example.test` | `ada@example.test` | Old column |
+
+A fallback that prefers a non-null replacement returns the wrong address.
+</Step>
+<Step title="Retire A and reconcile">
+
+| `email` | `contact_email` | Safe read |
+|---|---|---|
+| `new@example.test` | `new@example.test` | Either column |
+
+B and C keep both values current. Read switching can now proceed.
+</Step>
+<Step title="D writes only the replacement">
+
+| `email` | `contact_email` | Safe read |
+|---|---|---|
+| `new@example.test` | `final@example.test` | New column |
+
+B now reads stale data. C can still read correctly and write both columns. The old-to-new repair must no longer run.
+</Step>
+<Step title="Retire C and contract">
+
+| `email` | `contact_email` | Safe read |
+|---|---|---|
+| Removed | `final@example.test` | New column |
+
+No remaining consumer, including the rollback release, can require the removed field.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components:** each table is the same row after one operation. **How information moves:** predict the safe reader before pressing Next. **What each step means:** add, diverge, reconcile, transfer authority, remove. **Why it is drawn this way:** step 4 exposes the rollback boundary before the schema changes. **Simplification:** deployment gates are assumed, not discovered by these tables.
+</Fragment>
+</Figure>
+
+<Figure caption="Transaction interleaving that defeats a one-time backfill" alt="A backfill commits the old address to the new column, then A commits a new address to the old column, leaving a stale replacement.">
+
+```mermaid alt="The backfill commits first, an old writer commits afterward, and a null count misses the stale value."
+sequenceDiagram
+  participant F as Backfill
+  participant DB as Database
+  participant A as Old writer A
+  F->>DB: Copy old to new and commit
+  DB-->>F: Both values are ada
+  A->>DB: Set old to new and commit
+  DB-->>A: Old=new, replacement=ada
+  F->>DB: Count missing replacements
+  DB-->>F: Zero, values still differ
+```
+
+<Fragment slot="guide">
+**Components:** lanes are the backfill, database, and old writer. **How information moves:** requests go right; results return left; time runs downward. **What each step means:** a copy commits before a later old-only update. **Why it is drawn this way:** even serial, successful transactions can leave stale data. **Simplification:** no lock contention is needed for this failure.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+{/* Rechecked 2026-12-15: all Python blocks, quiz/code-reading outputs, and 14 exercise tests run on CPython 3.13.1 / SQLite 3.45.3 and Pyodide Python 3.14.2 / SQLite 3.39.0 in Node. Solutions pass; starters fail. Shell output matches. mypy 2.4.1 --strict passes. Six Mermaid definitions pass grammar checks; browser layout and production concurrency/load were not tested. External URLs returned HTTP 200 and section anchors were checked. */}
+
+These outputs were produced on **CPython 3.13.1 with SQLite 3.45.3**. Use Python 3.12 or newer for the `autocommit` argument and SQLite 3.35.0 or newer for `DROP COLUMN`. Each cell creates its own in-memory database and closes it. No database server or shared setup is required.
+
+`execute()` runs one SQL statement; `executemany()` repeats one statement with several parameter tuples. `fetchall()` collects result rows, and `.rowcount` reports affected rows for these updates. `PRAGMA table_info(customer)` inspects the final column names. No migration framework is needed for this rehearsal.
+
+### 1. Minimal: a successful rename breaks an old query
+
+A schema change can succeed while the application fails. Catch the expected error so the program can show that the new query still works.
+
+```python run title="minimal.py"
+import sqlite3
+
+con = sqlite3.connect(":memory:", autocommit=True)
+con.execute("CREATE TABLE customer (id INTEGER PRIMARY KEY, email TEXT)")
+con.execute("INSERT INTO customer VALUES (1, 'ada@example.test')")
+con.execute("ALTER TABLE customer RENAME COLUMN email TO contact_email")
+try:
+    con.execute("SELECT email FROM customer WHERE id = 1")
+except sqlite3.OperationalError:
+    print("A: old query rejected")
+print("D:", con.execute("SELECT contact_email FROM customer").fetchone()[0])
+con.close()
+```
+
+```output
+A: old query rejected
+D: ada@example.test
+```
+
+**Execution flow.** The row survives the rename. Its old SQL name does not. This is a compatibility failure rather than lost data. SQLite documents these operations in [ALTER TABLE](https://www.sqlite.org/lang_altertable.html#alter_table_add_column).
+
+### 2. Intermediate: debug the non-null but stale value
+
+`COALESCE(a, b)` returns the first value that is not SQL `NULL`. It chooses presence, not freshness. Predict the fallback address after A's update.
+
+```python run title="stale.py"
+import sqlite3
+
+con = sqlite3.connect(":memory:", autocommit=True)
+con.execute("CREATE TABLE customer (id INTEGER PRIMARY KEY, email TEXT)")
+con.execute("INSERT INTO customer VALUES (1, 'ada@example.test')")
+con.execute("ALTER TABLE customer ADD COLUMN contact_email TEXT")
+con.execute("UPDATE customer SET contact_email = email")
+# A delayed A writer runs after the backfill.
+con.execute("UPDATE customer SET email = 'new@example.test' WHERE id = 1")
+print("missing:", con.execute(
+    "SELECT COUNT(*) FROM customer WHERE contact_email IS NULL"
+).fetchone()[0])
+print("fallback:", con.execute(
+    "SELECT COALESCE(contact_email, email) FROM customer WHERE id = 1"
+).fetchone()[0])
+print("mismatches:", con.execute(
+    "SELECT COUNT(*) FROM customer WHERE contact_email IS NOT email"
+).fetchone()[0])
+# A is now retired; all remaining writers maintain both columns.
+con.execute("UPDATE customer SET contact_email = email WHERE contact_email IS NOT email")
+print("repaired:", con.execute("SELECT contact_email FROM customer").fetchone()[0])
+con.close()
+```
+
+```output
+missing: 0
+fallback: ada@example.test
+mismatches: 1
+repaired: new@example.test
+```
+
+**Debugging procedure.** First compare both values for the same row. Then identify which application version last wrote it. Check the write order against the backfill time. Finally retire the incompatible writer and repair from the declared authority. Do not repair by blindly choosing the new column: here it contains the stale value.
+
+The `IS NOT` comparison is [SQLite's null-safe inequality](https://www.sqlite.org/lang_expr.html#operators_and_parse_affecting_attributes): it also detects a null paired with a non-null value. PostgreSQL uses [`IS DISTINCT FROM`](https://www.postgresql.org/docs/19/functions-comparison.html#FUNCTIONS-COMPARISON-PRED-TABLE) for that comparison. Plain `<>` does not count a null-versus-value difference as true.
+
+### 3. Advanced: make the dual write atomic
+
+The first update changes `email`; the second rejects the value `blocked`. The artificial **`CHECK` constraint** enforces that rule. A shared transaction makes the pair **atomic**: both changes commit, or neither does. Without it, the first update could remain committed alone.
+
+```python run title="atomic.py"
+import sqlite3
+
+con = sqlite3.connect(":memory:", autocommit=False)
+con.execute("""CREATE TABLE customer (
+    id INTEGER PRIMARY KEY,
+    email TEXT,
+    contact_email TEXT CHECK (contact_email <> 'blocked')
+)""")
+con.execute("INSERT INTO customer VALUES (1, 'ada@example.test', 'ada@example.test')")
+con.commit()
+try:
+    with con:
+        con.execute("UPDATE customer SET email = ? WHERE id = 1", ("blocked",))
+        con.execute("UPDATE customer SET contact_email = ? WHERE id = 1", ("blocked",))
+except sqlite3.IntegrityError:
+    print("both writes rolled back")
+print(con.execute("SELECT email, contact_email FROM customer").fetchone())
+with con:
+    con.execute(
+        "UPDATE customer SET email = ?, contact_email = ? WHERE id = ?",
+        ("new@example.test", "new@example.test", 1),
+    )
+print(con.execute("SELECT email, contact_email FROM customer").fetchone())
+con.close()
+```
+
+```output
+both writes rolled back
+('ada@example.test', 'ada@example.test')
+('new@example.test', 'new@example.test')
+```
+
+**Execution flow.** Setup commits before the experiment. With `autocommit=False`, `with con` commits on success and rolls back when an exception escapes the block. The failed pair therefore leaves both addresses unchanged. The next `UPDATE` stores both valid values together. In the first two cells, `autocommit=True` lets each completed statement commit independently. See the [Python connection documentation](https://docs.python.org/3.13/library/sqlite3.html#sqlite3-connection-context-manager).
+
+**Common mistake.** A transaction protects only the operations inside it. It cannot make release A write a column A does not know about. Parameter placeholders (`?`) also keep input values separate from SQL syntax.
+
+### 4. Real world: rehearse the whole release sequence
+
+This rehearsal reproduces the stale-address bug that could send a customer message to an obsolete address. Each audit is `(missing replacements, mismatches)`. `COUNT(CASE WHEN ... THEN 1 END)` counts rows satisfying a condition. Release gates are comments because this program cannot inspect a real fleet.
+
+The bridge uses an **upsert**: `INSERT ... ON CONFLICT(id) DO UPDATE` inserts a missing customer or updates an existing ID. `excluded.email` means the value proposed by that insert. This [SQLite syntax](https://www.sqlite.org/lang_upsert.html#description) keeps inserts and updates on the same dual-write path.
+
+```python run title="rollout.py"
+import sqlite3
+
+
+def audit(con: sqlite3.Connection) -> tuple[int, int]:
+    row = con.execute("""SELECT
+        COUNT(CASE WHEN contact_email IS NULL THEN 1 END),
+        COUNT(CASE WHEN contact_email IS NOT email THEN 1 END)
+        FROM customer""").fetchone()
+    return int(row[0]), int(row[1])
+
+
+def bridge_write(con: sqlite3.Connection, customer_id: int, value: str) -> None:
+    with con:
+        con.execute(
+            """INSERT INTO customer (id, email, contact_email) VALUES (?, ?, ?)
+               ON CONFLICT(id) DO UPDATE
+               SET email = excluded.email, contact_email = excluded.contact_email""",
+            (customer_id, value, value),
+        )
+
+
+def reconcile(con: sqlite3.Connection, batch_size: int) -> int:
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    changed = 0
+    while True:
+        with con:
+            count = con.execute("""UPDATE customer SET contact_email = email
+                WHERE id IN (
+                    SELECT id FROM customer
+                    WHERE contact_email IS NOT email ORDER BY id LIMIT ?
+                ) AND contact_email IS NOT email""", (batch_size,)).rowcount
+        if count == 0:
+            return changed
+        changed += count
+
+
+con = sqlite3.connect(":memory:", autocommit=False)
+with con:
+    con.execute("CREATE TABLE customer (id INTEGER PRIMARY KEY, email TEXT)")
+    con.executemany("INSERT INTO customer VALUES (?, ?)", [
+        (1, "ada@example.test"), (2, "lin@example.test")
+    ])
+with con:
+    con.execute("ALTER TABLE customer ADD COLUMN contact_email TEXT")
+print("expanded:", audit(con))
+
+# B serves alongside A, so B still reads email.
+bridge_write(con, 1, "ada+bridge@example.test")
+with con:
+    con.execute("UPDATE customer SET email = ? WHERE id = ?",
+                ("ada+old@example.test", 1))
+print("mixed A/B:", audit(con))
+
+# Deployment gate: every A process and in-flight A transaction has finished.
+print("reconciled:", reconcile(con, batch_size=1))
+print("rerun:", reconcile(con, batch_size=1))
+assert audit(con) == (0, 0)
+print("read gate:", audit(con))
+
+# C reads new, writes both; B is still a valid rollback target.
+bridge_write(con, 2, "lin+new@example.test")
+bridge_write(con, 3, "grace@example.test")
+print("C reads:", con.execute(
+    "SELECT contact_email FROM customer ORDER BY id"
+).fetchall())
+print("B rollback reads:", con.execute(
+    "SELECT email FROM customer ORDER BY id"
+).fetchall())
+
+# Retire B and the old-to-new repair; contact_email becomes authoritative.
+with con:
+    con.execute("UPDATE customer SET contact_email = ? WHERE id = ?",
+                ("ada+final@example.test", 1))
+    con.execute("INSERT INTO customer (id, contact_email) VALUES (?, ?)",
+                (4, "alan@example.test"))
+print("B after D:", con.execute("SELECT email FROM customer WHERE id = 1").fetchone()[0])
+
+# Deployment gate: only D remains; no reader or writer references email.
+with con:
+    con.execute("ALTER TABLE customer DROP COLUMN email")
+print("contracted:", [row[1] for row in con.execute("PRAGMA table_info(customer)")])
+try:
+    bridge_write(con, 1, "attempt@example.test")
+except sqlite3.OperationalError:
+    print("C write rejected after contract")
+print("D reads:", con.execute(
+    "SELECT contact_email FROM customer ORDER BY id"
+).fetchall())
+con.close()
+```
+
+```output
+expanded: (2, 2)
+mixed A/B: (1, 2)
+reconciled: 2
+rerun: 0
+read gate: (0, 0)
+C reads: [('ada+old@example.test',), ('lin+new@example.test',), ('grace@example.test',)]
+B rollback reads: [('ada+old@example.test',), ('lin+new@example.test',), ('grace@example.test',)]
+B after D: ada+old@example.test
+contracted: ['id', 'contact_email']
+C write rejected after contract
+D reads: [('ada+final@example.test',), ('lin+new@example.test',), ('grace@example.test',), ('alan@example.test',)]
+```
+
+**Execution flow.** B updates both columns, then A deliberately changes only one. After A's retirement, reconciliation repairs both the stale row and the unfilled row. Running it again changes zero rows: it is **idempotent**, meaning repetition preserves the intended result.
+
+The update copies the source inside the database statement, avoiding a stale value fetched earlier into Python. Each batch commits separately. B's stale read and C's rejected write demonstrate different rollback limits. Keep these assertions and old/new insert tests in release checks to prevent recurrence.
+
+<Callout type="deeper" title="Batches and synchronization">
+Production batches need an efficient way to find rows, saved progress, and tests with concurrent writers. This sequential SQLite rehearsal proves neither PostgreSQL performance nor safety under every isolation setting. An **isolation setting** controls what one transaction can observe of another's work.
+
+A database **trigger**, code run automatically on a write, can copy changes from old-only writers. Choose one copying direction and test for update loops. Retire or redesign an old-to-new trigger before D; otherwise a new-only insert or unrelated update could copy a missing or stale old value over the new authority. A **view**, a named query, can expose the old name for readers; writes need separate support and testing.
+</Callout>
+
+**Alternative implementations.** If inserts and updates have separate business rules, keep separate statements but make each write both columns. The upsert is appropriate here because both paths accept the same complete address.
+
+## Mental model
+
+> Add the new path, keep both paths correct, move every traveler, then remove the old path.
+
+“Traveler” includes a write, a queued job, and a release you might roll back to. This rule assumes that both columns can represent the same information. The conversion callout above covers replacements that change its meaning.
+
+## How it works underneath
+
+### Compatibility and lock duration are different checks
+
+The rename in the first cell commits successfully. A's next query still fails. A database transaction can group schema changes, but it cannot update the code running in every application process.
+
+A **lock** controls which database operations can run together. PostgreSQL 19's `ALTER TABLE` takes an `ACCESS EXCLUSIVE` lock unless its documentation names a weaker mode. That lock conflicts even with ordinary reads. A schema change can wait behind a long-running transaction, even if the change itself is quick. The [ALTER TABLE](https://www.postgresql.org/docs/19/sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-COLUMN) and [locking](https://www.postgresql.org/docs/19/explicit-locking.html#LOCKING-TABLES) documentation describe these rules.
+
+<Callout type="deeper" title="Zero downtime still permits locks">
+Zero downtime does not promise zero waiting. Set a lock-wait timeout, a limit on how long the migration may wait to acquire a lock, and plan retries. Test the exact schema operation on your database version. SQLite's lab behavior cannot establish PostgreSQL lock duration or production capacity.
+</Callout>
+
+### Finding rows still costs work
+
+To copy customer IDs 4 through 6, an **index**, a lookup structure, can help find that range. A **B-tree** organizes index keys in an ordered tree. It narrows the search by following key ranges. Finding a row by ID still does not tell you whether its two email values agree.
+
+<Figure caption="An ID index can bound a batch without proving column equality" alt="A conceptual B-tree branches at customer id 4 to leaves holding ids 1 to 3 and 4 to 6, with a row lookup for id 5.">
+
+```mermaid alt="A conceptual B-tree routes id 5 through the leaf for ids 4, 5, and 6 to its customer row."
+flowchart TB
+  R["Root: split at id 4"] -->|ids below 4| L["Leaf: 1, 2, 3"]
+  R -->|ids 4 and above| H["Leaf: 4, 5, 6"]
+  H -->|lookup id 5| ROW["Row 5: compare both emails"]
+```
+
+<Fragment slot="guide">
+**Components:** root, leaves, and one customer row. **How information moves:** follow ID ranges downward. **What each step means:** navigate to candidates, then compare their emails. **Why it is drawn this way:** fast lookup does not prove equality. **Simplification:** this is a conceptual B-tree, not SQLite's page layout; an integer primary key can identify the row directly within its table tree.
+</Fragment>
+</Figure>
+
+A **query plan** is the database's strategy for executing SQL. Limiting the number of updated rows does not necessarily limit the number examined. The lab favors clarity over a scalable selection algorithm.
+
+Use SQLite's [`EXPLAIN QUERY PLAN`](https://www.sqlite.org/eqp.html#table_and_index_scans) to inspect candidate selection. This complete diagnostic compares restarting at the beginning with searching a bounded ID range.
+
+```python title="query_plan.py"
+import sqlite3
+
+con = sqlite3.connect(":memory:", autocommit=True)
+con.execute("CREATE TABLE customer (id INTEGER PRIMARY KEY, email TEXT, contact_email TEXT)")
+con.executemany("INSERT INTO customer VALUES (?, ?, ?)", [
+    (1, "a", "a"), (2, "b", "old"), (3, "c", None)
+])
+for label, query in (
+    ("Restart scan", "SELECT id FROM customer WHERE contact_email IS NOT email ORDER BY id LIMIT 1"),
+    ("Bounded range", "SELECT id FROM customer WHERE id > 1 AND id <= 3 AND contact_email IS NOT email ORDER BY id LIMIT 1"),
+):
+    print(label + ":")
+    for row in con.execute("EXPLAIN QUERY PLAN " + query):
+        print(row[3])
+con.close()
+```
+
+```text title="Query-plan output, CPython 3.13.1 / SQLite 3.45.3"
+Restart scan:
+SCAN customer
+Bounded range:
+SEARCH customer USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)
+```
+
+`SCAN` may revisit many already-correct rows before finding one mismatch. `SEARCH` narrows candidates by key; the email comparison still happens afterward. Here `id` aliases SQLite's internal integer row identifier, **rowid**. The output is diagnostic, not a stable API: versions and schema choices can change its wording and plan.
+
+<Figure caption="A small result need not mean a small scan" alt="A scan or bounded key search supplies rows to the same mismatch filter and one-row limit.">
+
+```mermaid alt="Scanning from the beginning and searching an ID range are alternative inputs to a mismatch filter and a one-row limit."
+flowchart TB
+  S["SCAN: start at first row"] --> F["Compare both emails"]
+  R["SEARCH: bound the ID range"] --> F
+  F --> L["Stop after one mismatch"]
+```
+
+<Fragment slot="guide">
+**Components:** two alternative access paths feed a comparison and limit. **How information moves:** candidate rows flow downward. **What each step means:** find candidates, reject equal pairs, stop at one mismatch. **Why it is drawn this way:** both queries return a small result but examine different ranges. **Simplification:** filter and limit are explanatory nodes, not additional lines emitted by `EXPLAIN`.
+</Fragment>
+</Figure>
+
+Repeatedly scanning already-correct rows can dominate a long backfill. Measure candidate selection and update time. A **checkpoint** records committed progress; save a completed range's upper ID only after its repair commits. A crash before saving may repeat that range, so repairs must be idempotent. Skipping an uncommitted range loses work. A checkpoint cannot prove earlier rows stay current; writer compatibility supplies that guarantee.
+
+## Misconceptions
+
+<Callout type="misconception" title="The migration succeeded, so the release is safe">
+The migration runner checks its database operation. It does not prove that every running release can read and write afterward. Test application/schema combinations as well.
+</Callout>
+
+<Callout type="misconception" title="Zero missing values means I can switch reads">
+A populated value can be stale. Check the transformation invariant and stop incompatible writers before treating a successful check as durable evidence.
+</Callout>
+
+<Callout type="misconception" title="A fallback read always protects me">
+Fallback handles missing values, not outdated non-null values. Keep reading the old authority until synchronization is established, or use a separately designed freshness mechanism.
+</Callout>
+
+<Callout type="misconception" title="I can always roll back because the old column remains">
+Once D writes only the replacement, the old representation can diverge. Restoring B requires repairing that representation first. Keeping a column is not the same as keeping it current.
+</Callout>
+
+<Callout type="misconception" title="Nobody reads the column, so I can drop it">
+Dual writers still mention it, and old constraints, views, jobs, or reports may depend on it. Contract only after removing all those dependencies.
+</Callout>
+
+<Callout type="still-confused" title="Try a two-column ledger">
+Write a row with `email = A` and `contact_email = A`. Now cross out only the old value and write B. Both boxes are filled, yet a new-column read returns A. A null count asks whether a box is empty; reconciliation asks whether the boxes agree. Before deciding which box to trust, write the current authority above the ledger.
+</Callout>
+
+## In practice
+
+Save the final cell as `rollout.py` in a scratch directory. These commands show the interpreter and database versions, then replay the rehearsal without external dependencies:
+
+```bash title="Terminal in the directory containing rollout.py"
+python3 --version
+python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
+python3 rollout.py
+```
+
+```output
+Python 3.13.1
+3.45.3
+expanded: (2, 2)
+mixed A/B: (1, 2)
+reconciled: 2
+rerun: 0
+read gate: (0, 0)
+C reads: [('ada+old@example.test',), ('lin+new@example.test',), ('grace@example.test',)]
+B rollback reads: [('ada+old@example.test',), ('lin+new@example.test',), ('grace@example.test',)]
+B after D: ada+old@example.test
+contracted: ['id', 'contact_email']
+C write rejected after contract
+D reads: [('ada+final@example.test',), ('lin+new@example.test',), ('grace@example.test',), ('alan@example.test',)]
+```
+
+The first two lines identify the Python interpreter and its SQLite library. The remaining lines replay the release sequence. These commands were run on the versions shown; installed versions may differ. Python documents [`--version`, `-c`, and script execution](https://docs.python.org/3.13/using/cmdline.html#interface-options).
+
+A production runbook is a short operational plan with an owner, evidence, and a stop condition for each transition. Record the current authority and eligible rollback releases alongside the migration identifier.
+
+Before switching reads, inventory web processes, background workers, scheduled jobs, administrative scripts, imports, and reports. Finish in-flight old transactions and prevent old binaries from restarting. A queued task may execute later under a worker version you did not count during the web rollout.
+
+Track missing values and mismatches separately. Also watch application errors, **latency** (how long requests take), lock waits, and storage growth.
+
+<Callout type="deeper" title="Reads from replicas">
+A **replica** is another database copy. **Replication lag** is the delay before committed changes reach or become available on that copy. If your application reads from replicas, check their schema and data before sending new queries to them. Data can arrive before it is applied and visible to readers.
+</Callout>
+
+Define stop conditions before launch. For example, pause the backfill when lock waits exceed your tested limit; keep the old reader when mismatches remain; postpone contraction when an unowned report still uses the field. A count of zero is evidence only when the writer policy preserves it afterward.
+
+For **performance**, dual writes add work and temporary data consumes space. A fast four-row rehearsal says nothing about a billion-row rollout. For **security**, copying personal data creates another location subject to the same access, deletion, and logging rules. Print counts or synthetic values in migration logs, not real customer addresses.
+
+For **recovery**, use only a rollback target that can read the current data. Leave the expanded schema in place while it is still needed. After contraction, deploy compatible code or make a **forward repair**, a new change that fixes the problem in the current state.
+
+<Callout type="deeper" title="Restoring a backup">
+A backup contains data from an earlier time. Restoring it can lose later writes unless you recover those too. Plan how to preserve those writes and restore service before relying on a backup as your migration recovery strategy.
+</Callout>
+
+**When not to bother.** If the column name is only awkward inside the application, map a new application attribute to the existing database name. If a small internal system can accept a planned outage, stopping every consumer and migrating together may be simpler. State the interruption explicitly.
+
+## Design perspective
+
+| Approach | Main benefit | Main cost or limit |
+|---|---|---|
+| Keep the database name; rename the application attribute | Avoids a physical migration | Database naming stays unchanged |
+| Planned maintenance window | One coordinated change | Users cannot use the affected operations during the window |
+| Expand/contract with application dual writes | Supports rolling releases with visible ownership | Several releases and temporary duplicated logic |
+| Expand/contract with a database trigger | Covers old writers you cannot immediately replace | Hidden write behavior, trigger testing, and eventual cleanup |
+
+<Figure caption="Choose a migration approach" alt="Decide whether storage must change, whether an outage is acceptable, and whether every writer can be upgraded.">
+
+```mermaid alt="Decide whether storage must change, whether an outage is acceptable, and whether every writer can be upgraded."
+flowchart TB
+  S{"Change storage?"} -->|no| M["Map the application name"]
+  S -->|yes| O{"Outage acceptable?"}
+  O -->|yes| W["Plan a maintenance window"]
+  O -->|no| U{"Upgrade all writers?"}
+  U -->|yes| E["Use bridge releases"]
+  U -->|no| T["Synchronize or postpone"]
+```
+
+<Fragment slot="guide">
+**Components:** questions lead to four choices. **How information moves:** follow yes/no edges downward. **What each step means:** assess storage needs, availability, then writer ownership. **Why it is drawn this way:** temporary complexity buys continued availability. Related reading for the leaves: [Django migrations](/learn/4-databases/migrations/django-migrations/) for application/schema coordination; [data migrations](/learn/4-databases/migrations/data-migrations/) for copying; [this release plan](#a-release-plan-you-can-audit) for bridge releases; [synchronization alternatives](#4-real-world-rehearse-the-whole-release-sequence) for writers you cannot replace.
+</Fragment>
+</Figure>
+
+A useful design artifact is the compatibility matrix, reviewed with the team that owns deployment. For each phase, list the schema, authority, permitted releases, and rollback floor: the oldest release still safe to run. This turns “we think the rollout finished” into a claim someone can check.
+
+Keep the final application independent of the old field before removing it. Temporary migration code has an owner and a removal gate, or it tends to become permanent. The long-term schema should not require every future developer to understand a forgotten transition.
+
+<Callout type="design" title="The design-review question">
+Which active or rollback-eligible program can still mention the old field, and what evidence proves that the new value remains correct after this check finishes?
+</Callout>
+
+## Exercises
+
+Work from release classification to a complete runbook. Debug stale-value repair, implement a bridge writer for inserts and updates, then evaluate rollback and release gates.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax
+
+| Term or expression | Meaning in this lesson |
+|---|---|
+| Expand / migrate / contract | Add compatible structure / move data and consumers / remove obsolete structure |
+| Authority | The value that wins during reconciliation |
+| Dual write | Maintain both representations for one business operation |
+| `ON CONFLICT(id) DO UPDATE` | Update the existing ID if an insert conflicts with its unique key |
+| `excluded.email` | Address proposed by the insert, available in the upsert's update clause |
+| `COALESCE(new, old)` | Select the first non-null value, with no freshness check |
+| SQLite `new IS NOT old` | Compare for inequality, including null-versus-value differences |
+| PostgreSQL `new IS DISTINCT FROM old` | Null-safe inequality in the production dialect |
+| Rollback floor | Oldest application release still compatible with current data and schema |
+
+### Rules and pitfalls
+
+Separate the read-switch gate from the contract gate. Check inserts as carefully as updates: an obsolete `NOT NULL` can block new-only inserts. While `email` remains authoritative, repeat reconciliation if an old-only writer returns. After authority changes, stop obsolete writers and investigate conflicts before repairing; copying from old to new can destroy current data. Treat reverse migrations that drop data as destructive.
+
+### Interview questions and connections
+
+Why can two individually correct transactions leave a stale replacement? They update different representations at different times. Why is C unsafe after contraction? It reads the new column but still writes the old one. What does a successful rehearsal prove? The exercised state transitions and queries work on the stated engine; production capacity and deployment inventory remain separate obligations.
+
+Connect this lesson to [data migrations](/learn/4-databases/migrations/data-migrations/): copying values changes data, while releasing readers and writers changes the conditions under which that copy stays correct. The next CI lesson automates combinations from the compatibility matrix.
+
+<KeyPoints />
+
+## Go deeper
+
+The lab uses SQLite for reproducible behavior. The PostgreSQL references support the separately labeled production lock discussion. Read the migration-pattern reference for another framework's application of the same phases.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain a stale replacement using one row and two committed transactions.
+- Rehearse expansion, dual writes, reconciliation, the read switch, and contraction with passing checks.
+- Name the last safe rollback release at each gate and justify when the old column can be removed.
+</Checkpoint>
+
+<MasteryChecklist />

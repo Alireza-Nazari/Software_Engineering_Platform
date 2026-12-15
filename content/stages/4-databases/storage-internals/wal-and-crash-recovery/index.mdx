@@ -1,0 +1,765 @@
+---
+id: s4/storage-internals/wal-and-crash-recovery
+code: "4.22.03"
+title: "Write-ahead logging and crash recovery"
+description: "Trace which changes survive a crash, implement a small replay model, and explain how WAL ordering and checkpoints protect committed work."
+stage: 4
+module: storage-internals
+slug: wal-and-crash-recovery
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I002]
+prerequisites: [s4/storage-internals/buffer-pool]
+related: [s4/storage-internals/page-layout, s4/transactions/acid]
+usedLater: [s4/storage-internals/lsm-memtables-sstables]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [wal, durability, crash-recovery, checkpoints, redo, sqlite]
+objectives:
+  - "Predict the recovered state for crashes before and after a durable commit."
+  - "Distinguish the WAL-before-page rule from the commit-before-acknowledgment rule."
+  - "Implement committed-only replay in a deliberately restricted storage model."
+  - "Diagnose duplicate redo and premature acknowledgment using log positions."
+  - "Choose durability and checkpoint policies from loss and recovery requirements."
+mastery:
+  recognize:
+    - "Identify volatile state, durable WAL, dirty pages, and commit evidence in a crash trace."
+  explain:
+    - "Explain why a committed change can survive even when its data page is old."
+  implement:
+    - "Pass the replay exercise tests, including interleaved transactions and an incomplete transaction."
+  debug:
+    - "Fix replay that applies the same logged delta twice after another crash."
+  design:
+    - "Specify the acknowledgment boundary and checkpoint policy for an order service."
+  evaluate:
+    - "Explain what the SQLite process-exit experiment proves and what it cannot prove about power loss."
+references:
+  - title: "PostgreSQL 17: Write-Ahead Logging (WAL)"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/wal-intro.html
+    section: "28.3 Write-Ahead Logging (WAL)"
+    version: "PostgreSQL 17"
+    why: "Connects the log-before-data rule to redo, commit cost, and shared log flushes."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 17: WAL Configuration"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/wal-configuration.html
+    section: "28.5 WAL Configuration: checkpoints and full-page writes"
+    version: "PostgreSQL 17"
+    why: "Explains the recovery-time versus write-load trade-off behind checkpoints."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Database Crash Recovery: Lecture 21"
+    author: "Jignesh Patel, Carnegie Mellon University"
+    type: course
+    url: https://15445.courses.cs.cmu.edu/spring2024/notes/21-recovery.pdf
+    section: "2 WAL Records; 4 Checkpointing; 5 ARIES Recovery"
+    version: "15-445/645, Spring 2024"
+    why: "Explains page LSNs, analysis, repeat-history redo, and crash-safe undo."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite: Write-Ahead Logging"
+    author: SQLite developers
+    type: docs
+    url: https://www.sqlite.org/wal.html
+    section: "2 How WAL Works; 4 The WAL File; 6 Avoiding Excessively Large WAL Files; 11 The WAL-Reset Bug"
+    version: "SQLite 3; live documentation checked 2026-12-15; lab uses 3.45.3"
+    why: "Describes SQLite's page-based WAL, readers, checkpoints, and recovery files."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite: PRAGMA Statements"
+    author: SQLite developers
+    type: docs
+    url: https://www.sqlite.org/pragma.html
+    section: "journal_mode, synchronous, fullfsync, wal_autocheckpoint, wal_checkpoint, quick_check"
+    version: "SQLite 3; these commands tested with SQLite 3.45.3"
+    why: "Defines the settings and checkpoint result fields used by the local experiment."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A checkout service reports that order 42 was saved. Then the database process crashes before the order reaches the main data file. After restart, the customer still expects the order to exist. Write-ahead logging keeps a separate recovery record so the database can restore that order.
+
+## Where it fits
+
+The [buffer pool lesson](/learn/4-databases/storage-internals/buffer-pool/) introduces **pages**, fixed-size blocks of table or index data. A buffer pool keeps copies of pages in memory. A **dirty page** has changes that its stored copy does not yet contain. For example, memory may show order 42 as paid while the disk copy still says pending. Recovery must preserve the right outcome if memory disappears.
+
+<Figure caption="From cached pages to recoverable changes" alt="The buffer pool feeds WAL and recovery, which leads to LSM storage.">
+
+```mermaid alt="The buffer pool feeds WAL and recovery, which leads to LSM storage."
+flowchart TB
+  B["Buffer pool"] -->|dirty pages need protection| W["WAL and recovery"]
+  W -->|log protects buffered updates| L["LSM storage"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are lessons. **How information moves:** read downward from cached pages to recovery. **What each step means:** dirty pages motivate WAL; WAL also protects buffered writes in the next storage design. **Why it is drawn this way:** the arrows show learning dependencies, not runtime data movement.
+</Fragment>
+</Figure>
+
+Next, [log-structured merge trees (LSM trees)](/learn/4-databases/storage-internals/lsm-memtables-sstables/) collect writes in memory before producing sorted files. They also need to recover buffered writes.
+
+## Intuitive explanation
+
+Imagine a shop with a durable order notebook and a stock ledger updated in batches. The clerk drafts a sale on an erasable pad, then saves its changes in the notebook before updating the ledger. Before telling the customer the sale is final, the clerk saves a completion entry. If the pad is erased, another clerk brings the older ledger up to date from completed notebook entries.
+
+The notebook corresponds to the **write-ahead log**, or **WAL**: an ordered record of changes used for recovery. The ledger corresponds to the main data pages. The erasable pad corresponds to **volatile memory**, or RAM, whose contents can disappear in a crash. Both notebook and ledger survive this particular failure.
+
+Suppose stock starts at five units. One sale changes stock to four and adds one reservation. Those two changes form a **transaction**, a group of operations that must succeed together. To **commit** is to finish the transaction successfully. A **commit record** is log evidence of that decision, like the notebook's completion entry. Recording only the stock change would leave an incomplete sale.
+
+**Atomicity** means the transaction has all its intended effects or none. **Durability** means a completed transaction survives the failures the database promises to handle. An **acknowledgment** is the success response sent to the client. With **synchronous durability**, the database waits for durable commit evidence before sending that response. Atomicity asks “Is the sale whole?” Durability asks “Will it still exist?”
+
+<Callout type="deeper" title="Deeper dive: limits of the notebook">
+The analogy assumes intact notebook entries, one clerk, and no incomplete sale in the ledger. Real systems also handle partial records, simultaneous transactions, and another crash during recovery.
+</Callout>
+
+This smallest model shows an old main page and a recovered value side by side. The list stands for already-durable records; it does not perform disk I/O. The laboratory expands this model and states the tested Python version.
+
+```python run title="old_page_new_commit.py"
+main_stock = 5
+durable_log = [("SET", 4), ("COMMIT", 0)]
+recovered_stock = main_stock
+if durable_log[-1][0] == "COMMIT":
+    recovered_stock = durable_log[0][1]
+print("main page:", main_stock)
+print("after recovery:", recovered_stock)
+```
+
+```output
+main page: 5
+after recovery: 4
+```
+
+**Execution flow.** This fixed two-record example retains the change because the completion entry survived. It is not a general log parser.
+
+## Core explanation
+
+### Two ordering rules
+
+Suppose the database appends order 42 to a log buffer in RAM. The bytes exist, but a crash can still erase them. A **flush**, as used here, writes buffered log bytes and waits for storage synchronization. After successful completion, those bytes are on **stable storage**: storage that survives the failure the system promises to handle. A Python list or an operating-system cache alone is not enough.
+
+<Callout type="deeper" title="Deeper dive: what does flush mean?">
+Some APIs use “flush” to mean copying bytes into the operating system's cache. That is weaker than the durable flush required here. Check the API's guarantee and handle errors. A process crash and a power failure test different storage boundaries.
+</Callout>
+
+> Required WAL must survive before a changed page can survive, and commit evidence must survive before success is reported.
+
+For synchronous local durability, two rules matter:
+
+1. **Before a dirty page reaches durable storage, make its corresponding WAL records durable.** Otherwise the stored page could contain changes whose recovery information disappeared.
+2. **Before acknowledging a commit to the client, make the transaction's WAL through its commit record durable.** Otherwise the client could receive success for work that exists only in memory.
+
+Enforce rule 1 before submitting the page write: the operating system could persist that write at any time. The main data page may still be old when rule 2 is satisfied. Recovery can reconstruct the missing change. This is the central benefit of WAL: commit can wait for a log flush instead of waiting for every changed data page. [PostgreSQL 17 WAL introduction](https://www.postgresql.org/docs/17/wal-intro.html).
+
+### Log positions make the rules measurable
+
+A page might include change 12 while storage has saved the log only through change 10. Numbers make this mismatch easy to check. A **log sequence number**, or **LSN**, identifies a position in the log. Our examples number whole records with small integers. A **page LSN** records the newest change included in a page. A **flushed LSN** marks the end of the **durable prefix**: the unbroken beginning of the log that has survived storage synchronization.
+
+<Callout type="deeper" title="Deeper dive: real LSNs">
+PostgreSQL 17 uses byte positions rather than our record numbers. Its page header stores the position just after the relevant WAL record, so the complete record must be flushed. See [WAL internals](https://www.postgresql.org/docs/17/wal-internals.html) and [page layout](https://www.postgresql.org/docs/17/storage-page-layout.html).
+</Callout>
+
+If a page includes change 12 but the flushed LSN is only 10, writing that page durably is unsafe. First flush through 12. If the transaction's commit record is at 14, flushing through 12 still does not justify reporting a durable commit; the acknowledgment must wait through 14.
+
+| Goal | Common wrong way | Required boundary |
+|---|---|---|
+| Remove a dirty page from the cache | Write the page; flush WAL later | Its WAL is durable before the page |
+| Report durable success | Acknowledge when the log buffer is filled | Commit record and earlier WAL are durable |
+
+### What survives each crash point?
+
+**Redo** reapplies a logged change missing from stored pages. **Undo** reverses an incomplete transaction's effects when those effects could already have reached stored pages. The database's storage policy determines which work is necessary.
+
+For this first trace, assume uncommitted changes never reach the main data file. The durable state starts with stock five and reservations zero.
+
+| Crash point | Durable evidence | Recovered sale |
+|---|---|---|
+| Changes exist only in RAM | No sale records | Absent |
+| Change records are durable, but no commit | An incomplete transaction | Absent |
+| Commit is durable, acknowledgment not sent | A complete transaction | Present, though the client may be unsure |
+| Acknowledgment sent, data pages still old | The same complete transaction | Present after redo |
+| Required pages also durable | Changes already reflected | Present; avoid duplicate redo |
+
+These rows specify what survived. An unflushed write might survive a particular crash, but the engine cannot rely on that to promise durability.
+
+Order 42 can commit even if its success response never arrives. A timeout therefore does not tell the client whether the order exists. An **idempotency key** is a stable identifier reused for attempts at the same request. The application stores it with the order and rejects duplicate keys in the same transaction. A retry can then find the existing order instead of creating another. The identifier alone does not enforce this rule.
+
+### Checkpoints reduce replay work
+
+Suppose the main pages already contain the first 1,000 committed updates. Replaying all 1,000 after every crash would waste time. A **checkpoint** durably records recovery bookkeeping and, depending on the engine, coordinates dirty-page writes so restart need not scan all history. It does not commit running transactions or replace their commit records.
+
+In PostgreSQL 17, restart reads checkpoint metadata to find the required redo starting position. That position can precede the checkpoint record itself. More frequent checkpoints can shorten recovery, but they also increase page-writing work and potentially WAL volume. [WAL configuration](https://www.postgresql.org/docs/17/wal-configuration.html).
+
+Consider a small teaching engine that pauses writes during a checkpoint:
+
+1. Make the required WAL durable.
+2. Write the committed page changes and wait until they are durable.
+3. Durably record the new recovery starting point.
+
+If the engine crashes during step 2, restart still uses the previous starting point. Its log must remain available until step 3 completes safely. Deleting that log early would remove the fallback.
+
+<Callout type="deeper" title="Deeper dive: checkpoints while writes continue">
+Real systems often spread checkpoint work across time. A **fuzzy checkpoint** records recovery state while transactions continue. Its saved starting point may precede the checkpoint's completion record. The engine tracks which log records are still needed; a file's age alone cannot tell you whether it is safe to remove.
+</Callout>
+
+## Diagrams and flows
+
+### WAL makes an old page recoverable
+
+The two durable objects below hold different parts of the evidence. Recovery needs both a valid starting page and the required log; it does not reconstruct the database from an arbitrary log fragment.
+
+<Figure caption="A committed log brings an old page forward" alt="An old page at LSN 10 and durable WAL containing a change at 12 and commit at 14 feed recovery, which produces stock four at page LSN 12.">
+
+```mermaid alt="Old stock five and durable committed WAL feed recovery; stock becomes four, but the page LSN stays at the change record 12, not commit record 14."
+flowchart TB
+  P["Main page: stock 5<br/>page LSN 10"] --> R["Recovery: redo change 12"]
+  W["Durable WAL<br/>12: set stock 4<br/>14: commit T1"] --> R
+  R --> N["Recovered page: stock 4<br/>page LSN 12"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes separate the stored page, WAL, recovery, and resulting page. **How information moves:** both surviving inputs feed redo. **What each step means:** commit 14 establishes T1's outcome; change 12 supplies the page value. **Why it is drawn this way:** the page LSN describes page changes, not client messages. **Simplification:** one page, an intact durable prefix, and no incomplete changes in the starting page.
+</Fragment>
+</Figure>
+
+### Transactions can share a log flush
+
+**Group commit** lets one log flush make several waiting commits durable. These transactions change independent orders. Their change records can interleave without sharing an outcome.
+
+<Figure caption="One flush covers two separate commits" alt="T1 and T2 append changes and commit records to one WAL buffer; both wait for a flush through LSN 4 before their clients receive success.">
+
+```mermaid alt="Four records in RAM become durable in one flush; only after completion may T1 and T2 receive success."
+flowchart TB
+  B["WAL buffer in RAM<br/>1: change T1<br/>2: change T2<br/>3: commit T1<br/>4: commit T2"]
+  B --> F["Write and sync through 4"]
+  F --> D["Storage confirms durability<br/>flushed LSN = 4"]
+  D --> A["Acknowledge T1 and T2"]
+```
+
+<Fragment slot="guide">
+**Components:** the buffer, sync operation, durable boundary, and responses are separate boxes. **How information moves:** read downward in time. **What each step means:** appending a commit leaves it in RAM; completed synchronization protects both transactions. **Why it is drawn this way:** both acknowledgments depend on the same completed flush. **Simplification:** data-page writes and flush errors are omitted; a failed flush cannot justify success.
+</Fragment>
+</Figure>
+
+### Predict the state after each step
+
+The following stepper freezes a single sale at four points. Each “main pages” row means durable pages, not cached copies. Before advancing, predict what would survive if RAM vanished now.
+
+<Stepper title="One sale from memory to recoverable state">
+<Step title="1. Prepare the changes">
+
+| Evidence | State after this step |
+|---|---|
+| RAM | Stock 4; reserved 1 |
+| Durable WAL | Empty |
+| Main pages | Stock 5; reserved 0 |
+| Crash result | Sale absent |
+
+The state remains private work. No durable commit promise has been made.
+</Step>
+<Step title="2. Flush changes without a commit">
+
+| Evidence | State after this step |
+|---|---|
+| RAM | Stock 4; reserved 1 |
+| Durable WAL | T1 sets stock 4, reserved 1 |
+| Main pages | Stock 5; reserved 0 |
+| Crash result | Sale absent |
+
+Both changes survived, but recovery still lacks evidence that T1 completed.
+</Step>
+<Step title="3. Flush the commit, then acknowledge">
+
+| Evidence | State after this step |
+|---|---|
+| RAM | Stock 4; reserved 1 |
+| Durable WAL | Changes plus COMMIT T1 |
+| Main pages | Stock 5; reserved 0 |
+| Crash result | Sale restored |
+
+The commit crosses the durability boundary. Redo supplies the missing page state.
+</Step>
+<Step title="4. Persist the pages">
+
+| Evidence | State after this step |
+|---|---|
+| RAM | Stock 4; reserved 1 |
+| Durable WAL | Changes plus COMMIT T1 |
+| Main pages | Stock 4; reserved 1 |
+| Crash result | Sale retained |
+
+The pages have caught up. Recovery must recognize already-applied changes, and log retirement still follows the engine's checkpoint and retention rules.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+All outputs were rerun on macOS with **CPython 3.13.1** and **SQLite 3.45.3** on 2026-12-15. Strict type checking passed with **mypy 2.4.1** for the cells, exercise solutions, and companion script. The runnable models use integers and lists to represent durable evidence; they do not persist it. The `type` aliases require Python 3.12 or newer. Only the local SQLite experiment writes database files.
+
+### 1. Minimal: check the two boundaries
+
+A page includes change 12, while its transaction's commit is at 14. Assume this engine permits writing pages with uncommitted changes. Predict which WAL requirement is met at each flushed LSN. These comparisons check ordering; they perform no writes or acknowledgments.
+
+```python run title="durability_boundaries.py"
+page_lsn, commit_lsn = 12, 14
+for flushed_lsn in (10, 12, 14):
+    page_safe = page_lsn <= flushed_lsn
+    acknowledge_safe = commit_lsn <= flushed_lsn
+    print(f"flushed={flushed_lsn}: page={page_safe}, acknowledge={acknowledge_safe}")
+```
+
+```output
+flushed=10: page=False, acknowledge=False
+flushed=12: page=True, acknowledge=False
+flushed=14: page=True, acknowledge=True
+```
+
+**Common mistake.** Using `page_safe` to authorize success reports a commit too early at 12. A page-write permission and a transaction-success permission answer different questions.
+
+### 2. Intermediate: replay interleaved transactions
+
+Now one sale sets stock to four and reservations to one. Each record names its transaction and the key it changes. “Stock is four” is an **after-image**: the value left after a change. Our SET records store these final values.
+
+<Callout type="deeper" title="Deeper dive: replay input rules">
+Supply a complete durable prefix in increasing LSN order, starting before these changes. Only SET and COMMIT records are allowed. Each transaction has its own identifier and no records after its commit. Incomplete transactions must never have changed `base`. This model tests replay; it does not decide which concurrent writes a real database permits.
+</Callout>
+
+```python run title="committed_replay.py"
+type Record = tuple[int, str, str, str, int]
+
+def recover(base: dict[str, int], records: list[Record]) -> dict[str, int]:
+    committed = {tx for _, tx, kind, _, _ in records if kind == "COMMIT"}
+    result = base.copy()
+    for _, tx, kind, key, value in records:
+        if kind == "SET" and tx in committed:
+            result[key] = value
+    return result
+
+base = {"stock": 5, "reserved": 0}
+records: list[Record] = [
+    (1, "T1", "SET", "stock", 4),
+    (2, "T2", "SET", "unpaid", 99),
+    (3, "T1", "SET", "reserved", 1),
+    (4, "T1", "COMMIT", "", 0),
+]
+print(recover(base, records))
+print("base unchanged:", base)
+```
+
+```output
+{'stock': 4, 'reserved': 1}
+base unchanged: {'stock': 5, 'reserved': 0}
+```
+
+**Execution flow.** The first pass finds committed transactions. The second applies their changes in log order. T2's record is durable, but T2 has no commit, so its unpaid value stays out. Copying `base` preserves the original state for another run.
+
+**Alternative implementations.** We could keep each transaction's changes in a separate buffer. That uses more storage for pending changes. Applying buffers as commits arrive can also change the order of assignments: commit order need not match change-record order. The two-pass version keeps the required log order directly. With `b` starting keys and `n` records, its running time grows with `b + n`, written O(b + n). This includes copying `base` and assumes constant-time dictionary and set operations.
+
+### 3. Advanced and debugging: recovery crashes too
+
+Subtract 30 from a balance of 100 and it becomes 70. Repeat the subtraction and it becomes 40. “Subtract 30” is a **delta**, a change to apply rather than a final value. The following page model stores both the balance and the LSN of the last applied record.
+
+```python run title="redo_twice.py"
+type Page = tuple[int, int]  # balance, page LSN
+type Change = tuple[int, int]  # record LSN, delta; already committed
+
+def redo(page: Page, change: Change) -> Page:
+    balance, page_lsn = page
+    record_lsn, delta = change
+    if record_lsn <= page_lsn:
+        return page
+    return balance + delta, record_lsn
+
+change: Change = (12, -30)
+broken = 100
+for _ in range(2):
+    broken += change[1]  # BUG: no evidence that redo already happened.
+print("buggy balance after two replays:", broken)
+once = redo((100, 10), change)
+twice = redo(once, change)
+print("first redo:", once)
+print("second redo:", twice)
+```
+
+```output
+buggy balance after two replays: 40
+first redo: (70, 12)
+second redo: (70, 12)
+```
+
+**Debugging procedure.** Identify the repeated record, inspect the stored page LSN, compare it with the record LSN, and skip work the page already reflects. Test a second restart as well as a first restart. The result is **idempotent**: repeating recovery leaves the same state.
+
+<Callout type="deeper" title="Deeper dive: replay needs a consistent page">
+The value and page LSN must survive together, and records must arrive in increasing LSN order. A partially written page can break that assumption; see “Partial records and torn pages” below. Setting an after-image avoids repeated addition, but an old after-image must still not overwrite a newer value.
+</Callout>
+
+### 4. Real world: exit without closing SQLite
+
+The companion `sqlite_crash.py` commits order 42 and exits before committing order 43. It uses only Python's standard library. Its **PRAGMA** statements are SQLite commands that inspect or configure the database. `BEGIN` starts a transaction; `COMMIT` finishes it.
+
+Run the terminal command from the lesson directory in a POSIX shell such as bash or zsh. Alternatively, expand the source and save it as `sqlite_crash.py` in your working directory. The command creates one temporary directory for database files and removes it on exit. Python's `-I` isolates the interpreter from user configuration; `-B` prevents bytecode cache files.
+
+<Callout type="deeper" title="Complete local experiment source">
+
+```python title="sqlite_crash.py"
+"""Demonstrate WAL recovery after one child exits without closing SQLite.
+
+Usage: python3 -I -B sqlite_crash.py EXISTING_SCRATCH_DIRECTORY
+The directory must not already contain orders.db or its SQLite sidecar files.
+"""
+
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+
+def open_database(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path, isolation_level=None)
+    if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+        db.close()
+        raise RuntimeError("This experiment requires WAL mode.")
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("PRAGMA fullfsync=ON")
+    db.execute("PRAGMA wal_autocheckpoint=0")
+    return db
+
+
+def writer(path: Path) -> None:
+    db = open_database(path)
+    db.execute("BEGIN")
+    db.execute("INSERT INTO orders VALUES (42, 'paid')")
+    db.execute("COMMIT")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO orders VALUES (43, 'pending')")
+    # Exit this child immediately: no close, rollback, or Python cleanup.
+    os._exit(0)
+
+
+def describe_wal(path: Path) -> None:
+    # Inspect metadata before SQLite reopens; this is not a recovery validator.
+    with path.open("rb") as wal:
+        header = wal.read(32)
+        frame = wal.read(24)
+    if len(header) != 32 or len(frame) != 24:
+        raise RuntimeError("Expected a WAL header and at least one frame.")
+    print("WAL format:", int.from_bytes(header[4:8], "big"))
+    print("first frame: page={}, commit_pages={}".format(
+        int.from_bytes(frame[:4], "big"), int.from_bytes(frame[4:8], "big"),
+    ))
+
+
+def demonstrate(directory: Path) -> None:
+    path = directory / "orders.db"
+    if not directory.is_dir():
+        raise SystemExit("Pass an existing scratch directory.")
+    if any(Path(str(path) + suffix).exists()
+           for suffix in ("", "-wal", "-shm", "-journal")):
+        raise SystemExit("Use a scratch directory without orders.db files.")
+
+    db = open_database(path)
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL)")
+    db.close()
+
+    subprocess.run(
+        [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+         "--writer", str(path)],
+        check=True,
+    )
+    wal_path = Path(str(path) + "-wal")
+    print("WAL left by child:", wal_path.is_file())
+    describe_wal(wal_path)
+    db = open_database(path)
+    try:
+        print("mode:", db.execute("PRAGMA journal_mode").fetchone()[0])
+        print("synchronous:", db.execute("PRAGMA synchronous").fetchone()[0])
+        print("rows:", db.execute("SELECT id, status FROM orders ORDER BY id").fetchall())
+        print("passive checkpoint:", db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
+        print("WAL retained after passive:", wal_path.stat().st_size > 0)
+        print("truncate checkpoint:", db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+        print("WAL bytes after truncate:", wal_path.stat().st_size)
+        print("quick_check:", db.execute("PRAGMA quick_check").fetchone()[0])
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--writer":
+        writer(Path(sys.argv[2]))
+    elif len(sys.argv) == 2:
+        demonstrate(Path(sys.argv[1]).resolve())
+    else:
+        raise SystemExit("Usage: python3 -I -B sqlite_crash.py SCRATCH_DIRECTORY")
+```
+
+</Callout>
+
+```bash title="Terminal: execute the companion experiment"
+(
+  wal_lab=$(mktemp -d) || exit 1
+  trap 'rm -rf "$wal_lab"' EXIT
+  python3 -I -B sqlite_crash.py "$wal_lab"
+)
+```
+
+```text title="SQLite 3.45.3 output, CPython 3.13.1 on macOS"
+WAL left by child: True
+WAL format: 3007000
+first frame: page=2, commit_pages=2
+mode: wal
+synchronous: 2
+rows: [(42, 'paid')]
+passive checkpoint: (0, 1, 1)
+WAL retained after passive: True
+truncate checkpoint: (0, 0, 0)
+WAL bytes after truncate: 0
+quick_check: ok
+```
+
+The script creates an empty order table, then launches one child process. The child commits order 42, starts another transaction for order 43, and calls `os._exit(0)`. This ends the child without closing its database connection or running cleanup. The parent waits for that exit before opening the database, so no writers or checkpointers overlap.
+
+The reopened connection sees order 42 and excludes order 43. The printed WAL check confirms that the child left a log file. The row query checks the transaction outcome. The passive checkpoint transfers eligible content into the main database but retains the WAL file for reuse. The later truncating checkpoint reduces that file to zero bytes.
+
+**Common mistake.** Closing the connection normally would run cleanup and hide the boundary we want to test. As a regression check for a lost-order incident, assert that 42 survives and 43 does not; a structurally valid but empty database would still be a failure.
+
+<Callout type="deeper" title="Deeper dive: what this exit proves">
+Order 43's changes may have stayed in process memory. This experiment does not prove that its uncommitted pages reached WAL. The earlier replay cell tests an incomplete transaction whose change record did survive. Also, the operating system stays alive when the child exits. This run cannot establish power-loss safety or behavior at every interruption point.
+
+The installed SQLite 3.45.3 predates the [WAL-reset bug fix](https://www.sqlite.org/wal.html#walresetbug). SQLite documents the fix in 3.51.3 and selected backports. The bug requires overlapping connections that write or checkpoint concurrently; this experiment closes or waits for each connection before opening the next. Use a release containing the fix for concurrent applications.
+</Callout>
+
+## Mental model
+
+> The log must get ahead of durable pages, and the durable commit must get ahead of success.
+
+Picture a saved page showing stock five, with a durable log saying the completed sale changed it to four. Recovery can bring the page up to date. Keep the saved page, the required log, and the transaction's outcome evidence together. This picture assumes intact pages and a complete log prefix; real recovery also validates records and handles incomplete transactions.
+
+<Callout type="deeper" title="Deeper dive: recovery history is not an audit trail">
+An **audit trail** is a history retained for later inspection. WAL records can be recycled once no consumer needs them. Recovery also needs a valid starting state and the engine's rules for incomplete transactions; a log by itself is not a complete database backup.
+</Callout>
+
+## How it works underneath
+
+### Why some engines need undo
+
+Suppose T2 changes stock from five to four but never commits. If the stored page already says four, skipping T2's log records will not restore five. **Steal** allows this situation: a page with uncommitted changes may be written out. **No-steal** prevents those changes from reaching the main data pages.
+
+A separate choice concerns completed transactions. **Force** requires their changed pages to be durable at commit. **No-force** lets those pages remain dirty after commit, so recovery may need redo.
+
+| Policy | What can be missing or unwanted after a crash? | Recovery requirement |
+|---|---|---|
+| No-steal, force | Neither incomplete changes nor missing committed pages, under the model's assumptions | Still needs an atomic commit protocol |
+| No-steal, no-force | Committed changes may be missing | Redo |
+| Steal, force | Incomplete changes may be present | Undo or an equivalent visibility mechanism |
+| Steal, no-force | Both cases can occur | Redo plus handling of incomplete changes |
+
+Our committed-only model uses no-steal and no-force. Its starting pages have no incomplete changes to remove, but they can lack committed changes. That is why filtering for commits and replaying their changes works for this model.
+
+### Recovery can repeat history before removing incomplete work
+
+**ARIES** is a recovery algorithm for engines that can persist uncommitted changes and leave committed pages unwritten. Its three phases explain why our filter is not universal:
+
+1. **Analysis:** reconstruct which transactions were active and which pages may need recovery, starting from checkpoint information.
+2. **Redo:** repeat the necessary history, including changes from incomplete transactions. Page LSN checks avoid reapplying changes already present.
+3. **Undo:** reverse incomplete transactions. Write **compensation log records** describing the undo work, so another crash does not lose recovery's progress.
+
+For example, redo can reconstruct T2's stock change to four; undo restores five when T2 never committed. See [CMU's recovery notes, sections 4–5](https://15445.courses.cs.cmu.edu/spring2024/notes/21-recovery.pdf). Other engines use different machinery: [PostgreSQL's multiversion model](https://www.postgresql.org/docs/17/mvcc-intro.html) retains row versions and controls which ones a transaction can see. WAL alone does not specify the recovery algorithm.
+
+### A write passes through several layers
+
+Application memory, database buffers, the operating-system cache, and device caches are different places. A successful buffered write can mean only that another layer accepted the bytes. A synchronization request asks the storage stack to satisfy a stronger persistence guarantee; the database must check completion and errors.
+
+If the storage device falsely reports durability, software ordering alone cannot protect the database. PostgreSQL explicitly identifies this dependency in its [WAL internals documentation](https://www.postgresql.org/docs/17/wal-internals.html). A failed flush must not be converted into a successful commit response.
+
+### Partial records and torn pages
+
+A crash can leave an incomplete final log record. Records need framing, such as a length field, and integrity checks, such as a **checksum**, a value used to detect damaged bytes. Recovery follows the engine's rules to identify a valid log ending; it must not treat a partial commit as complete or silently skip arbitrary corruption in the middle.
+
+A **torn page** contains parts of different writes. For example, half its bytes may be new while its other half remains old. A delta and page LSN are insufficient if the page itself is inconsistent. PostgreSQL 17 normally records a full page image on the first modification after a checkpoint to support repair. This also explains why checkpoint frequency affects log volume. [WAL configuration](https://www.postgresql.org/docs/17/wal-configuration.html).
+
+### Inspect SQLite's actual commit evidence
+
+The companion script reads the 32-byte WAL header and first 24-byte frame header before reopening SQLite. Its metadata output was:
+
+```text title="WAL header inspection, SQLite 3.45.3"
+WAL format: 3007000
+first frame: page=2, commit_pages=2
+```
+
+Here `3007000` identifies the WAL format, not the installed SQLite release. A **WAL frame** is a database page image with a header. Page 2 contains the order; the nonzero `commit_pages` field marks a commit and gives the database size in pages, not the number of transactions. Other schemas or page layouts can produce different page numbers. This inspection decodes fields; it does not validate checksums. [SQLite WAL format](https://www.sqlite.org/fileformat2.html#walformat).
+
+SQLite recovery rebuilds its lookup information from valid WAL frames. Readers can use committed pages from WAL before a checkpoint copies them into the main file. Thus the reopened query proves logical recovery, not that the main file was already updated. [SQLite WAL readers and recovery](https://www.sqlite.org/wal.html).
+
+## Misconceptions
+
+<Callout type="misconception" title="`COMMIT` made the main file current">
+The durability promise can be satisfied by WAL. Main pages may catch up later, which is why the log must accompany an uncheckpointed database.
+</Callout>
+
+<Callout type="misconception" title="Anything in WAL must be committed">
+Change records can be written before their transaction finishes. Recovery needs transaction outcome evidence, not merely the presence of a change.
+</Callout>
+
+<Callout type="misconception" title="Checkpoints commit every transaction">
+A checkpoint advances recoverable storage state. Transactions still decide independently whether to commit or abort.
+</Callout>
+
+<Callout type="misconception" title="Recovery just reruns the original SQL">
+The toy model records assignments and deltas. Real logs can describe page or record changes rather than user SQL; rerunning a statement could use different data or repeat an external action.
+</Callout>
+
+<Callout type="misconception" title="A crash test proves power-loss safety">
+Ending one process leaves other caches alive. A power failure exercises a different boundary, so state the failure model when reporting a test result.
+</Callout>
+
+<Callout type="still-confused" title="Erase RAM and count the evidence">
+Draw three columns: RAM, durable WAL, and durable pages. Erase RAM. In the no-steal model, a page with stock five plus a durable SET-to-four without COMMIT leaves stock five. Add a durable COMMIT and recovery produces four. Now add a fourth column for client messages: even if that column contains only a timeout, the durable commit still produces four. Check the surviving evidence before interpreting the response.
+</Callout>
+
+## In practice
+
+The experiment explicitly selects its SQLite settings:
+
+| Setting | Purpose in this experiment |
+|---|---|
+| `journal_mode=WAL` | Store changes in WAL |
+| `synchronous=FULL` | Synchronize WAL at each commit |
+| `wal_autocheckpoint=0` | Disable checkpoints triggered by the WAL size threshold |
+| `fullfsync=ON` | Request the stronger macOS synchronization operation |
+
+These statements run in the companion script and were checked against the [PRAGMA reference](https://www.sqlite.org/pragma.html). `FULL` prints as 2. `fullfsync` affects macOS; other platforms do not gain that macOS operation. Set connection-specific options on every connection that needs them.
+
+Check the SQLite library linked into Python before comparing results; it can differ from the separately installed `sqlite3` command:
+
+```bash title="Check the SQLite version used by the experiment"
+python3 -I -B -c 'import sqlite3; print(sqlite3.sqlite_version)'
+```
+
+```text title="Linked-library version in the tested environment"
+3.45.3
+```
+
+The checkpoint result fields are busy status, WAL frame count, and checkpointed frame count. Here `PASSIVE` returns `(0, 1, 1)`: one frame exists and has been checkpointed, while the file remains allocated. `TRUNCATE` then returns `(0, 0, 0)` and leaves zero WAL bytes. With readers present, passive checkpointing may make only partial progress even when its first field is zero; compare both counts. `quick_check: ok` reports passing structural checks, not that every intended order exists.
+
+<Callout type="deeper" title="Checkpointing and file cleanup">
+The truncation above is explicit maintenance. Disabling the size-triggered checkpoint does not disable cleanup when the last connection closes normally. A checkpoint that catches pages up also does not necessarily shrink the log file.
+</Callout>
+
+SQLite WAL supports concurrent readers and one writer at a time. A long read transaction can hold an older view and delay checkpoint progress. The `-wal` file can contain committed data absent from the main file, so deleting it or copying only the live main file is not a backup procedure. [SQLite WAL documentation](https://www.sqlite.org/wal.html).
+
+For operations, measure commit latency, WAL growth, checkpoint completion, free space, and restart duration under a representative workload. A growing WAL deserves investigation before space runs out. Keep log permissions and backups as restricted as table data: logs may contain sensitive values even when the application never prints them.
+
+For a tiny local application with rare writes, SQLite's **rollback journal** may already meet the requirements. It saves old contents before overwriting the main file, so an incomplete change can be reversed. WAL helps readers and a writer work at the same time, but it does not allow unlimited simultaneous writers. The version above identifies the tested environment; it is not a production version recommendation.
+
+## Design perspective
+
+Start with the failure promise, then choose the cost you can afford. “Fast” is incomplete without saying what can disappear and how long recovery may take.
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| Synchronous WAL commit | Acknowledged work has durable local commit evidence | Commit waits for durable storage |
+| Group commit | Shares a flush across several transactions | Batching can add waiting time |
+| Asynchronous acknowledgment | Shorter wait before responding | Recent acknowledged work may be lost |
+| More frequent checkpoints | Less recovery history may need replay | More page writes and possible extra log volume |
+| Rollback journaling | Saves old contents for restoration | Different write and concurrency trade-offs |
+
+For example, PostgreSQL 17's asynchronous commit deliberately allows success before the transaction's WAL becomes durable; that is a changed loss contract. It differs from disabling storage synchronization altogether. [Asynchronous commit](https://www.postgresql.org/docs/17/wal-async-commit.html).
+
+<Figure caption="Choose the acknowledgment contract before tuning writes" alt="Require durable acknowledgment for no-loss local recovery; then tune batching and checkpoints according to measured costs.">
+
+```mermaid alt="A durability requirement leads to durable commit, then grouping or checkpoint tuning; an explicit loss allowance permits considering asynchronous acknowledgment."
+flowchart TB
+  Q{"Must local crashes preserve<br/>acknowledged work?"} -->|yes| S["Wait for durable commit"]
+  Q -->|no| A["Document allowed loss<br/>Consider async commit"]
+  S --> M{"Which measured cost?"}
+  M -->|commit wait| G["Consider group commit"]
+  M -->|restart time| C["Tune checkpoints"]
+```
+
+<Fragment slot="guide">
+**Components:** diamonds ask about requirements and costs; boxes are policy choices. **How information moves:** follow the matching labeled branch. **What each step means:** choose the loss contract before tuning cost. **Why it is drawn this way:** batching and checkpoints solve different measured problems. **Simplification:** the local storage survives; disk loss needs additional protection.
+</Fragment>
+</Figure>
+
+For the grouping leaf, revisit this lesson's [shared-flush diagram](#transactions-can-share-a-log-flush). For checkpoint costs, revisit the [buffer pool](/learn/4-databases/storage-internals/buffer-pool/). Before choosing asynchronous acknowledgment, revisit the [ACID durability contract](/learn/4-databases/transactions/acid/).
+
+**Case study: a local order application.** SQLite stores new page versions in WAL and later transfers eligible content into the main database during checkpointing. That separates order commit from main-file maintenance. The application still needs short transactions, a supported backup procedure, and a stable order identifier for retries. [SQLite's WAL design](https://www.sqlite.org/wal.html).
+
+Local WAL recovery does not cover destruction of the only disk. A **backup** is a separately retained recoverable copy; a **replica** is another database copy maintained by transferring changes. Those solve additional failure scenarios. Log retention must respect every active need, including recovery, backups, and replicas, before old segments can be retired.
+
+<Callout type="design" title="The review question">
+At the instant this API reports success, which durable evidence proves the transaction happened, and which failure scenarios does that promise cover?
+</Callout>
+
+## Exercises
+
+Trace the boundaries, implement replay, fix duplicate redo, and review a log-retirement proposal. Finish by designing a recovery policy with an explicit failure promise.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and compact reference
+
+WAL records recoverable changes; a commit record establishes transaction outcome. Redo restores missing effects. Undo removes incomplete effects when the storage design requires it. A checkpoint establishes a recovery boundary; an LSN locates work within the log.
+
+| Check or operation | Meaning |
+|---|---|
+| `page_lsn <= flushed_lsn` | The page's required WAL is durable in the model |
+| `commit_lsn <= flushed_lsn` | The transaction has durable commit evidence |
+| `record_lsn <= page_lsn` | The ordered replay model skips this record |
+| `PRAGMA journal_mode` | Inspect SQLite's journaling mode |
+| `PRAGMA synchronous` | Inspect SQLite's synchronization setting |
+| `PRAGMA wal_checkpoint(TRUNCATE)` | Request a checkpoint and WAL truncation |
+
+### Review and interview prompts
+
+Why can a commit survive an old data page? The durable log supplies redo. Why is skipping incomplete transactions insufficient with steal? Their effects may already be in the starting pages. Why must recovery tolerate a second crash? Restart itself performs writes and can stop midway.
+
+Keep three rules during incident review: preserve recovery files, distinguish the client's response from the transaction's durable outcome, and test the actual failure class named in the service promise. These rules connect the buffer pool's dirty pages to the next lesson's buffered LSM writes.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Given four crash points, predict the recovered data and separately describe what the client knows.
+- Pass the replay and duplicate-redo exercise tests, then explain the assumptions those models require.
+- Propose a commit and checkpoint policy for an order service, including its loss and restart requirements.
+</Checkpoint>
+
+<MasteryChecklist />

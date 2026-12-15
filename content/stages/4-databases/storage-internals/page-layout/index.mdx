@@ -1,0 +1,797 @@
+---
+id: s4/storage-internals/page-layout
+code: "4.22.01"
+title: "Pages and tuples: how a table is laid out on disk"
+description: "Trace records through a slotted page, calculate usable space, and explain why moving bytes differs from changing a row's identity."
+stage: 4
+module: storage-internals
+slug: page-layout
+order: 1
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I003]
+prerequisites:
+  - s4/data-access-and-testing/factories-fixtures-seeding
+  - s4/transactions/vacuum-and-bloat
+related:
+  - s4/transactions/mvcc
+  - s4/indexing/btree-indexes
+  - s4/indexing/explain-and-explain-analyze
+usedLater:
+  - s4/storage-internals/buffer-pool
+  - s4/storage-internals/wal-and-crash-recovery
+  - s4/storage-internals/query-optimizer
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [storage, pages, tuples, slotted-pages, fragmentation, postgresql, sqlite]
+objectives:
+  - "Locate a record by following its page number, slot number, and byte offset."
+  - "Calculate whether a record fits after including directory entries and alignment."
+  - "Trace insertion, removal, and compaction without renumbering surviving slots."
+  - "Inspect a real SQLite page and distinguish its format from the teaching model."
+  - "Explain how row versions and large values affect page occupancy."
+mastery:
+  recognize:
+    - "Label the header, slot directory, free gap, and record area on a page."
+  explain:
+    - "Explain why a slot number can survive compaction while its byte offset changes."
+  implement:
+    - "Implement a space check that includes alignment and a new slot when needed."
+  debug:
+    - "Reproduce and fix an insertion check that lets the directory overlap a record."
+  design:
+    - "Choose a record layout for variable-length values and specify how references survive movement."
+  evaluate:
+    - "Distinguish reusable space, contiguous space, and space still needed by readers."
+references:
+  - title: "Database Page Layout"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/storage-page-layout.html
+    section: "66.6 Database Page Layout; 66.6.1 Table Row Layout"
+    version: "PostgreSQL 19"
+    why: "Maps the teaching model to page headers, item identifiers, and actual tuple headers."
+    free: true
+    offline: true
+    license: "PostgreSQL License; preserve the copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "System Columns"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/ddl-system-columns.html
+    section: "5.6; xmin, xmax, and ctid"
+    version: "PostgreSQL 19"
+    why: "Explains row versions and why a physical tuple address cannot replace a primary key."
+    free: true
+    offline: true
+    license: "PostgreSQL License; preserve the copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "TOAST"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/storage-toast.html
+    section: "66.2; 66.2.1 Out-of-Line, On-Disk TOAST Storage"
+    version: "PostgreSQL 19"
+    why: "Explains how a database with fixed-size pages accommodates large column values."
+    free: true
+    offline: true
+    license: "PostgreSQL License; preserve the copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Database File Format"
+    author: SQLite Project
+    type: spec
+    url: https://www.sqlite.org/fileformat2.html
+    section: "1.2 Pages; 1.3 The Database Header; 1.6 B-tree Pages; 2.1 Record Format"
+    version: "SQLite 3 file format; laboratory checked with SQLite 3.45.3"
+    why: "Provides the byte offsets decoded by the real-page laboratory and shows a different directory design."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "pageinspect — low-level inspection of database pages"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/pageinspect.html
+    section: "F.23.1 General Functions; F.23.2 Heap Functions"
+    version: "PostgreSQL 19"
+    why: "Identifies the supported tools for inspecting a consistent page copy and its physical tuples."
+    free: true
+    offline: true
+    license: "PostgreSQL License; preserve the copyright and permission notices."
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+You rename a pet from `cat` to `walrus`. The table still shows one row, but its storage can grow. Across millions of updates, retaining both old and new stored values can exhaust disk space. To explain that growth, count the stored bytes and the bookkeeping needed to find them.
+
+## Where it fits
+
+[Factories, fixtures, and seeding](/learn/4-databases/data-access-and-testing/factories-fixtures-seeding/) produced logical rows. [Vacuum and bloat](/learn/4-databases/transactions/vacuum-and-bloat/) explained why obsolete versions occupy space. Here we open the container that holds those versions.
+
+The next lesson introduces the [buffer pool](/learn/4-databases/storage-internals/buffer-pool/), the database's cache of pages in memory. [Write-ahead logging](/learn/4-databases/storage-internals/wal-and-crash-recovery/) saves a description of a change before the changed data reaches permanent storage. That log supports recovery after a crash.
+
+<Figure caption="From application rows to stored bytes" alt="Seeded rows lead to tuple bytes, which live on pages. Pages are cached by the buffer pool and their changes are protected by recovery.">
+
+```mermaid alt="Seeded rows lead to tuple bytes, which live on pages. Pages are cached by the buffer pool and their changes are protected by recovery."
+flowchart TB
+  R["Seeded rows"] -->|encode| T["Tuple bytes"]
+  T -->|place inside| P["Pages: this lesson"]
+  P -->|cache in memory| B["Buffer pool"]
+  P -->|protect changes| W["Write-ahead logging"]
+```
+
+<Fragment slot="guide">
+**Components:** values, encoded records, pages, cache, and recovery log.
+**How information moves:** follow arrows downward from a row to its page.
+**What each step means:** encoding produces bytes; placement chooses their container.
+**Why it is drawn this way:** caching and recovery act on stored pages, which this lesson explains.
+**Simplification:** arrows show dependencies, not write order.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shelf with numbered catalog cards. Each card says where a parcel starts and how long it is. Move a parcel to close a gap, update its card, and someone asking for card 2 can still find it. Someone remembering only "the parcel starts at position 55" now has an obsolete address.
+
+Build a tiny shelf with 64 byte positions, numbered 0 through 63. Reserve the first 8 bytes for bookkeeping. Each catalog card costs 4 bytes. Put the three bytes `cat` at positions 61–63 and its card at positions 8–11. Put `walrus`, six bytes, at 55–60 and its card at 12–15.
+
+The cards grow from the front; parcels grow backward from the end. Positions 16–54 remain empty: 39 bytes. Notice that two records consumed 9 bytes of text **and 8 bytes of cards**. Counting only text would overestimate capacity.
+
+Our shelf is a **page**, a fixed-size storage container. A parcel is a **record**, an encoded unit of data. A **row version** is one stored state of a row, such as its name before an update. Its physical record is also called a **tuple**. Here "tuple" does not mean a Python tuple object.
+
+Each catalog card is a **slot**. Together, the slots form a **slot directory**. Each slot in our model holds an **offset**, a distance in bytes from the page's beginning, and a length. The reserved bytes at the front form the **page header**. This header stores **metadata**: bookkeeping about the page rather than pet names.
+
+Try the catalog lookup directly. Changing the card preserves the slot number; a saved offset stays stale.
+
+```python run title="follow_slot.py"
+slots = [(61, 3), (55, 6)]
+saved_offset = slots[1][0]
+slots[1] = (58, 6)
+print("slot 1 now:", slots[1])
+print("saved offset:", saved_offset)
+```
+
+```output
+slot 1 now: (58, 6)
+saved offset: 55
+```
+
+**Execution flow.** Read the entry again after movement to obtain its current offset.
+
+## Core explanation
+
+### A page is an addressable container
+
+Suppose pet 2 fits on page 7 while pet 1 is on page 9. That is allowed in a **heap table**, which places records where space is available without keeping them in primary-key order. A **primary key** identifies a logical row, such as a pet, independently of its storage location. The **storage engine** is the database machinery that encodes, locates, and updates these records.
+
+A reference to page 7, slot 1 first selects the page, then reads that slot's offset and length. Those two values locate the record's current bytes. This extra lookup is **indirection**: reaching data through an intermediate reference.
+
+In a single file with page numbers starting at zero, page 7 of size 8192 starts at byte `7 * 8192 = 57344`.
+
+<Callout type="deeper" title="Page numbering">
+Real engines may split table storage across files. Page numbering also varies: the SQLite laboratory starts at page 1. Always use the chosen engine's address rules. Here "heap" describes table organization; it does not mean a priority queue or Python's object memory.
+</Callout>
+
+### The space ledger
+
+After inserting `cat` and `walrus`, the directory ends at 16 and the records begin at 55. We name those boundaries `lower` and `upper`. The free interval `[lower, upper)` includes `lower` and excludes `upper`, just like a Python slice. Its 39 bytes are **contiguous**: they form one uninterrupted range.
+
+| Region | Purpose | Growth |
+|---|---|---|
+| Header | Stores boundaries and slot count | Fixed in this model |
+| Slot directory | Maps slot numbers to offsets and lengths | Toward higher offsets |
+| Contiguous free gap | Holds the next allocation | Shrinks from both ends |
+| Record area | Stores encoded records | Toward lower offsets |
+
+If the directory ends at 20 but a record starts at 19, they overlap by one byte. Preventing that overlap is an **invariant**, a condition every valid operation must preserve. Our boundaries must satisfy `header_size ≤ lower ≤ upper ≤ page_size`, where ≤ means "less than or equal to." The gap available for the next allocation is `upper - lower`.
+
+> Admit an insertion only if its proposed directory end stays at or before its proposed record start.
+
+An **allocator** chooses space for new data. Ours uses the central gap. To insert a record with a new slot:
+
+1. Encode its values and measure the resulting bytes.
+2. Add any required padding and the slot's size to the space requirement.
+3. Reject the operation if that requirement exceeds the contiguous gap.
+4. Copy the record below `upper` and write its slot at `lower`.
+5. Advance `lower`, reduce `upper`, and publish the new slot count.
+
+The code laboratory follows these steps with one writer. A later callout separates this model from a complete storage engine.
+
+### Physical size is more than payload
+
+The three bytes in `cat` are **payload**, the user data carried by a record. A real tuple also contains metadata, such as information about its row version.
+
+Consider a format that starts records at offsets divisible by eight. This rule is **alignment**. Starting from an aligned `upper`, a 9-byte record reserves 16 bytes so the next start remains aligned. The seven unused bytes are **padding**. This eight-byte alignment rule belongs to the capacity example and debugging exercise; our 64-byte model uses no padding.
+
+A 128-byte page with a 16-byte header leaves 112 bytes. Each 9-byte record needs a 16-byte allocation and a 4-byte slot: 20 bytes altogether. Five records consume 100 bytes. The remaining 12 bytes cannot hold a sixth.
+
+For equal-size records on an empty page with an aligned record boundary and no reserved tail space, the formula is `(page_size - header_size) // (aligned_record_size + slot_size)`. The `//` operator rounds the quotient down. Use the sizes required by the chosen format.
+
+| Goal | Common wrong way | Correct accounting |
+|---|---|---|
+| Admit an insert | Compare only payload to free bytes | Include record overhead, padding, and any new slot |
+| Reuse a hole | Add its length to the central gap immediately | Move records or use an allocator that understands holes |
+| Keep a reference | Remember the current offset | Follow a slot whose lifetime is still valid |
+| Identify a business row | Save its physical location forever | Use a logical key such as `pet_id` |
+
+### Removal, compaction, and identity
+
+First suppose no reader needs `cat` anymore. **Reclamation** makes its storage available for reuse. Marking its slot unused leaves a three-byte hole, separated from the central gap by `walrus`. This is **fragmentation**: reusable space is split into separate ranges. **Page compaction** moves surviving records together so the holes join the gap. Moving `walrus` from 55 to 58 lets the gap grow from 39 to 42 bytes.
+
+Compaction updates the offset in slot 1. It keeps unused slot 0 in place: deleting it from the directory would renumber slot 1 and break references. Empty slots at the end could be trimmed without renumbering survivors, but our model retains them. Later, slot 0 could be assigned to another record. An old reference to it would then find the wrong record. Stable slot numbers protect references during movement, not forever.
+
+In PostgreSQL 19, `ctid` is a system column containing a row version's physical address within its table. Updates and table rewrites can change that address. Keep a primary key such as `pet_id` as the application identifier. See [System Columns](https://www.postgresql.org/docs/19/ddl-system-columns.html).
+
+## Diagrams and flows
+
+### The byte layout and its directory
+
+<Figure caption="Our 64-byte page after two inserts; heights are schematic" alt="Header occupies bytes 0 through 7, two slots occupy 8 through 15, free space occupies 16 through 54, walrus occupies 55 through 60, and cat occupies 61 through 63.">
+<svg viewBox="0 0 360 310" role="img" aria-label="Byte regions of the teaching page" width="100%" xmlns="http://www.w3.org/2000/svg">
+  <g stroke="var(--border)" strokeWidth="1.5">
+    <rect x="12" y="10" width="336" height="45" fill="var(--surface-2)" />
+    <rect x="12" y="55" width="336" height="62" fill="var(--accent-soft)" />
+    <rect x="12" y="117" width="336" height="86" fill="var(--surface)" />
+    <rect x="12" y="203" width="336" height="45" fill="var(--surface-2)" />
+    <rect x="12" y="248" width="336" height="45" fill="var(--surface-2)" />
+  </g>
+  <g fill="var(--fg)" fontSize="15" fontFamily="monospace" textAnchor="middle">
+    <text x="180" y="38">[0, 8) header: lower=16</text>
+    <text x="180" y="80">[8, 12) slot 0: (61, 3)</text>
+    <text x="180" y="103">[12, 16) slot 1: (55, 6)</text>
+    <text x="180" y="154">[16, 55) free: 39 bytes</text>
+    <text x="180" y="181">upper=55</text>
+    <text x="180" y="231">[55, 61) walrus</text>
+    <text x="180" y="276">[61, 64) cat</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components:** header, slots, gap, and two records.
+**How information moves:** a slot's offset points below the gap.
+**What each step means:** inserts advance lower and reduce upper.
+**Why it is drawn this way:** the boundaries expose the capacity check.
+**Simplification:** heights are schematic; byte intervals give exact sizes.
+</Fragment>
+</Figure>
+
+### Follow the state after each operation
+
+Predict the gap before advancing. These reference drawings show slot mappings; the byte diagram above shows physical placement. The toy uses zero-based slots.
+
+<Stepper title="Insert, remove, and compact">
+<Step title="1. Insert cat">
+<Figure caption="One slot: lower 12, upper 61, gap 49" alt="Slot 0 locates cat at offset 61 with length 3. The four-byte slot and three-byte record consume seven bytes.">
+<MemoryDiagram
+  alt="Slot 0 points to cat at offset 61."
+  frames={[{ label: 'Page directory', names: [{ name: 'slot 0', ref: 'cat', state: 'new' }] }]}
+  objects={[{ id: 'cat', type: 'record', note: 'offset 61, length 3', value: 'cat', state: 'new' }]}
+/>
+<Fragment slot="guide">
+**Components:** one directory entry and one record.
+**How information moves:** slot 0 leads to offset 61.
+**What each step means:** three payload bytes and four slot bytes reduce the initial gap from 56 to 49.
+**Why it is drawn this way:** even the first record pays directory overhead.
+**Simplification:** the header and gap appear in the caption.
+</Fragment>
+</Figure>
+</Step>
+<Step title="2. Insert walrus">
+<Figure caption="Two occupied slots: lower 16, upper 55, gap 39" alt="Slot 0 locates cat at offset 61 and slot 1 locates walrus at offset 55.">
+<MemoryDiagram
+  alt="Two slots locate two separate byte ranges on the same page."
+  frames={[{ label: 'Page directory', names: [{ name: 'slot 0', ref: 'cat' }, { name: 'slot 1', ref: 'walrus', state: 'new' }] }]}
+  objects={[{ id: 'cat', type: 'record', note: 'offset 61, length 3', value: 'cat' }, { id: 'walrus', type: 'record', note: 'offset 55, length 6', value: 'walrus' }]}
+/>
+<Fragment slot="guide">
+**Components:** two slots and two records.
+**How information moves:** follow each arrow to an offset and length.
+**What each step means:** adding walrus costs six bytes plus a four-byte slot.
+**Why it is drawn this way:** gap 49 becomes 39; both allocation costs remain visible.
+**Simplification:** arrows represent directory lookups, not Python references.
+</Fragment>
+</Figure>
+</Step>
+<Step title="3. Remove cat after it is safe to reclaim">
+<Figure caption="An unused slot and a three-byte hole; the central gap stays 39" alt="Slot 0 is unused. Slot 1 still locates walrus at offset 55. Bytes 61 through 63 are a hole.">
+<MemoryDiagram
+  alt="Slot 0 has no reference; slot 1 still locates walrus at offset 55."
+  frames={[{ label: 'Page directory', names: [{ name: 'slot 0: unused', state: 'changed' }, { name: 'slot 1', ref: 'walrus' }] }]}
+  objects={[{ id: 'walrus', type: 'record', note: 'offset 55, length 6', value: 'walrus' }]}
+/>
+<Fragment slot="guide">
+**Components:** an unused slot, walrus, and a three-byte hole.
+**How information moves:** only slot 1 still leads to data.
+**What each step means:** reclaim cat without reducing the directory.
+**Why it is drawn this way:** walrus separates the hole from the gap, so upper remains 55.
+**Simplification:** the hole is described rather than drawn to scale.
+</Fragment>
+</Figure>
+</Step>
+<Step title="4. Compact, then find walrus through slot 1">
+<Figure caption="Walrus moves to offset 58; slot 1 remains slot 1" alt="Slot 0 remains unused and slot 1 now locates walrus at offset 58. Lower is 16, upper is 58, and the gap is 42.">
+<MemoryDiagram
+  alt="The same slot 1 locates walrus at its changed offset 58."
+  frames={[{ label: 'Page directory', names: [{ name: 'slot 0: unused' }, { name: 'slot 1', ref: 'walrus', state: 'changed' }] }]}
+  objects={[{ id: 'walrus', type: 'record', note: 'offset 58, length 6', value: 'walrus', state: 'changed' }]}
+/>
+<Fragment slot="guide">
+**Components:** the same directory and relocated walrus.
+**How information moves:** slot 1 now leads to offset 58.
+**What each step means:** moving six bytes releases the separated hole.
+**Why it is drawn this way:** the changed offset and unchanged slot number distinguish location from identity.
+**Simplification:** header writes are omitted; lower stays 16 and the gap becomes 42.
+</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+### Pages inside a lookup
+
+A [B-tree index](/learn/4-databases/indexing/btree-indexes/) routes key searches through branching pages. This deliberately tiny index uses keys below 10 on the left. Its leaf entry for key 2 points into our heap page; an index page and a heap page are separate containers.
+
+<Figure caption="A conceptual B-tree lookup ends at a heap slot" alt="An index root splits keys below 10 from keys at least 10. Its left leaf has key 2 and a reference to heap page 7 slot 1, which resolves to offset 58.">
+<svg viewBox="0 0 360 320" role="img" aria-label="B-tree routing and heap-slot lookup" width="100%" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="page-layout-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--fg-muted)" /></marker></defs>
+  <g fill="var(--surface-2)" stroke="var(--border)" strokeWidth="1.5">
+    <rect x="100" y="10" width="160" height="42" rx="5" />
+    <rect x="8" y="112" width="164" height="56" rx="5" />
+    <rect x="190" y="112" width="162" height="56" rx="5" />
+    <rect x="35" y="245" width="290" height="56" rx="5" fill="var(--accent-soft)" />
+  </g>
+  <g stroke="var(--fg-muted)" strokeWidth="1.5" fill="none" markerEnd="url(#page-layout-arrow)">
+    <path d="M 150 52 L 90 112" /><path d="M 210 52 L 270 112" /><path d="M 90 168 L 140 245" />
+  </g>
+  <g fill="var(--fg)" fontSize="14" textAnchor="middle">
+    <text x="180" y="37">Index root: split 10</text>
+    <text x="80" y="79">key &lt; 10</text><text x="280" y="79">key ≥ 10</text>
+    <text x="90" y="134">Leaf: key 2</text><text x="90" y="155">(page 7, slot 1)</text>
+    <text x="271" y="144">Leaf: keys 10, 12</text>
+    <text x="214" y="211">follow tuple reference</text>
+    <text x="180" y="268">Heap page 7: slot 1</text><text x="180" y="290">offset 58, length 6: walrus</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+**Components:** index root, two leaves, and a heap page.
+**How information moves:** key 2 takes the left branch, then follows page 7, slot 1.
+**What each step means:** key routing selects a physical reference; its slot locates bytes.
+**Why it is drawn this way:** index pages and heap pages do different jobs.
+**Simplification:** visibility checks and update-version chains are omitted.
+</Fragment>
+</Figure>
+
+### Deletion is not immediate permission to reclaim
+
+A reader sees the name `cat`. While it is still working, a writer changes the name to `walrus` and commits, making that change final. The reader may still need the old name. **MVCC**, multiversion concurrency control, keeps row versions so readers can see the data their transaction allows. A **snapshot** records which versions are visible to a reader.
+
+The engine must check that the old version is no longer needed before reclaiming it. Compaction can move a still-needed version while preserving access; it cannot discard that version.
+
+<Callout type="deeper" title="Reader snapshots">
+The timeline uses PostgreSQL's repeatable-read isolation level: successive reads keep the same snapshot. Under the default read-committed level, each command starts with a new snapshot. The final maintenance step still checks all reasons to retain the old version; one reader ending does not automatically make it reusable. See [Transaction Isolation](https://www.postgresql.org/docs/19/transaction-iso.html#XACT-REPEATABLE-READ).
+</Callout>
+
+<Figure caption="An old version outlives the writer's commit" alt="Reader starts with an old snapshot. Writer creates version 2 and commits. Reader still reads version 1. Only after the reader ends can maintenance reclaim version 1 under the stated assumptions.">
+
+```mermaid alt="Reader starts with an old snapshot. Writer creates version 2 and commits. Reader still reads version 1. Only after the reader ends can maintenance reclaim version 1 under the stated assumptions."
+flowchart TB
+  R["Reader: snapshot sees v1"] --> W["Writer: create v2; retain v1"]
+  W --> C["Writer: commit v2"]
+  C --> A["Reader: still sees v1"]
+  A --> E["Reader: end transaction"]
+  E --> M["Maintenance: check all retention rules"]
+  M -->|safe| F["Reclaim v1; compact if useful"]
+  M -->|still needed| K["Keep v1"]
+```
+
+<Fragment slot="guide">
+**Components:** one reader, one writer, two versions, and maintenance.
+**How information moves:** downward arrows show time, not data flow.
+**What each step means:** commit makes v2 visible to later snapshots while this reader still needs v1.
+**Why it is drawn this way:** reclamation needs a separate eligibility check.
+**Simplification:** the versions need not share one page.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Checked with **CPython 3.13.1** and **mypy 2.4.1 (`--strict`)**. Runnable cells and exercise tests also passed in **Pyodide (CPython 3.14.2)** via Node, without a browser. Run each example independently. The first four use our 64-byte format with zero-based slots and always allocate a new slot; the last inspects SQLite.
+
+<Callout type="deeper" title="Model limits">
+These examples do not parse PostgreSQL files. They omit alignment, tuple headers, transactions, and concurrent writers. The input page and slot ranges are assumed valid. A production engine must validate untrusted bytes, coordinate readers and writers, and recover from interrupted changes.
+</Callout>
+
+### Minimal: measure the gap
+
+First calculate the state after both inserts. Predict whether a 36-byte record fits with a new 4-byte slot.
+
+```python run title="space_ledger.py"
+page_size = 64
+header_size = 8
+slot_size = 4
+lengths = [len(b"cat"), len(b"walrus")]
+lower = header_size + len(lengths) * slot_size
+upper = page_size - sum(lengths)
+print("lower, upper, gap:", lower, upper, upper - lower)
+print("36-byte record fits:", 36 + slot_size <= upper - lower)
+```
+
+```output
+lower, upper, gap: 16 55 39
+36-byte record fits: False
+```
+
+**Execution flow.** Count the directory separately from record bytes, subtract both boundaries, then compare the complete allocation with the gap.
+
+### Intermediate: encode a page and follow its slots
+
+The slot for `walrus` stores two numbers: offset 55 and length 6. Python's [`struct` module](https://docs.python.org/3.13/library/struct.html#format-characters) converts those numbers to bytes. A `bytearray` lets us change bytes in place. In `<HHHH`, each `H` means an unsigned two-byte integer. The `<` selects **little-endian** order: the least significant byte comes first.
+
+```python run title="insert_page.py"
+import struct
+
+HEADER = struct.Struct("<HHHH")  # lower, upper, slot count, page end
+SLOT = struct.Struct("<HH")      # offset, length
+page = bytearray(64)
+HEADER.pack_into(page, 0, HEADER.size, len(page), 0, len(page))
+
+def insert(page: bytearray, payload: bytes) -> int:
+    lower, upper, count, end = HEADER.unpack_from(page)
+    if not payload or len(payload) + SLOT.size > upper - lower:
+        raise ValueError("record does not fit")
+    start = upper - len(payload)
+    page[start:upper] = payload
+    SLOT.pack_into(page, lower, start, len(payload))
+    HEADER.pack_into(page, 0, lower + SLOT.size, start, count + 1, end)
+    return int(count)
+
+for payload in (b"cat", b"walrus"):
+    print("inserted slot:", insert(page, payload))
+
+lower, upper, count, end = HEADER.unpack_from(page)
+for number in range(count):
+    offset, length = SLOT.unpack_from(page, HEADER.size + number * SLOT.size)
+    print(number, offset, length, bytes(page[offset:offset + length]))
+print("gap:", upper - lower)
+before = bytes(page)
+try:
+    insert(page, b"x" * 36)
+except ValueError:
+    print("rejected without mutation:", bytes(page) == before)
+print("exact-fit slot:", insert(page, b"x" * 35))
+lower, upper, count, end = HEADER.unpack_from(page)
+print("remaining gap:", upper - lower)
+```
+
+```output
+inserted slot: 0
+inserted slot: 1
+0 61 3 b'cat'
+1 55 6 b'walrus'
+gap: 39
+rejected without mutation: True
+exact-fit slot: 2
+remaining gap: 0
+```
+
+**Execution flow.** Read the slot count from the header. Each slot has a fixed size, so multiplication locates its entry. Read that entry to find the variable-size record. An invalid space request raises an exception before changing any bytes.
+
+### Advanced: compact without renumbering
+
+This example starts with `cat` already safe to reclaim. It uses a Python list for the directory so we can inspect each move. `None` means an unused slot. The list is separate from the page bytes.
+
+```python run title="compact_page.py"
+page = bytearray(64)
+page[55:61] = b"walrus"
+page[61:64] = b"cat"
+slots: list[tuple[int, int] | None] = [None, (55, 6)]
+lower = 8 + 4 * len(slots)
+upper = 55
+print("before:", slots, "gap:", upper - lower)
+print("36 bytes plus slot fit before:", 36 + 4 <= upper - lower)
+
+source = bytes(page)  # Keep a byte copy so moves cannot overwrite unread input.
+upper = len(page)
+for number, entry in enumerate(slots):
+    if entry is None:
+        continue
+    offset, length = entry
+    upper -= length
+    page[upper:upper + length] = source[offset:offset + length]
+    slots[number] = (upper, length)
+page[lower:upper] = bytes(upper - lower)
+
+print("after:", slots, "gap:", upper - lower)
+print("36 bytes plus slot fit after:", 36 + 4 <= upper - lower)
+entry = slots[1]
+assert entry is not None
+offset, length = entry
+print("slot 1:", bytes(page[offset:offset + length]))
+```
+
+```output
+before: [None, (55, 6)] gap: 39
+36 bytes plus slot fit before: False
+after: [None, (58, 6)] gap: 42
+36 bytes plus slot fit after: True
+slot 1: b'walrus'
+```
+
+**Common mistake.** Removing `None` entries would turn slot 1 into slot 0. Copying from bytes that an earlier move already changed can also corrupt a record. The unchanged `source` copy prevents that mistake. This byte copy is unrelated to an MVCC snapshot.
+
+<Callout type="deeper" title="Avoiding a page copy">
+An allocator could track separate holes and place a record into a large enough hole. Carefully ordered moves can also avoid the extra page copy. These alternatives need bookkeeping and tests for overlapping ranges.
+</Callout>
+
+### Debugging demonstration: the missing slot
+
+The buggy admission check below is intentional. A 36-byte record seems to fit into 39 bytes until the new directory entry is counted.
+
+```python run title="debug_space.py"
+lower, upper = 16, 55
+record_size, slot_size = 36, 4
+buggy_accepts = record_size <= upper - lower
+new_lower = lower + slot_size
+new_upper = upper - record_size
+print("buggy accepts:", buggy_accepts)
+print("proposed boundaries:", new_lower, new_upper)
+print("overlap:", new_lower > new_upper)
+print("fixed accepts:", record_size + slot_size <= upper - lower)
+```
+
+```output
+buggy accepts: True
+proposed boundaries: 20 19
+overlap: True
+fixed accepts: False
+```
+
+Debug in this order: reproduce with a nearly full page; print both proposed boundaries; check the invariant; identify the omitted cost; test one exact fit and one byte too large. Do not repair an overlap by changing the page size after the write.
+
+### Real world: inspect a SQLite page without a server
+
+The next program creates a real SQLite table containing `cat` and `walrus`. It **serializes** the in-memory database: it returns the bytes that a database file would contain. It was checked with **SQLite 3.45.3** through Python's standard library. Save it as `inspect_sqlite_page.py`; the command in “In practice” runs it without creating a database file.
+
+SQLite numbers pages from 1. A **table-leaf page** stores table entries rather than links to child pages. Each entry is a **cell**, found through a two-byte offset called a **cell pointer**. The program finds the table's **root page**, the starting page of its tree. Our tiny table fits on that single leaf page.
+
+A table-leaf page has type 13 and an eight-byte header. Multibyte header integers use **big-endian** order: the most significant byte comes first. The file header stores page size at offset 16. These offsets come from the [SQLite file-format specification](https://www.sqlite.org/fileformat2.html).
+
+```python title="inspect_sqlite_page.py — local Python only"
+import sqlite3
+
+con = sqlite3.connect(":memory:")
+con.execute("PRAGMA page_size = 4096")
+con.execute("CREATE TABLE pets (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+con.executemany("INSERT INTO pets VALUES (?, ?)", [(1, "cat"), (2, "walrus")])
+con.commit()
+row = con.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'pets'").fetchone()
+assert row is not None
+root = int(row[0])
+image = con.serialize()
+con.close()
+
+stored_size = int.from_bytes(image[16:18], "big")
+page_size = 65536 if stored_size == 1 else stored_size
+page = image[(root - 1) * page_size:root * page_size]
+header = 100 if root == 1 else 0  # Page 1 also has the database header.
+assert page[header] == 13
+cells = int.from_bytes(page[header + 3:header + 5], "big")
+print("page_size:", page_size)
+print("root_page:", root)
+print("page_type:", page[header])
+print("cells:", cells)
+directory_end = header + 8 + 2 * cells
+stored_start = int.from_bytes(page[header + 5:header + 7], "big")
+content_start = 65536 if stored_start == 0 else stored_start
+assert directory_end <= content_start <= len(page)
+pointers = [int.from_bytes(page[i:i + 2], "big")
+            for i in range(header + 8, directory_end, 2)]
+assert all(content_start <= offset < len(page) for offset in pointers)
+print("pointer_bytes:", page[header + 8:directory_end].hex(" "))
+print("contiguous gap:", content_start - directory_end)
+first = pointers[0]
+payload_size, rowid = page[first:first + 2]
+assert payload_size < 128 and rowid < 128  # This example uses one-byte varints.
+print("first_cell:", page[first:first + 2 + payload_size].hex(" "))
+```
+
+```text title="inspect_sqlite_page.py output — CPython 3.13.1, SQLite 3.45.3"
+page_size: 4096
+root_page: 2
+page_type: 13
+cells: 2
+pointer_bytes: 0f f8 0f ed
+contiguous gap: 4065
+first_cell: 06 01 03 00 13 63 61 74
+```
+
+**Execution flow.** Set [page size](https://www.sqlite.org/pragma.html#pragma_page_size) before creating the table, insert two rows, then slice its root page using `sqlite_schema`. Validate the directory boundary before following a pointer. The pointer bytes are hexadecimal, a base-16 notation for bytes. `0f f8` means offset 4088; `0f ed` means 4077. Their order follows keys, not byte positions: inserting a smaller key can shift a pointer's directory position. A diagnostic that saves that position as an ID can later report the wrong row. Retain logical keys and validate format assumptions to prevent recurrence.
+
+<Callout type="deeper" title="SQLite runtime requirements">
+The code handles the 65536-byte page-size sentinel and page 1's extra 100-byte file header. Its leaf-page assertion is specific to this tiny table; a larger table can have an interior root. The exact pointers above come from this fresh database and tested version.
+
+Python's `serialize()` requires Python 3.11 or later and a SQLite library built with that API. The tested installation provides it. See [Python's SQLite documentation](https://docs.python.org/3.13/library/sqlite3.html#sqlite3.Connection.serialize).
+</Callout>
+
+## Mental model
+
+**A page is a container with a directory; find a record through its directory entry, then count every byte needed to keep that directory valid.**
+
+The shelf analogy simplifies two things. A database may retain old versions even after a logical update, and engines disagree about whether directory positions remain stable. Always attach the stability promise to a specific format and lifetime.
+
+## How it works underneath
+
+### Decode bytes before generalizing the model
+
+The SQLite dump's first cell is `06 01 03 00 13 63 61 74`. Here **cell payload** includes the record header as well as column data. A **varint** is an integer encoded in a variable number of bytes; these small values each use one. The **rowid** is SQLite's integer table key; `INTEGER PRIMARY KEY` aliases it here.
+
+| Bytes | Meaning in this cell |
+|---|---|
+| `06 01` | Six payload bytes, then rowid 1 |
+| `03` | Record-header length: three bytes, including itself |
+| `00 13` | Two **serial types**, codes describing column representations |
+| `63 61 74` | UTF-8 bytes for `cat` |
+
+Type 0 takes no value bytes: the ID is supplied by the rowid instead. Type 19 (hexadecimal `13`) means three text bytes. Thus an eight-byte cell carries a three-byte name. Larger integers require a full varint decoder; our inspector deliberately asserts its small-value assumptions. This is SQLite's [record format](https://www.sqlite.org/fileformat2.html#record_format), not PostgreSQL's tuple header.
+
+### Map the model to PostgreSQL
+
+Our model uses an eight-byte page header. PostgreSQL 19 uses 24 bytes, normally on an 8192-byte page. Its four-byte **item identifiers** serve as slots, storing a record's offset, length, and state. PostgreSQL numbers these slots from 1, unlike our model; an entry's state determines how to interpret it. The header's `pd_lower` and `pd_upper` mark the free gap. See [Database Page Layout](https://www.postgresql.org/docs/19/storage-page-layout.html).
+
+<Callout type="deeper" title="Tuple overhead">
+Each tuple also needs its own header. Its fixed part is 23 bytes on most machines. When needed, a **null bitmap** records which columns contain SQL NULL, meaning no value; it is omitted when no column is null. Alignment can add padding. These costs make total row overhead larger than the fixed header alone. The page header's `pd_special` marks a tail region used by some index formats. Ordinary heap pages leave that region empty.
+</Callout>
+
+An old `cat` version and a new `walrus` version may both occupy space. A reader can still see just one pet. The storage address answers "where is this version?" Visibility rules answer "may this reader see it?" Counting physical records therefore need not match a SQL row count.
+
+A long diagnostic message may not fit beside a pet's other values. PostgreSQL's **TOAST** (The Oversized-Attribute Storage Technique) can compress supported values. It can also store them separately in chunks, leaving a reference in the main tuple. Compression alone can keep a value inside the tuple. The main tuple must still fit on one page. See [TOAST](https://www.postgresql.org/docs/19/storage-toast.html).
+
+For our two-slot page, compaction checks two entries and moves six live bytes. The example also copies all 64 page bytes and clears the 42-byte gap.
+
+**Big-O notation** describes how work grows with input size. Let S be the slot count, B the live-byte count, P the page size, and L an inserted record's length.
+
+| Operation in the model | Time | Why |
+|---|---|---|
+| Locate a slot entry | O(1) | One multiplication and addition |
+| Copy an inserted record | O(L) | Copy L bytes |
+| Move live records during compaction | O(S + B) | Visit S slots and copy B bytes |
+| Complete compaction example | O(P + S) | Also copy the page and clear its gap; B cannot exceed P |
+
+The byte copy uses O(P) extra memory. The exercise also copies S slot entries, so its extra memory is O(P + S). These estimates describe work in memory, not disk-read timing.
+
+## Misconceptions
+
+<Callout type="misconception" title="A row takes only as many bytes as its values">
+Headers, slots, and padding also consume space. Start with the encoded record size and add the format's allocation costs before estimating capacity.
+</Callout>
+
+<Callout type="misconception" title="If I deleted it, the space is free now">
+An older reader may still need that version. Even after reclamation is safe, a hole may be separate from the central gap. Visibility, reclamation, and packing are different decisions.
+</Callout>
+
+<Callout type="misconception" title="Moving a record means every reference must change">
+Indirection lets references keep using a slot while the slot's offset changes. That promise only holds while the slot remains assigned to that record.
+</Callout>
+
+<Callout type="misconception" title="An eight-kilobyte page is one atomic disk write">
+An **atomic write** completes entirely or has no effect. Choosing an 8192-byte page does not guarantee that behavior: a failure can leave only part written. The engine needs recovery machinery. See PostgreSQL's [Reliability](https://www.postgresql.org/docs/19/wal-reliability.html) discussion.
+</Callout>
+
+<Callout type="misconception" title="An index means the table is stored in primary-key order">
+Our heap and index are separate structures. Sorted entries in the index can point to heap pages whose records have a different physical order.
+</Callout>
+
+<Callout type="still-confused" title="Keep two ledgers">
+Write slot identities in one column and byte ranges in another. Initially slot 1 maps to `[55, 61)`. After compaction it maps to `[58, 64)`. The left column stays the same; the right changes. Separately subtract directory end 16 from record start 58: 42 contiguous bytes remain. No analogy is needed to check either result.
+</Callout>
+
+## In practice
+
+Compare a table filled with `cat` names to one containing names and long diagnostic messages. The same row count can occupy very different amounts of space. Use test data with realistic value lengths, then compare storage before and after updates.
+
+After saving the complete SQLite program from the laboratory, run this checked command in that directory:
+
+```sh
+python3 inspect_sqlite_page.py
+```
+
+It prints the in-memory table's boundaries and bytes. Compare the stated output before adapting the decoder. Measure encoded bytes, not character count: UTF-8 can use several bytes for one character.
+
+The following PostgreSQL tools were checked against version 19 documentation; they were not run against a live server for this lesson. The `pageinspect` extension supplies three useful tools. `get_raw_page` returns one consistent page copy. `page_header` decodes its boundaries. `heap_page_items` shows physical entries, including versions a normal query may not see. These functions require a **superuser**, a database role with unrestricted administrative privileges. See the [pageinspect documentation](https://www.postgresql.org/docs/19/pageinspect.html).
+
+Keep raw page dumps restricted: they can contain sensitive data and obsolete versions. Reading arbitrary offsets from live files also risks mixing states while the database changes them. Prefer supported inspection tools and controlled copies over editing storage bytes.
+
+**Performance and concurrent access.** Packing more useful records per page can reduce the pages a scan visits. Filling the page leaves less room for growth. Moving records costs processor time and requires coordination with readers. A slot locates bytes; it does not prevent another operation from changing them.
+
+**When not to bother.** Application code that creates, reads, updates, or deletes rows should normally use SQL and logical keys. Inspect pages to explain storage growth or debug a storage engine. For a slow query, start with a [query plan](/learn/4-databases/indexing/explain-and-explain-analyze/), the tree of operations chosen to answer it.
+
+## Design perspective
+
+An event record contains an ID, a timestamp, a short label, and sometimes a long diagnostic message. Routine reads need the first three values. Reading the full message is rare. Keeping that message elsewhere can let more routine records fit on each page, at the cost of extra reads when someone opens it.
+
+| Design | Benefit | Cost or limitation |
+|---|---|---|
+| Fixed-width record array | Direct arithmetic to find each record | Wastes room for short values; growth is awkward |
+| Slotted variable-size records | Moves records through directory indirection | Directory space and fragmentation management |
+| Reserved free room | Accommodates later inserts or growth | More pages for the same current payload |
+| Separate storage for large values | Keeps commonly accessed records smaller | Extra reads and lifetime management for external data |
+
+<Figure caption="Choose the simplest layout that meets the access pattern" alt="Decide whether records have fixed widths. Fixed records can use an array. Variable records lead to a choice about large values; ordinary ones use slots and large ones may use slots with external storage.">
+
+```mermaid alt="Decide whether records have fixed widths. Fixed records can use an array. Variable records lead to a choice about large values; ordinary ones use slots and large ones may use slots with external storage."
+flowchart TB
+  A{"Records stay fixed width?"} -->|yes| F["Fixed-width array: revisit accounting"]
+  A -->|no| B{"Large values rarely read?"}
+  B -->|no| S["Slots: plan reclamation"]
+  B -->|yes| O["Slots plus external values: budget reads"]
+```
+
+<Fragment slot="guide">
+**Components:** two decisions and three candidate layouts.
+**How information moves:** follow yes/no edges downward.
+**What each step means:** choose addressing, then decide where large values belong.
+**Why it is drawn this way:** record shape and common reads drive the trade-off.
+**Simplification:** any record too large for one page needs compression or external storage, even if frequently read.
+</Fragment>
+</Figure>
+
+Continue from each leaf: [arrays → space accounting](#the-space-ledger), [slots → reclamation](/learn/4-databases/transactions/vacuum-and-bloat/), [external values → page caching](/learn/4-databases/storage-internals/buffer-pool/).
+
+**Design consequence.** A caller that saves offset 55 must learn when the bytes move. A caller that saves event ID 2 can ask the engine to find the current record. Keep physical movement inside the storage layer. Measure how much room updates need before choosing how much free space to reserve.
+
+<Callout type="design" title="The review question">
+"Which references survive moving these bytes, when may their slots be reused, and what prevents the directory from overlapping a record?" A design should answer all three before optimizing compaction.
+</Callout>
+
+## Exercises
+
+Work from the space ledger to an admission check, then to the lifetime rules behind reclamation. The final exercise asks you to defend a design rather than reproduce a formula.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+Use **page** for the storage container, **tuple** for a physical row version, **slot** for its directory entry, and **offset** for a byte position. Keep a logical row's key separate from all four.
+
+| Expression in the teaching model | Meaning |
+|---|---|
+| `upper - lower` | Contiguous gap, excluding scattered holes |
+| `header_size + slot * slot_size` | Position of a zero-based directory entry |
+| `((size + 7) // 8) * 8` | Round a size up to an eight-byte allocation |
+| `page[offset:offset + length]` | Read a record's bytes after validating bounds |
+
+**Rules.** Check space before mutation. Keep surviving slot numbers stable when the format promises it. Verify every moved record's content, not only its new offset. Treat cleanup eligibility as a visibility question before treating it as a packing problem.
+
+**Interview checks.** Why can 42 free bytes fail a 40-byte insert? The allocator may need a new four-byte slot, alignment, or one contiguous region. Why can a table's physical record count exceed its visible row count? Old versions may remain stored. Answer by stating the format and assumptions first.
+
+The [buffer pool](/learn/4-databases/storage-internals/buffer-pool/) lesson explains which pages stay cached in memory. The [query optimizer](/learn/4-databases/storage-internals/query-optimizer/) chooses among execution plans. It uses estimated storage costs to compare ways of finding rows.
+
+<KeyPoints />
+
+## Go deeper
+
+Start with PostgreSQL's page layout for the production mapping. Use SQLite's file-format tables beside the byte inspector to practice reading a different design. The remaining references answer lifetime, large-value, and inspection questions.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the two-record page and account for all 64 bytes, including slots and the free gap.
+- Fix the overlap bug and demonstrate both an exact-fit insert and a rejected insert.
+- Explain why compaction, row-version reclamation, and permanent business identity require different rules.
+</Checkpoint>
+
+<MasteryChecklist />

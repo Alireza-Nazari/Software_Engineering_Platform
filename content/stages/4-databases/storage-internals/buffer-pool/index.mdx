@@ -1,0 +1,735 @@
+---
+id: s4/storage-internals/buffer-pool
+code: "4.22.02"
+title: "The buffer pool: caching pages in memory"
+description: "Trace page requests through a buffer pool, protect pages in use, and diagnose the cost of cache misses and dirty-page replacement."
+stage: 4
+module: storage-internals
+slug: buffer-pool
+order: 2
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I004]
+prerequisites: [s4/storage-internals/page-layout]
+related: [s4/indexing/btree-indexes, s4/indexing/explain-and-explain-analyze]
+usedLater: [s4/storage-internals/wal-and-crash-recovery]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [buffer-pool, pages, caching, storage-engines, replacement, dirty-pages]
+objectives:
+  - "Trace hits, misses, and replacement for a two-frame buffer pool."
+  - "Distinguish a page identifier, a frame, a pin, and a dirty flag."
+  - "Implement a small page cache that preserves dirty data and skips pinned victims."
+  - "Interpret buffer counters without confusing a cache miss with a physical device read."
+  - "Choose a response to cache pressure using workload and memory evidence."
+mastery:
+  recognize:
+    - "Classify four frames by whether they are pinned, dirty, and eligible for replacement."
+  explain:
+    - "Explain why releasing a pin neither flushes a page nor commits a transaction."
+  implement:
+    - "Implement victim selection that skips every pinned frame and reports exhaustion."
+  debug:
+    - "Show how clearing dirty state before a failed write can lose changes, then fix the ordering."
+  design:
+    - "Propose a memory budget and scan strategy for a mixed lookup and reporting workload."
+  evaluate:
+    - "Use interval counts and query behavior to judge whether a larger pool is likely to help."
+references:
+  - title: "PostgreSQL 19: Resource Consumption"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/runtime-config-resource.html
+    section: "19.4.1 Memory; 19.4.5 Background Writer"
+    version: "PostgreSQL 19"
+    why: "Defines shared_buffers, separates it from query workspace, and explains the operating-system memory budget."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL buffer manager README"
+    author: PostgreSQL Global Development Group
+    type: repo
+    url: https://raw.githubusercontent.com/postgres/postgres/REL_19_0/src/backend/storage/buffer/README
+    section: "Shared Buffer Access Rules; Normal Buffer Replacement Strategy; Buffer Ring Replacement Strategy"
+    version: "REL_19_0"
+    why: "Connects pins, content locks, clock replacement, and scan rings to an actual storage engine."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 19: Using EXPLAIN"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/using-explain.html
+    section: "14.1.1 EXPLAIN Basics; 14.1.2 EXPLAIN ANALYZE"
+    version: "PostgreSQL 19"
+    why: "Explains plan trees and the non-distinct buffer counts reported for a node and its children."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 19: Write-Ahead Logging"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/wal-intro.html
+    section: "28.3 Write-Ahead Logging (WAL)"
+    version: "PostgreSQL 19"
+    why: "Explains the ordering that lets dirty data pages remain in memory after a durable commit."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 19: psql"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/app-psql.html
+    section: "Options; Variables: ON_ERROR_STOP"
+    version: "PostgreSQL 19"
+    why: "Documents the connection, script-file, startup-file, and error-handling options used in the SQL lab."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+You look up a customer twice. The first request loads the customer's page from a data file; the second reuses the copy in memory. A large report can push that useful page out of memory. Discarding a page with unwritten edits can also lose data, so the database must track more than which page was used last.
+
+## Where it fits
+
+[Page layout](/learn/4-databases/storage-internals/page-layout/) introduced a **page**, a fixed-size block containing database data. This lesson follows a page into RAM, the computer's working memory. Next comes [write-ahead logging and crash recovery](/learn/4-databases/storage-internals/wal-and-crash-recovery/): saving recovery records before changed pages reach storage. **Durable** data survives a crash; keeping a copy only in RAM does not make it durable.
+
+<Figure caption="The page's route through the storage engine" alt="Page layout leads to buffer management, which leads to logging and recovery.">
+
+```mermaid alt="Page layout defines bytes; the buffer pool manages resident pages; logging preserves changes across crashes."
+flowchart TB
+  P["Page layout"] -->|defines the unit| B["Buffer pool"]
+  B -->|delays data-file writes| W["Logging and recovery"]
+```
+
+<Fragment slot="guide">
+**Components:** three storage-engine topics. **How information moves:** read downward. **What each step means:** layout defines bytes, the pool delays writes, recovery preserves changes. **Why it is drawn this way:** caching depends on both neighboring mechanisms.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a records clerk with a cabinet of originals and a desk holding two working copies. Each original is a stored page; each desk position is a frame. Bringing a copy to the desk is a read; updating its cabinet original is a write.
+
+The clerk copies A, then B, then consults A again without a cabinet trip. Fetching C requires room. A copy someone is using cannot leave the desk: that is a pin. Edits make a copy dirty; they must reach its original before the desk copy is discarded.
+
+The **buffer pool** is a **cache**, holding page copies in memory for reuse. A **frame** is one slot; its page is **resident**. A **hit** finds the requested page there; a **miss** requires loading it. Frame 0 can hold A now and C later without changing either page's identity.
+
+Here is the smallest version of reuse, with a Python dictionary standing in for storage. It has no capacity limit yet.
+
+```python run title="one_page_twice.py"
+storage = {7: "customer page"}
+resident: dict[int, str] = {}
+reads = 0
+for page_id in [7, 7]:
+    if page_id not in resident:
+        resident[page_id] = storage[page_id]
+        reads += 1
+    print(resident[page_id])
+print("storage reads:", reads)
+```
+
+```output
+customer page
+customer page
+storage reads: 1
+```
+
+One fetch serves two requests. The dictionary models storage, not real disk performance.
+
+## Core explanation
+
+### The bookkeeping beside each frame
+
+Page 7 in the customer file differs from page 7 in the order file. A **page identifier** includes enough information to tell them apart. The buffer manager, the code that manages the pool, uses a **page table** to map each identifier to its frame. This lookup structure is separate from the SQL tables you query.
+
+Suppose two readers need page A. Each takes a **pin**, which prevents A's frame from being reused. Its **pin count** tracks those outstanding uses. **Unpinning** releases one use. If a caller edits A, the **dirty flag** records that the page needs writing back. A **dirty page** has unwritten changes; a **clean page** has none. A page can be pinned and dirty at the same time.
+
+| Field | Question it answers |
+|---|---|
+| Page identifier | Which stored page occupies this frame? |
+| Valid state | Have the page bytes finished loading successfully? |
+| Pin count | How many active users must keep this frame assigned to that page? |
+| Dirty flag | Does the page have changes that still need writing back? |
+| Replacement metadata | How recently or frequently has this page been used? |
+
+Writing A back while keeping it in its frame is **flushing**. Removing A so another page can use its frame is **eviction**. Releasing a pin does neither.
+
+> Reuse a frame only after every caller releases its pin and every dirty change has been written successfully.
+
+<Callout type="deeper" title="Clean does not mean durable">
+The **operating system (OS)** manages memory and file access. It can keep another copy of file bytes in RAM. A completed file write may have reached that cache without reaching durable storage. A clean database buffer has no pending data-file write; durability requires additional steps. The buffer manager's page table is also separate from the OS structures that map virtual memory.
+</Callout>
+
+### One request, in order
+
+Request page C when both frames are occupied. The simplified path for an existing page is:
+
+1. Look up its identifier in the page table.
+2. If a mapping exists, pin its frame and wait if its read is still in progress.
+3. If no mapping exists, reserve a free frame or select an unpinned **victim**, the page chosen for eviction.
+4. If the victim is dirty, complete the required write before reusing its bytes. Keep it if the write fails.
+5. Remove the old mapping and reserve C's mapping in a loading state. Keep a pin on the frame, read C's bytes, then mark it valid. Other callers requesting C must wait for that read.
+6. Follow the engine's rules for reading or changing the bytes. Mark the page dirty if it changes.
+7. Release the pin when finished, including when an operation fails.
+
+If A and B are both pinned, neither can leave. Our model reports an error. Replacing either page would let an existing caller read C through a reference that still means A or B.
+
+<Callout type="deeper" title="Requests can overlap">
+Real engines coordinate page-table lookup, pinning, and replacement. They must recheck whether another caller has already started loading C before creating its mapping. A failed read must never expose partly loaded bytes as valid. When every frame is pinned, an engine may wait, retry, or report failure. Those choices require coordination beyond this single-threaded model, which runs one operation at a time.
+</Callout>
+
+### Choose among legal victims
+
+After requests A, B, A, page B was used less recently than A. **Least recently used (LRU)** chooses B first if both pages are unpinned. Our model keeps this ordering and skips pinned frames. **Clock replacement** instead visits frames in a circle and gives recently used pages another chance. Neither policy can override a pin.
+
+Now repeat A, B, C with only two frames. After filling the pool, each miss evicts a page needed later, so LRU never hits. This repeated replacement is **thrashing**. A **working set** comprises pages accessed during a chosen period; its reusable subset matters most for caching. Here all three pages recur. A third frame keeps them until their next use.
+
+| Situation | Wrong action | Correct action |
+|---|---|---|
+| Oldest page is pinned | Evict it because it is old | Skip it |
+| Unpinned page is dirty | Drop its bytes | Write it successfully before reuse |
+| Caller finishes reading | Remove its page | Unpin; retain it for reuse |
+| Every frame is pinned | Pick any frame | Report or resolve the shortage |
+
+## Diagrams and flows
+
+### A miss at which layer?
+
+<Figure caption="A database miss can still be served from RAM" alt="A request checks the buffer pool, then the operating system file cache on a miss, and reaches the device only if both lack the bytes.">
+
+```mermaid alt="Buffer-pool hits return directly. A pool miss checks the OS cache; an OS miss needs the storage device."
+flowchart TB
+  P{"Page in pool?"} -->|yes| R["Use resident frame"]
+  P -->|no| O{"Bytes in OS cache?"}
+  O -->|yes| F["Fill frame from RAM"]
+  O -->|no| D["Read storage device"]
+  D --> F
+```
+
+<Fragment slot="guide">
+**Components:** two caches and a device. **How information moves:** follow misses downward. **What each step means:** each cache can supply bytes. **Why it is drawn this way:** pool misses need not reach the device. **Simplification:** this path assumes OS-cached file reads.
+</Fragment>
+</Figure>
+
+### State after each request
+
+Start with two empty frames. Each request below releases its pin before the next request. Predict the victim before opening the last step.
+
+<Stepper title="Two frames, four requests">
+<Step title="1. Read A: miss">
+
+<Figure caption="A arrives in frame 0" alt="The page table maps A to frame 0; frame 1 is empty.">
+<MemoryDiagram
+  alt="A refers to frame 0, containing page A with zero pins and clean state."
+  frames={[{ label: 'Page table', names: [{ name: 'A', ref: 'F0' }] }]}
+  objects={[{ id: 'F0', type: 'Frame 0', value: 'A · clean · pins 0', state: 'new' }, { id: 'F1', type: 'Frame 1', value: 'empty' }]}
+/>
+<Fragment slot="guide">
+**Components:** mappings and frames. **How information moves:** A points to frame 0. **What each step means:** fetch fills it; release drops its pin. **Why it is drawn this way:** residency survives release. **Simplification:** the intermediate pin is omitted.
+</Fragment>
+</Figure>
+
+Storage reads: 1. LRU order, oldest first: A.
+</Step>
+<Step title="2. Read B: miss">
+
+<Figure caption="Both frames now hold pages" alt="A maps to frame 0 and B maps to frame 1; both are clean and unpinned.">
+<MemoryDiagram
+  alt="The page table maps A to frame 0 and B to frame 1. Both frames have zero pins."
+  frames={[{ label: 'Page table', names: [{ name: 'A', ref: 'F0' }, { name: 'B', ref: 'F1' }] }]}
+  objects={[{ id: 'F0', type: 'Frame 0', value: 'A · clean · pins 0' }, { id: 'F1', type: 'Frame 1', value: 'B · clean · pins 0', state: 'new' }]}
+/>
+<Fragment slot="guide">
+**Components:** two mappings and frames. **How information moves:** B points to frame 1. **What each step means:** its miss uses free space. **Why it is drawn this way:** A stays untouched. **Simplification:** both requests have already released their pins.
+</Fragment>
+</Figure>
+
+Storage reads: 2. LRU order: A, B.
+</Step>
+<Step title="3. Read A: hit">
+
+<Figure caption="A stays in its frame and becomes most recent" alt="The physical mappings remain A to frame 0 and B to frame 1; A was just accessed.">
+<MemoryDiagram
+  alt="A is accessed in frame 0 without moving either page. Both pins are released."
+  frames={[{ label: 'Page table', names: [{ name: 'A', ref: 'F0' }, { name: 'B', ref: 'F1' }] }]}
+  objects={[{ id: 'F0', type: 'Frame 0', value: 'A · clean · pins 0', state: 'changed' }, { id: 'F1', type: 'Frame 1', value: 'B · clean · pins 0' }]}
+/>
+<Fragment slot="guide">
+**Components:** unchanged mappings, highlighted A. **How information moves:** lookup follows A's existing arrow. **What each step means:** only recency changes. **Why it is drawn this way:** a hit does not move bytes. **Simplification:** LRU order appears below, outside the frames.
+</Fragment>
+</Figure>
+
+Storage reads: still 2. LRU order: B, A.
+</Step>
+<Step title="4. Read C: miss and replace B">
+
+<Figure caption="C reuses B's frame" alt="A still maps to frame 0; B's mapping is gone and C maps to frame 1.">
+<MemoryDiagram
+  alt="Frame 1 now contains C; frame 0 still contains A. Both are clean and unpinned."
+  frames={[{ label: 'Page table', names: [{ name: 'A', ref: 'F0' }, { name: 'C', ref: 'F1', state: 'new' }] }]}
+  objects={[{ id: 'F0', type: 'Frame 0', value: 'A · clean · pins 0' }, { id: 'F1', type: 'Frame 1', value: 'C · clean · pins 0', state: 'changed' }]}
+/>
+<Fragment slot="guide">
+**Components:** A and C, without B. **How information moves:** C takes B's slot. **What each step means:** remove B's mapping, load C. **Why it is drawn this way:** frame identity survives replacement. **Simplification:** clean B needs no write.
+</Fragment>
+</Figure>
+
+Storage reads: 3. LRU order: A, C.
+</Step>
+</Stepper>
+
+### An index requests pages too
+
+A [B-tree index](/learn/4-databases/indexing/btree-indexes/) is a branching search structure stored in pages. The pool caches its pages alongside table pages; it does not cache only the returned row.
+
+<Figure caption="A lookup can visit several cached pages" alt="An index root points to two leaves; the right leaf points to a table page containing the requested row.">
+
+```mermaid alt="Root page R points to leaves L1 and L2; the search for key 70 follows L2 to table page T9."
+flowchart TB
+  R["Index root R"] -->|keys below 50| L1["Leaf L1"]
+  R -->|key 70| L2["Leaf L2"]
+  L2 -->|row location| T["Table page T9"]
+```
+
+<Fragment slot="guide">
+**Components:** root, leaves, table page. **How information moves:** key 70 follows R → L2 → T9. **What each step means:** request another page. **Why it is drawn this way:** the root can hit while T9 misses. **Simplification:** one index lookup that needs a table visit.
+</Fragment>
+</Figure>
+
+### Two transactions sharing a frame
+
+Two transactions, each a group of database operations, can pin the same page. Both pins keep the frame assigned to that page. A **content lock**, also called a **latch**, coordinates short accesses to the page's bytes. It prevents conflicting page operations from overlapping. Transaction locks and visibility rules separately control which row changes each transaction may read or make.
+
+<Figure caption="Interleaving page use without reassigning its frame" alt="Transaction A pins P, transaction B also pins P, A releases its pin, and replacement must still skip P until B releases its pin.">
+
+```mermaid alt="A pins P, then B pins P. After A releases, replacement must still skip P. B's release permits considering P for eviction."
+flowchart TB
+  A["A pins P: count 1"] --> B["B pins P: count 2"]
+  B --> C["A unpins P: count 1"]
+  C --> D["Replacement skips P"]
+  D --> E["B unpins P: count 0"]
+  E --> F["Eligible; check dirty state"]
+```
+
+<Fragment slot="guide">
+**Components:** successive pin counts. **How information moves:** time flows downward. **What each step means:** one caller acquires or releases protection. **Why it is drawn this way:** A finishing cannot release B's pin. **Simplification:** content locks and row visibility are omitted.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Python cells run independently using the standard library. Outputs match on **CPython 3.13.1 and 3.14.6**; examples and exercise solutions with tests pass **mypy 2.4.1 `--strict`**. Models run one operation at a time; their dictionaries are not durable storage.
+
+### Minimal: releasing is not removing
+
+Track just A's pin count. The dictionary entry represents residency; its integer represents outstanding uses.
+
+```python run title="release_keeps_page.py"
+pins = {"A": 1}
+pins["A"] -= 1
+print("resident:", "A" in pins)
+print("pins:", pins["A"])
+```
+
+```output
+resident: True
+pins: 0
+```
+
+**Common mistake.** Deleting the entry on release would lose reuse. Zero pins means eligible for replacement, not already evicted.
+
+### Intermediate: reproduce the replacement trace
+
+`OrderedDict` stores entries in an explicit order. The left end below is least recent; a hit moves its entry to the right end.
+
+```python run title="lru_trace.py"
+from collections import OrderedDict
+
+pages: OrderedDict[str, None] = OrderedDict()
+capacity = 2
+for page in ["A", "B", "A", "C"]:
+    outcome = "hit" if page in pages else "miss"
+    if page in pages:
+        pages.move_to_end(page)
+    else:
+        if len(pages) == capacity:
+            pages.popitem(last=False)
+        pages[page] = None
+    print(page, outcome, list(pages))
+```
+
+```output
+A miss ['A']
+B miss ['A', 'B']
+A hit ['B', 'A']
+C miss ['A', 'C']
+```
+
+**Execution flow.** A's hit changes ordering without loading a page. C then replaces B. This version assumes every page is clean and unpinned; a plain LRU container alone is insufficient for writable database pages.
+
+### Advanced: pins and dirty eviction
+
+Each integer represents one page's payload. `fetch` acquires a pin; `release` drops exactly one pin. `write` requires a pin. The returned frame is safe to use only while the caller retains that pin.
+
+```python run title="buffer_pool_model.py"
+from collections import OrderedDict
+from dataclasses import dataclass
+
+@dataclass
+class Frame:
+    value: int
+    pins: int = 0
+    dirty: bool = False
+
+class BufferPool:
+    def __init__(self, storage: dict[str, int], capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("capacity must be positive")
+        self.storage = storage
+        self.capacity = capacity
+        self.frames: OrderedDict[str, Frame] = OrderedDict()
+        self.reads = 0
+        self.writes = 0
+
+    def fetch(self, page: str) -> Frame:
+        if page in self.frames:
+            frame = self.frames[page]
+            self.frames.move_to_end(page)
+        else:
+            if page not in self.storage:
+                raise KeyError(page)
+            if len(self.frames) == self.capacity:
+                victim = next(
+                    (p for p, f in self.frames.items() if f.pins == 0),
+                    None,
+                )
+                if victim is None:
+                    raise RuntimeError("all frames pinned")
+                old = self.frames[victim]
+                if old.dirty:
+                    self.storage[victim] = old.value
+                    self.writes += 1
+                    old.dirty = False
+                del self.frames[victim]
+            frame = Frame(self.storage[page])
+            self.frames[page] = frame
+            self.reads += 1
+        frame.pins += 1
+        return frame
+
+    def write(self, page: str, value: int) -> None:
+        frame = self.frames[page]
+        if frame.pins == 0:
+            raise RuntimeError("write requires a pin")
+        frame.value = value
+        frame.dirty = True
+
+    def release(self, page: str) -> None:
+        frame = self.frames[page]
+        if frame.pins == 0:
+            raise RuntimeError("unbalanced release")
+        frame.pins -= 1
+
+storage = {"A": 10, "B": 20, "C": 30}
+pool = BufferPool(storage, 2)
+pool.fetch("A")  # Keep A pinned while B is changed and released.
+pool.fetch("B")
+pool.write("B", 21)
+pool.release("B")
+print("B in storage before eviction:", storage["B"])
+pool.fetch("C")
+print("resident:", list(pool.frames))
+print("B in storage after eviction:", storage["B"])
+print("reads, writes:", pool.reads, pool.writes)
+try:
+    pool.fetch("B")  # A and C are both pinned.
+except RuntimeError as error:
+    print(error)
+finally:
+    pool.release("A")
+    pool.release("C")
+```
+
+```output
+B in storage before eviction: 20
+resident: ['A', 'C']
+B in storage after eviction: 21
+reads, writes: 3 1
+all frames pinned
+```
+
+**Execution flow.** A is older but protected. Loading C must write B's changed value before reusing its space. The failed final fetch changes neither resident page. The `finally` clause releases pins even after an error.
+
+<Callout type="deeper" title="The model's boundaries">
+The model creates Python objects instead of reusing fixed byte arrays. Its dictionaries replace file I/O, meaning input/output operations such as reading and writing files. It omits recovery from read failures, content locks, background writes, and transaction rollback, which undoes a transaction's changes. The pin check only counts uses; it does not track which caller owns a pin.
+</Callout>
+
+For `n` resident frames of fixed size, O(1) means constant work; O(n) means work or space proportional to `n`.
+
+| Operation | Model cost, excluding time spent waiting on storage |
+|---|---|
+| Hit and update LRU order | Expected O(1) |
+| Search for an unpinned victim | O(n) worst case |
+| Replace a clean victim | One page read after selection |
+| Replace a dirty victim | One page write and one page read after selection |
+| Metadata and resident payloads | O(n) space |
+
+**Alternative implementations.** A list makes the ordering easy to draw but may need to check every entry to find a page. `OrderedDict` combines lookup and ordering; it still needs our scan to skip pins. Clock replacement uses small usage counters instead of maintaining an exact order after each access.
+
+### Debugging: losing the obligation to write
+
+The intentionally buggy function marks a page clean before attempting its write. A simulated write failure exposes the problem without a real device.
+
+```python run title="failed_flush.py"
+from collections.abc import Callable
+
+def buggy_flush(state: dict[str, bool], write_page: Callable[[], None]) -> None:
+    state["dirty"] = False
+    write_page()
+
+def fixed_flush(state: dict[str, bool], write_page: Callable[[], None]) -> None:
+    write_page()
+    state["dirty"] = False
+
+def fail_write() -> None:
+    raise OSError("simulated write failure")
+
+for flush in [buggy_flush, fixed_flush]:
+    state = {"dirty": True}
+    try:
+        flush(state, fail_write)
+    except OSError:
+        pass
+    print(flush.__name__, "dirty:", state["dirty"])
+```
+
+```output
+buggy_flush dirty: False
+fixed_flush dirty: True
+```
+
+**Debugging procedure.** Inject a write failure, inspect dirty state, and locate the first statement that breaks the write obligation. Move that assignment after success. Then test failure followed by a successful retry, checking both the stored value and dirty state; the debugging exercise supplies those regression tests.
+
+<Callout type="deeper" title="Another writer can change the page">
+The fix assumes one operation at a time. If another worker changes the page during a write, clearing dirty afterward could hide that newer change. A real engine must coordinate writers and flushing so the flag still represents any unwritten changes.
+</Callout>
+
+### Real world: inspect a query's buffer activity
+
+Use the companion `buffer-diagnostics.sql` with a running PostgreSQL server and an existing disposable database named `buffer_pool_lab` where you can create tables. Save the block below as that file if needed. It inspects the same query twice, then rolls back the table creation. In production, mistaking shared reads for device reads can trigger unnecessary memory upgrades; compare these counters with latency before tuning.
+
+```sql title="buffer-diagnostics.sql"
+BEGIN;
+SHOW shared_buffers;
+SHOW block_size;
+SHOW work_mem;
+CREATE TABLE buffer_pool_lesson_demo AS
+SELECT n AS id, repeat('x', 100) AS payload
+FROM generate_series(1, 1000) AS g(n);
+ANALYZE buffer_pool_lesson_demo;
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, COSTS OFF)
+SELECT sum(id) FROM buffer_pool_lesson_demo;
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, COSTS OFF)
+SELECT sum(id) FROM buffer_pool_lesson_demo;
+ROLLBACK;
+```
+
+```sh title="From the directory containing buffer-diagnostics.sql"
+psql -X -v ON_ERROR_STOP=1 -d buffer_pool_lab -f buffer-diagnostics.sql
+```
+
+<Callout type="note" title="SQL execution remains unverified">
+On 2026-12-15, PostgreSQL 16.14 initialization failed because the host could not allocate a 56-byte shared-memory segment, even with a small pool. The SQL and connecting command remain unexecuted; no database output is claimed. Options were checked against PostgreSQL 19 documentation.
+</Callout>
+
+`psql` is PostgreSQL's command-line client. `-d` selects the database and `-f` reads the SQL file. `-X` skips system and personal startup files. `-v ON_ERROR_STOP=1` stops the script on an error. See the [psql options](https://www.postgresql.org/docs/19/app-psql.html).
+
+`ANALYZE` gathers table statistics. A **query plan** is the sequence of operations chosen to answer a query. `EXPLAIN ANALYZE` executes it and reports the work. `BUFFERS` adds buffer counters. `COSTS OFF`, `TIMING OFF`, and `SUMMARY OFF` hide estimates, per-node timings, and the final timing summary. See the [EXPLAIN options](https://www.postgresql.org/docs/19/sql-explain.html).
+
+A sequential scan visits table pages. The aggregate combines rows, here by summing ids.
+
+<Figure caption="A possible plan shape for the diagnostic query" alt="An aggregate receives rows from a sequential scan of the demonstration table; this is a schematic, not captured output.">
+
+```mermaid alt="The sequential scan returns rows to the sum aggregate. The scan is the page-consuming node."
+flowchart TB
+  A["Aggregate: sum id"] -->|asks for rows| S["Sequential scan: demo table"]
+```
+
+<Fragment slot="guide">
+**Components:** aggregate and scan. **How information moves:** requests go down, rows return up. **What each step means:** scan reads rows; aggregate sums ids. **Why it is drawn this way:** parent counters include child work. **Simplification:** schematic, not captured output.
+</Fragment>
+</Figure>
+
+If the scan reports 18 buffer hits and its parent also reports 18, execution used 18, not 36: the parent includes its child. Planning counters are separate. This is an illustration, not captured output.
+
+Read `shared hit` as accesses already satisfied by the shared buffer pool and `shared read` as pages read into it. These counts can include repeated accesses to the same page. They do not prove that the storage device was read. See [Using EXPLAIN](https://www.postgresql.org/docs/19/using-explain.html).
+
+<Callout type="deeper" title="This is not a cold-cache test">
+Creating and analyzing the table already accesses its pages, so the first query may hit throughout. Plans and counts can vary between runs. The lab uses a regular table because temporary tables use separate local buffers. If the server collects I/O timing, buffer details may still contain those timings despite `TIMING OFF`.
+</Callout>
+
+## Mental model
+
+**A pin says “keep this page here”; dirty says “this page still owes a write.”**
+
+Ask both questions before choosing a victim. A clean page with one pin must stay. A dirty page with zero pins needs a write before its frame can be reused. This rule is a simplification: real engines also track loading, active writes, locks, and recovery.
+
+## How it works underneath
+
+A reader finds A's frame, then pauses before pinning it. Another worker replaces A with B. When the reader resumes, it could read B by mistake. Engines prevent this race, where the outcome depends on timing, by coordinating lookup, pinning, and replacement. They also ensure two callers loading A share one copy and wait until its bytes are ready.
+
+PostgreSQL 19 uses pins and content locks for these separate jobs. Its normal replacement strategy uses clock sweep. A moving index, the **clock hand**, visits frame metadata; a **usage count** gives a recently used frame extra chances before selection. This avoids rearranging an exact LRU list on every hit.
+
+For a simplified sweep starting at A:
+
+| Visit | Pins | Usage before → after | Action |
+|---|---|---|---|
+| A | 1 | 0 → 0 | Skip: pinned |
+| B | 0 | 1 → 0 | Give another chance |
+| C | 0 | 0 → 0 | Select; check dirty state |
+
+Large scans can use a **buffer ring**, a limited set of shared buffers reused as the scan advances. It reduces displacement without reserving private cache space. These implementation details come from the [PostgreSQL 19 buffer-manager notes](https://raw.githubusercontent.com/postgres/postgres/REL_19_0/src/backend/storage/buffer/README); counters and scan policies vary by engine and release.
+
+Suppose an update changes A from 10 to 11. **Write-ahead logging (WAL)** saves recovery records durably before the changed data page can be written to storage. A **commit** accepts a transaction's changes. With WAL, a durable commit can rely on saved log records while A remains dirty in RAM. The [next lesson](/learn/4-databases/storage-internals/wal-and-crash-recovery/) explains recovery; our Python model cannot recover after a crash. See [PostgreSQL's WAL introduction](https://www.postgresql.org/docs/19/wal-intro.html).
+
+## Misconceptions
+
+<Callout type="misconception" title="A cache miss means the SSD was read">
+A miss only says the page was absent at the cache layer being measured. The operating system may already hold the file bytes. Measure device activity separately before blaming storage hardware.
+</Callout>
+
+<Callout type="misconception" title="Unpinning writes my changes">
+Unpinning releases one user's hold on the frame. It does not write the page. Unwritten changes remain dirty, and a later successful flush can leave the page in memory.
+</Callout>
+
+<Callout type="misconception" title="A pin locks the row against other transactions">
+Several users can pin the same frame. Pins prevent replacement; content locks protect page operations, and transaction rules control row visibility and conflicting updates.
+</Callout>
+
+<Callout type="misconception" title="Commit must empty the dirty pages">
+A successful durable commit can rely on recovery records while changed data pages remain dirty in RAM. Commit and flushing a data page are separate events.
+</Callout>
+
+<Callout type="misconception" title="A full buffer pool needs more memory">
+Keeping useful pages until replacement is normal. Investigate repeated misses and slow requests, not occupancy alone. Additional memory cannot repair an unbalanced pin release.
+</Callout>
+
+<Callout type="still-confused" title="Use two independent checkboxes">
+For each page, write “someone still using this frame?” and “unwritten changes?” A yes to the first blocks replacement. A no to the first and yes to the second requires writing before replacement. Two no answers permit immediate reuse. Recency chooses between legal candidates only after these rules are satisfied.
+</Callout>
+
+## In practice
+
+Increasing `work_mem` will not give a customer page more room in the pool. It sets a base memory budget for individual query operations, such as sorting rows. PostgreSQL's `shared_buffers` sets the shared page-buffer budget. `block_size` reports the number of bytes per page. See [Resource Consumption](https://www.postgresql.org/docs/19/runtime-config-resource.html) and [Preset Options](https://www.postgresql.org/docs/19/runtime-config-preset.html).
+
+For example, a 128 MiB pool with 8 KiB pages holds 16,384 page slots: 128 × 1,024 KiB / 8 KiB. These are binary units: one KiB is 1,024 bytes and one MiB is 1,024 KiB.
+
+<Callout type="deeper" title="The pool is only part of memory use">
+The slot calculation excludes frame bookkeeping and other database memory. Several query operations and sessions can each consume workspace at once. Hash operations can use `work_mem` multiplied by `hash_mem_multiplier`. Leave room for these allocations, the OS cache, and other processes when choosing a pool size.
+</Callout>
+
+Eight hits and two misses give 8 / (8 + 2) = 80%. This **hit ratio** is hits divided by total requests over the same interval. Compare equivalent workloads and include counts: 99% of one million accesses still leaves 10,000 misses. With no requests, report the ratio as unavailable because its denominator is zero.
+
+**Performance.** A request can hit in the pool and still wait for a lock. Check **request latency**, the time to finish a request, alongside reads, writes, and plans. CPU work also takes time. **Background flushing** writes dirty pages separately from the request handling a query. It can leave clean victims ready for that request, but the writes still use storage bandwidth, the rate at which storage transfers data.
+
+**Concurrency and security.** Release pins when finished, including on failures. Sharing a cached page does not grant permission to read every row on it. The database must still check access permissions. Protect database memory and diagnostic access as carefully as data files.
+
+**When not to tune.** Leave a healthy pool alone when a workload already meets its latency target. Do not clear operating-system caches on a production host to manufacture a cold test. Use isolated measurements when cold-start behavior matters.
+
+## Design perspective
+
+Suppose customer lookups repeatedly use 1 GiB of pages in a 2 GiB pool. A nightly report reads 20 GiB once. One **GiB** is 1,024 MiB. The report touches far more pages than the lookups, but it does not reuse them. Letting it occupy more frames can evict lookup pages without creating later report hits. Measure both workloads together before changing the memory budget.
+
+| Choice | Helps when | Cost or limitation |
+|---|---|---|
+| Increase pool capacity | Reused pages narrowly exceed capacity | Leaves less RAM for query workspace and the OS |
+| Improve access paths | Queries read many unnecessary pages | Indexes add storage and update work |
+| Limit scan cache disruption | One-pass scans displace useful pages | Engine-specific behavior; report still performs reads |
+| Smooth dirty-page writing | Misses repeatedly wait for writes | Consumes bandwidth; does not increase capacity |
+
+If scan protection is insufficient, schedule reports separately or route them to a reporting replica, another database server receiving copied changes. A replica costs resources and may serve older data. Shared RAM makes one workload's access pattern an architectural concern for the others.
+
+<Figure caption="Choose the next investigation from observed pressure" alt="Check latency first, then reusable working-set misses, scan disruption, and writes or held pins.">
+
+```mermaid alt="If latency is acceptable, keep settings. Otherwise distinguish reusable misses, one-pass scans, and write or pin pressure."
+flowchart TB
+  A{"Latency target met?"} -->|yes| K["Keep settings"]
+  A -->|no| B{"Repeated misses on reused pages?"}
+  B -->|yes| C["Check memory budget and access paths"]
+  B -->|no| D{"Large one-pass scan?"}
+  D -->|yes| E["Inspect scan disruption"]
+  D -->|no| F["Inspect writes, pins, CPU, locks"]
+```
+
+<Fragment slot="guide">
+**Components:** symptoms and investigations. **How information moves:** follow yes/no edges downward. **What each step means:** select evidence before tuning. **Why it is drawn this way:** occupancy alone cannot diagnose pressure. **Simplification:** several causes can coexist; investigate again after each change.
+</Fragment>
+</Figure>
+
+At the leaves, use [query plans](/learn/4-databases/indexing/explain-and-explain-analyze/) to find unnecessary work, [B-tree indexes](/learn/4-databases/indexing/btree-indexes/) to improve lookup access, or [WAL and recovery](/learn/4-databases/storage-internals/wal-and-crash-recovery/) to investigate write ordering. Keep the existing design when measured latency already meets its target.
+
+<Callout type="design" title="The review question">
+Which pages will be reused before eviction, and what work must a request do when every available victim is dirty or pinned?
+</Callout>
+
+## Exercises
+
+Classify frame states first, then trace replacement, write a selector, repair failed flushing, and design a workload investigation.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terminology.** A page is the stored unit; a frame is its current memory slot. The page table locates it. Pins protect residency, content locks protect byte-level operations, and dirty state records an outstanding write obligation.
+
+| Operation in the model | Contract |
+|---|---|
+| `fetch(page)` | Return its frame and acquire one pin |
+| `write(page, value)` | Require a pin, change data, mark dirty |
+| `release(page)` | Release one pin without writing or evicting |
+| Victim selection | Skip pins; preserve dirty data before reuse |
+
+**Rules and pitfalls.** A failed write must not erase the write obligation. A frame's identity is not a permanent page identity. A buffer counter describes one cache boundary. Capacity calculations must leave space for the rest of the system.
+
+**Interview checks.** Why can finding a frame still require waiting? Another worker may be loading it, or its contents may be locked. Why can a read request cause a write? Its miss may require evicting a dirty victim. Why does a scan hurt another query? It can replace pages that query would reuse.
+
+**Connections.** Page layout defines the transfer unit; index structure determines which pages a lookup requests; query plans determine access patterns. Recovery supplies the durability that a memory cache alone cannot provide.
+
+<KeyPoints />
+
+## Go deeper
+
+Compare engine-specific behavior with the versioned references.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace A, B, A, C through two frames and explain exactly when a storage read occurs.
+- Find a legal victim when pins and dirty flags differ, and preserve the dirty flag after a failed write.
+- Explain what a buffer hit ratio proves, what it cannot prove, and what evidence you would collect before increasing memory.
+</Checkpoint>
+
+<MasteryChecklist />

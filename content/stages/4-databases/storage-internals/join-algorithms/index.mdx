@@ -1,0 +1,785 @@
+---
+id: s4/storage-internals/join-algorithms
+code: "4.22.09"
+title: "Join algorithms: nested loop, hash and sort-merge"
+description: "Trace three join algorithms, preserve duplicate matches, and use input sizes, ordering, indexes, and memory to explain a join plan."
+stage: 4
+module: storage-internals
+slug: join-algorithms
+order: 9
+origin: roadmap
+awareness: false
+status: complete
+version: "1.1.0"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I008]
+prerequisites: [s4/storage-internals/query-optimizer]
+related:
+  - s4/joins-and-aggregation/inner-join
+  - s4/indexing/explain-and-explain-analyze
+  - s4/indexing/btree-indexes
+  - s4/transactions/mvcc
+usedLater: [s4/storage-internals/oltp-olap-htap]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [joins, nested-loop, hash-join, merge-join, query-plans, postgresql]
+objectives:
+  - "Trace nested-loop, hash, and merge joins on small inputs, including repeated keys."
+  - "Implement an equality join that preserves every matching pair."
+  - "Compare join costs using input rows, output rows, indexes, ordering, and memory."
+  - "Identify build and probe inputs and repeated inner work in a query plan."
+  - "Justify a candidate algorithm for a lookup query and a bulk report."
+mastery:
+  recognize:
+    - "Identify Nested Loop, Hash Join, Hash, Merge Join, and Sort nodes in a plan."
+  explain:
+    - "Explain why two rows matching three rows produce six output rows in all three algorithms."
+  implement:
+    - "Write a hash join using a list of rows per key and pass duplicate-key tests."
+  debug:
+    - "Find where a join loses repeated keys and repair it without changing result multiplicity."
+  design:
+    - "Choose two candidate plans for a workload and state what measurements would decide between them."
+  evaluate:
+    - "Evaluate a join plan using filtered row counts, index probes, ordering, and spill evidence."
+references:
+  - title: "PostgreSQL 16 Documentation: Planner/Optimizer"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/planner-optimizer.html
+    section: "52.5.1 Generating Possible Plans"
+    version: "PostgreSQL 16"
+    why: "Connects the three physical join strategies to scans, indexes, and the surrounding plan."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16 Documentation: Using EXPLAIN"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/using-explain.html
+    section: "14.1.1 EXPLAIN Basics; 14.1.2 EXPLAIN ANALYZE"
+    version: "PostgreSQL 16"
+    why: "Shows join plan trees, repeated loops, hash batches, and sort diagnostics."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16 Documentation: Resource Consumption"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/runtime-config-resource.html
+    section: "20.4.1 Memory: work_mem and hash_mem_multiplier"
+    version: "PostgreSQL 16"
+    why: "Explains the memory budgets for sorts and hashes and why concurrent operations multiply demand."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Python 3.13 Documentation: itertools"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/itertools.html#itertools.groupby
+    section: "itertools.groupby and itertools.product"
+    version: "Python 3.13"
+    why: "Provides building blocks for collecting adjacent equal keys and combining duplicate groups."
+    free: true
+    offline: true
+    license: PSF License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 16 Documentation: Transaction Isolation"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/transaction-iso.html
+    section: "13.2.1 Read Committed Isolation Level"
+    version: "PostgreSQL 16"
+    why: "Separates the rows visible to a statement from the algorithm that combines those rows."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A customer page joins ten orders to their customers. A monthly report joins millions of orders using the same equality condition. The database's **execution plan**, its steps for answering the query, should account for that difference. Reading its join steps helps you find repeated searches, lost matches, and work that exceeds available memory.
+
+## Where it fits
+
+The [query optimizer](/learn/4-databases/storage-internals/query-optimizer/) chooses a plan using estimated work. This lesson opens one of its choices: **how two streams of rows are matched**. The earlier [inner join lesson](/learn/4-databases/joins-and-aggregation/inner-join/) defines which rows belong in the answer; here we keep that answer fixed and change the procedure.
+
+```mermaid caption="From a join's meaning to its execution" alt="The optimizer chooses a physical join algorithm, whose resource needs affect transaction and reporting workloads."
+flowchart TB
+  P["Cost-based optimizer"] -->|chooses a procedure| J["Join algorithms"]
+  J -->|uses indexes and ordering| S["Storage access"]
+  J -->|sets work and memory needs| W["Transaction and reporting workloads"]
+```
+
+Read top to bottom: the planner chooses the procedure, which determines storage work and memory demand. Next, [OLTP, OLAP, and HTAP](/learn/4-databases/storage-internals/oltp-olap-htap/) compare transaction workloads, analytical workloads, and systems serving both.
+
+## Intuitive explanation
+
+Imagine two stacks of paper: three order slips and two customer cards. Each order slip has a customer number. You must write the customer name beside every order. That shared number is the **join key**, the value used to match the two inputs.
+
+| Order slip | Customer number | Matching card |
+|---|---|---|
+| 101 | 1 | Ada |
+| 102 | 2 | Ben |
+| 103 | 1 | Ada |
+
+There are three ways to organize the desk:
+
+1. Pick up each order and search all customer cards. This is a **nested-loop join**: an inner search repeats inside an outer loop.
+2. First file customer cards into compartments by customer number. Then use each order's number to find its compartment. This is a **hash join**: prepare a lookup structure, then consult it.
+3. Sort both stacks by customer number. Move through them together, pairing equal numbers and advancing past smaller ones. This is a **sort-merge join**.
+
+The order slips are the first input, the cards are the second, and the written pairs are the output. The compartments represent a **hash table**, a structure that uses a key to locate stored entries. A join builds this temporary lookup for its own work. An **index** is a separate lookup structure maintained on a database table.
+
+Sorting takes work too. A merge join can skip that preparation only when both inputs already arrive in the required order.
+
+For three orders and two customers, even searching every card is cheap: six comparisons. For a million rows on each side, that same procedure considers a trillion pairs. The answer's meaning has not changed; the amount of searching has.
+
+## Core explanation
+
+### The contract stays fixed
+
+Order 101 has customer number 1. Ada's card has number 1, so the pair matches. The test `order.customer_id = customer.id` is a **join predicate**, the condition deciding whether two rows match. A join using equality between keys is an **equality join**, or equijoin.
+
+A **logical join** specifies which rows belong in the answer. An inner join keeps matching pairs and leaves out unmatched rows. A **physical join algorithm** specifies how to find those pairs. We implement inner equality joins with integer keys.
+
+If key 1 appears twice on the left and three times on the right, the answer contains **six pairs**. Each left row matches all three right rows. SQL joins preserve these repeated matches. Keeping only one row per key loses required pairs. **Multiplicity** means how many times a row or pair occurs.
+
+Let **N** count left input rows, **M** count right input rows, and **K** count output pairs. Count inputs after any **filter**, a step that removes rows failing a condition. Reading N + M rows takes work; writing K pairs takes work too. A billion required pairs remain a billion writes even when matching is efficient.
+
+### Nested loop: repeat an inner search
+
+1. Read one row from the **outer input**, the stream driving repetition.
+2. Search the **inner input** for its matches.
+3. Emit every matching pair, then repeat for the next outer row.
+
+A plain nested loop tests all N × M pairs. It supports arbitrary predicates, including inequalities, because it can test each candidate directly. It needs little temporary state when both sources can be revisited.
+
+For ten orders, an existing customer index lets you make ten targeted lookups. An **indexed nested loop** uses each outer key to find matching inner rows through that index. The customer table may contain millions of rows; each lookup can still be cheap. Multiply the cost of one inner search by the number of repetitions.
+
+The word "outer" here describes execution order. It does **not** mean SQL `LEFT OUTER JOIN`. The optimizer may choose either SQL input to drive an inner join. [PostgreSQL's planner overview](https://www.postgresql.org/docs/16/planner-optimizer.html) connects this choice to available access paths.
+
+### Hash: build, then probe
+
+File Ada under key 1 and Ben under key 2. Order 103 can then use key 1 to find Ada's entry. A **hash function** turns a key into a number used to locate candidate entries. A **bucket** holds candidates at one hash-table location. A **collision** happens when different keys reach the same location, so the lookup must also check equality.
+
+1. Read the **build input** and store its rows in a temporary hash table.
+2. Read each row of the **probe input** and look up its key.
+3. Check candidate keys and emit all matches.
+
+Consider building from 200,000 customers and probing with five million orders. Only the build needs to stay in the lookup table. Its memory demand depends on both row count and **row width**, the bytes retained per row, plus the table's bookkeeping. The smaller input in bytes is a useful build candidate.
+
+With well-distributed hashes and enough memory, expected work grows with N + M + K. We write this as O(N + M + K). **Big-O notation** describes how work grows as inputs grow; it does not predict milliseconds.
+
+<Callout type="deeper" title="Deeper dive: limits of equality hashing">
+The expected cost is not a worst-case guarantee: many collisions can increase lookup work. A pure range condition, such as one price being less than another, does not provide an equality lookup. A query can still hash on an equality condition and check additional conditions on the candidate pairs.
+</Callout>
+
+### Sort-merge: advance ordered groups
+
+Suppose the left keys are 1, 1, 4 and the right keys are 1, 1, 2, 4. The two groups for key 1 produce four pairs. Next, left key 4 is greater than right key 2, so skip the right 2. The two 4s then produce one pair.
+
+1. Obtain both inputs ordered by the join key, using the same comparison rules.
+2. Compare the current keys. If they differ, advance the smaller key. All remaining keys in the other input are at least as large as its current key, so none can equal the smaller key.
+3. If they are equal, find both groups of equal keys and emit every combination of their rows.
+4. Advance past both groups and repeat until either input ends.
+
+With ordered inputs, the matching phase takes O(N + M + K). If sorting is needed, add O(N log N + M log M) comparison work. An ordered index scan or an earlier plan step may supply the required order. PostgreSQL calls the node `Merge Join`; separate `Sort` nodes reveal sorting work when needed.
+
+### Costs, with assumptions visible
+
+A **B-tree** is a balanced search tree that keeps keys in order. An indexed lookup descends through a few tree levels to reach matching entries. The simplified cost below uses log M for that search: its growth is much slower than scanning M rows.
+
+The table models growing, nonempty inputs and counts emitted pairs. Extra storage excludes input and output collections.
+
+| Algorithm | Work model | Extra working storage | Main assumption |
+|---|---|---|---|
+| Plain nested loop | O(NM + K) | O(1) for a rescan-capable inner source | Every pair is tested |
+| Indexed nested loop | O(N log M + K), simplified | Small traversal state; existing index excluded | B-tree lookup, plus matching-row retrieval |
+| In-memory hash | Expected O(N + M + K) | O(build rows) | Hash distribution is good; build fits |
+| Merge, already ordered | O(N + M + K) | May buffer an equal-key group | Order is compatible; duplicates retained |
+| Sort then merge | O(N log N + M log M + K) | Sort workspace plus group handling | Neither input is ordered |
+
+<Callout type="deeper" title="Deeper dive: what the cost models leave out">
+The models assume fixed-width keys with constant-cost comparisons and hashing. Database pages are blocks of stored data; a cache hit reuses a page already in memory. Page reads, cache hits, and extra filters affect real costs. The indexed model simplifies matching-row retrieval. Merge may retain an equal-key group or revisit it. Our Python merge also allocates sorted input copies, adding O(N + M) storage before its output list.
+</Callout>
+
+| Tempting shortcut | Correct approach |
+|---|---|
+| Store one build row per key | Store a list unless uniqueness is guaranteed |
+| Advance both merge positions after one match | Combine the full equal-key groups |
+| Declare a nested loop slow from its name | Check outer rows and inner access cost |
+| Assume a merge join guarantees displayed order | Use SQL `ORDER BY` when order is required |
+
+## Diagrams and flows
+
+### The data relationship and the access path
+
+Each customer has a **primary key** (`PK`), an ID that uniquely identifies its row. An order's **foreign key** (`FK`) refers to that customer ID. The diagram shows one customer with zero or more orders; each order here names exactly one customer.
+
+```mermaid caption="Each order names one customer" alt="An entity relationship diagram shows customers with primary key id and orders with primary key id and foreign key customer_id; one customer can have many orders."
+erDiagram
+  CUSTOMER ||--o{ ORDER : places
+  CUSTOMER {
+    int id PK
+    text name
+  }
+  ORDER {
+    int id PK
+    int customer_id FK
+  }
+```
+
+Read the crow's-foot end as many orders per customer: all algorithms must reproduce that relationship, including Ada's two orders.
+
+```mermaid caption="One indexed inner lookup, shown as a tiny B-tree" alt="Order 103 supplies customer key 1 to a root separator; the less-than branch reaches a leaf with key 1 and then the Ada row. The other branch reaches key 2."
+flowchart TB
+  O["Order 103: customer 1"] -->|lookup key 1| R["Root separator: 2"]
+  R -->|keys below 2| L["Leaf: 1 → row location"]
+  R -->|keys at least 2| H["Leaf: 2 → row location"]
+  L -->|fetch row| A["Customer 1: Ada"]
+```
+
+Follow the key through the root, the tree's entry point, to a leaf, an endpoint holding key entries. Then fetch Ada's row. This small [B-tree](/learn/4-databases/indexing/btree-indexes/) illustrates a lookup path; it is a conceptual drawing, not our table's measured storage layout.
+
+### Trace the hash state
+
+The next trace uses two customer cards. Read each table as the state after the named operation, and predict the output before opening each probe step.
+
+<Figure caption="Hash-table state and accumulated output after each build or probe" alt="A four-step trace builds customer entries 1 and 2, then probes them for orders 101, 102, and 103 while retaining the same lookup table." download={false}>
+<Stepper title="Build once, then probe each order">
+<Step title="1. Build customer 1">
+
+| Hash-table key | Stored names | Output so far |
+|---|---|---|
+| 1 | Ada | Empty |
+
+The table now retains Ada. No order has been read, so nothing can be emitted.
+</Step>
+<Step title="2. Build customer 2">
+
+| Hash-table key | Stored names | Output so far |
+|---|---|---|
+| 1 | Ada | Empty |
+| 2 | Ben | Empty |
+
+The build is complete. These two entries are reused by every probe.
+</Step>
+<Step title="3. Probe order 101, key 1">
+
+| Lookup | Matching names | Output so far |
+|---|---|---|
+| 1 | Ada | (101, Ada) |
+
+The table stays unchanged; the output gains one pair.
+</Step>
+<Step title="4. Probe orders 102 and 103">
+
+| Probe just completed | Hash table after probe | Output so far |
+|---|---|---|
+| 102, key 2 | 1: Ada; 2: Ben | (101, Ada), (102, Ben) |
+| 103, key 1 | 1: Ada; 2: Ben | (101, Ada), (102, Ben), (103, Ada) |
+
+The second visit to key 1 must find Ada again. Probing does not consume a stored row.
+</Step>
+</Stepper>
+</Figure>
+
+### Plan structure and growth
+
+```mermaid caption="A schematic hash-join plan, not captured EXPLAIN output" alt="A Hash Join receives probe rows from an orders scan and a built hash table from a Hash node over a customer scan."
+flowchart TB
+  J["Hash Join: customer_id = id"] -->|probe input| O["Scan orders"]
+  J -->|build structure| H["Hash"]
+  H -->|build input| C["Scan customers"]
+```
+
+Read the downward arrows as dependencies: rows travel back toward the parent, and the customer scan feeds the hash build before order probes produce matches. `Hash` builds the structure; `Hash Join` performs the matching.
+
+```mermaid caption="Growth of two simplified search-work models" alt="For input sizes 2, 4, 8, and 16 per side, nested-loop pair tests are 4, 16, 64, and 256, while hash build-plus-probe visits are 4, 8, 16, and 32."
+xychart-beta
+  x-axis "Rows per input (n)" [2, 4, 8, 16]
+  y-axis "Counted work" 0 --> 256
+  bar [4, 16, 64, 256]
+  line [4, 8, 16, 32]
+```
+
+Read bars as n² pair tests and the line as 2n build/probe visits: doubling both inputs quadruples the bars but doubles the line. These are different operation counts illustrating growth, not a speed benchmark; output work, collisions, and I/O are excluded. The code laboratory calculates these exact values.
+
+## Code laboratory
+
+All six Python cells were run independently with **CPython 3.13.1**. The SQLite example used **SQLite 3.45.3**, and the PostgreSQL lab below ran on **PostgreSQL 16.14**. The shown outputs come from those runs. Each Python row is a `(key, label)` pair, so two rows can share a key while keeping different labels.
+
+<Callout type="deeper" title="Deeper dive: the examples' scope">
+The first three functions accept integer keys and implement inner equality joins. SQL `NULL` marks a missing or unknown value. We handle that separately in the SQLite example and the nullable-key exercise. Outer joins, which also retain unmatched rows, require additional rules.
+</Callout>
+
+### Minimal: count the pairs a nested loop tests
+
+There are four orders, including one whose key has no customer. Count candidate comparisons separately from emitted matches.
+
+```python run title="nested_loop.py"
+Row = tuple[int, str]
+Pair = tuple[str, str]
+
+def nested_join(left: list[Row], right: list[Row]) -> tuple[list[Pair], int]:
+    pairs: list[Pair] = []
+    comparisons = 0
+    for left_key, left_label in left:
+        for right_key, right_label in right:
+            comparisons += 1
+            if left_key == right_key:
+                pairs.append((left_label, right_label))
+    return pairs, comparisons
+
+orders = [(2, "o102"), (1, "o101"), (1, "o103"), (3, "o104")]
+customers = [(1, "Ada"), (2, "Ben")]
+pairs, checks = nested_join(orders, customers)
+print(sorted(pairs))
+print("comparisons:", checks)
+```
+
+```output
+[('o101', 'Ada'), ('o102', 'Ben'), ('o103', 'Ada')]
+comparisons: 8
+```
+
+**Execution flow.** Each of four orders visits both customers. The unmatched fourth order costs comparisons but emits nothing. Sorting the result here makes comparison easy; it is not part of the join algorithm.
+
+### Intermediate: build lists of matches
+
+The right input now contains two labels for key 1, like a report joining against customer aliases. This is intentionally different from a table with a unique customer ID.
+
+```python run title="hash_join.py"
+Row = tuple[int, str]
+Pair = tuple[str, str]
+
+def hash_join(left: list[Row], right: list[Row]) -> list[Pair]:
+    lookup: dict[int, list[str]] = {}
+    for key, label in right:
+        lookup.setdefault(key, []).append(label)
+    pairs: list[Pair] = []
+    for key, left_label in left:
+        for right_label in lookup.get(key, []):
+            pairs.append((left_label, right_label))
+    return pairs
+
+orders = [(2, "o102"), (1, "o101"), (1, "o103"), (3, "o104")]
+aliases = [(1, "Ada"), (1, "A. Lovelace"), (2, "Ben")]
+print(sorted(hash_join(orders, aliases)))
+print("build rows:", len(aliases), "probes:", len(orders))
+```
+
+```output
+[('o101', 'A. Lovelace'), ('o101', 'Ada'), ('o102', 'Ben'), ('o103', 'A. Lovelace'), ('o103', 'Ada')]
+build rows: 3 probes: 4
+```
+
+**Execution flow.** The build creates two dictionary keys holding three labels. Four probes produce five pairs. Python's dictionary handles hash collisions and equality checks; the list at each key preserves duplicate matches. The counters describe row visits, not every machine instruction.
+
+### Advanced: merge entire equal-key groups
+
+This implementation sorts copies, locates each matching group's boundaries, and combines all rows in the groups. Try tracing key 1: two orders times two aliases must produce four pairs.
+
+```python run title="merge_join.py"
+Row = tuple[int, str]
+Pair = tuple[str, str]
+
+def merge_join(left: list[Row], right: list[Row]) -> list[Pair]:
+    a = sorted(left, key=lambda row: row[0])
+    b = sorted(right, key=lambda row: row[0])
+    pairs: list[Pair] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        if a[i][0] < b[j][0]:
+            i += 1
+        elif a[i][0] > b[j][0]:
+            j += 1
+        else:
+            key = a[i][0]
+            i_end, j_end = i, j
+            while i_end < len(a) and a[i_end][0] == key:
+                i_end += 1
+            while j_end < len(b) and b[j_end][0] == key:
+                j_end += 1
+            for x in range(i, i_end):
+                for y in range(j, j_end):
+                    pairs.append((a[x][1], b[y][1]))
+            i, j = i_end, j_end
+    return pairs
+
+orders = [(2, "o102"), (1, "o101"), (1, "o103"), (3, "o104")]
+aliases = [(1, "Ada"), (1, "A. Lovelace"), (2, "Ben")]
+print(sorted(merge_join(orders, aliases)))
+```
+
+```output
+[('o101', 'A. Lovelace'), ('o101', 'Ada'), ('o102', 'Ben'), ('o103', 'A. Lovelace'), ('o103', 'Ada')]
+```
+
+**Common mistake.** Advancing `i` and `j` by one after a match loses combinations when both sides repeat a key. The nested loops inside the matching group are necessary output work, K, rather than a scan of every unrelated pair.
+
+**Standard-library alternatives.** `defaultdict(list)` creates a list automatically for a missing dictionary key. It can replace `setdefault` in the hash build. For merge joins, [`itertools.groupby`](https://docs.python.org/3.13/library/itertools.html#itertools.groupby) yields groups of adjacent equal keys; `product` emits every combination from two groups. Sort first and save each needed group as a list before advancing `groupby`. Production SQL should normally let the database choose and implement the join.
+
+### Debugging demonstration: the overwritten match
+
+This deliberately buggy dictionary construction keeps only the last label for key 1. Observe the missing result, then inspect the intermediate structure.
+
+```python run title="lost_match.py"
+aliases = [(1, "Ada"), (1, "A. Lovelace")]
+bad = dict(aliases)
+print("stored:", bad)
+print("pairs:", [("o101", bad[1])])
+
+fixed: dict[int, list[str]] = {}
+for key, label in aliases:
+    fixed.setdefault(key, []).append(label)
+print("pairs:", [("o101", label) for label in fixed[1]])
+```
+
+```output
+stored: {1: 'A. Lovelace'}
+pairs: [('o101', 'A. Lovelace')]
+pairs: [('o101', 'Ada'), ('o101', 'A. Lovelace')]
+```
+
+Debug in four steps: reduce the failure to one repeated key; calculate the expected pair count; inspect the build table; then add a duplicate-key regression test. Comparing sets would hide lost identical pairs, so compare sorted lists or counts of each pair.
+
+### Real world: ask SQL for the same answer
+
+This standard-library SQLite example checks SQL behavior without a database service. It verifies the join's meaning, not PostgreSQL's algorithm selection. Closing the connection discards the in-memory database.
+
+```python run title="sql_join.py"
+import sqlite3
+
+connection = sqlite3.connect(":memory:")
+try:
+    connection.executescript("""
+        CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER);
+        INSERT INTO customers VALUES (1, 'Ada'), (2, 'Ben');
+        INSERT INTO orders VALUES (101, 1), (102, 2), (103, 1), (104, NULL);
+    """)
+    rows = connection.execute("""
+        SELECT o.id, c.name
+        FROM orders AS o JOIN customers AS c ON c.id = o.customer_id
+        ORDER BY o.id
+    """).fetchall()
+    print(rows)
+finally:
+    connection.close()
+```
+
+```output
+[(101, 'Ada'), (102, 'Ben'), (103, 'Ada')]
+```
+
+**Execution flow.** The schema and data are created before the query; the join emits three rows and `ORDER BY` orders them. Order 104 has no match: ordinary SQL equality with `NULL` is not true. Python's `None == None` is true, so extending our Python functions to nullable keys requires an explicit SQL-compatible rule.
+
+### Check the growth chart
+
+Calculate the chart's models rather than timing tiny programs dominated by interpreter overhead.
+
+```python run title="growth_counts.py"
+for n in (2, 4, 8, 16):
+    print(n, n * n, 2 * n)
+```
+
+```output
+2 4 4
+4 16 8
+8 64 16
+16 256 32
+```
+
+The columns are rows per input, nested-loop pair tests, and hash build-plus-probe visits. Neither latter column includes emitted pairs.
+
+## Mental model
+
+**Nested loop repeats a search; hash prepares a lookup; merge walks ordered groups.** Ask what preparation is available, how often work repeats, and how many pairs must be emitted.
+
+This is a simplification. Real engines add caching, batching, and temporary files. Those techniques change resource use, but they must still preserve the join's logical result.
+
+## How it works underneath
+
+Ten orders can start producing matches after the first customer lookup. A conventional hash join must finish building its lookup first. A merge join can start from ordered inputs, but a full sort must read its entire input before returning sorted rows. This preparation affects **startup latency**, the delay before the first result.
+
+The database **executor** runs the plan. Each **operator** performs one step, such as scanning a table or joining rows. Operators form a tree: a parent gets rows from its children and passes results upward. Some engines pass individual rows; others pass groups of rows.
+
+The indexed inner scan repeats using the search key from each outer row. Cached index and table pages can make those probes cheap. Scattered reads across a much larger table can make them expensive. Reusing an inner result can also save work: a `Materialize` node retains rows for rereading, while `Memoize` caches results for repeated parameter values. PostgreSQL 16 documents these options under [Query Planning](https://www.postgresql.org/docs/16/runtime-config-query.html). Neither name changes the join's meaning.
+
+A **spill** writes working data to temporary disk files because it cannot stay within the operation's memory budget. A hash join can divide both inputs into **batches**, smaller partitions processed together by key. A sort can write sorted pieces to disk and merge them. Both add **I/O**, reads and writes to storage.
+
+If half the orders name one customer, the keys have **skew**, an uneven distribution. One group or hash partition can become much larger than the others. If both inputs repeat that key heavily, the output count K also grows quickly.
+
+In PostgreSQL 16, `work_mem` sets a base working-memory budget for operations such as sorts. Hash operations use `work_mem × hash_mem_multiplier`. Several operations in one query, or several sessions running together, can each need memory. The [resource documentation](https://www.postgresql.org/docs/16/runtime-config-resource.html) explains how these budgets add up. They guide an operation's memory use; they do not reserve RAM or cap total server memory.
+
+### Physical matching does not choose row visibility
+
+Session A starts reading three orders. Session B then commits a fourth order, making it permanent. With PostgreSQL's **Read Committed** isolation level, A's ordinary `SELECT` keeps the view it had when that statement began. Its next `SELECT` can see B's committed order.
+
+**MVCC**, multiversion concurrency control, keeps row versions so concurrent work can use different views. A **snapshot** records which versions a statement can see. Changing the join algorithm changes how visible rows are paired, not which committed changes enter the snapshot.
+
+```mermaid caption="A concurrent insert does not enter an already running statement's snapshot" alt="Session A begins a SELECT with three visible orders. Session B inserts and commits a fourth order. A's current SELECT returns the original three, while a later SELECT can see four."
+sequenceDiagram
+  participant A as Session A
+  participant D as Database
+  participant B as Session B
+  A->>D: Start SELECT, snapshot has 3 orders
+  B->>D: INSERT order 104 and COMMIT
+  D-->>A: Current SELECT returns 3 joined orders
+  A->>D: Start next SELECT with new snapshot
+  D-->>A: Next SELECT can return 4 joined orders
+```
+
+Read downward in time: B's new order references an existing customer, but its commit does not alter A's existing statement snapshot. This follows the [Read Committed visibility rule](https://www.postgresql.org/docs/16/transaction-iso.html), whichever join algorithm A uses.
+
+<Callout type="deeper" title="Deeper dive: the timeline's assumptions">
+The timeline uses ordinary `SELECT` statements at Read Committed, without a row-locking clause. A statement also sees earlier changes from its own transaction. Other isolation levels and locking queries have different visibility rules; the join algorithm itself does not select those rules.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A nested loop means the planner made a mistake">
+A small outer stream and a selective indexed inner lookup can be ideal. The expensive case is repeating an expensive inner operation many times, not the node name alone.
+</Callout>
+
+<Callout type="misconception" title="A hash join needs a hash index on the table">
+The executor builds a temporary hash table for this operation. A persistent hash index is a separate access structure and is not required.
+</Callout>
+
+<Callout type="misconception" title="Merge joins are always linear">
+The matching phase is linear in input plus output size. Sorting unordered inputs adds work, and repeated keys may create a very large output.
+</Callout>
+
+<Callout type="misconception" title="One match means I can move past that key">
+That is true only with suitable uniqueness guarantees. An ordinary join must keep every combination of equal-key rows; deduplication silently changes the query.
+</Callout>
+
+<Callout type="misconception" title="Changing the algorithm changes which rows I get">
+Correct algorithms preserve matching pairs and multiplicity for the same visible inputs. Their emission order can differ; SQL promises the requested order only when you specify `ORDER BY`.
+</Callout>
+
+<Callout type="still-confused" title="Count pairs on graph paper">
+Draw one row of a grid per left record and one column per right record. Mark every cell where keys match. All three algorithms must emit exactly those marked cells. Nested loop examines the whole grid, hash jumps to columns sharing a key, and merge groups neighboring equal-key rows and columns. Two matching rows crossing three matching columns still mark six cells.
+</Callout>
+
+## In practice
+
+Use the [EXPLAIN lesson](/learn/4-databases/indexing/explain-and-explain-analyze/) for the full reading procedure. For joins, begin with the filtered input sizes, the inner lookup, the build input, and any sorts. Do not select an algorithm from the unfiltered table sizes alone.
+
+The companion `join_plans.sql` creates two customers and three orders in temporary tables. It measures each join method with local planner settings, then enables all three and measures the planner's choice. `ROLLBACK` undoes the table creation and settings. Run it from this lesson's directory with a practice database named `postgres` available:
+
+```bash title="Compare PostgreSQL plans"
+psql -X -v ON_ERROR_STOP=1 -d postgres -f join_plans.sql
+```
+
+`-X` ignores psql startup files; `ON_ERROR_STOP` stops on the first SQL error; `-d` selects the database; `-f` runs the file. The command needs a running database server. This complete output was captured on PostgreSQL 16.14. Plans, costs, buffer counts, and memory figures can vary with server settings and version.
+
+```text title="Captured psql output, PostgreSQL 16.14; plan diagnostics may vary"
+BEGIN
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+INSERT 0 3
+ANALYZE
+ANALYZE
+SET
+SET
+SET
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop (actual rows=3 loops=1)
+   Join Filter: (c.id = o.customer_id)
+   Rows Removed by Join Filter: 1
+   Buffers: local hit=2
+   ->  Seq Scan on join_orders o (actual rows=3 loops=1)
+         Buffers: local hit=1
+   ->  Materialize (actual rows=1 loops=3)
+         Buffers: local hit=1
+         ->  Seq Scan on join_customers c (actual rows=2 loops=1)
+               Buffers: local hit=1
+ Planning:
+   Buffers: shared hit=57, local hit=2
+(12 rows)
+
+SET
+SET
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Hash Join (actual rows=3 loops=1)
+   Hash Cond: (o.customer_id = c.id)
+   Buffers: local hit=2
+   ->  Seq Scan on join_orders o (actual rows=3 loops=1)
+         Buffers: local hit=1
+   ->  Hash (actual rows=2 loops=1)
+         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+         Buffers: local hit=1
+         ->  Seq Scan on join_customers c (actual rows=2 loops=1)
+               Buffers: local hit=1
+(10 rows)
+
+SET
+SET
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Merge Join (actual rows=3 loops=1)
+   Merge Cond: (o.customer_id = c.id)
+   Buffers: local hit=2
+   ->  Sort (actual rows=3 loops=1)
+         Sort Key: o.customer_id
+         Sort Method: quicksort  Memory: 25kB
+         Buffers: local hit=1
+         ->  Seq Scan on join_orders o (actual rows=3 loops=1)
+               Buffers: local hit=1
+   ->  Sort (actual rows=2 loops=1)
+         Sort Key: c.id
+         Sort Method: quicksort  Memory: 25kB
+         Buffers: local hit=1
+         ->  Seq Scan on join_customers c (actual rows=2 loops=1)
+               Buffers: local hit=1
+ Planning:
+   Buffers: shared hit=6
+(17 rows)
+
+SET
+SET
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Nested Loop  (cost=0.00..2.12 rows=3 width=8) (actual rows=3 loops=1)
+   Join Filter: (c.id = o.customer_id)
+   Rows Removed by Join Filter: 1
+   Buffers: local hit=2
+   ->  Seq Scan on join_orders o  (cost=0.00..1.03 rows=3 width=8) (actual rows=3 loops=1)
+         Buffers: local hit=1
+   ->  Materialize  (cost=0.00..1.03 rows=2 width=8) (actual rows=1 loops=3)
+         Buffers: local hit=1
+         ->  Seq Scan on join_customers c  (cost=0.00..1.02 rows=2 width=8) (actual rows=2 loops=1)
+               Buffers: local hit=1
+(10 rows)
+
+ id  | name 
+-----+------
+ 101 | Ada
+ 102 | Ben
+ 103 | Ada
+(3 rows)
+
+ROLLBACK
+```
+
+Read the four plans in order. The first repeats a `Materialize` result for three orders. The hash plan builds from two customers and uses one batch. The merge plan sorts both inputs in memory. With all methods enabled, this tiny query chooses a nested loop again. `Seq Scan` reads a table in sequence; `Buffers: local hit` counts accesses to cached temporary-table pages.
+
+`EXPLAIN ANALYZE` executes the query. `BUFFERS` adds buffer diagnostics. `COSTS OFF` hides estimates in the first three plans; the final plan keeps them for comparison. `TIMING OFF` removes per-node timings, and `SUMMARY OFF` removes overall planning and execution times. Planning buffer counts can still appear.
+
+<Callout type="deeper" title="Deeper dive: reading this tiny plan">
+The customer ID is unique, so PostgreSQL can stop an inner search after its first match. That shortcut does not apply to our duplicate-key Python joins. PostgreSQL displays per-loop row averages rounded to integers: multiplying `actual rows` by `loops` gives an approximate total. `enable_nestloop = off` discourages nested loops but cannot prohibit them entirely; these local switches are teaching tools.
+</Callout>
+
+Use measured evidence as follows:
+
+| Observation | Next question |
+|---|---|
+| Many inner `loops` | Was the outer input much larger than estimated? |
+| Inner scan reads many rows per loop | Could a suitable index or earlier filter reduce the work? |
+| Hash `Batches` greater than 1 | Did build size or its memory budget require batching? |
+| Sort reports disk use | Could existing ordering avoid the sort? |
+| Estimated rows differ greatly from actual rows | Are statistics current, and do filters depend on each other? |
+
+A parent's time includes work done by its children; adding both counts that work twice. [Using EXPLAIN](https://www.postgresql.org/docs/16/using-explain.html) explains row, loop, and buffer fields.
+
+**Performance and concurrency.** Run the report with representative keys and several simultaneous requests before raising memory budgets. Their combined memory demand can exhaust the server even when one report runs well. Concurrency does not automatically lower each operation's `work_mem` budget.
+
+**Security.** Pass user-supplied values separately from SQL text using parameters. If several organizations share a table, joining on customer ID alone can mix their records. Include organization ID when it is part of the relationship. Review plans before sharing them because conditions can contain sensitive values.
+
+**When not to tune.** Leave a fast small query alone. Do not permanently disable an algorithm to improve one example; fix stale estimates, missing access paths, or unnecessary input rows when evidence supports the change.
+
+## Design perspective
+
+Suppose a customer detail page fetches ten orders, while a monthly export reads nearly all orders. The page can use ten cheap index lookups. The export spreads a hash build's preparation cost over millions of probes. If both inputs already arrive in key order, merge avoids that build. Compare the whole query for each workload.
+
+| Candidate | Attractive when | Cost to examine |
+|---|---|---|
+| Indexed nested loop | Few outer rows, useful inner index | Repeated probes and scattered page reads |
+| Hash | Large unordered equality inputs | Build bytes, skew, batches, startup delay |
+| Merge | Compatible ordering already exists or helps later | Sorting, duplicate-group storage, output size |
+
+```mermaid caption="Choose candidates, then compare measured plans" alt="A decision flow checks a small outer input with indexed lookups, then compatible ordering, then equality and build memory; every branch ends in measuring the whole plan."
+flowchart TB
+  A{"Few outer rows and<br/>cheap inner lookup?"} -->|yes| N["Consider indexed nested loop"]
+  A -->|no| B{"Useful ordering<br/>on both sides?"}
+  B -->|yes| M["Consider merge"]
+  B -->|no| C{"Equality key and<br/>manageable build?"}
+  C -->|yes| H["Consider hash"]
+  C -->|no| R["Compare sorting, batching,<br/>and repeated searches"]
+  N -->|measure| E["Compare the whole plan"]
+  M -->|measure| E
+  H -->|measure| E
+  R -->|measure| E
+```
+
+Follow each question using rows after filtering: each leaf proposes a candidate, and the final box requires evidence rather than a forced choice. For a non-equality predicate, check which strategies your engine actually supports.
+
+**Architectural consequence.** Indexes can reduce lookup work but add storage and write maintenance. Large exports may need bounded concurrency so their working memory does not crowd out interactive requests. Returning fewer columns can reduce retained row width; returning fewer valid rows can reduce both input and output work. Neither optimization permits dropping required matches.
+
+<Callout type="design" title="The review question">
+"How many rows reach each side, what work repeats, and what happens when the working data no longer fits in memory?" Require an answer for both typical inputs and the largest expected duplicate group.
+</Callout>
+
+## Exercises
+
+Work in order: trace the algorithms, fix lost duplicates, implement SQL-style null handling, then justify a workload decision.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain.** Build and probe name the two hash phases. Outer and inner name nested-loop roles. Cardinality means row count; distinguish input cardinality from output cardinality. A spill moves working data to temporary disk files. Skew means a few key values account for disproportionately many rows.
+
+| Plan syntax or field | Read it as |
+|---|---|
+| `Nested Loop` | Repeat the inner child for outer rows |
+| `Hash Cond` | Equality condition used by the hash join |
+| `Hash` | Build the temporary lookup structure |
+| `Merge Cond` | Condition connecting ordered join keys |
+| `Sort Key` | Columns establishing the required order |
+| `Index Cond` | Condition used to restrict index access |
+| `Join Filter` | Additional condition applied to candidate pairs |
+
+**Rules.** Preserve duplicates; count K; distinguish temporary hash tables from indexes; include sorting costs; use `ORDER BY` for output order. Test empty inputs, unmatched keys, repeated keys on both sides, and identical duplicate rows.
+
+**Interview check.** Why can a nested loop beat hashing? A tiny outer stream can use cheap existing lookups without building a table. Why can a hash join still return quadratically many rows? If every key matches, K itself is N × M. Why can merge lose rows? Advancing past one equal pair can skip the rest of the equal-key combinations.
+
+**Connection.** Join choice combines the optimizer's estimates with the buffer pool's cached pages and the index's access order. It changes resource use, while [MVCC](/learn/4-databases/transactions/mvcc/) governs visibility.
+
+<KeyPoints />
+
+## Go deeper
+
+Read the planner overview for the three mechanisms, then `Using EXPLAIN` to interpret their plan fields. The PostgreSQL references all target version 16, matching the verified lab. Use the Python reference to explore grouping and pair-generation alternatives.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace all three algorithms and account for every pair when both inputs repeat a key.
+- Implement the tested hash join without losing duplicates or matching SQL null keys.
+- Explain two candidate plans for a workload using filtered sizes, ordering, indexes, output size, and memory.
+</Checkpoint>
+
+<MasteryChecklist />

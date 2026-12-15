@@ -1,0 +1,814 @@
+---
+id: s4/storage-internals/row-vs-column-storage
+code: "4.22.07"
+title: "Row-oriented vs column-oriented storage, compression, and when each wins"
+description: "Choose a storage layout by tracing the fields a query reads, estimating its scan volume, and evaluating compression and update costs."
+stage: 4
+module: storage-internals
+slug: row-vs-column-storage
+order: 7
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I005, S4-M10-I006]
+prerequisites: [s4/storage-internals/btree-vs-lsm]
+related: [s4/storage-internals/page-layout, s4/storage-internals/buffer-pool, s4/indexing/btree-indexes]
+usedLater: [s4/storage-internals/query-optimizer, s4/storage-internals/oltp-olap-htap]
+forwardRefs: []
+estimatedMinutes: 55
+difficulty: intermediate
+tags: [storage-engines, rowstore, columnstore, compression, query-performance]
+objectives:
+  - "Draw row and column layouts for the same table without changing its records."
+  - "Estimate uncompressed scan bytes and separate that estimate from measured query latency."
+  - "Explain dictionary, run-length, delta, and bit-packing encodings with small examples."
+  - "Find and repair a column-alignment bug using a row-based reference result."
+  - "Choose a layout for point lookups, broad aggregations, and a mixed workload."
+mastery:
+  recognize:
+    - "Identify which fields must be read for filtering and which are needed for the result."
+  explain:
+    - "Explain why repeated values and narrow projections help column scans for different reasons."
+  implement:
+    - "Implement a byte estimator that counts every column referenced by a query once."
+  debug:
+    - "Repair a transformation that sorts column values independently and changes record identities."
+  design:
+    - "Propose storage for order updates and sales reports with an explicit freshness requirement."
+  evaluate:
+    - "Reject a claimed speedup based only on compression ratio and name the missing measurements."
+references:
+  - title: "Apache Parquet: File Format"
+    author: Apache Software Foundation
+    type: spec
+    url: https://parquet.apache.org/docs/file-format/
+    section: "File layout, row groups, column chunks, and file metadata"
+    version: "Living format specification, accessed 2026-12-15"
+    why: "Shows how a real columnar file locates selected column chunks through metadata."
+    free: true
+    offline: true
+    license: Apache-2.0
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Apache Parquet: Encodings"
+    author: Apache Software Foundation
+    type: spec
+    url: https://parquet.apache.org/docs/file-format/data-pages/encodings/
+    section: "Dictionary Encoding; Run Length Encoding / Bit-Packing Hybrid; Delta Encoding"
+    version: "Living format specification, accessed 2026-12-15"
+    why: "Connects the teaching encodings to a production format and documents dictionary fallback."
+    free: true
+    offline: true
+    license: Apache-2.0
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite: EXPLAIN QUERY PLAN"
+    author: SQLite authors
+    type: docs
+    url: https://www.sqlite.org/eqp.html#table_and_index_scans
+    section: "1.1 Table and Index Scans"
+    version: "Living documentation; example checked on SQLite 3.45.3"
+    why: "Explains the SCAN, SEARCH, and COVERING INDEX details in the diagnostic command."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL: Index-Only Scans and Covering Indexes"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/19/indexes-index-only-scans.html
+    section: "11.9 Index-Only Scans and Covering Indexes"
+    version: "PostgreSQL 19"
+    why: "Explains how a row store can avoid table reads, including the visibility-map requirement."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Columnstore indexes: Overview"
+    author: Microsoft
+    type: docs
+    url: https://learn.microsoft.com/en-us/sql/relational-databases/indexes/columnstore-indexes-overview?view=sql-server-ver17
+    section: "Rowgroup; Column segment; Clustered columnstore index; Deltastore"
+    version: "SQL Server 2025 (17.x) documentation"
+    why: "Provides a concrete example of compressed column storage with a row-oriented write buffer."
+    free: true
+    offline: true
+    license: CC-BY-4.0
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A support agent opens one order while a finance report adds amounts from millions of orders. Both requests use the same table, but each needs different values close together. A poor storage choice can make the report read unused fields or make one small correction rewrite a large block of data.
+
+## Where it fits
+
+[B-tree versus LSM engines](/learn/4-databases/storage-internals/btree-vs-lsm/) is the preceding planned topic. A B-tree is a branching search structure. A log-structured merge-tree (LSM) engine collects writes and merges sorted batches. Here we ask a different question: which field values sit together? The search structure alone does not answer that question.
+
+The next lesson introduces the [query optimizer](/learn/4-databases/storage-internals/query-optimizer/), the component that chooses how to execute a query. Later, [OLTP, OLAP, and HTAP](/learn/4-databases/storage-internals/oltp-olap-htap/) name systems for everyday changes such as placing orders, broad analysis such as revenue reports, or both.
+
+Those neighboring lessons are currently planned placeholders. The definitions here are enough to continue; [B-tree indexes](/learn/4-databases/indexing/btree-indexes/) provides an available refresher on indexed lookups.
+
+<Figure caption="From organizing keys to choosing query work" alt="B-tree and LSM organization leads to row or column layout, which informs the query optimizer and workload design.">
+
+```mermaid alt="B-tree and LSM organization leads to row or column layout, which informs the query optimizer and workload design."
+flowchart TB
+  K["B-tree / LSM"] -->|organize access| L["Row / column layout"]
+  L -->|estimate work| Q["Query optimizer"]
+  Q -->|match requests| W["Workload design"]
+```
+
+<Fragment slot="guide">
+
+**Components:** boxes name search structures, layouts, and later topics. **How information moves:** arrows connect decisions that inform each other. **What each step means:** layout helps estimate query work and match workloads. **Why it is drawn this way:** searching for records and grouping their fields are separate choices. **Simplification:** this is a concept map, not a required design sequence. CPU work means processor work, such as comparing regions or adding amounts.
+
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine four paper order forms. Each form contains an order number, a region number, and an amount in whole dollars. Region 1 means west and region 2 means east. One form is a **record**, also called a row. Each named part, such as amount, is a **field**, also called a column.
+
+| Position | Order ID | Region ID | Amount |
+|---|---:|---:|---:|
+| 0 | 101 | 1 | 20 |
+| 1 | 102 | 2 | 10 |
+| 2 | 103 | 1 | 30 |
+| 3 | 104 | 2 | 40 |
+
+To answer “what happened in order 103?”, take its form and read across it. To answer “what is the total amount?”, open every form, ignoring its other fields. The second job gets easier if someone maintains a separate amount ledger: 20, 10, 30, 40.
+
+**Row-oriented storage** keeps the fields of each record together, like a stack of complete forms. **Column-oriented storage** keeps values of one field together across records, like a ledger for each field. Both represent the same **logical table**: the records and field associations that a query sees. Only their physical arrangement changes.
+
+Our ledgers need a shared ordering. Entry 2 in every ledger must describe order 103. Sorting the amount ledger alone changes which amount belongs to which order. Keeping these field associations intact is **record alignment**.
+
+For the west-region total, first read the region ledger. Positions 0 and 2 qualify. Read amounts at those positions and add 20 + 30 = 50. You never need the order IDs. The main advantage appears before making any values smaller: the query can leave an entire column unread.
+
+Here is the smallest translation: tuples represent complete forms; the list comprehension extracts an amount ledger. Position 2 still refers to the third record. These Python containers model associations, not on-disk bytes.
+
+```python run title="A form and its amount ledger"
+forms = [(101, 1, 20), (102, 2, 10), (103, 1, 30), (104, 2, 40)]
+amounts = [form[2] for form in forms]
+print(forms[2])
+print(amounts)
+```
+
+```output
+(103, 1, 30)
+[20, 10, 30, 40]
+```
+
+## Core explanation
+
+### Layout changes locality, not the table
+
+For order 103, we want 103, 1, and 30 close together. For an amount total, we want 20, 10, 30, and 40 close together. This is **locality**: placing values near other values an operation needs. Row layout provides locality across one record. Column layout provides locality down one field.
+
+Order ID is the **primary key**, the field chosen to identify each record uniquely. Changing storage layout preserves that key and each record's values. It also preserves the answer to a query such as the west-region sum.
+
+A **page** or block is a unit of data that the storage system reads or manages together. Loading a row-store page for one amount can bring IDs and regions into memory too. Ignoring those fields afterward does not undo that transfer. A **scan** walks through a set of records or column values. Column storage lets an amount scan request amount blocks separately.
+
+<Callout type="deeper" title="real pages and record mappings">
+Real pages contain **metadata**, information describing their values or layout. A header holds metadata at the start of a page or record. Padding adds bytes to place values at suitable boundaries. Large fields may live on other pages. Row locality therefore does not promise that an entire record fits in one read.
+
+Our column model uses matching positions to keep records aligned. Another format can use record identifiers and a mapping between columns. Either approach must recover the original field associations.
+</Callout>
+
+The west-region sum needs both `amount` and `region_id`. A **projection** chooses fields to retain or produce. A **predicate** is a condition, such as “region equals 1,” that decides whether a record qualifies. **Column pruning** means avoiding columns the query never uses. The result contains one sum, but computing it needs two fields.
+
+A report that groups totals by day also needs the day field. A join, which matches related records from tables, needs its matching fields too. List the fields for each operation before adding their widths. Counting only the final result misses work inside the query.
+
+> Preserve each record's field associations; count the blocks containing every field the query actually uses.
+
+### Work through a byte budget
+
+Assume one million records, 100 fields per record, and eight bytes per field. A byte contains eight bits; each bit is a binary digit, 0 or 1. Count only the **payload**, the bytes representing field values. This model scans every record and reads fixed-width values without compression or page metadata. The query needs two fields.
+
+1. A full row scan encounters 100 × 8 = 800 bytes per record.
+2. Its value payload is 1,000,000 × 800 = 800,000,000 bytes, or 800 MB in decimal units.
+3. A column scan of two fields encounters 16 bytes per record: 16 MB total.
+4. The ratio is 800 / 16 = 50. That is a payload ratio, not a promise of 50 times lower latency.
+
+**Latency** is the elapsed time for one request. It includes finding data, transferring blocks, decoding stored bytes into values, and computing the result. It also includes time waiting for shared resources. Fewer payload bytes reduce one part of that work. A **warm cache** holds needed data in memory, so a query can avoid fetching those bytes from storage again.
+
+Now fetch order 103 alone. This is a **point lookup**, a request for one key. An **index** maps search values to matching records, so the engine can avoid scanning a million rows. Row layout places the requested fields nearby. A column layout may need several blocks to reconstruct the same record. Compare indexed access on both sides when it is available.
+
+| Request shape | Useful locality | Initial candidate | Check before deciding |
+|---|---|---|---|
+| One order, most fields | Across one record | Row store with an index | Index effectiveness and large fields |
+| Many orders, two fields | Down a few fields | Column store | Filter columns and blocks actually read |
+| Many orders, every field | Both dimensions | Measure both | Compression, CPU, and result transfer |
+| Frequent small corrections | Small units that can change | Row store | Updating indexes as well as records |
+| Large batches of new records, broad totals | Many similar values | Column store | Batch size and delay before reports include changes |
+
+### Compression exploits patterns
+
+The region ledger repeats “west” and “east.” We could store those labels once and use short codes for each record. **Lossless compression** aims to use fewer bytes while allowing exact recovery of the original values. Grouping one field's values often exposes useful patterns. Row stores can also compress data.
+
+An **encoding** is the representation chosen for values. Four techniques explain much of the opportunity:
+
+| Technique | Original teaching example | Representation | When it helps |
+|---|---|---|---|
+| Dictionary encoding | west, east, west | Dictionary `[west, east]`; codes `[0, 1, 0]` | Few distinct values reused many times |
+| Run-length encoding (RLE) | 7, 7, 7, 2, 2 | `(7, 3), (2, 2)` as value/count pairs | Long adjacent repetitions |
+| Delta encoding | 1000, 1003, 1006 | Base 1000; differences 3, 3 | Small changes between neighboring numbers |
+| Bit-packing | Codes from 0 through 3 | Two bits per code instead of a whole byte | A known small integer range |
+
+“West, east, west” contains two distinct values. Its **cardinality** is two. A region field often has low cardinality; an order ID unique to every record has high cardinality. A dictionary needs space for both its entries and the codes. When nearly every value is unique, the extra dictionary can erase the saving.
+
+“West, east, west, east” contains four **runs**, consecutive groups of equal values. “West, west, east, east” contains only two. RLE benefits from the second arrangement. To create it safely, move whole records together. A **permutation** lists the original positions in their new order; applying it to every column preserves alignment.
+
+The differences 3 and 3 need fewer bits than 1003 and 1006. Delta encoding saves space only if the stored differences use fewer bytes or compress better. Keeping each difference in the original eight bytes would save nothing. Bit-packing uses a smaller chosen width, then extracts values from those packed bits when reading.
+
+<Callout type="deeper" title="teaching encodings and Parquet">
+The table uses teaching representations. Apache Parquet, a columnar file format, specifies its own byte layout. It combines RLE with bit-packing for dictionary IDs and defines several delta encodings. It also allows a writer to fall back to plain values when a dictionary grows too large. Sorting records can improve runs in one field while shortening runs in another. [Parquet encodings](https://parquet.apache.org/docs/file-format/data-pages/encodings/).
+</Callout>
+
+After turning labels into codes, a writer can compress those bytes again. A **codec** implements a method for compressing and decompressing data. Parquet supports optional page compression with codecs such as Snappy and Zstandard. The value encoding and the page codec are separate choices. [Parquet compression](https://parquet.apache.org/docs/file-format/data-pages/compression/).
+
+| Tempting shortcut | Better reasoning |
+|---|---|
+| “Two columns selected means two columns read.” | Include every field needed by predicates, grouping, joins, and results. |
+| “All repeated values will compress equally.” | Count runs, dictionary overhead, and the encoded width. |
+| “One third of the blocks read means one third of the file size.” | Count stored bytes separately from blocks touched by this query. |
+| “Sort each column to improve compression.” | Apply one shared permutation to all columns. |
+
+## Diagrams and flows
+
+### One logical table, two physical layouts
+
+<Figure caption="The same first two records grouped by row and by column" alt="Row layout stores 101, 1, 20 together and then 102, 2, 10. Column layout groups IDs 101 and 102, regions 1 and 2, and amounts 20 and 10; position zero still identifies order 101.">
+<svg viewBox="0 0 360 310" role="img" aria-label="Two sales records in row and column layouts" width="100%">
+  <g fill="var(--fg)" fontFamily="var(--font-mono, monospace)" fontSize="15">
+    <text x="12" y="24">Row layout: whole records</text>
+    <rect x="12" y="38" width="336" height="42" rx="5" fill="var(--surface-2)" stroke="var(--border)" />
+    <rect x="12" y="88" width="336" height="42" rx="5" fill="var(--surface-2)" stroke="var(--border)" />
+    <text x="25" y="65">101 | 1 | 20</text>
+    <text x="25" y="115">102 | 2 | 10</text>
+    <text x="12" y="161">Column layout: same positions</text>
+    <rect x="12" y="175" width="336" height="36" rx="5" fill="var(--surface-2)" stroke="var(--border)" />
+    <rect x="12" y="219" width="336" height="36" rx="5" fill="var(--surface-2)" stroke="var(--border)" />
+    <rect x="12" y="263" width="336" height="36" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" />
+    <text x="25" y="199">IDs:     101 | 102</text>
+    <text x="25" y="243">Regions:   1 |   2</text>
+    <text x="25" y="287">Amounts:  20 |  10</text>
+  </g>
+</svg>
+<Fragment slot="guide">
+
+**Components:** upper boxes contain records; lower boxes contain fields. **How information moves:** read across a record or along the highlighted amount column. **What each step means:** position zero recovers `(101, 1, 20)` in either arrangement. **Why it is drawn this way:** the amount scan can leave ID and region boxes unread. **Simplification:** only two records are shown; boxes indicate grouping, not page boundaries.
+
+</Fragment>
+</Figure>
+
+### Trace a column query
+
+First find west-region positions, then gather their amounts, then add them. A **query plan** arranges execution operations, often into a tree. An **aggregate** combines input values into a result, such as a sum. Here is the processing sequence for our four records.
+
+<Figure caption="A column query carries matching positions into the amount read" alt="Region scan produces positions zero and two, a gather operation reads amounts twenty and thirty, and an aggregate returns fifty.">
+
+```mermaid alt="Region scan produces positions zero and two, a gather operation reads amounts twenty and thirty, and an aggregate returns fifty."
+flowchart TB
+  R["Read regions<br/>1, 2, 1, 2"] --> P["Keep positions<br/>0 and 2"]
+  P --> G["Gather amounts<br/>20 and 30"]
+  G --> S["Sum = 50"]
+```
+
+<Fragment slot="guide">
+
+**Components:** boxes represent reads, filtering, and aggregation. **How information moves:** follow arrows downward. **What each step means:** filter regions to positions 0 and 2, gather 20 and 30 from the amount column, then return 50. **Why it is drawn this way:** IDs never enter the plan. **Simplification:** physical reads bring whole blocks, not necessarily individual values.
+
+</Fragment>
+</Figure>
+
+<Stepper title="State after each stage of the west-region sum">
+<Step title="1. Read the predicate column">
+
+State: regions = `[1, 2, 1, 2]`; amount values have not been requested. Compare each region with 1. The filter must read its own input even though the result contains no region values.
+
+Before pressing Next, predict the matching positions, counting from zero.
+
+</Step>
+<Step title="2. Preserve the matching positions">
+
+State: matching positions = `[0, 2]`. This list is a **selection vector**, a list of positions retained by an operation. It lets the next stage identify amounts without rebuilding complete records. Predict the two amounts and their total before pressing Next.
+
+</Step>
+<Step title="3. Read amounts and aggregate">
+
+State: selected amounts = `[20, 30]`; sum = `50`. A block containing 20 might also contain 10. The next laboratory counts whole blocks so we can separate selected values from transferred bytes.
+
+</Step>
+</Stepper>
+
+### An index changes the comparison
+
+<Figure caption="A small B-tree can locate one record before the row fetch" alt="Root separator 103 routes smaller keys to a leaf with 101 and 102 and larger or equal keys to a leaf with 103 and 104. Key 103 points to the record 103, 1, 30.">
+
+```mermaid alt="Root separator 103 routes smaller keys to a leaf with 101 and 102 and larger or equal keys to a leaf with 103 and 104. Key 103 points to the record 103, 1, 30."
+flowchart TB
+  R["Separator: 103"] -->|below| L["101, 102"]
+  R -->|at least| H["103, 104"]
+  H -->|record pointer| T["103, 1, 30"]
+```
+
+<Fragment slot="guide">
+
+**Components:** a root, two leaves, and one record show an index lookup. **How information moves:** follow the branch for keys at least 103. **What each step means:** find key 103, then follow its pointer to the row. **Why it is drawn this way:** the index avoids a full scan before layout affects retrieval. **Simplification:** page headers and neighboring leaf links are omitted.
+
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="what the tree leaves out">
+The tree shows only the search route and a pointer to a record. Real indexes also store page metadata and may link neighboring leaves. These details belong to the previous lesson; the point here is that finding a record and grouping its fields are separate decisions.
+</Callout>
+
+## Code laboratory
+
+The cells use only Python's standard library. Outputs, including the introductory cell, were produced with **CPython 3.13.1**; cells and exercise solutions pass **mypy 2.4.1 `--strict`**. Each cell runs independently in memory. These byte counts describe the teaching formats, not Python object sizes or database speed. The marked alignment bug is deliberate.
+
+### 1. Minimal: identical answers from two layouts
+
+Build the four records, then construct corresponding columns. Predict the two totals before running.
+
+```python run title="Two layouts, one answer"
+rows: list[tuple[int, int, int]] = [
+    (101, 1, 20), (102, 2, 10), (103, 1, 30), (104, 2, 40)
+]
+regions = [row[1] for row in rows]
+amounts = [row[2] for row in rows]
+row_total = sum(amount for _, region, amount in rows if region == 1)
+positions = [i for i, region in enumerate(regions) if region == 1]
+column_total = sum(amounts[i] for i in positions)
+print("positions:", positions)
+print("row total:", row_total)
+print("column total:", column_total)
+widths = {"order_id": 8, "region_id": 8, "amount": 8}
+needed = {"amount"} | {"region_id"}
+print("row / column payload:", len(rows) * sum(widths.values()),
+      len(rows) * sum(widths[name] for name in needed))
+```
+
+```output
+positions: [0, 2]
+row total: 50
+column total: 50
+row / column payload: 96 64
+```
+
+**Execution flow.** Filter regions, then gather corresponding amounts. The union operator `|` combines required fields without duplicates. One result field still requires two input columns: 64 payload bytes in this eight-byte-per-field model. Python lists store references, so this is not their actual memory footprint.
+
+### 2. Intermediate: count blocks in a packed representation
+
+[`struct.pack`](https://docs.python.org/3.13/library/struct.html#byte-order-size-and-alignment) writes values as bytes. In its format string, `q` specifies an eight-byte signed integer, which can represent positive and negative numbers. The prefix `<` puts the least significant byte first, called **little-endian** order, and adds no padding. Three integers make a 24-byte record. We use tiny 32-byte blocks so the boundaries are easy to calculate.
+
+An **offset** is a byte position measured from the start. In row storage, the first amount starts after two eight-byte fields, at offset 16. The next starts 24 bytes later. In column storage, four IDs and four regions take 64 bytes; the four amounts follow at offsets 64, 72, 80, and 88.
+
+```python run title="Packed bytes and block boundaries"
+import struct
+
+rows: list[tuple[int, int, int]] = [
+    (101, 1, 20), (102, 2, 10), (103, 1, 30), (104, 2, 40)
+]
+row_data = b"".join(struct.pack("<qqq", *row) for row in rows)
+column_data = b"".join(
+    struct.pack("<q", row[column])
+    for column in range(3) for row in rows
+)
+row_offsets = [i * 24 + 16 for i in range(len(rows))]
+column_offsets = [64 + i * 8 for i in range(len(rows))]
+
+def block_ids(offsets: list[int]) -> list[int]:
+    return sorted({byte // 32 for offset in offsets
+                   for byte in range(offset, offset + 8)})
+
+def total_at(data: bytes, offsets: list[int]) -> int:
+    return sum(int(struct.unpack_from("<q", data, offset)[0])
+               for offset in offsets)
+
+print("stored bytes:", len(row_data), len(column_data))
+print("amount blocks, rows:", block_ids(row_offsets))
+print("amount blocks, columns:", block_ids(column_offsets))
+print("totals:", total_at(row_data, row_offsets),
+      total_at(column_data, column_offsets))
+```
+
+```output
+stored bytes: 96 96
+amount blocks, rows: [0, 1, 2]
+amount blocks, columns: [2]
+totals: 100 100
+```
+
+**Execution flow.** Both layouts store the same 96 bytes. An amount scan touches three row blocks but one column block. A **cold read** fetches data that is absent from the cache. Reading each touched block once would transfer 96 versus 32 bytes in this model. The program counts block addresses; it does not read a file.
+
+**Common mistake.** Reporting that column layout “compresses to one third.” It did not shrink the data. It allowed this query to leave two thirds unread. Change the offsets to request all three fields and that advantage disappears.
+
+### 3. Advanced: dictionary encoding plus runs
+
+Store “west” once and “east” once, then replace each label with its dictionary ID. This teaching format uses four bytes per label, one byte per ID, and two bytes per run count. The decoder reads the dictionary back from bytes before expanding the runs.
+
+<Callout type="deeper" title="the small format's limits">
+Dictionary length and total record count are assumed known. A standalone file would need to record them. One-byte IDs allow at most 256 dictionary entries. Each unsigned two-byte count allows a run of at most 65,535 entries; `to_bytes` raises `OverflowError` for a larger count. The labels here each contain four ASCII characters, taking one byte per character.
+</Callout>
+
+```python run title="Measure encoded payload, including the dictionary"
+values = ["west"] * 6 + ["east"] * 2
+dictionary = list(dict.fromkeys(values))
+lookup = {value: i for i, value in enumerate(dictionary)}
+codes = bytes(lookup[value] for value in values)
+dictionary_bytes = b"".join(value.encode("ascii") for value in dictionary)
+
+def pack_runs(data: bytes) -> bytes:
+    packed = bytearray()
+    start = 0
+    while start < len(data):
+        end = start + 1
+        while end < len(data) and data[end] == data[start]:
+            end += 1
+        packed.append(data[start])
+        packed.extend((end - start).to_bytes(2, "little"))
+        start = end
+    return bytes(packed)
+
+packed = pack_runs(codes)
+restored_dictionary = [
+    dictionary_bytes[offset:offset + 4].decode("ascii")
+    for offset in range(0, len(dictionary_bytes), 4)
+]
+restored: list[str] = []
+for offset in range(0, len(packed), 3):
+    code = packed[offset]
+    count = int.from_bytes(packed[offset + 1:offset + 3], "little")
+    restored.extend([restored_dictionary[code]] * count)
+
+print("raw labels:", sum(len(value.encode("ascii")) for value in values))
+print("dictionary + codes:", len(dictionary_bytes) + len(codes))
+print("dictionary + runs:", len(dictionary_bytes) + len(packed))
+print("round trip:", restored == values)
+print("alternating dictionary + runs:",
+      len(dictionary_bytes) + len(pack_runs(bytes([0, 1] * 4))))
+```
+
+```output
+raw labels: 32
+dictionary + codes: 16
+dictionary + runs: 14
+round trip: True
+alternating dictionary + runs: 32
+```
+
+**Execution flow.** Eight labels become two dictionary entries and eight codes. Two runs then replace those codes with six bytes. Alternating the same two IDs creates eight runs and loses the RLE saving. The round-trip check proves that the stored representation still recovers every original value in order.
+
+**Alternative implementations.** Two dictionary entries need only one bit per ID in a packed representation. We deliberately use a byte to keep the encoder readable. A general compressor is another option; compare its total output size and decoding cost instead of assuming it wins.
+
+### 4. Advanced: compact deltas and packed bits
+
+Small numbers save space only when their representation gets narrower. Here, `H` stores a two-byte unsigned integer. The teaching delta format stores one such base and one byte per difference; it accepts only nondecreasing values with differences from 0 to 255. Lengths and widths are assumed known, so these are payload counts.
+
+```python run title="Recover numbers from narrower representations"
+import struct
+
+values = [1000, 1003, 1006]
+deltas = bytes(values[i] - values[i - 1] for i in range(1, len(values)))
+encoded = struct.pack("<H", values[0]) + deltas
+restored = [int(struct.unpack_from("<H", encoded)[0])]
+for delta in encoded[2:]:
+    restored.append(restored[-1] + delta)
+print("raw / delta bytes:", len(struct.pack("<HHH", *values)), len(encoded))
+print("delta round trip:", restored == values)
+
+codes = [0, 1, 2, 3]
+# Base four assigns two bits to each code, starting with the lowest bits.
+packed = bytes([sum(code * 4 ** i for i, code in enumerate(codes))])
+decoded = [(packed[0] // 4 ** i) % 4 for i in range(4)]
+print("byte IDs / packed bytes:", len(bytes(codes)), len(packed))
+print("unpacked:", decoded)
+assert decoded == codes
+```
+
+```output
+raw / delta bytes: 6 4
+delta round trip: True
+byte IDs / packed bytes: 4 1
+unpacked: [0, 1, 2, 3]
+```
+
+**Execution flow.** Repeated addition recovers the original numbers. For packing, `4 ** i` reserves the next two-bit position; integer division and remainder extract it. Four codes fit in eight bits because each is at most 3. A code of 4 needs a wider format; negative deltas need a signed representation. Parquet's delta format handles broader cases with its own headers and packing rules.
+
+### 5. Real world: skip groups only when metadata proves it safe
+
+Suppose one batch contains only region 2. A query for region 1 can skip it. A **row group** is a batch of records represented by separate **column chunks**, one field's values for that batch. **Row-group pruning** skips a group that cannot match a predicate. A **zone map** stores a summary, often minimum and maximum values, for a region of stored data.
+
+This example stores region bounds for two groups and lacks statistics for the third. Bounds `[2, 2]` prove that region 1 is absent. Missing bounds leave a group as a candidate. Bounds enclosing a target also require filtering: values 2 and 8 enclose 5 without containing it.
+
+```python run title="Prune groups, then filter records"
+groups: list[tuple[list[int], list[int]]] = [
+    ([1, 1], [20, 30]),
+    ([2, 2], [10, 40]),
+    ([1, 2], [5, 7]),
+]
+bounds: list[tuple[int, int] | None] = [(1, 1), (2, 2), None]
+
+def query(stats: list[tuple[int, int] | None]) -> tuple[int, list[int], int]:
+    visited: list[int] = []
+    checked = 0
+    total = 0
+    for group_id, ((regions, amounts), limits) in enumerate(
+        zip(groups, stats, strict=True)
+    ):
+        if limits is not None and not limits[0] <= 1 <= limits[1]:
+            continue
+        visited.append(group_id)
+        checked += len(regions)
+        total += sum(amount for region, amount in zip(regions, amounts, strict=True)
+                     if region == 1)
+    return total, visited, checked
+
+total, visited, positions_checked = query(bounds)
+reference = sum(amount for regions, amounts in groups
+                for region, amount in zip(regions, amounts, strict=True) if region == 1)
+assert total == reference == query([None] * len(groups))[0]
+print("groups visited:", visited)
+print("positions checked:", positions_checked)
+print("west total:", total)
+```
+
+```output
+groups visited: [0, 2]
+positions checked: 4
+west total: 55
+```
+
+**Execution flow.** Group 1 cannot match, so it is skipped. Group 2 has no bounds, so it is inspected. A production bug that treats absent statistics as “no matches” silently loses its five dollars. The assertion compares against a full scan and a run without any statistics, preventing that regression. Writers maintain summaries; scanning every group to recompute them during each query would defeat the saving.
+
+<Callout type="deeper" title="missing statistics and values">
+The model has aligned columns, trustworthy bounds when present, and no missing values. A **null** marks a missing value. Real readers must account for nulls as well as absent statistics. Bounds must describe the data version being read; stale bounds can silently discard valid records.
+</Callout>
+
+### 6. Debugging: compression must preserve record identity
+
+A report was correct before someone sorted its amounts “to help compression.” First calculate a reference total from the original records. Compare it with the broken and repaired totals. Then inspect corresponding column positions to explain the difference.
+
+```python run title="Find a broken column association"
+regions = [1, 2, 1, 2]
+amounts = [20, 10, 30, 40]
+original_rows = list(zip(regions, amounts, strict=True))
+reference = sum(amount for region, amount in original_rows if region == 1)
+sorted_amounts = sorted(amounts)  # BUG: regions did not move with their amounts.
+wrong = sum(sorted_amounts[i] for i, region in enumerate(regions) if region == 1)
+
+permutation = sorted(range(len(regions)), key=lambda i: regions[i])
+aligned_regions = [regions[i] for i in permutation]
+aligned_amounts = [amounts[i] for i in permutation]
+fixed = sum(amount for region, amount in zip(aligned_regions, aligned_amounts,
+                                           strict=True) if region == 1)
+assert fixed == reference
+assert sorted(zip(aligned_regions, aligned_amounts, strict=True)) == sorted(original_rows)
+print("reference total:", reference)
+print("wrong total:", wrong)
+print("shared permutation:", permutation)
+print("fixed total:", fixed)
+```
+
+```output
+reference total: 50
+wrong total: 40
+shared permutation: [0, 2, 1, 3]
+fixed total: 50
+```
+
+**Debugging procedure.** Keep a small reference computed from complete records. Inspect position 0: sorting amounts alone changes `(1, 20)` to `(1, 10)`. Find the first transformation that moves one field alone, then apply one permutation to every column. Assert both equal totals and equal collections of records: a coincidentally correct sum can hide a swap. Retest repeated regions and distinct amounts.
+
+For a simpler implementation, sort whole tuples by their region field before converting them into columns. Specify that field as the sort key. Sorting tuples without a key also compares later fields, which can reorder records that have equal regions. The debugging exercise requires those equal-region records to keep their original order.
+
+## Mental model
+
+**Put together what the operation consumes together.** Picture a horizontal stripe across one record or a vertical stripe down one field. Then ask which blocks the stripe touches and how their values can be represented compactly.
+
+This rule is a simplification. Indexes change which records are visited, caches change where the bytes come from, and compression changes their width. Start with the rule, then account for those mechanisms instead of declaring a universal winner.
+
+## How it works underneath
+
+### Chunks, pages, and reconstruction
+
+Take a million sales records and divide them into batches. Give each batch an ID chunk, a region chunk, and an amount chunk. A columnar file can hold all these chunks; column storage does not require one file per column. Smaller units limit a single read or rewrite. Larger units offer more values to compress together but need more temporary memory.
+
+Parquet stores column chunks for successive row groups and records their locations in file metadata at the end. A reader uses that metadata to locate its selected chunks. That is a real example of making the layout navigable without reading every value. [Parquet file format](https://parquet.apache.org/docs/file-format/).
+
+A reader may decompress a whole page to retrieve one amount. For strings of different lengths, it also needs lengths or boundaries to find each string. Missing values need their positions recorded too. A format can store null markers separately from the value bytes. Payload alone is therefore too small a storage budget.
+
+Our west-region plan passes positions `[0, 2]` to the amount reader. It never needs complete order records. This is **late materialization**: delaying the assembly of records from separate columns. A sum may need only one result value. A request for full orders must eventually gather all their requested fields.
+
+An operator can compare a batch of region IDs with 1 in one call. This is **vectorized execution**, which processes batches instead of calling each operation separately for every record. It reduces per-record dispatch overhead and can use processor instructions that handle several values together. Storage and execution remain separate choices: a row-storage engine can produce batches too.
+
+Sometimes decoding can be avoided: with a known dictionary, compare IDs for equality; with RLE, a sum can multiply each value by its count. A dictionary's arbitrary IDs do not necessarily preserve numeric or alphabetical order. These shortcuts require operations compatible with the encoding, rather than a blanket assumption that every value must first expand.
+
+### Writes and consistency still matter
+
+Change the middle value of `[7, 7, 7]` to 2. One run becomes three: `[7]`, `[2]`, `[7]`. A format may need to rewrite the unit containing those runs. **Write amplification** is the ratio of physical bytes written to logical bytes changed. Rewriting 4,096 bytes for one eight-byte change gives 512× at that measured layer; logging and device behavior may add more writes.
+
+One strategy collects recent writes in a small area that can change easily, then compresses a batch. Readers combine that recent data with older compressed data. If a correction replaces an old amount, the reader must count the allowed version once. Counting both versions would inflate the total.
+
+Suppose a correction changes order 103 from region 1, amount 30 to region 2, amount 300. A **transaction** groups changes so they succeed or fail as a unit. A **commit** accepts those changes under the configured **durability** guarantee: which failures they must survive. A **snapshot** defines which record versions a read may observe. Here, the report keeps its pre-correction snapshot, so it must use region 1 with amount 30.
+
+<Figure caption="Column reads must share one consistent version of each record" alt="Reader pins snapshot S while order 103 has region 1 and amount 30. Writer commits region 2 and amount 300. Reader still reads amount 30 under S, then ends the report.">
+
+```mermaid alt="Reader pins snapshot S while order 103 has region 1 and amount 30. Writer commits region 2 and amount 300. Reader still reads amount 30 under S, then ends the report."
+flowchart TB
+  R["1. Report pins S<br/>Reads region 1"] --> W["2. Writer commits<br/>Region 2, amount 300"]
+  W --> A["3. Report still uses S<br/>Reads amount 30"]
+  A --> E["4. Report ends<br/>Releases S"]
+```
+
+<Fragment slot="guide">
+
+**Components:** boxes show report and writer events. **How information moves:** downward arrows mean later in time. **What each step means:** the writer commits between two reads, but both reads use snapshot S. **Why it is drawn this way:** region 1 must pair with amount 30, never the later 300. **Simplification:** this assumes a fixed report snapshot; version lookup and cleanup are hidden.
+
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="snapshot scope">
+The timeline assumes one fixed snapshot for the whole report. Database settings determine whether a snapshot spans one statement or several. A read may also see its own transaction's earlier changes. This diagram is a consistency requirement for the example, not a claim about every database's default behavior.
+
+Keeping arrays aligned solves only record identity. A database must also decide which versions are visible and how committed data survives a crash. Those mechanisms add work to a comparison with concurrent writes, meaning writes that overlap the report in time.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Column storage always reads fewer bytes">
+It can skip unused fields. If the request needs every field, that particular advantage disappears. An effective index can also let a row store visit far fewer records than a competing full scan.
+</Callout>
+
+<Callout type="misconception" title="A column store sorts every column independently">
+Corresponding values must still identify the same record. Our positional model requires one shared permutation. Other representations can use record identifiers, but they must retain a reconstruction mapping.
+</Callout>
+
+<Callout type="misconception" title="Low cardinality guarantees good run-length compression">
+Low cardinality helps dictionaries. Long adjacent runs help RLE. Alternating two values has low cardinality and short runs, as the encoding cell demonstrates.
+</Callout>
+
+<Callout type="misconception" title="Column stores cannot accept updates">
+They can support updates through mechanisms such as mutable buffers and replacement versions. The question is their cost and behavior for your workload, including what happens before background maintenance finishes.
+</Callout>
+
+<Callout type="misconception" title="Compression is encryption">
+Compression changes representation to reduce size; it does not protect confidentiality. Dictionary values can remain plainly readable. Access controls and encryption must cover column files, dictionaries, and metadata too.
+</Callout>
+
+<Callout type="still-confused" title="Mark the cells before counting blocks">
+Draw the four-record table on paper. Circle every region value because the predicate must inspect it. Underline amounts 20 and 30 because they contribute to the answer. Leave IDs unmarked.
+
+Now draw boxes around complete records for a row layout and around separate columns for a column layout. Which boxes contain marks? That is the work the layout exposes. The marks describe logical values; the boxes describe transfer units. Keeping those two drawings separate prevents “two matching values” from becoming “two tiny disk reads.”
+</Callout>
+
+## In practice
+
+Start with a report that finds 10 orders among 1,000 candidates. Its **selectivity**, the fraction that qualifies, is 10 / 1,000, or 1%. It may still scan all 1,000 records to find those 10. Record both counts, then list the needed fields, the frequency of changes, and the allowed delay before reports include changes.
+
+For the west-region report, an index containing region and amount has all the needed field values. This is a **covering index**. An **index-only scan** can obtain those values from the index. It can help a narrow report while the main table remains row-oriented.
+
+<Callout type="deeper" title="PostgreSQL still checks visibility">
+In PostgreSQL 19, a suitable index type and covered fields make an index-only scan possible. The scan must also check which record versions it may see. The **heap** is PostgreSQL's main table storage. A **visibility map** marks heap pages whose records are visible to all transactions. The scan can skip a heap visit when the page's all-visible bit is set. Otherwise, it visits the heap to check visibility. [PostgreSQL index-only scans](https://www.postgresql.org/docs/19/indexes-index-only-scans.html).
+</Callout>
+
+Inspect a real access plan before claiming a layout win. This command uses Python's bundled SQLite in memory; no database server or file is needed. Paste the whole block into a POSIX shell such as Bash or Zsh. [`python3 -`](https://docs.python.org/3.13/using/cmdline.html#interface-options) reads the script between the `PY` markers. `CREATE INDEX` adds a region/amount index; `EXPLAIN QUERY PLAN` describes the chosen access path without timing the query.
+
+```sh title="Inspect a covering index with Python and SQLite"
+python3 - <<'PY'
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+    CREATE TABLE sales (order_id INTEGER PRIMARY KEY, region_id INTEGER, amount INTEGER);
+    INSERT INTO sales VALUES (101, 1, 20), (102, 2, 10), (103, 1, 30), (104, 2, 40);
+""")
+query = "SELECT SUM(amount) FROM sales WHERE region_id = 1"
+print("SQLite:", sqlite3.sqlite_version)
+print("before:", db.execute("EXPLAIN QUERY PLAN " + query).fetchone()[3])
+before = db.execute(query).fetchone()[0]
+db.execute("CREATE INDEX sales_region_amount ON sales(region_id, amount)")
+print("after:", db.execute("EXPLAIN QUERY PLAN " + query).fetchone()[3])
+after = db.execute(query).fetchone()[0]
+assert before == after == 50
+print("totals:", before, after)
+db.close()
+PY
+```
+
+```text title="Plan output, CPython 3.13.1 with SQLite 3.45.3"
+SQLite: 3.45.3
+before: SCAN sales
+after: SEARCH sales USING COVERING INDEX sales_region_amount (region_id=?)
+totals: 50 50
+```
+
+**Execution flow.** `SCAN sales` visits the table; the later `SEARCH` uses the index's region key, with amount available in the same index. The `?` denotes the search constraint in this diagnostic text. The table stayed row-oriented. SQLite's [plan output can change between versions](https://www.sqlite.org/eqp.html#table_and_index_scans); this is an observed plan, not a latency benchmark. The command and APIs were checked against the official documentation and run on the versions above.
+
+For a column-store report, inspect selected columns, groups skipped, bytes read, and CPU time. Record compressed bytes read separately from bytes after decoding. Test both cold and warm caches. Use the same data and check equal results. Run comparable background writes and require the same consistency guarantees. Record the indexes available to each query. Our Python loops cannot predict a production database's query latency.
+
+The runnable byte and pruning cells are tools for checking a hypothesis before a database benchmark. Reproduce the baseline outputs, then change one factor: request all columns, alternate the region IDs, or make every group's range overlap. Predict which saving disappears before running again.
+
+If a reporting copy receives changes every ten minutes, a new order may be absent from it for almost ten minutes, even before transfer time. **Freshness** describes how current the reporting data is. **Ingestion** is loading incoming data; **ingestion latency** is the time until those changes become available to queries. Choose the batch interval to meet that delay budget.
+
+Compression timing is a separate choice. An engine that reads both recent writes and compressed data can expose new records before compression. Larger compressed groups may improve space use, but they do not inherently make reports stale. Measure availability to queries separately from background compression.
+
+Several reports running together compete for the rate at which memory can supply bytes and for processor time to decode them. Writes also need resources to update indexes or compressed data. Measure the report while representative writes run. A fast isolated query does not establish the response time users will see during normal activity.
+
+For security, grant reporting readers only the required fields and protect exported copies as carefully as the source. Pruning a sensitive column for one query is a performance choice, not access control: another query may request it. Dictionaries and summaries can reveal values even when the main data pages are encrypted separately.
+
+**When not to bother:** if the data is small, existing queries meet their targets, and a simple index fixes the slow request, migrating to another storage system may add more operational work than value. Measure the bottleneck before introducing a second copy, a synchronization process, and new failure cases.
+
+## Design perspective
+
+Consider a shop with frequent order corrections and an hourly revenue report. Its order service needs current full records. The report scans dates, regions, and amounts across history. The service reads few records and many fields. The report reads many records and few fields. Each also needs an explicit limit on how old its data may be.
+
+| Design | Benefit | Cost or limitation |
+|---|---|---|
+| Row store with ordinary indexes | Simple record updates and keyed retrieval | Broad scans may bring unused fields |
+| Row store with a covering index | Targeted improvement for a known report | Extra storage and index maintenance |
+| Column store for reporting | Narrow scans and compact repeated values | Small updates and record reconstruction need care |
+| Row source plus column reporting copy | Each workload gets a suitable layout | Synchronization, duplicate storage, and freshness tracking |
+
+<Figure caption="Choose a candidate from the dominant access pattern" alt="If most requests fetch or change a few complete records, start with indexed rows. Otherwise, broad narrow scans suggest columns. For mixed workloads, test a covering index before adding a reporting copy with explicit freshness.">
+
+```mermaid alt="If most requests fetch or change a few complete records, start with indexed rows. Otherwise, broad narrow scans suggest columns. For mixed workloads, test a covering index before adding a reporting copy with explicit freshness."
+flowchart TB
+  A{"Mostly a few<br/>full records?"} -->|yes| R["Indexed<br/>rows"]
+  A -->|no| B{"Mostly broad,<br/>narrow scans?"}
+  B -->|yes| C["Evaluate<br/>columns"]
+  B -->|mixed| I["Test a<br/>covering index"]
+  I -->|too costly| F["Reporting copy<br/>Freshness target"]
+```
+
+<Fragment slot="guide">
+
+**Components:** questions separate record-oriented requests, broad narrow scans, and mixed work. **How information moves:** follow the workload branch, then measure its candidate. **What each step means:** test an index before introducing a second copy. **Why it is drawn this way:** each extra representation adds write and operational costs. **Simplification:** these are starting points, not guarantees. For the indexed-row leaf, revisit [B-tree versus LSM engines](/learn/4-databases/storage-internals/btree-vs-lsm/); for column or mixed-workload leaves, continue to [OLTP, OLAP, and HTAP](/learn/4-databases/storage-internals/oltp-olap-htap/).
+
+</Fragment>
+</Figure>
+
+### A public implementation: SQL Server columnstore
+
+SQL Server 2025 (17.x) uses **column segments**, one column's values within a rowgroup, for compressed storage. Its **deltastore** holds small incoming writes in row form. Queries combine relevant records from both areas. Background work can compress accumulated rows. New records can therefore be queryable before they join the compressed segments. [SQL Server columnstore overview](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/columnstore-indexes-overview?view=sql-server-ver17).
+
+Measure reads while new records arrive and corrections are applied. A scan over old, fully compressed data does not show the cost of combining recent writes with that data. Include both states in the benchmark because an active shop uses both.
+
+For the shop, start with the row store as the source of truth and test an index for the report. Add a column copy if measurements show the report still delays other requests or uses too many resources. State how corrections reach the copy and how the report detects missing changes. A fast answer is not useful if it silently ignores recent corrections.
+
+For example, attach a **watermark** identifying the latest source position whose changes are all applied. Map that position to source time. At 10:00, a watermark of 09:58 meets a five-minute delay limit; 09:52 does not. Track progress even when no orders change, so an idle source is distinguishable from a stalled transfer.
+
+<Callout type="design" title="The review question">
+“Which records and fields does each important request need, and what must readers see while those records change?” Require a byte estimate, an update plan, and a freshness target alongside a measured query time.
+</Callout>
+
+## Exercises
+
+Identify the required fields, implement the estimator, repair alignment and pruning bugs, then defend a storage choice. For coding exercises, use the tests to check correctness before discussing performance.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and compact reference
+
+Ask three separate questions. Which values sit together: a record's fields or a field's values? Which fields does the query inspect and return? How are their values encoded, and is another compression method applied to the bytes? A row group identifies a batch of records; its column chunks hold those records' individual fields.
+
+| Expression or quantity | Meaning and limit |
+|---|---|
+| `N * sum(widths.values())` | Full row payload scanned; excludes headers and indexes |
+| `N * sum(widths[c] for c in needed)` | Required column payload before compression or pruning |
+| `(offset + byte_index) // block_size` | Block containing a particular byte |
+| `zip(a, b, strict=True)` | Pair corresponding entries and reject unequal lengths |
+| Raw bytes / encoded bytes | Space ratio for the defined representation, not speedup |
+
+For an interview, explain why a one-row indexed lookup and a million-row narrow aggregation can favor different layouts. Then give a counterexample to “columns always win”: a tiny keyed lookup needing every field. For compression, explain why two unique labels can yield either two runs or thousands of runs.
+
+The connection to the next optimizer lesson is cost estimation. A planner must reason about candidate rows, required fields, available indexes, and physical work. Your estimate is useful only when its assumptions are visible and its answer agrees with a reference result.
+
+<KeyPoints />
+
+## Go deeper
+
+The format documents specify real byte layouts; the laboratory uses deliberately smaller teaching formats. Read the PostgreSQL reference to challenge blanket claims about row scans, and the SQL Server reference to examine writes alongside compressed reads.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw both layouts for four records and trace a filtered sum without breaking field associations.
+- Calculate a scan-byte estimate and explain separately what pruning and compression can reduce.
+- Choose a layout for a mixed workload and defend its update cost, freshness, and benchmark assumptions.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,692 @@
+---
+id: s6/cqrs-and-event-sourcing/event-sourced-projections
+code: "6.19.06"
+title: "Projections from an event stream"
+description: "Build a query view from events, make retries safe, and plan a rebuild that keeps readers working."
+stage: 6
+module: cqrs-and-event-sourcing
+slug: event-sourced-projections
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: [S6-M02-I044]
+prerequisites: [s6/cqrs-and-event-sourcing/event-store-replay-and-snapshots]
+related: [s6/principles/idempotency-as-design-property]
+usedLater: [s6/cqrs-and-event-sourcing/versioning-events]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [event-sourcing, cqrs, projections, read-models, replay, checkpoints]
+objectives:
+  - "Derive two different query views from the same event history."
+  - "Trace a projection's state and checkpoint through a duplicate delivery and a failure."
+  - "Implement an ordered consumer that commits its view and checkpoint together."
+  - "Plan a replacement projection with catch-up, validation, and a safe reader switch."
+  - "Choose between replay on demand and a stored projection using freshness and cost requirements."
+mastery:
+  recognize:
+    - "Distinguish the event history, projection handler, read model, and checkpoint in a diagram."
+  explain:
+    - "Explain why an accepted write can precede its appearance in a query view."
+  implement:
+    - "Build a projection that ignores duplicate delivery and rejects a missing position in the lab's contiguous stream."
+  debug:
+    - "Identify which partial commit causes a lost update and which causes double counting."
+  design:
+    - "Describe how to rebuild beside a live view and switch readers at a validated boundary."
+  evaluate:
+    - "Justify the storage, write cost, and freshness trade-offs of maintaining an additional projection."
+references:
+  - title: "Event Sourcing pattern"
+    author: Microsoft Azure Architecture Center
+    type: docs
+    url: https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing
+    section: "Solution; Problems and considerations"
+    version: "Living documentation, checked 2026-12-15"
+    why: "Connects query-optimized materialized views to the event history and explains operational trade-offs."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager
+    section: "How to use the connection context manager; Transaction control via the autocommit attribute; set_trace_callback"
+    version: "Python 3.13; examples checked with CPython 3.13.1 and SQLite 3.45.3"
+    why: "Specifies the commit and rollback behavior used to keep projection data and progress together."
+    free: true
+    offline: true
+    license: "PSF License; code examples also available under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "System projections"
+    author: Kurrent
+    type: docs
+    url: https://docs.kurrent.io/server/v26.2/features/projections/system#by-event-type
+    section: "By event type"
+    version: "KurrentDB 26.2 documentation"
+    why: "Shows a real projection that groups existing events by type and explains the newer index alternative."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Isolation In SQLite"
+    author: SQLite
+    type: docs
+    url: https://www.sqlite.org/isolation.html
+    section: "Isolation Between Database Connections; Isolation And Concurrency"
+    version: "Living documentation, checked 2026-12-15; lab uses SQLite 3.45.3"
+    why: "Explains why another connection cannot see a half-finished projection transaction under SQLite's default isolation."
+    free: true
+    offline: true
+    license: "Public domain (SQLite code and documentation)"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "The mypy command line"
+    author: mypy contributors
+    type: docs
+    url: https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict
+    section: "Specifying what to type check; --strict"
+    version: "mypy 2.4.1; stable documentation checked 2026-12-15"
+    why: "Documents the local strict type-check command and why its checks depend on the mypy version."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A shop records a payment, but its sales dashboard still shows the old total. A background program restarts and counts the payment twice. The payment history can be correct while the dashboard is wrong. The program that builds the dashboard needs rules for retries and failures.
+
+## Where it fits
+
+[The event store, replaying events and snapshots](/learn/6-design/cqrs-and-event-sourcing/event-store-replay-and-snapshots/) explains how to save history and reconstruct state. Here we use that history to answer questions such as "How much did customer A pay?" A **command** requests a change; a **query** asks for an answer. **CQRS**, or Command Query Responsibility Segregation, separates their models and handling.
+
+Next, [versioning events](/learn/6-design/cqrs-and-event-sourcing/versioning-events/) covers changing event formats while keeping old records readable. A program reading old receipts still needs to understand their fields. Changing the dashboard does not change those receipts.
+
+<Figure caption="From retained history to compatible readers" alt="Event storage and replay lead to query projections, which then need compatibility with older event formats.">
+
+```mermaid alt="Learning path from event storage through projections to event versioning."
+flowchart TB
+  H["Store and replay history"] --> P["Build query projections"]
+  P --> V["Keep old events readable"]
+```
+
+<Fragment slot="guide">
+**Components:** earlier, current, and next lesson. **How information moves:** downward through prerequisites. **What each step means:** retain facts, derive answers, preserve compatibility. **Why it is drawn this way:** the answer depends on readable history. **Simplification:** these are learning steps, not runtime services.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine numbered receipts in a binder. One clerk totals the money received; another groups it by customer. The binder is the history, each clerk follows a calculation rule, and each summary sheet answers a different question.
+
+A bookmark records the last receipt included in a sheet. If the clerk updates the total but forgets the bookmark, tomorrow's work adds the same receipt again. If the clerk moves the bookmark first, a spilled coffee can leave a receipt permanently absent from the total.
+
+Here is the calculation without recovery machinery. Positive amounts represent recorded payments; negative amounts represent recorded refunds. All amounts use integer cents in one currency, avoiding floating-point rounding. This shop's simplified "net sales" dashboard measures net money received.
+
+```python run title="A summary from three receipts"
+changes: list[int] = [1200, 800, -200]
+total = 0
+for cents in changes:
+    total += cents
+print("net cents:", total)
+```
+
+```output
+net cents: 1800
+```
+
+The summary discards detail deliberately. A total of 1800 cannot tell you whether there were two payments or twenty. Keep the receipts if you want to ask new questions later.
+
+## Core explanation
+
+### History, rule, and stored answer
+
+"Customer A paid 1200 cents" is an **event**: a record of something that already happened. An **event stream** is an ordered sequence of these records. An **event store** saves them. With **event sourcing**, that history is the source of truth used to reconstruct application state.
+
+For net sales, add each signed amount. For a customer statement, group amounts by customer. Each calculation is a **projection**: it turns events into an answer for a particular purpose. Both can read the same receipts.
+
+The **projection handler** is the code that applies the calculation. The **read model** is the result queries read. A **materialized view** stores that result ahead of time instead of recalculating it for every request. Our totals table is one example. [Microsoft's pattern guide](https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing) describes these views beside the event store.
+
+<Callout type="deeper" title="Names for a stored answer">
+People use "projection" for both the calculation and its result. This lesson calls them the handler and the read model to keep them distinct. A materialized view can be an ordinary table maintained by application code; it need not use a database feature named `MATERIALIZED VIEW`.
+</Callout>
+
+Adding the next receipt to yesterday's total is an **incremental projection**. Starting from zero and reading the receipts again is a **replay**. Both follow the same rule: take the current answer and apply the next event. Repeating that accumulation is called a **fold**.
+
+### Make progress a promise
+
+Suppose the total includes receipts 1 and 2. Store the number 2 beside it. That bookmark is a **checkpoint**: it records how far processing has succeeded. An event's **position** identifies its place in this ordered input. Checkpoint 2 promises that every event through position 2 has been considered. This complete beginning of the history is its **processed prefix**.
+
+> The committed view must equal a replay from its initial state through its committed checkpoint.
+
+A **worker**, also called a consumer, is a program that reads events and runs the handler. A shipping event might leave sales unchanged. That deliberate no-change operation is a **no-op**, but the worker still advances its checkpoint past it.
+
+Use this process for one ordered input:
+
+1. Read the next event after the stored checkpoint.
+2. Apply its rule to the view, or deliberately leave the view unchanged for a known irrelevant event.
+3. **Commit**, or save, the view change and checkpoint in one **transaction**. This group of database changes succeeds together or **rolls back**, undoing its changes on failure. That all-or-nothing property is **atomicity**.
+4. If a delivery service needs confirmation, send an **acknowledgment**, a message confirming successful processing, after that commit.
+
+The worker commits receipt 1, but its acknowledgment gets lost. The delivery service sends receipt 1 again. **At-least-once delivery** guarantees delivery at least once and permits these repeats. An **idempotent consumer** makes repeated delivery of the same event have the same effect as one delivery. Adding 1200 twice changes the answer. Recognizing that receipt 1 was already applied prevents the second addition. Recognizing and suppressing repeats is **deduplication**.
+
+| Goal | Wrong approach | Correct approach under the stated contract |
+|---|---|---|
+| Resume safely | Save progress before updating data | Commit data and progress together |
+| Survive redelivery | Add every received amount | Skip already committed positions in an ordered stream |
+| Rebuild a total | Replay into the existing total | Start a new view with its own checkpoint |
+| Ignore shipping events | Forget to advance past them | Record successful consideration without changing sales |
+
+### Ordering and freshness are separate concerns
+
+Two customers' streams can both have position 7. Processing one through 7 says nothing about the other. A **partition** is an independently ordered part of an input. Track a separate checkpoint for each partition. A position describes source order, not the time shown on a clock.
+
+The lab has one worker and consecutive positions starting at 1. Retries keep the original position and payload, meaning the event's data. The worker rejects a missing position before updating either field. These rules make skipping already processed positions safe.
+
+The shop accepts a payment while the dashboard still shows yesterday's total. The worker runs **asynchronously**: the write does not wait for it to finish. **Projection lag** is how far the view trails its source. **Eventual consistency** means the view catches up if updates stop and processing continues successfully.
+
+<Callout type="deeper" title="Source ordering contracts">
+Real stores can leave numeric gaps or return an opaque token, a marker you pass back without interpreting it. Follow the store's documented resume rule instead of adding 1. Stable positions must identify the same unchanged events across retries. A checkpoint cannot detect a changed payload at an old position. Eventual consistency also gives no deadline for catching up and does not repair a broken handler.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="Containers and their data ownership" alt="A client sends commands to a write service and queries to a query service. The write service appends to an event store; a worker consumes it and updates a separate read database.">
+
+```mermaid alt="Container view with separate command, projection, and query responsibilities."
+flowchart TB
+  C["Client"] -->|command| W("Write service")
+  W -->|append facts| E[(Event store)]
+  E -.->|ordered events| P("Projection worker")
+  P -->|commit view and checkpoint| R[(Read database)]
+  C -->|query| Q("Query service")
+  Q -->|read stored answer| R
+```
+
+<Fragment slot="guide">
+**Components:** services own behavior; cylinders store facts or answers. **How information moves:** commands append history, then the worker updates the read database. **What each step means:** accepting a fact and publishing its answer are separate commits. **Why it is drawn this way:** the dotted delivery arrow exposes the asynchronous boundary. **Simplification:** these roles can share one application; CQRS does not require separate deployed services.
+</Fragment>
+</Figure>
+
+<Figure caption="Numbered request flow and the freshness gap" alt="A 500-cent payment is committed at position 3. A query still sees 2000 cents at checkpoint 2 until the worker commits 2500 cents at checkpoint 3.">
+
+```mermaid alt="Vertical timeline showing an accepted payment, an early stale read, and a later updated read."
+flowchart TB
+  A["1. Client pays 500 cents"] --> B["2. Store commits event 3"]
+  B --> C["3. Write accepted at 3"]
+  C --> D["4. Early query: 2000 cents<br/>checkpoint 2"]
+  D --> E["5. Worker receives event 3"]
+  E --> F["6. Commit 2500 cents<br/>and checkpoint 3"]
+  F --> G["7. Later query: 2500 cents<br/>checkpoint 3"]
+```
+
+<Fragment slot="guide">
+**Components:** numbered observations in one possible timeline. **How information moves:** down in time. **What each step means:** steps 3–4 show an accepted payment missing from the view; step 6 closes that gap. **Why it is drawn this way:** both the amount and checkpoint make freshness observable. **Simplification:** the early query does not trigger or block delivery; another schedule could process the event before that query.
+</Fragment>
+</Figure>
+
+<Figure caption="One worker's committed state after each delivery" alt="A stepper tracks a net-sales total and checkpoint through payment, duplicate, refund, failure, and successful retry." download={false}>
+Predict both columns before pressing Next. This separate trace starts with an empty view.
+<Stepper title="Predict the total and bookmark">
+<Step title="Start empty">
+
+| Net cents | Checkpoint |
+|---|---|
+| 0 | 0 |
+
+No input has been processed. Position 1 is next.
+</Step>
+<Step title="Commit payment 1">
+
+| Net cents | Checkpoint |
+|---|---|
+| 1200 | 1 |
+
+The payment adds 1200 and both fields commit together.
+</Step>
+<Step title="Receive payment 1 again">
+
+| Net cents | Checkpoint |
+|---|---|
+| 1200 | 1 |
+
+Position 1 is already included. The consumer changes neither field.
+</Step>
+<Step title="Commit refund 2">
+
+| Net cents | Checkpoint |
+|---|---|
+| 1000 | 2 |
+
+The refund subtracts 200 and advances the checkpoint.
+</Step>
+<Step title="Fail while processing payment 3">
+
+| Net cents | Checkpoint |
+|---|---|
+| 1000 | 2 |
+
+A transaction failure rolls back both changes. Position 3 remains eligible for retry.
+</Step>
+<Step title="Retry payment 3">
+
+| Net cents | Checkpoint |
+|---|---|
+| 1500 | 3 |
+
+The retried payment adds 500 once. Both fields commit together.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components:** the stored answer and its bookmark. **How information moves:** one delivery per step. **What each step means:** apply, skip, or roll back before retrying. **Why it is drawn this way:** compare both columns to detect partial progress. **Simplification:** only committed states are shown, for one worker and input.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were checked with **CPython 3.13.1 / SQLite 3.45.3** and with the site's **Pyodide runtime, CPython 3.14.2 / SQLite 3.39.0**, executed in Node without a browser. Examples and exercise solutions pass **mypy 2.4.1 `--strict`**. Each cell runs independently with the standard library; database cells require Python 3.12+ for `autocommit=False`. The write side already decided whether each payment or refund was allowed.
+
+### Minimal: one history, two views
+
+The receipts now identify their customers. A refund appears as a negative amount, while the history itself remains unchanged.
+
+```python run title="Two questions from one history"
+events: list[tuple[str, int]] = [
+    ("A", 1200), ("B", 800), ("A", -200)
+]
+by_customer: dict[str, int] = {}
+total = 0
+for customer, cents in events:
+    total += cents
+    by_customer[customer] = by_customer.get(customer, 0) + cents
+print("net cents:", total)
+print("customer A:", by_customer["A"])
+print("customer B:", by_customer["B"])
+```
+
+```output
+net cents: 1800
+customer A: 1000
+customer B: 800
+```
+
+**Execution flow.** Each event updates two different answers. A single total loses customer detail, so you cannot construct the customer view from that total alone. You can reconstruct either view from the events.
+
+### Intermediate: recognize a repeated position
+
+This in-memory model exposes the ordering rule. It returns new state so a rejected gap leaves the caller's state untouched. It does not survive a process restart.
+
+```python run title="An ordered, duplicate-safe transition"
+def advance(
+    state: tuple[int, int], position: int, cents: int
+) -> tuple[int, int]:
+    total, checkpoint = state
+    if position <= checkpoint:
+        return state
+    if position != checkpoint + 1:
+        raise ValueError("missing earlier event")
+    return total + cents, position
+
+state = (0, 0)
+# Position 3 is a known shipping event, represented by a zero change.
+for position, cents in [(1, 1200), (1, 1200), (2, -200), (3, 0)]:
+    state = advance(state, position, cents)
+    print(state)
+try:
+    advance(state, 5, 500)
+except ValueError as error:
+    print(error)
+print("unchanged:", state)
+```
+
+```output
+(1200, 1)
+(1200, 1)
+(1000, 2)
+(1000, 3)
+missing earlier event
+unchanged: (1000, 3)
+```
+
+**Common mistake.** Replacing the gap check with `max(checkpoint, position)` can hide missing events. A position is a claim about a complete processed prefix, not merely the largest number seen.
+
+### Advanced: commit data and progress together
+
+Two tables hold the total and the checkpoint. We deliberately raise an exception between their updates. The `with connection:` block commits when it finishes successfully and rolls back when an exception escapes it. `autocommit=False` keeps a transaction open, as described in the [Python 3.13 documentation](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager).
+
+```python run title="Atomic projection updates"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+with db:
+    db.execute("CREATE TABLE totals (id INTEGER PRIMARY KEY, cents INTEGER)")
+    db.execute("CREATE TABLE progress (id INTEGER PRIMARY KEY, position INTEGER)")
+    db.execute("INSERT INTO totals VALUES (1, 0)")
+    db.execute("INSERT INTO progress VALUES (1, 0)")
+
+def read_state(connection: sqlite3.Connection) -> tuple[int, int]:
+    row = connection.execute(
+        "SELECT cents, position FROM totals JOIN progress USING (id) WHERE id = 1"
+    ).fetchone()
+    assert row is not None
+    return int(row[0]), int(row[1])
+
+def apply_event(
+    connection: sqlite3.Connection,
+    position: int,
+    cents: int,
+    fail: bool = False,
+) -> bool:
+    with connection:
+        _, checkpoint = read_state(connection)
+        if position <= checkpoint:
+            return False
+        if position != checkpoint + 1:
+            raise ValueError("missing earlier event")
+        connection.execute(
+            "UPDATE totals SET cents = cents + ? WHERE id = 1", (cents,)
+        )
+        if fail:
+            raise RuntimeError("simulated failure")
+        connection.execute(
+            "UPDATE progress SET position = ? WHERE id = 1", (position,)
+        )
+    return True
+
+print("applied:", apply_event(db, 1, 1200))
+try:
+    apply_event(db, 2, -200, fail=True)
+except RuntimeError:
+    print("after failure:", read_state(db))
+print("retry:", apply_event(db, 2, -200))
+print("redelivery:", apply_event(db, 2, -200))
+print("final:", read_state(db))
+db.close()
+```
+
+```output
+applied: True
+after failure: (1200, 1)
+retry: True
+redelivery: False
+final: (1000, 2)
+```
+
+**Execution flow.** After failure, the total is still 1200 and progress is still 1. Retrying subtracts 200 once. Redelivery changes neither value. `close()` releases the connection; `with connection:` does not close it.
+
+<Callout type="deeper" title="Rollback is not durability">
+The database lives in memory, so closing it loses its data. This example tests rollback after a Python exception. It does not test recovery after a machine failure. **Durability** means committed data survives the failures the storage system promises to handle. A deployment needs persistent storage for both tables and an appropriate durability configuration. Give this handler its own connection: its transaction also commits or rolls back any other pending work on that connection.
+</Callout>
+
+**Debugging procedure.** A reported total of 800 at checkpoint 2 disagrees with replay's 1000: the refund was probably counted twice. A total of 1200 at checkpoint 1 is internally correct but lagging. Diagnose by (1) reading data and progress together, (2) replaying that prefix, (3) comparing against the source head, and (4) injecting a failure, retry, and redelivery. The cell above demonstrates step 4; the recovery exercise tests both commit orders.
+
+<Callout type="deeper" title="Alternative: an event-ID ledger">
+For unordered delivery, record each processed event's ID, its stable identifier, with the view change in one transaction. A database uniqueness constraint prevents recording the same ID twice. This prevents repeated effects. It does not restore order: a handler that depends on earlier events must wait for them before applying later ones.
+</Callout>
+
+### Real world: build beside the live view
+
+A dashboard gains a per-customer breakdown. Its new projection needs old receipts too. We capture position 2 as a **high-water mark**, a boundary for the first replay pass. Each pass handles a **batch**, a group of events. A refund arrives after the first pass. The replacement must process it before **cutover**, the switch of readers to the new view.
+
+```python run title="Rebuild, catch up, validate, switch"
+events: list[tuple[int, str, int]] = [
+    (1, "A", 1200), (2, "B", 800)
+]
+boundary = events[-1][0]
+live_total = sum(cents for _, _, cents in events)
+replacement: dict[str, int] = {}
+
+def project_batch(
+    view: dict[str, int],
+    checkpoint: int,
+    batch: list[tuple[int, str, int]],
+) -> int:
+    for position, customer, cents in batch:
+        if position != checkpoint + 1:
+            raise ValueError("missing earlier event")
+        view[customer] = view.get(customer, 0) + cents
+        checkpoint = position
+    return checkpoint
+
+checkpoint = project_batch(replacement, 0, events[:boundary])
+print("rebuild", checkpoint, replacement)
+
+# A new refund arrives while readers still use the old total.
+events.append((3, "A", -200))
+live_total += events[-1][2]
+print("live total:", live_total)
+
+validation_boundary = events[-1][0]
+checkpoint = project_batch(
+    replacement, checkpoint, events[boundary:validation_boundary]
+)
+print("catch up", checkpoint, replacement)
+
+assert checkpoint == validation_boundary
+assert sum(replacement.values()) == live_total
+# Hand-calculated customer answers catch a grouping error too.
+assert replacement == {"A": 1000, "B": 800}
+active_view = replacement
+print("reader sees:", active_view)
+```
+
+```output
+rebuild 2 {'A': 1200, 'B': 800}
+live total: 1800
+catch up 3 {'A': 1000, 'B': 800}
+reader sees: {'A': 1000, 'B': 800}
+```
+
+**Execution flow.** Readers keep using the old total while the replacement processes the refund. Both checks use history through position 3. Equal grand totals can hide money assigned to the wrong customer, so we check customer answers too.
+
+<Callout type="deeper" title="The rebuild model's limits">
+This fixed list supplies each event once, with consecutive positions, so slices suffice. The dictionary has no durable transaction; a failed batch requires discarding and rebuilding it. A deployed worker needs the preceding cell's retry protection. Assigning `active_view` models one process's reader switch; production routing must also keep consuming events after this boundary.
+</Callout>
+
+## Mental model
+
+**A projection is a replaceable answer plus a bookmark into the facts.** Replacing an answer is safe only when you can reproduce all its inputs and processing rules.
+
+<Callout type="deeper" title="The bookmark's limits">
+This picture is a simplification. Several partitions need several bookmarks. A view might also store an intermediate answer for each customer. Rebuilding requires the original inputs: if old receipts omit the customer, replay cannot invent that field.
+</Callout>
+
+## How it works underneath
+
+While the worker updates the total, another connection must not see the new total with the old checkpoint. **Isolation** controls which changes other transactions can see. [SQLite's default isolation](https://www.sqlite.org/isolation.html) hides uncommitted changes from separate connections. Fetch the view and checkpoint together, as `read_state()` does. When polling for progress, end each read transaction; a long-lived snapshot may keep returning an old answer despite newer commits.
+
+Saving progress in a separate file breaks the shared transaction. Updating the database successfully does not prove that the file was saved.
+
+Python's [`set_trace_callback`](https://docs.python.org/3.13/library/sqlite3.html#sqlite3.Connection.set_trace_callback) exposes executed SQL, including transaction control. This complete probe shows what happens below `with db:` when a failure escapes it.
+
+```python title="Trace the transaction boundary"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+with db:
+    db.execute("CREATE TABLE totals (cents INTEGER)")
+    db.execute("INSERT INTO totals VALUES (1200)")
+db.set_trace_callback(print)
+try:
+    with db:
+        db.execute("UPDATE totals SET cents = cents - 200")
+        raise RuntimeError("fail before progress is saved")
+except RuntimeError:
+    pass
+db.set_trace_callback(None)
+print("saved:", db.execute("SELECT cents FROM totals").fetchone())
+db.close()
+```
+
+```text title="Trace output, CPython 3.13.1 / SQLite 3.45.3"
+UPDATE totals SET cents = cents - 200
+ROLLBACK
+BEGIN
+saved: (1200,)
+```
+
+**Execution flow.** The subtraction is undone; `BEGIN` opens the next transaction because `autocommit=False`. Trace spelling can vary with Python/SQLite versions; verify the saved value, not just the printed statements. Tracing may expose bound values, so use synthetic data.
+
+| Failure point | Committed state | Recovery |
+|---|---|---|
+| Before commit | Old view and old checkpoint | Retry the event |
+| After commit, before acknowledgment | New view and new checkpoint | Redelivery finds the event already applied |
+| Between two independent commits | Only one may be new | Lost update or double count is possible |
+
+<Callout type="deeper" title="Two workers, one checkpoint">
+Two workers can read checkpoint 1 and both decide to process event 2. Use one worker per input, or coordinate database writes so only one succeeds and the other retries. SQLite serializes writers; upgrading an overlapping read transaction to a write can fail. The lab has one worker and does not implement these conflict retries. A transaction alone does not assign ownership of an input.
+</Callout>
+
+Suppose a payment used yesterday's exchange rate. Looking up today's rate during replay changes its value. Record the original rate or keep an unchanged historical reference. A **deterministic** handler produces the same result from the same starting state and inputs. Keep external actions, such as charging a card or sending an email, outside the rebuild so replay does not repeat them.
+
+The dictionary visits each of `n` events once and stores one total for each of `k` customers. Its expected rebuild time is O(n), meaning work grows with the event count. View space is O(k), growing with the customer count. Each additional projection saves query work but adds updates, storage, and recovery work.
+
+<Callout type="deeper" title="What the cost estimate counts">
+This estimate assumes bounded customer-key and amount sizes and ordinary dictionary hashing. A dictionary update has expected amortized O(1) cost: averaged over many updates, work per update stays roughly constant. A stored database view adds index maintenance, disk writes, and transaction costs. The O(k) count covers the view, not the retained event history.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="The dashboard is the source of truth now">
+The view is derived. Fixing a wrong total only in the view leaves history unchanged, so replay can undo that repair. Correct the handler or record the appropriate corrective fact, depending on the cause.
+</Callout>
+
+<Callout type="misconception" title="Saving a checkpoint makes any consumer safe">
+Progress must agree with the committed view. A checkpoint saved too early loses work; one saved too late permits repeated work unless another durable deduplication mechanism protects it.
+</Callout>
+
+<Callout type="misconception" title="Duplicates are the same problem as ordering">
+Ignoring an already processed event prevents repeated effects. It does not stop a late `OrderPacked` event from overwriting an already projected `OrderShipped` status. Addition tolerates reordering; overwriting a status does not. These are accepted facts: validating new commands remains the write side's job.
+</Callout>
+
+<Callout type="misconception" title="A successful payment means every query sees it">
+The event store and read database commit at different times. Return the write's source position so the query can wait for the relevant view to reach it. Read the answer and progress together from that view. If the wait times out, show "still processing" instead of pretending the write failed.
+</Callout>
+
+<Callout type="misconception" title="A projection is just a snapshot">
+A snapshot accelerates restoring a particular state from a saved point in history. A query projection shapes information for a reader, possibly across many entities. Their purposes differ even though both can store derived state.
+</Callout>
+
+<Callout type="still-confused" title="Check the prefix on paper">
+Write amounts 1200, 800, and -200 at positions 1, 2, and 3. Checkpoint 2 means circle the first two: their sum is 2000. Advancing to 3 while leaving 2000 is wrong; the expected sum is 1800. Changing to 1800 while retaining checkpoint 2 is also wrong. A known no-op is different: its checkpoint advances while the correct total stays unchanged.
+</Callout>
+
+## In practice
+
+Give each projection a name and version, such as `sales_by_customer_v2`. Its tables and checkpoint belong to that version. If the source is at position 100 and this worker is at 97, three events remain under the lab's consecutive-position rule. Also track the worker's processing rate and the age of pending work. For opaque positions, use the source's lag measurements instead of subtraction.
+
+If event 98 fails, leave the checkpoint at 97 and report the event's ID and error. An unfamiliar event must stop processing until its relevance is established; only known irrelevant events are safe no-ops. Keep sensitive event data out of diagnostic logs.
+
+For a local regression check, save the **Atomic projection updates** cell as `projection_lab.py` in your working folder. With Python and mypy installed, use the documented [script invocation](https://docs.python.org/3.13/using/cmdline.html#interface-options) and [strict checks](https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict). These commands were run with CPython 3.13.1 and mypy 2.4.1:
+
+```sh title="Run and type-check the failure probe"
+python3 projection_lab.py
+mypy --strict projection_lab.py
+```
+
+The first command must reproduce the five output lines above. The second checks annotations and reports no issues; it cannot establish recovery correctness. Keep the failure, retry, and redelivery checks in automated tests.
+
+Rebuild with these steps:
+
+1. Keep v1 serving reads. Create empty v2 tables with checkpoint 0.
+2. Capture a source boundary and replay through it into v2.
+3. Resume from that boundary using the source's resume rule. Retain events arriving during replay so none fall into a gap.
+4. Compare both views at one source boundary. Check shared totals and customer histories; verify new fields independently from source facts.
+5. Switch query routing to v2 and keep its worker running.
+6. Keep v1 updated during a **rollback window**, the period when you may switch readers back.
+
+<Callout type="deeper" title="Validating a moving view">
+Reading v1 at position 100 and v2 at 97 cannot establish agreement. Capture consistent copies of both views at the same boundary, or briefly stop their workers there while reads remain available. Coordinate the routing switch so each query uses one version's data and progress. Keeping v1's data without its worker is insufficient for rollback: it becomes stale.
+</Callout>
+
+Limit the rebuild's processing rate so live workers still get resources, but leave enough capacity to catch up: processing must exceed sustained arrivals to shrink the **backlog**, the events still waiting to be processed. Committing a batch in one transaction reduces commit overhead but increases replay after failure. Where the database supports table-level permissions, restrict workers to their views; SQLite deployments instead rely on file access and application boundaries. Check reader permissions too: one table may collect sensitive facts from many records.
+
+A tiny history queried once a day may be cheap enough to replay each time. Measure before adding a persistent projection. A stock-reservation decision needs the write side's current state and concurrency checks. A lagging availability dashboard cannot safely approve it alone.
+
+## Design perspective
+
+| Approach | Benefit | Cost or limitation |
+|---|---|---|
+| Replay per query | No maintained read database | Repeated work grows with history |
+| Update a view within the write transaction | Immediate view visibility at commit | Requires a shared transaction boundary and adds write latency |
+| Asynchronous stored projection | Tailored queries and independent processing | Lag, recovery, storage, and worker operations |
+
+<Figure caption="Choose the simplest view that meets the requirement" alt="A decision flow chooses replay when affordable, otherwise checks whether a shared write transaction is practical, then considers an asynchronous projection and its freshness contract.">
+
+```mermaid alt="Decision flow balancing replay cost, transaction scope, and asynchronous freshness."
+flowchart TB
+  A{"Replay affordable per query?"} -->|yes| B["Replay on demand"]
+  A -->|no| C{"Immediate visibility required?"}
+  C -->|no| D["Asynchronous projection"]
+  C -->|yes| E{"Shared transaction practical?"}
+  E -->|yes| F["Update within write transaction"]
+  E -->|no| G["Wait for a source position<br/>or redesign the requirement"]
+```
+
+<Fragment slot="guide">
+**Components:** requirement questions and implementation choices. **How information moves:** follow yes/no edges downward. **What each step means:** check cost, then freshness, then transaction scope. **Why it is drawn this way:** waiting adds latency and can time out; it does not guarantee immediate availability. **Simplification:** the tree assumes retained events and a reproducible handler.
+</Fragment>
+</Figure>
+
+For the leaves, revisit [replay and snapshots](/learn/6-design/cqrs-and-event-sourcing/event-store-replay-and-snapshots/), [command and query models](/learn/6-design/cqrs-and-event-sourcing/command-and-query-models/) for shared transactions, or [read models and projections](/learn/6-design/cqrs-and-event-sourcing/read-models-and-projections/) for asynchronous views and freshness waits.
+
+**Public-system case study.** When enabled, KurrentDB's `$by_event_type` projection creates a link in `$et-PaymentProcessed` for each `PaymentProcessed` event. A link points back to an event in its original stream. This gives readers a view organized by event type. The [26.2 documentation](https://docs.kurrent.io/server/v26.2/features/projections/system#by-event-type) recommends the built-in event-type secondary index for new workloads. This extra lookup structure, available since 25.1, avoids creating and storing those links. Compare an existing index with a custom projection before adding another worker. This is a documentation-verified example; no KurrentDB server was run for this lesson.
+
+**Architectural consequence.** Each additional view has an owner, a freshness promise, and a recovery path. Separating reads from writes helps only if those responsibilities remain explicit.
+
+<Callout type="design" title="The review question">
+"After a failure at any instruction, what proves that this answer includes every required event through its advertised position, exactly once in effect?"
+</Callout>
+
+## Exercises
+
+Trace the bookmark, implement grouping, repair ordering and atomic recovery, then assess whether a live rebuild can catch up.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+The vocabulary separates four things: the **event stream** holds facts, the **handler** applies rules, the **read model** answers queries, and the **checkpoint** identifies the processed prefix.
+
+| Operation | Meaning in this lab |
+|---|---|
+| `total + cents` | Apply one recorded signed change |
+| `position <= checkpoint` | Already processed under the ordered-prefix contract |
+| `with connection:` | Commit or roll back an open SQLite transaction |
+| `autocommit=False` | Explicit Python transaction control |
+| `?` in SQL | Bind a value separately from SQL text |
+
+Keep replay deterministic, keep progress with the data, and distinguish an intentional no-op from an unknown event. Test both a failure before commit and redelivery after commit.
+
+**Interview checks.** Why can a correct event store coexist with a wrong dashboard? The projection has independent processing state. Why is deduplication insufficient for unordered status changes? It removes repeats without supplying missing ordering. What makes a projection rebuildable? Retained inputs, compatible rules, and a known starting state.
+
+This applies [idempotency as a design property](/learn/6-design/principles/idempotency-as-design-property/) to a complete consumer operation. [Versioning events](/learn/6-design/cqrs-and-event-sourcing/versioning-events/) next examines compatibility between old facts and new readers.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Build two views from one history and explain which information each view discards.
+- Trace a failed transaction, retry, and duplicate while keeping data and checkpoint aligned.
+- Plan a rebuild with a shared validation boundary and an explicit freshness promise.
+
+</Checkpoint>
+
+<MasteryChecklist />

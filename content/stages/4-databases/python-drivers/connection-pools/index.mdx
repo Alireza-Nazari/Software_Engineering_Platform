@@ -1,0 +1,696 @@
+---
+id: s4/python-drivers/connection-pools
+code: "4.16.06"
+title: "Connection pools in Python applications"
+description: "Borrow and return database connections safely, distinguish pool waits from query timeouts, and size pools across application processes."
+stage: 4
+module: python-drivers
+slug: connection-pools
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.1.0"
+updated: 2026-12-15
+syllabusItems: [S4-M03-I008]
+prerequisites: [s4/python-drivers/asyncpg]
+related:
+  - s4/python-drivers/psycopg
+  - s4/python-drivers/transactions-in-drivers
+  - s4/locking/long-transactions
+usedLater: [s4/sqlalchemy-core/engine-connection-text]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [python, postgresql, psycopg, asyncpg, pooling, resource-lifetime]
+objectives:
+  - "Trace a connection from checkout through transaction completion and return."
+  - "Use Psycopg and asyncpg pool contexts without leaking connections on errors."
+  - "Distinguish acquisition, connection, and statement timeouts."
+  - "Calculate a connection budget across replicas, worker processes, and deployment overlap."
+  - "Diagnose pool exhaustion from waiting, borrowing, and database activity measurements."
+mastery:
+  recognize:
+    - "Identify which context owns the pool, the borrowed connection, and the transaction in both driver examples."
+  explain:
+    - "Explain why returning a connection usually keeps its server session alive."
+  implement:
+    - "Write a bounded pool lifecycle with cleanup on both successful and failing operations."
+  debug:
+    - "Repair a missing release and demonstrate that a subsequent borrower succeeds after an exception."
+  design:
+    - "Choose a per-process pool maximum that fits the database budget during deployment overlap."
+  evaluate:
+    - "Use wait time, checkout duration, and query activity to decide whether to shorten work or change pool size."
+references:
+  - title: "Connection pools"
+    author: Psycopg contributors
+    type: docs
+    url: https://www.psycopg.org/psycopg3/docs/advanced/pool.html
+    section: "Basic connection pool usage; connection lifecycle; pool statistics"
+    version: "Living Psycopg 3 docs; examples target psycopg 3.2.13 and psycopg_pool 3.2.8"
+    why: "Explains pool ownership, transaction completion on context exit, and diagnostic statistics."
+    free: true
+    offline: true
+    license: LGPL-3.0-only
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "psycopg_pool — Connection pool implementations"
+    author: Psycopg contributors
+    type: docs
+    url: https://www.psycopg.org/psycopg3/docs/api/pool.html
+    section: "ConnectionPool; connection(); wait(); PoolTimeout; TooManyRequests"
+    version: "Living API docs; only features present in psycopg_pool 3.2.8 are used"
+    why: "Defines size limits, queue bounds, timeout arguments, and reset callbacks."
+    free: true
+    offline: true
+    license: LGPL-3.0-only
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "asyncpg API Reference"
+    author: MagicStack
+    type: docs
+    url: https://magicstack.github.io/asyncpg/current/api/index.html#connection-pools
+    section: "Connection pools; Pool.acquire; Pool.close; Connection.transaction"
+    version: "Living docs include 0.32.0 changes; examples use 0.31.0 and the pinned source below"
+    why: "Documents acquisition contexts, explicit transactions, and shutdown behavior."
+    free: true
+    offline: true
+    license: Apache-2.0
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "asyncpg pool implementation, v0.31.0"
+    author: MagicStack
+    type: repo
+    url: https://github.com/MagicStack/asyncpg/blob/v0.31.0/asyncpg/pool.py
+    section: "Pool._initialize; Pool.release; create_pool"
+    version: "asyncpg 0.31.0"
+    why: "Pins the initial-size and cancellation-safe release behavior when the current documentation changes."
+    free: true
+    offline: true
+    license: Apache-2.0
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Connections and Authentication"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/16/runtime-config-connection.html#GUC-MAX-CONNECTIONS
+    section: "20.3.1 Connection Settings: max_connections and reserved connection slots"
+    version: "PostgreSQL 16"
+    why: "Explains the server-wide connection ceiling and why applications must leave reserved capacity."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+{/* Verification 2026-12-15: CPython 3.13.1 reproduced all four runnable-cell
+outputs, the code-reading and quiz answers, package versions, and get_stats output.
+The course harness passed all 11 solution tests; the two starters failed 3/5 and
+6/6 tests. Eight clean Python sources, including both database demos and exercise
+solutions with tests, passed mypy 2.4.1 --strict using asyncpg-stubs 0.31.1.
+All 10 distinct external URLs and named anchors were retrieved successfully.
+Driver snippets match the supplied files. PostgreSQL 16.14 initdb failed on a
+56-byte shared-memory allocation; the database demos remain integration-unverified.
+No site build, server, preview, or browser was used; visual layout is unverified. */}
+
+## Why this matters
+
+A checkout service opens a database connection for every order lookup, then closes it after one query. A burst of orders repeats that setup and can fill the database's connection limit. A **connection pool** keeps connections ready for reuse and limits how many it opens. If callers forget to return borrowed connections, later requests must wait.
+
+## Where it fits
+
+The [previous asyncpg lesson](/learn/4-databases/python-drivers/asyncpg/) introduced asynchronous queries: waiting for the database without blocking other Python tasks. A **transaction** groups database work so its changes can commit together or roll back together. **Commit** saves those changes; **rollback** undoes them. [Transactions in drivers](/learn/4-databases/python-drivers/transactions-in-drivers/) explains those operations. Here, we decide who borrows each connection and when they return it.
+
+The next lesson introduces a [SQLAlchemy engine](/learn/4-databases/sqlalchemy-core/engine-connection-text/), an object that coordinates database connectivity and normally owns a pool.
+
+<Figure caption="From a driver connection to application ownership" alt="Transactions and asyncpg lead to connection pooling, which leads to a SQLAlchemy engine.">
+
+```mermaid alt="Transactions and asyncpg feed into pooling, then into a SQLAlchemy engine."
+flowchart TB
+  D["Driver and transactions"] -->|one unit of work| P["Connection pool"]
+  A["asyncpg tasks"] -->|many callers| P
+  P -->|managed connectivity| E["SQLAlchemy engine"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are lesson concepts. **How information moves:** arrows connect prerequisite ideas to their uses. **What each step means:** learn one transaction, coordinate callers, then let an engine own connectivity. **Why it is drawn this way:** the pool sits between individual queries and application architecture. **Simplification:** these are learning dependencies, not runtime calls.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a tool counter with two drills. A worker borrows one, finishes a job, and returns it. A third worker waits while both drills are in use. Buying a drill for every job wastes setup effort; handing the same drill to two workers at once prevents either from controlling it.
+
+A drill represents an open database connection. The counter represents the pool. Borrowing grants temporary, exclusive use; returning makes the resource available again. The same drill can serve hundreds of jobs over its lifetime.
+
+Here is that bookkeeping with one label. It models ownership, not a database driver:
+
+```python run title="borrow_and_return.py"
+available = ["connection-1"]
+borrowed = available.pop()
+print("borrowed:", borrowed, "available:", len(available))
+available.append(borrowed)
+print("returned:", available)
+```
+
+```output
+borrowed: connection-1 available: 0
+returned: ['connection-1']
+```
+
+Nothing creates a second connection. The label moves from available to borrowed and back. Real pools must also coordinate simultaneous callers, handle failures, and clean up database state.
+
+## Core explanation
+
+Request A borrows the only connection, looks up an order, and returns it. Request B can now borrow that same connection. The pool stays open across both requests.
+
+A **checkout**, also called acquisition, borrows a connection. A **lease** lasts from checkout until return. **Release**, or check-in, returns the connection and ends the lease. Once you release it, stop using it: another caller may own it now.
+
+A **session** is the state the database keeps for one connection, such as its current settings and transaction. A session can survive many leases. Each lease can run a new transaction without opening a new session.
+
+A **worker process** is one running Python interpreter that handles application work. Each process owns its own pool; a pool is not a shared connection allowance across processes.
+
+### The lifecycle
+
+1. Start the pool during application startup. Establish initial connections and check readiness before accepting work.
+2. Acquire one connection immediately before database work. If none is available, wait within a chosen limit or fail.
+3. Keep all statements of one transaction on that same connection.
+4. Finish the transaction, then return the connection, including when work raises an exception.
+5. At shutdown, stop accepting work, let borrowers finish within a deadline, then close the pool.
+
+If A owns the only connection, B must wait. That is **pool exhaustion**: no usable connection is available now. A **connection leak** happens when code fails to return a checkout. Slow work also causes exhaustion, even when every caller eventually returns its connection.
+
+| Lifetime | Typical owner | End of lifetime |
+|---|---|---|
+| Pool | Application worker process | Application shutdown |
+| Lease | One unit of application work | Return to the pool |
+| Transaction | Related database statements | Commit or rollback |
+| Session | Physical connection | Connection closes or breaks |
+
+### Three different waits
+
+Request B waits for a connection before it can run any SQL. After checkout, its query might take another two seconds. A one-second limit on the first wait does not stop that query.
+
+An **acquisition timeout** limits waiting for a usable checkout. A **connect timeout** limits an attempt to open a new connection. A **statement timeout** limits a database statement, including time spent waiting for locks. A deadline for the whole application request covers the larger operation. Configure these limits separately.
+
+Suppose two connections are busy and 1,000 requests arrive. The pool can keep its connection count at two while 1,000 callers wait. Its **queue**, the list of waiting callers, also needs a limit. **Backpressure** means delaying or rejecting excess work so the application can keep up.
+
+In Psycopg, `max_waiting=8` permits eight queued acquisitions; another queued request raises `TooManyRequests`. The default value of zero means no queue limit. This differs from `PoolTimeout`, which reports an acquisition deadline expiring. asyncpg 0.31.0 has no equivalent `max_waiting` setting: bound admitted requests in the application, not merely the number of open connections. [Pool API](https://www.psycopg.org/psycopg3/docs/api/pool.html).
+
+| Goal | Common wrong way | Better ownership |
+|---|---|---|
+| Reuse setup | Create a pool in every request | Create one per worker and database configuration |
+| Handle errors | Return only after successful work | Use the driver's acquisition context |
+| Run one transaction | Acquire separately for each statement | Borrow once around the whole transaction |
+| Finish a request | Keep the lease while calling an email service | Return before unrelated network work |
+| Support concurrency | Give all tasks one connection | Give independent units separate leases |
+
+### Driver contexts are different
+
+Suppose you insert an order, then raise `ValueError`. With Psycopg's default settings, letting that error leave `with pool.connection()` rolls back the insert and returns the connection. Leaving normally commits the open transaction and returns the connection. Catch the error **outside** this block when it should cause rollback. A **context manager** runs entry and exit actions around a `with` block. These examples leave **autocommit**, the mode that commits each statement separately, disabled; even a `SELECT` starts a transaction with Psycopg's defaults. [Psycopg pool guide](https://www.psycopg.org/psycopg3/docs/advanced/pool.html).
+
+In asyncpg, `pool.acquire()` manages the lease. Put related statements inside a separate `conn.transaction()` block. This makes their changes **atomic**: they all commit or all roll back. Borrowing once does not by itself group several successful statements into one transaction. [asyncpg API](https://magicstack.github.io/asyncpg/current/api/index.html#connection-pools).
+
+## Diagrams and flows
+
+<Figure caption="Commit does not end the lease" alt="A holds the only connection while B waits. A commits but keeps its lease. Only after A releases and cleanup finishes can B borrow, work, roll back, and release.">
+
+```mermaid alt="Six downward steps show A retaining connection C1 after commit until release hands it to B."
+flowchart TB
+  A["1. A borrows C1"] --> W["2. A works; B waits"]
+  W --> C["3. A commits; B still waits"]
+  C --> R["4. A releases; cleanup"]
+  R --> B["5. B borrows C1 and works"]
+  B --> E["6. B rolls back and releases"]
+```
+
+<Fragment slot="guide">
+**Components:** A and B are requests; C1 is the only session. **How information moves:** downward arrows advance time. **What each step means:** work ends at commit, but ownership ends at release; B cannot start earlier. **Why it is drawn this way:** steps 3 and 4 separate two often-confused boundaries. **Simplification:** cleanup succeeds and neither request is cancelled. Predict at step 3: can B run SQL yet? No.
+</Fragment>
+</Figure>
+
+<Figure caption="A connection must be reusable before another checkout" alt="An available connection becomes borrowed, then enters cleanup. Successful cleanup returns it to available; failure discards it and replacement creates another available connection.">
+
+```mermaid alt="Acquire moves an available connection to borrowed, then cleanup either returns it or discards it and opens a replacement."
+flowchart TB
+  A["Available"] -->|acquire| B["Borrowed"]
+  B -->|finish and release| C{"Cleanup succeeds?"}
+  C -->|yes| A
+  C -->|no| D["Discard connection"]
+  D --> R["Open replacement"]
+  R -->|ready| A
+```
+
+<Fragment slot="guide">
+**Components:** boxes are connection states; the diamond is a cleanup decision. **How information moves:** arrows show allowed transitions. **What each step means:** release prepares a usable session or removes a broken one; replacement restores capacity. **Why it is drawn this way:** returning and becoming available are separate events. **Simplification:** retries and shutdown are omitted; replacement may happen later on demand and never replays the failed transaction.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The offline cells were run with **CPython 3.13.1**. The terminal examples use **psycopg 3.2.13**, **psycopg_pool 3.2.8**, and **asyncpg 0.31.0**, targeting **PostgreSQL 16**. Follow the dependency commands under [In practice](#in-practice) first. The driver examples need a disposable database; the browser's Python runtime cannot connect to PostgreSQL.
+
+Verification installed all three pinned packages. PostgreSQL **16.14** could not initialize because the host refused a 56-byte shared-memory allocation, even with a minimal configuration. The two database demonstrations are therefore **not integration-verified**; no captured output is claimed for them. Their assertions describe the checks to run against your disposable database. Their source is also supplied in the neighboring Python files.
+
+Clean Python examples and exercise solutions pass `mypy --strict` with **mypy 2.4.1** and **asyncpg-stubs 0.31.1**. Static type checks do not verify database behavior.
+
+### Minimal: return even after an exception
+
+This standard-library model stores one label in a queue. `@contextmanager` makes the function usable with `with`; its `finally` block runs when the body exits. Predict whether the second borrower succeeds.
+
+```python run title="lease_model.py"
+from collections.abc import Iterator
+from contextlib import contextmanager
+from queue import Queue
+
+free: Queue[str] = Queue(maxsize=1)
+free.put("connection-1")
+
+
+@contextmanager
+def borrow() -> Iterator[str]:
+    label = free.get_nowait()
+    try:
+        yield label
+    finally:
+        free.put_nowait(label)
+
+
+try:
+    with borrow() as label:
+        print("first:", label)
+        raise ValueError("request failed")
+except ValueError:
+    print("failure handled")
+
+with borrow() as label:
+    print("second:", label)
+print("available:", free.qsize())
+```
+
+```output
+first: connection-1
+failure handled
+second: connection-1
+available: 1
+```
+
+**Execution flow.** `yield` hands the label to the `with` body. When that body raises, `finally` puts the label back before the outer handler prints its message. The second borrower therefore succeeds. This model teaches return-on-error; a real driver must also clean session state and replace broken connections.
+
+### Intermediate: Psycopg transactions and exhaustion
+
+Save this as `psycopg_pool_demo.py`, or use the supplied file. Set `DATABASE_URL` to your disposable database's connection string. A connection string supplies the address, database, and authentication settings; keep credentials out of source control.
+
+The one-connection limit lets you observe reuse. A **temporary table** belongs to one database session. This example keeps it across leases, then drops it explicitly. Connect directly to PostgreSQL: this demonstration is unsuitable for PgBouncer transaction pooling. In application code, keep work that depends on one session inside one lease. [PostgreSQL temporary tables](https://www.postgresql.org/docs/16/sql-createtable.html).
+
+```python title="psycopg_pool_demo.py"
+import os
+
+from psycopg_pool import ConnectionPool, PoolTimeout
+
+
+def main() -> None:
+    with ConnectionPool(
+        conninfo=os.environ["DATABASE_URL"],
+        min_size=1,
+        max_size=1,
+        timeout=1.0,
+        max_waiting=8,
+        open=False,
+        kwargs={"connect_timeout": 3},
+    ) as pool:
+        pool.wait(timeout=5.0)
+        with pool.connection() as conn:
+            first_pid = conn.info.backend_pid
+            conn.execute("CREATE TEMP TABLE pool_notes (note text)")
+            conn.execute("INSERT INTO pool_notes VALUES (%s)", ("saved",))
+
+        try:
+            with pool.connection() as conn:
+                conn.execute("INSERT INTO pool_notes VALUES (%s)", ("discarded",))
+                raise ValueError("cancel this unit of work")
+        except ValueError:
+            print("failed unit rolled back")
+
+        with pool.connection() as conn:
+            print("same session:", conn.info.backend_pid == first_pid)
+            rows = conn.execute("SELECT note FROM pool_notes ORDER BY note").fetchall()
+            assert rows == [("saved",)]
+            print("notes:", rows)
+            conn.execute("DROP TABLE pool_notes")
+            try:
+                with pool.connection(timeout=0.05):
+                    raise AssertionError("the only connection is already borrowed")
+            except PoolTimeout:
+                print("second checkout timed out")
+
+        with pool.connection() as conn:
+            result = conn.execute("SELECT 1").fetchone()
+            assert result == (1,)
+            print("usable afterward:", result)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+{/* <!-- RUN-OUTSIDE: python3 content/stages/4-databases/python-drivers/connection-pools/psycopg_pool_demo.py --> */}
+
+**Execution flow.** Entering the outer context opens the pool. `wait()` waits for its initial connection. The first lease commits `saved`; the second rolls back `discarded`. The nested checkout then times out because its caller already holds the only connection. Pass that borrowed connection to helpers that share its transaction.
+
+**Common mistake.** Catching the deliberate `ValueError` inside the second lease would hide it from the transaction context and allow the insert to commit. The timeout handler is inside a different lease because this demonstration deliberately continues that transaction.
+
+### Advanced: asyncpg separates the lease from the transaction
+
+Save this as `asyncpg_pool_demo.py`, or use the supplied file. The first temporary table is dropped when its transaction commits. The second is undone by rollback after a deliberate failure. The outer lease remains active until its own context exits.
+
+```python title="asyncpg_pool_demo.py"
+import asyncio
+import os
+
+import asyncpg
+
+
+async def main() -> None:
+    pool = await asyncpg.create_pool(
+        dsn=os.environ["DATABASE_URL"],
+        min_size=1,
+        max_size=1,
+        timeout=3.0,
+        command_timeout=2.0,
+    )
+    try:
+        async with pool.acquire(timeout=1.0) as conn:
+            first_pid = conn.get_server_pid()
+            async with conn.transaction():
+                await conn.execute("SET LOCAL statement_timeout = '1s'")
+                await conn.execute(
+                    "CREATE TEMP TABLE pool_notes (note text) ON COMMIT DROP"
+                )
+                await conn.execute("INSERT INTO pool_notes VALUES ($1)", "saved")
+                count = await conn.fetchval("SELECT count(*) FROM pool_notes")
+                assert count == 1
+                print("inside transaction:", count)
+
+            assert await conn.fetchval("SELECT to_regclass('pg_temp.pool_notes')") is None
+
+            try:
+                async with pool.acquire(timeout=0.05):
+                    raise AssertionError("the only connection is already borrowed")
+            except TimeoutError:
+                print("second checkout timed out")
+
+        try:
+            async with pool.acquire(timeout=1.0) as conn:
+                async with conn.transaction():
+                    await conn.execute("CREATE TEMP TABLE failed_notes (note text)")
+                    await conn.execute("INSERT INTO failed_notes VALUES ($1)", "discarded")
+                    raise ValueError("cancel this unit of work")
+        except ValueError:
+            print("failed unit rolled back")
+
+        async with pool.acquire(timeout=1.0) as conn:
+            assert await conn.fetchval("SELECT to_regclass('pg_temp.failed_notes')") is None
+            print("same session:", conn.get_server_pid() == first_pid)
+            result = await conn.fetchval("SELECT 1")
+            assert result == 1
+            print("usable afterward:", result)
+    finally:
+        await asyncio.wait_for(pool.close(), timeout=5.0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+{/* <!-- RUN-OUTSIDE: python3 content/stages/4-databases/python-drivers/connection-pools/asyncpg_pool_demo.py --> */}
+
+**Execution flow.** Pool creation establishes initial connections. Acquisition grants the lease; the nested transaction groups the statements. `SET LOCAL` applies a setting only to that transaction. The 3-second connection timeout, 1-second acquisition timeout, and 2-second driver command timeout govern different operations. The database's 1-second statement timeout applies inside this transaction.
+
+**Alternative.** Psycopg's `AsyncConnectionPool` provides asynchronous pooling when the application already uses Psycopg.
+
+<Callout type="deeper" title="Deeper dive: cleanup also needs time">
+**Cancellation** asks an asynchronous task to stop by raising an exception. Let it leave the acquisition block so cleanup runs. asyncpg shields release cleanup from task cancellation; stopping the whole process still prevents orderly cleanup.
+
+In asyncpg 0.31.0, the acquisition timeout also supplies the default timeout for release cleanup. It does not limit queries inside the lease. The final `wait_for()` bounds shutdown; if it cancels `pool.close()`, asyncpg terminates the pool's connections and the timeout reaches the caller. [Pinned implementation](https://github.com/MagicStack/asyncpg/blob/v0.31.0/asyncpg/pool.py).
+</Callout>
+
+### Real world: count every pool
+
+A **replica** is a deployed copy of the application. Each worker process has its own pool. This example starts with 120 server connections and sets aside 24 for administration, background jobs, and other clients. The remaining 96 form the application's **connection budget**. This subtraction is a planning allowance, not a PostgreSQL configuration command.
+
+```python run title="connection_budget.py"
+server_limit = 120
+reserved = 24
+replicas = 3
+workers_per_replica = 4
+pool_max = 8
+
+budget = server_limit - reserved
+normal = replicas * workers_per_replica * pool_max
+overlap = 2 * normal
+safe_max_during_overlap = budget // (2 * replicas * workers_per_replica)
+print("application budget:", budget)
+print("normal maximum:", normal)
+print("overlap maximum:", overlap)
+print("per-worker ceiling during overlap:", safe_max_during_overlap)
+```
+
+```output
+application budget: 96
+normal maximum: 96
+overlap maximum: 192
+per-worker ceiling during overlap: 4
+```
+
+**Execution flow.** Three replicas contain twelve workers. At eight connections each, they can open 96 connections. During **deployment overlap**, old and new copies run at the same time. Doubling to 24 workers would allow 192 connections and cause connection-limit failures during deployment. Dividing the 96-slot budget across those workers gives four each. Check this arithmetic before deploying, then measure whether the allocation meets latency goals.
+
+### Debugging demonstration: a return that never runs
+
+This intentionally buggy model removes the only connection and then raises before returning it. It is excluded from the clean-code type-check claim above.
+
+```python run title="find_the_leak.py"
+from queue import Empty, Queue
+
+free: Queue[str] = Queue(maxsize=1)
+free.put("connection-1")
+borrowed = free.get_nowait()
+try:
+    raise ValueError("validation failed")
+    free.put_nowait(borrowed)  # BUG: this line is never reached.
+except ValueError:
+    print("request failed")
+
+try:
+    free.get_nowait()
+except Empty:
+    print("next request has no connection")
+
+# Repair the demonstration's bookkeeping before ending.
+free.put_nowait(borrowed)
+print("available after repair:", free.qsize())
+```
+
+```output
+request failed
+next request has no connection
+available after repair: 1
+```
+
+Diagnose the real application in this order:
+
+1. Reproduce with a pool of one and a failing request.
+2. Check whether a subsequent acquisition succeeds.
+3. Trace every exit between acquisition and release, including exceptions and cancellation.
+4. Replace manual success-only cleanup with the driver context; retest both exits.
+
+The earlier `borrow()` model demonstrates the corrected control flow. Increasing the pool size merely delays this failure.
+
+## Mental model
+
+> A connection serves at most one independent borrower until release and cleanup finish; committing alone does not hand it back.
+
+“Return the drill” is a simplification: a real connection may need cleanup or replacement before it becomes available. Returning does not promise that the next borrower receives the same session.
+
+## How it works underneath
+
+Opening a physical connection establishes transport, authenticates the client, and starts a session; encryption may require another handshake. A pool can do this at startup, before the first lookup. Later lookups reuse the session, but their SQL still executes and transfers results: pooling does not cache query results.
+
+The pool coordinates its available connections and waiting callers so two borrowers do not receive the same connection. Psycopg 3.2.8 uses background worker threads to open connections; asyncpg 0.31.0 manages connection holders on the event loop. Checking known transaction or connection status is not a network health probe: an apparently idle connection may have broken since its last use.
+
+This complete terminal program needs Psycopg installed, but no database: `min_size=0` and no acquisitions mean no connection attempts. It reads the real pool's bookkeeping.
+
+```python title="inspect_pool.py"
+from psycopg_pool import ConnectionPool
+
+with ConnectionPool(min_size=0, max_size=2, open=False) as pool:
+    stats = pool.get_stats()
+    for key in ("pool_min", "pool_max", "pool_size", "pool_available", "requests_waiting"):
+        print(f"{key}: {stats[key]}")
+```
+
+```text title="get_stats output, CPython 3.13.1 and psycopg_pool 3.2.8"
+pool_min: 0
+pool_max: 2
+pool_size: 0
+pool_available: 0
+requests_waiting: 0
+```
+
+**Execution flow.** The ceiling is two, yet zero sessions exist. A maximum is permission to grow, not a count of connections already open. These statistic names are driver-specific; consult the installed version before building monitoring around them.
+
+<Callout type="deeper" title="Deeper dive: failures, size, and session state">
+An idle connection can break before the next checkout. Psycopg can run a `check` callback, a function you supply to test it, but checks are off by default. A successful check cannot prevent a later network failure. Keep error handling around the database work.
+
+In Psycopg, `min_size` is the minimum the pool works to maintain; failures can temporarily put it below that target. `max_size` limits growth. In **asyncpg 0.31.0**, `min_size` sets the initial number of connections, and idle connections can later close. From **0.32.0**, asyncpg uses `min_size` as a maintained floor and `init_size` for initial connections. Use the pinned version for this lesson. [asyncpg version change](https://magicstack.github.io/asyncpg/current/api/index.html#connection-pools).
+
+Suppose A changes a session setting and commits. Rolling back B's later transaction does not undo A's setting. Psycopg does not reset all session state automatically. asyncpg's default release does reset settings, but it does not erase every session resource, such as temporary tables. Prefer `SET LOCAL` and explicit resource lifetimes rather than assuming either driver gives a pristine session. [PostgreSQL SET](https://www.postgresql.org/docs/16/sql-set.html), [asyncpg reset](https://magicstack.github.io/asyncpg/current/api/index.html#asyncpg.connection.Connection.reset).
+
+A connection counted in the pool's size may still be opening or being cleaned. Therefore, subtracting available connections from total size does not always give the exact number of borrowers.
+
+If the network fails just after a write, you may not know whether it committed. Opening a replacement connection cannot answer that. Decide how to recognize an already-completed operation before automatically trying the write again.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A pool gives every request its own permanent connection">
+A request gets a temporary lease. Many sequential requests can reuse one connection. Simultaneous borrowers must wait or use different connections.
+</Callout>
+
+<Callout type="misconception" title="Leaving any pool context commits my transaction">
+The outer pool context owns startup and shutdown. Psycopg's connection context manages transaction completion with the default settings; asyncpg needs its explicit transaction context for a multi-statement unit.
+</Callout>
+
+<Callout type="misconception" title="More connections always make the database faster">
+More concurrent work can increase contention for CPU, storage, and locks. Measure the bottleneck before enlarging a pool. A faster query can release capacity more effectively than more connections.
+</Callout>
+
+<Callout type="misconception" title="My acquisition timeout stops a slow query">
+Acquisition ends when you receive a connection. Query execution needs its own timeout. A whole-request deadline must leave room for both work and cleanup.
+</Callout>
+
+<Callout type="misconception" title="Returning the connection erases everything I changed">
+Committed rows remain committed. Some session state can remain too, depending on the driver and reset policy. Return is an ownership boundary, not a universal reset command.
+</Callout>
+
+<Callout type="still-confused" title="Count leases on paper">
+Draw two boxes labeled connection 1 and connection 2. Put request A in the first and request B in the second. Request C goes on a waiting list, not inside either occupied box. When A finishes its transaction and cleanup, erase A and put C there. Committing A's transaction alone does not erase A: the lease must end too.
+</Callout>
+
+## In practice
+
+Use the activated Python virtual environment from the driver lessons, a directory that keeps this project's installed packages separate. From the repository root, install the pinned versions and print them:
+
+```bash title="Terminal: install and check driver versions"
+python3 -m pip install --quiet --disable-pip-version-check --no-cache-dir 'psycopg[binary]==3.2.13' 'psycopg_pool==3.2.8' 'asyncpg==0.31.0'
+python3 -c 'import psycopg, psycopg_pool, asyncpg; print("psycopg:", psycopg.__version__); print("psycopg_pool:", psycopg_pool.__version__); print("asyncpg:", asyncpg.__version__)'
+```
+
+```output
+psycopg: 3.2.13
+psycopg_pool: 3.2.8
+asyncpg: 0.31.0
+```
+
+The second command produced the versions above; installation messages vary. Set `DATABASE_URL` in your shell to a PostgreSQL URI for an existing disposable database. For example, `postgresql://localhost/pool_lab` selects a local database named `pool_lab` using your operating-system username; use your database's actual authentication settings. Then run the supplied files:
+
+```bash title="Terminal: driver demonstrations"
+python3 content/stages/4-databases/python-drivers/connection-pools/psycopg_pool_demo.py
+python3 content/stages/4-databases/python-drivers/connection-pools/asyncpg_pool_demo.py
+```
+
+A successful Psycopg run must keep only `saved` after rollback and recover after acquisition times out. The asyncpg run must drop its temporary tables at commit or rollback and allow a fresh checkout after failure. The scripts assert these conditions; those database runs remain unverified here because initialization is blocked.
+
+**Startup and shutdown.** Start each worker before creating its pool: a process fork must not inherit live database connections for reuse. An **event loop** coordinates asynchronous tasks; create and use an asynchronous pool within the same loop. Stop incoming requests and drain borrowers before shutdown. Psycopg's `close(timeout=...)` waits for its worker threads, not application leases; borrowed connections close when returned. asyncpg's `close()` waits for leases, so wrap it in the deadline shown above.
+
+**Measure the wait and the work separately.** A query takes 20 milliseconds, but its caller holds the connection for two seconds while sending email. Other requests wait even though the database has little to do. Measure acquisition wait, lease duration, query duration, and timeout counts. Psycopg's `get_stats()` also reports `pool_size`, `pool_available`, and `requests_waiting`. Compare these with database activity. [Pool statistics](https://www.psycopg.org/psycopg3/docs/advanced/pool.html#pool-stats).
+
+**Size from evidence.** At a steady 100 checkouts per second, with each lease averaging 0.04 seconds, the average number borrowed is 100 × 0.04 = 4. Measure bursts before choosing a maximum. If callers hold their leases longer, they need more simultaneous checkouts even when their SQL stays fast.
+
+**Concurrency and alternatives.** Independent asyncpg operations must not run simultaneously on the same connection. Share the pool across tasks, then acquire separately. For one standalone query, asyncpg's `pool.fetchval()` acquires and releases internally; several such calls do not share a transaction. Use explicit acquisition when statements must succeed together. With an external pooler, budget application-to-pooler connections separately from pooler-to-PostgreSQL sessions.
+
+**Protect the boundary.** Pass values as query parameters, as the examples do, so user text cannot become SQL syntax. Keep credentials out of logs. For remote databases, configure encryption and server-certificate verification. Return the connection before calling an email service, and limit how many requests may wait for a checkout.
+
+**When not to pool.** A short script that opens one connection, performs one job, and exits gains little from a pool. Start with one explicitly owned connection. Pool when repeated or concurrent work justifies the extra lifecycle and capacity management.
+
+## Design perspective
+
+| Choice | Benefit | Cost or limitation |
+|---|---|---|
+| One connection for a short script | Simple lifetime | Independent concurrent work needs coordination |
+| New connection per operation | Little retained session state | Repeated connection setup and burst pressure |
+| Bounded pool per worker | Reuse with controlled concurrency | Cleanup, queueing, and process-wide budgets |
+| External pooling service | Coordinate database connections across clients | Another component and mode-specific session rules |
+
+<Figure caption="Choose ownership before tuning size" alt="A single short job uses one connection; a repeated service uses a bounded pool; a service exceeding the total budget first revises its connection allocation.">
+
+```mermaid alt="Choose one connection for a short job, otherwise check the aggregate budget before choosing pools."
+flowchart TB
+  Q{"One short sequential job?"} -->|yes| C["Own one connection"]
+  Q -->|no| B{"Peak process count fits budget?"}
+  B -->|yes| P["Bounded per-worker pool"]
+  B -->|no| R["Reduce allocation or assess external pooling"]
+```
+
+<Fragment slot="guide">
+**Components:** diamonds are decisions and boxes are choices. **How information moves:** follow yes/no edges downward. **What each step means:** choose a lifetime, then check total capacity. **Why it is drawn this way:** tuning one worker cannot solve a deployment-wide shortage. **Simplification:** fitting the budget does not guarantee acceptable latency.
+
+Follow the leaves to [one Psycopg connection](/learn/4-databases/python-drivers/psycopg/), the [pool laboratory](#code-laboratory), or [revising the budget](#real-world-count-every-pool). Another architecture is [PgBouncer](https://www.pgbouncer.org/features.html), an external service that pools PostgreSQL sessions. Its transaction mode lends a server session per transaction, so session state cannot be assumed to persist across transactions.
+</Fragment>
+</Figure>
+
+**Case to review.** A three-replica service has four workers per replica. Its eight-connection pools consume an allowance of 96 at full growth. Doubling replicas during deployment raises the potential demand to 192. Keeping the same server requires a smaller per-worker allocation, less deployment overlap, or another reviewed architecture. More replicas do not create database capacity.
+
+Suppose `save_order` and `reserve_stock` must succeed together. Pass the same borrowed connection into both and run them inside one transaction. Each is a **repository function**, a function that groups data-access operations. If each function secretly acquires again, they can use different transactions or wait for a connection the caller already holds.
+
+<Callout type="design" title="The review question">
+Who returns each connection on failure, and how many connections can every process together open during peak deployment overlap?
+</Callout>
+
+## Exercises
+
+Trace ownership, repair a leak, calculate a deployment budget, then judge measurements and defend a policy. The coding exercises use offline models so they need no PostgreSQL server.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms.** Checkout begins a lease; release ends it. Exhaustion means no usable checkout is available now. Backpressure delays or rejects excess work. A session can outlive both a transaction and a lease.
+
+| Operation | Psycopg pool | asyncpg 0.31.0 |
+|---|---|---|
+| Borrow | `with pool.connection(timeout=1) as conn` | `async with pool.acquire(timeout=1) as conn` |
+| Multi-statement transaction | Default connection context completes it | `async with conn.transaction()` |
+| Bound connections | `min_size`, `max_size` | `min_size` initially, `max_size` ceiling |
+| Acquisition timeout exception | `PoolTimeout` | `TimeoutError` |
+| Close pool | `pool.close()` or outer context | `await pool.close()` with a shutdown deadline |
+
+**Rules and pitfalls.** Return before unrelated network or file operations. Do not use a borrowed connection after release. A **cursor**, an object used to execute statements or read their results, also belongs inside the lease. Pass the existing connection to helpers that share its transaction. A larger pool does not fix a missing return.
+
+**Interview checks.** Why can a pool be exhausted while the database is idle? Callers may hold leases while doing unrelated work. Why can a deployment exhaust a database even when one worker is lightly loaded? Every worker owns a separate allowance, including overlapping old and new processes.
+
+**Connections.** The [long-transactions lesson](/learn/4-databases/locking/long-transactions/) explains why long database work holds locks and resources. Pools add another scarce resource to that lifetime: a checkout slot.
+
+<KeyPoints />
+
+## Go deeper
+
+The references explain driver-specific contracts. Check the version before applying a default or reset rule from the living documentation.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Draw the pool, lease, and transaction lifetimes and explain what happens when work fails.
+- Repair the leaking starter and prove that the next borrower succeeds after both success and failure.
+- Calculate the maximum connections across all workers, including deployment overlap, and justify the allocation.
+</Checkpoint>
+
+<MasteryChecklist />

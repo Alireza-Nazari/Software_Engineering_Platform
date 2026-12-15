@@ -1,0 +1,1119 @@
+---
+id: s4/sqlalchemy-orm/sessions-and-unit-of-work
+code: "4.18.03"
+title: "Sessions, the unit of work and the identity map"
+description: "Use a SQLAlchemy Session to keep one object per database identity, coordinate related changes, and recover safely when a transaction fails."
+stage: 4
+module: sqlalchemy-orm
+slug: sessions-and-unit-of-work
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-15
+syllabusItems: []
+prerequisites: [s4/sqlalchemy-orm/relationships]
+related: [s4/sqlalchemy-orm/declarative-models]
+usedLater: [s4/sqlalchemy-orm/flush-commit-expire, s4/sqlalchemy-orm/async-sessions]
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [sqlalchemy, sessions, unit-of-work, identity-map, transactions]
+objectives:
+  - "Predict whether two ORM loads return the same Python object and whether they issue SQL."
+  - "Trace an object through transient, pending, persistent, deleted, and detached states."
+  - "Group related writes in one transaction whose caller owns commit and rollback."
+  - "Diagnose a failed flush and restore a usable session without keeping partial changes."
+  - "Choose session boundaries for a request, a background job, and concurrent workers."
+mastery:
+  recognize:
+    - "Distinguish an Engine, a session factory, a Session, and a database transaction."
+  explain:
+    - "Explain why repeated primary-key loads can avoid SQL while filtered queries still execute."
+  implement:
+    - "Create a member and an award in one session transaction without committing in helper functions."
+  debug:
+    - "Reproduce a uniqueness failure, inspect session.is_active, and recover using rollback."
+  design:
+    - "Draw a session boundary around one business operation and assign ownership of its outcome."
+  evaluate:
+    - "Compare a global session, one session per helper, and one session per operation using failure scenarios."
+references:
+  - title: "Session Basics"
+    author: SQLAlchemy authors
+    type: docs
+    url: https://docs.sqlalchemy.org/en/20/orm/session_basics.html#what-does-the-session-do
+    section: "What does the Session do?; Get by Primary Key; Session Frequently Asked Questions"
+    version: "SQLAlchemy 2.0; examples tested with 2.0.45"
+    why: "Explains identity lookup, transaction framing, and why a session is not a query cache."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "State Management"
+    author: SQLAlchemy authors
+    type: docs
+    url: https://docs.sqlalchemy.org/en/20/orm/session_state_management.html#quickie-intro-to-object-states
+    section: "Quickie Intro to Object States; Session Attributes; Session Referencing Behavior"
+    version: "SQLAlchemy 2.0"
+    why: "Provides the object-state vocabulary and inspection tools used in the debugging lab."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Transactions and Connection Management"
+    author: SQLAlchemy authors
+    type: docs
+    url: https://docs.sqlalchemy.org/en/20/orm/session_transaction.html#managing-transactions
+    section: "Managing Transactions; Begin Once; Explicit Begin"
+    version: "SQLAlchemy 2.0"
+    why: "Shows how session and transaction context managers compose and clean up failures."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite dialect"
+    author: SQLAlchemy authors
+    type: docs
+    url: https://docs.sqlalchemy.org/en/20/dialects/sqlite.html#enabling-non-legacy-sqlite-transactional-modes-with-the-sqlite3-or-aiosqlite-driver
+    section: "Enabling Non-Legacy SQLite Transactional Modes; Foreign Key Support"
+    version: "SQLAlchemy 2.0; Python 3.12 and later transaction control"
+    why: "Documents the lab's autocommit=False setting and SQLite's separate foreign-key enforcement setting."
+    free: true
+    offline: true
+    license: MIT
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+{/* The plan assigns items: [] to this lesson. Its topic is part of the broad
+    S4-M03-I009 item assigned to declarative-models. Preserve the plan mapping. */}
+
+## Why this matters
+
+A registration creates a member and a welcome award. If each helper saves its changes separately, a failed award can leave half a registration in the database. A SQLAlchemy **session** tracks the Python objects involved in this work. You choose one **transaction**, a group of database changes that must succeed or be canceled together.
+
+## Where it fits
+
+An **ORM**, or object-relational mapper, connects Python objects to database rows. [ORM relationships](/learn/4-databases/sqlalchemy-orm/relationships/) connected those objects to one another. This lesson adds their working lifetime: who tracks them, when their changes reach the database, and who finishes the transaction.
+
+Three verbs label the flow below. **Flush** sends tracked changes as SQL inside the transaction. **Commit** accepts the transaction's changes. **Rollback** cancels its uncommitted changes.
+
+<Figure caption="From mapped objects to a completed operation" alt="Mapped objects enter a Session, which flushes changes into a database transaction that commits or rolls back.">
+
+```mermaid alt="Mapped objects enter a Session, which flushes changes into a database transaction that commits or rolls back."
+flowchart TB
+  M[Mapped objects] -->|attach and change| S[Session]
+  S -->|flush ordered writes| T[Database transaction]
+  T -->|commit| C[Keep changes]
+  T -->|rollback| R[Discard changes]
+```
+
+<Fragment slot="guide">
+**Components.** Objects, a session, and a database transaction have distinct jobs. **How information moves.** Read downward. **What each step means.** Changes are tracked, flushed, then accepted or canceled. **Why it is drawn this way.** Python tracking and database durability are separate responsibilities.
+</Fragment>
+</Figure>
+
+The next lesson, [flush vs commit and expire_on_commit](/learn/4-databases/sqlalchemy-orm/flush-commit-expire/), examines synchronization and **expiration**, which marks loaded values for rereading. Here we use their defaults and learn just enough to own the operation correctly. Later, [async sessions](/learn/4-databases/sqlalchemy-orm/async-sessions/) apply the same ownership rules to database operations that can suspend while waiting for I/O.
+
+## Intuitive explanation
+
+Imagine a registrar working on one application. The registrar keeps one working folder for each member number. Two coworkers asking about member 1 during that application consult the same folder. A correction made through either reference changes that one working copy.
+
+The registrar also keeps a list of changes to submit. Sending the changes for database processing is different from accepting the entire application as successful. The database can still discard those submitted changes if the application fails.
+
+Here is the concrete surprise. Run the setup in the Code laboratory first; `lesson_models.py` supplies a mapped `Member` and an empty database. Save this example as `first_identity.py` beside that file.
+
+```python title="first_identity.py"
+from sqlalchemy.orm import Session
+from lesson_models import Member, make_engine
+
+engine = make_engine()
+with Session(engine) as session, session.begin():
+    session.add(Member(id=1, name="Mina"))
+
+with Session(engine) as session:
+    first = session.get(Member, 1)
+    second = session.get(Member, 1)
+    assert first is not None and second is not None
+    first.name = "Mina Rahimi"
+    print(first is second)
+    print(second.name)
+
+with Session(engine) as session:
+    saved = session.get(Member, 1)
+    assert saved is not None
+    print(saved.name)
+engine.dispose()
+```
+
+```output
+True
+Mina Rahimi
+Mina
+```
+
+The two variables, `first` and `second`, refer to one object in the middle session. Changing `first.name` therefore changes what `second.name` reads. That session never commits the edit. The final session reads the original stored name.
+
+The analogy has a boundary: a session is not a folder that permanently retains everything ever read. It is a temporary working context. The database remains responsible for storage, constraints, and coordination with other transactions.
+
+## Core explanation
+
+### Four objects with different jobs
+
+In the example, `Member(id=1, name="Mina")` represents a member row. It is a **mapped object**: an instance of a class connected to a database table. A **primary key** identifies a row within its table. Here, a **database identity** combines the mapped class and primary-key value. Member 1 and Award 1 are different identities.
+
+| Term | Job | Usual lifetime |
+|---|---|---|
+| `Engine` | Supplies database connections and SQL dialect behavior | Application lifetime |
+| `sessionmaker` | Factory holding settings for creating sessions | Application lifetime |
+| `Session` | Tracks mapped objects, changes, and transactional work | One request or job operation |
+| Database transaction | Groups SQL changes into commit or rollback | One bounded database operation |
+
+A **driver** is the Python library that communicates with a database; this lab uses `sqlite3`. A **connection** is that driver's communication channel. A **dialect** adapts SQLAlchemy to a particular database and driver. A **connection pool** manages connection reuse. Creating a session does not itself borrow a connection. The session acquires one when it needs database access.
+
+SQLAlchemy uses **autobegin**: operations such as adding an object or issuing a query automatically start the session’s logical transaction if necessary. This does not commit anything or necessarily acquire a connection. Enter `session.begin()` before doing that work; calling it after a query has already started a transaction raises `InvalidRequestError`, which reports invalid API use.
+
+A session can span several transactions, but starting with one session per operation makes ownership easier to see. Neither the session nor the engine is a logged-in user's web session. Do not retain one ORM session for the entire time someone uses an application.
+
+### Identity map: one tracked representative
+
+In `first_identity.py`, both loads of Member 1 return the same Python object. The session keeps an **identity map**, a lookup from database identities to the objects it currently tracks for those rows. When a result row has an identity already in the map, the ORM reuses that object. Two parts of the operation then edit the same working copy.
+
+`session.get(Member, 1)` first checks that map. If a usable, unexpired object is there, it can return it without another query. If the identity is absent, it queries by primary key and returns an object or `None`.
+
+A filter query is different. `select(Member).where(Member.name == "Mina")` asks the database which rows have that name. The session sends SQL to find matching rows, then uses their identities to choose Python objects. It does not search its loaded objects to answer the filter. The identity lab counts the SQL statements so you can check both behaviors.
+
+The guarantee is local to one session and its tracked objects. Separate sessions can hold separate objects for the same row. Manually constructing two `Member(id=1)` instances also creates two objects; adding them does not magically combine them. Let queries locate existing identities, and let database constraints reject conflicting inserts.
+
+### Unit of work: coordinate the changes
+
+Creating Mina and her welcome award requires two inserts. SQLAlchemy tracks both new objects and inserts the member first so the award can use the generated member ID. This is the **unit of work**: tracking new, changed, and removed objects, then coordinating their SQL writes. Your application decides which changes belong in one transaction.
+
+The basic process is:
+
+1. Open a session and start the transaction boundary.
+2. Load existing objects or add new ones.
+3. Change ordinary mapped attributes or connect related objects.
+4. **Flush**: translate pending changes into SQL inside the current transaction.
+5. **Commit** on success, or **rollback** on failure.
+6. Close the session so its working objects and resources do not escape accidentally.
+
+A flush is synchronization with the current database transaction, not a promise of permanence. A commit flushes outstanding changes and asks the database to commit. A rollback cancels uncommitted database changes; it does not undo external effects such as an email already sent.
+
+SQLAlchemy normally performs **autoflush**, an automatic flush before operations such as ORM queries. That means an error can appear on a read that first tries to write earlier pending changes. Disabling autoflush does not disable the flush performed by commit. We retain the defaults throughout this lesson.
+
+### Object states are not transaction outcomes
+
+A new `Member(name="Mina")` starts **transient**: it has no session or persistent ORM identity. Calling `session.add(member)` makes it **pending**, waiting for insertion. A successful flush makes it **persistent**: the session tracks it by database identity. Its row is still uncommitted.
+
+**Deleted** is the state after the session has flushed a deletion, before the transaction completes. **Detached** means an object with a database identity is no longer associated with a session. Closing a session detaches its persistent objects.
+
+| Action | State or tracking effect | Does this commit? |
+|---|---|---|
+| Construct `Member(name="Mina")` | Transient | No |
+| `session.add(member)` | Pending | No |
+| `session.flush()` for that insert | Persistent; generated ID is available | No |
+| Change `member.name` | Persistent; considered dirty | No |
+| `session.delete(member)` | Scheduled in `session.deleted` until flush | No |
+| Flush the deletion | Deleted | No |
+| Commit the deletion | Detached | Yes |
+
+**Dirty** means a persistent object has been marked as potentially changed; it is not a sixth lifecycle state. At flush, SQLAlchemy checks whether a net change requires an update. Assigning the original value can leave no update to send.
+
+Use `inspect(obj)` to ask about object state, and `session.new`, `session.dirty`, and `session.deleted` to inspect work awaiting synchronization. Do not guess the state from the presence of an `id`: code can assign a primary key before adding anything.
+
+### Own the transaction at the caller
+
+| Goal | Common wrong way | Better default |
+|---|---|---|
+| Create a member and an award together | Commit in both helpers | Pass one session; commit once at the caller |
+| Ensure a successful context saves data | Use only `with Session(engine)` | Also enter `session.begin()` |
+| Recover from a failed flush | Catch the error and keep querying | Roll back, or let the transaction context roll back |
+| Run concurrent jobs | Share one global session | Give each job its own session |
+| Hand work to another component | Pass a live mapped object indefinitely | Pass an ID or copied scalar values |
+
+Python's `with` statement enters a **context manager**, an object that performs setup and cleanup around a block. `with Session(engine) as session` closes the session when the block ends. It does not commit. `with session.begin()` commits on a normal exit and rolls back if an exception leaves the block.
+
+The combined form enters both contexts. They exit in reverse order: the transaction finishes, then the session closes. Catch errors outside the transaction block when failure should cancel the operation.
+
+## Diagrams and flows
+
+### The data and its working objects
+
+<Figure caption="One member can receive several awards" alt="Member has primary key id and unique name. Award has primary key id, member_id referencing Member, and label.">
+
+```mermaid alt="Member has primary key id and unique name; Award refers to Member through member_id. One member can receive many awards."
+ erDiagram
+   MEMBER ||--o{ AWARD : receives
+   MEMBER {
+     int id PK
+     string name UK
+   }
+   AWARD {
+     int id PK
+     int member_id FK
+     string label
+   }
+```
+
+<Fragment slot="guide">
+**Components.** Boxes are tables; PK, UK, and FK mean primary key, unique key, and foreign key. **How information moves.** `Award.member_id` refers to `Member.id`. **What each step means.** Read the connector as one member receiving zero or more awards. **Why it is drawn this way.** It exposes the dependency that determines insert order. **Simplification.** Python relationship references are separate from these stored columns.
+</Fragment>
+</Figure>
+
+<Figure caption="Two Python names share one identity-map representative" alt="first, second, and the session identity-map entry for Member 1 all refer to one Member object named Mina.">
+<MemoryDiagram
+  alt="first and second refer to the same Member; the session map also refers to it by Member and primary key 1."
+  frames={[{ label: 'One operation', names: [{ name: 'first', ref: 'M' }, { name: 'second', ref: 'M' }, { name: 'identity_map', ref: 'I' }] }]}
+  objects={[
+    { id: 'I', type: 'identity map', items: [{ ref: 'M', label: 'Member, (1,)' }] },
+    { id: 'M', type: 'Member', items: ['id = 1', 'name = Mina'] },
+  ]}
+/>
+<Fragment slot="guide">
+**Components.** Names and the map entry point to one Member. **How information moves.** Follow all three arrows to the same box. **What each step means.** Two loads reuse a representative; an attribute edit changes that box. **Why it is drawn this way.** Equal identities do not require duplicate objects. **Simplification.** The map normally holds a weak reference; this is not a storage diagram.
+</Fragment>
+</Figure>
+
+### State after each operation
+
+The following trace shows a member and award moving together from construction to one transaction outcome. Each step repeats the complete program with its current line highlighted and shows state after that line. Predict the next state before pressing Next. Run it locally after the setup below; it produces no output. The final snapshot follows rollback; the table compares the commit alternative.
+
+<Stepper title="Register a member and an award together">
+<Step title="Construct">
+
+```python {6} title="trace_registration.py"
+from sqlalchemy.orm import Session
+from lesson_models import Award, Member, make_engine
+
+engine = make_engine()
+member = Member(name="Mina")
+member.awards.append(Award(label="welcome"))
+with Session(engine) as session:
+    session.add(member)
+    session.flush()
+    session.rollback()
+engine.dispose()
+```
+
+<Figure caption="After construct: transient objects" alt="Member and Award remain linked; both are transient. No rows written.">
+<MemoryDiagram
+  alt="member points to a transient Member, whose awards collection reaches a transient Award."
+  frames={[{ label: 'Operation', names: [{ name: 'member', ref: 'M' }] }]}
+  objects={[
+    { id: 'M', type: 'Member', note: 'transient', state: 'changed', items: ['id unset', { ref: 'A', label: 'awards[0]' }] },
+    { id: 'A', type: 'Award', note: 'transient', state: 'changed', value: 'member_id unset' },
+  ]}
+/>
+<Fragment slot="guide">
+**Components.** Member and Award are Python objects. **How information moves.** The relationship arrow connects them. **What each step means.** Pending work: none; database: no rows written. **Why it is drawn this way.** Object existence and row survival are independent. **Simplification.** The collection and reverse reference are omitted; highlighted boxes show the lifecycle change.
+</Fragment>
+</Figure>
+
+
+| Python state | Pending work | Database transaction |
+|---|---|---|
+| Member and Award are transient; Award refers to Member | None | No rows written |
+
+The relationship is an ordinary object reference at this point. No generated member ID is needed yet.
+</Step>
+<Step title="Add">
+
+```python {8} title="trace_registration.py"
+from sqlalchemy.orm import Session
+from lesson_models import Award, Member, make_engine
+
+engine = make_engine()
+member = Member(name="Mina")
+member.awards.append(Award(label="welcome"))
+with Session(engine) as session:
+    session.add(member)
+    session.flush()
+    session.rollback()
+engine.dispose()
+```
+
+<Figure caption="After add: pending objects" alt="Member and Award remain linked; both are pending. No rows written.">
+<MemoryDiagram
+  alt="member points to a pending Member, whose awards collection reaches a pending Award."
+  frames={[{ label: 'Operation', names: [{ name: 'member', ref: 'M' }] }]}
+  objects={[
+    { id: 'M', type: 'Member', note: 'pending', state: 'changed', items: ['id unset', { ref: 'A', label: 'awards[0]' }] },
+    { id: 'A', type: 'Award', note: 'pending', state: 'changed', value: 'member_id unset' },
+  ]}
+/>
+<Fragment slot="guide">
+**Components.** Member and Award are Python objects. **How information moves.** The relationship arrow connects them. **What each step means.** Pending work: two inserts; database: no rows written. **Why it is drawn this way.** Object existence and row survival are independent. **Simplification.** The collection and reverse reference are omitted; highlighted boxes show the lifecycle change.
+</Fragment>
+</Figure>
+
+
+| Python state | Pending work | Database transaction |
+|---|---|---|
+| Both objects are pending | Two inserts | No rows written |
+
+Adding the member also adds its new related award through the default save-update cascade: association of a parent can bring its related objects into the session.
+</Step>
+<Step title="Flush">
+
+```python {9} title="trace_registration.py"
+from sqlalchemy.orm import Session
+from lesson_models import Award, Member, make_engine
+
+engine = make_engine()
+member = Member(name="Mina")
+member.awards.append(Award(label="welcome"))
+with Session(engine) as session:
+    session.add(member)
+    session.flush()
+    session.rollback()
+engine.dispose()
+```
+
+<Figure caption="After flush: persistent objects" alt="Member and Award remain linked; both are persistent. Two uncommitted rows.">
+<MemoryDiagram
+  alt="member points to a persistent Member, whose awards collection reaches a persistent Award."
+  frames={[{ label: 'Operation', names: [{ name: 'member', ref: 'M' }] }]}
+  objects={[
+    { id: 'M', type: 'Member', note: 'persistent', state: 'changed', items: ['id = 1', { ref: 'A', label: 'awards[0]' }] },
+    { id: 'A', type: 'Award', note: 'persistent', state: 'changed', value: 'member_id = 1' },
+  ]}
+/>
+<Fragment slot="guide">
+**Components.** Member and Award are Python objects. **How information moves.** The relationship arrow connects them. **What each step means.** Pending work: none; database: two uncommitted rows. **Why it is drawn this way.** Object existence and row survival are independent. **Simplification.** The collection and reverse reference are omitted; highlighted boxes show the lifecycle change.
+</Fragment>
+</Figure>
+
+
+| Python state | Pending work | Database transaction |
+|---|---|---|
+| Both are persistent; IDs are assigned | No remaining inserts | Both inserted rows are uncommitted |
+
+The unit of work inserts the member first, obtains its ID, then uses that ID in the award insert. Persistent does not mean committed.
+</Step>
+<Step title="Finish">
+
+```python {10} title="trace_registration.py"
+from sqlalchemy.orm import Session
+from lesson_models import Award, Member, make_engine
+
+engine = make_engine()
+member = Member(name="Mina")
+member.awards.append(Award(label="welcome"))
+with Session(engine) as session:
+    session.add(member)
+    session.flush()
+    session.rollback()
+engine.dispose()
+```
+
+<Figure caption="After finish: transient objects" alt="Member and Award remain linked; both are transient. No rows remain.">
+<MemoryDiagram
+  alt="member points to a transient Member, whose awards collection reaches a transient Award."
+  frames={[{ label: 'Operation', names: [{ name: 'member', ref: 'M' }] }]}
+  objects={[
+    { id: 'M', type: 'Member', note: 'transient', state: 'changed', items: ['id = 1', { ref: 'A', label: 'awards[0]' }] },
+    { id: 'A', type: 'Award', note: 'transient', state: 'changed', value: 'member_id = 1' },
+  ]}
+/>
+<Fragment slot="guide">
+**Components.** Member and Award are Python objects. **How information moves.** The relationship arrow connects them. **What each step means.** Pending work: none; database: no rows remain. **Why it is drawn this way.** Object existence and row survival are independent. **Simplification.** The collection and reverse reference are omitted; highlighted boxes show the lifecycle change.
+</Fragment>
+</Figure>
+
+
+| Branch | Object consequence | Database consequence |
+|---|---|---|
+| Commit | Persistent objects normally expire, then detach on close | Keep both rows |
+| Rollback | These newly added objects become transient again | Keep neither row |
+
+Only the commit branch keeps the registration. Both branches end the transaction, but they leave different object states and different stored data.
+</Step>
+</Stepper>
+
+### Two operations over time
+
+<Figure caption="Transaction interleaving: another operation reads between staging and completion" alt="Operation A adds a pending Member, operation B reads the committed count zero and ends, then A flushes and commits, and B starts a new transaction and reads one.">
+
+```mermaid alt="Session A stages a member, Session B reads zero and ends its transaction, A flushes and commits, then B starts a new transaction and reads one."
+sequenceDiagram
+  participant A as Session A
+  participant D as Database
+  participant B as Session B
+  A->>A: Add Member (no SQL yet)
+  B->>D: Begin and SELECT count
+  D-->>B: 0 members
+  B->>D: End read transaction
+  A->>D: Flush INSERT
+  D-->>A: Generated primary key
+  A->>D: COMMIT
+  B->>D: Begin new SELECT count
+  D-->>B: 1 member
+  B->>D: End read transaction
+```
+
+<Fragment slot="guide">
+**Components.** A and B own separate sessions and connections. **How information moves.** Arrows are requests and results; time runs downward. **What each step means.** B finishes its first read before A writes, then reads again after A commits. **Why it is drawn this way.** Staged objects and committed rows become visible at different times. **Simplification.** No overlapping read snapshots or other writers appear.
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="Deeper dive: overlapping transactions">
+This timeline assumes two independent connections and no other writers. The lab's in-memory SQLite engine reuses one connection within a thread; `interleaving.py` below uses a file-backed database to test this schedule. **Isolation** is the database's rule for what overlapping transactions can observe. The identity map does not set that rule.
+</Callout>
+
+## Code laboratory
+
+### Setup: a small shared model
+
+The outputs below were produced with **CPython 3.13.1, SQLAlchemy 2.0.45, and SQLite 3.45.3**. The programs, exercise implementations, and quiz code also pass mypy 2.4.1 in strict mode (`--strict`). Use Python 3.13 and the pinned SQLAlchemy version to follow along. The main lab examples use fresh in-memory databases; the later interleaving example creates and removes a file database. Outputs do not depend on previous runs. Run these programs in your terminal; the browser's Python runtime does not include SQLAlchemy.
+
+Create one temporary practice directory, install the pinned dependency there, and save the following model as `lesson_models.py` in that directory. The same file is supplied beside this lesson. Save each named example there too. Run the commands in the same terminal; deleting the directory at the end removes the practice environment and examples.
+
+```bash
+lesson_tmp=$(mktemp -d)
+TMPDIR="$lesson_tmp" python3.13 -m venv "$lesson_tmp/venv"
+TMPDIR="$lesson_tmp" "$lesson_tmp/venv/bin/python" -m pip install --no-cache-dir 'SQLAlchemy==2.0.45'
+cd "$lesson_tmp"
+```
+
+`venv` creates an isolated Python environment. The `TMPDIR` setting keeps installer scratch files in the same practice directory, and `--no-cache-dir` avoids a persistent package download cache. Setup prints package installation messages; their download details can vary.
+
+```python title="lesson_models.py"
+"""Small, disposable database used by the session lesson and its exercises."""
+
+from sqlalchemy import ForeignKey, create_engine
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Member(Base):
+    __tablename__ = "member"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(unique=True)
+    awards: Mapped[list["Award"]] = relationship(back_populates="member")
+
+
+class Award(Base):
+    __tablename__ = "award"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("member.id"))
+    label: Mapped[str]
+    member: Mapped[Member] = relationship(back_populates="awards")
+
+
+def make_engine() -> Engine:
+    # Python 3.13: SELECT participates in a database transaction too.
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:", connect_args={"autocommit": False}
+    )
+    Base.metadata.create_all(engine)
+    return engine
+```
+
+Each call to `make_engine()` creates a fresh database. `create_all()` creates its **schema**, the tables and constraints that describe stored data. The member's name must be unique. The award's **foreign key**, `member_id`, identifies the member it belongs to. `back_populates` connects the two Python relationship attributes.
+
+<Callout type="deeper" title="Deeper dive: this SQLite setup">
+`create_all()` creates missing tables; it does not migrate an existing schema when you change a model. SQLite also needs a per-connection setting to enforce foreign keys. This lab leaves that setting off and checks the relationship values directly. Its uniqueness constraint is enforced. `autocommit=False` makes SELECT participate in a database transaction too. The [SQLite dialect documentation](https://docs.sqlalchemy.org/en/20/dialects/sqlite.html) explains both settings.
+</Callout>
+
+### 1. Minimal: identity reuse is not query caching
+
+Capture SQL logging in memory so we can count statements without printing timestamps. Seed one row, then compare repeated `get()` calls with a filtered query. Save as `identity.py`.
+
+```python title="identity.py"
+import io
+import logging
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from lesson_models import Member, make_engine
+
+engine = make_engine()
+with Session(engine) as session, session.begin():
+    session.add(Member(id=1, name="Mina"))
+
+stream = io.StringIO()
+handler = logging.StreamHandler(stream)
+logger = logging.getLogger("sqlalchemy.engine")
+previous_level = logger.level
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+try:
+    with Session(engine) as session:
+        first = session.get(Member, 1)
+        second = session.get(Member, 1)
+        third = session.scalars(
+            select(Member).where(Member.name == "Mina")
+        ).one()
+        print(first is second, second is third)
+finally:
+    logger.removeHandler(handler)
+    logger.setLevel(previous_level)
+    handler.close()
+
+selects = sum(line.startswith("SELECT ") for line in stream.getvalue().splitlines())
+print("SELECT statements:", selects)
+with Session(engine) as session:
+    other = session.get(Member, 1)
+    print("same object across sessions:", first is other)
+engine.dispose()
+```
+
+```output
+True True
+SELECT statements: 2
+same object across sessions: False
+```
+
+**Execution flow.** The first `get()` reads the row. The second uses the map. The filtered query executes another SELECT but returns the existing object. A later session builds its own representative. Keeping `first` alive lets us compare object identities after the first session closes.
+
+**Common mistake.** Counting identical Python objects as proof that no query ran. Identity and query count answer different questions; inspect both when diagnosing repeated reads.
+
+### 2. Intermediate: inspect the unit of work
+
+Add related objects, flush them, edit one, and undo the operation. Save as `states.py`. The `inspect()` function exposes lifecycle flags without accessing SQLAlchemy's private attributes.
+
+```python title="states.py"
+from sqlalchemy import func, inspect, select
+from sqlalchemy.orm import Session
+from lesson_models import Award, Member, make_engine
+
+engine = make_engine()
+member = Member(name="Mina")
+member.awards.append(Award(label="welcome"))
+print("transient:", inspect(member).transient)
+with Session(engine) as session:
+    session.add(member)
+    print("pending:", inspect(member).pending, len(session.new))
+    session.flush()
+    print("persistent:", inspect(member).persistent)
+    print("linked:", member.awards[0].member_id == member.id)
+    member.name = "Mina Rahimi"
+    print("dirty:", member in session.dirty)
+    session.rollback()
+    print("transient again:", inspect(member).transient)
+
+with Session(engine) as session:
+    print("stored members:", session.scalar(select(func.count()).select_from(Member)))
+    print("stored awards:", session.scalar(select(func.count()).select_from(Award)))
+engine.dispose()
+```
+
+```output
+transient: True
+pending: True 2
+persistent: True
+linked: True
+dirty: True
+transient again: True
+stored members: 0
+stored awards: 0
+```
+
+**Execution flow.** Relationship cascading adds both objects. Flush inserts them in dependency order. Rollback removes their uncommitted rows and returns these new objects to the transient state. Their Python attributes can retain values, including generated IDs; rollback is not a general rewind of Python memory.
+
+<Callout type="deeper" title="Deeper dive: rolling back an existing row">
+Suppose Mina was already committed before the transaction began. Load her, rename her, and roll back. Her object stays persistent in the open session, but its stored attributes expire. Reading her name again reloads the committed value. The state lab instead rolls back a new insertion, so its object becomes transient.
+</Callout>
+
+### 2b. Intermediate: rollback, delete, and detach
+
+`lifecycle.py` contrasts a committed row with the new insertion above. Predict which flags change before running it.
+
+```python title="lifecycle.py"
+from sqlalchemy import inspect
+from sqlalchemy.orm import Session
+from lesson_models import Member, make_engine
+
+engine = make_engine()
+with Session(engine) as session, session.begin():
+    session.add(Member(id=1, name="Mina"))
+
+with Session(engine) as session:
+    member = session.get(Member, 1)
+    assert member is not None
+    member.name = "Temporary"
+    session.flush()
+    session.rollback()
+    print("after rollback:", inspect(member).persistent, inspect(member).expired)
+    print("reloaded:", member.name)
+    session.delete(member)
+    print("scheduled:", member in session.deleted, inspect(member).deleted)
+    session.flush()
+    print("flushed deletion:", inspect(member).deleted)
+    session.rollback()
+    print("restored:", inspect(member).persistent, member.name)
+    session.delete(member)
+    session.commit()
+    print("committed deletion:", inspect(member).detached)
+
+with Session(engine) as session:
+    print("row absent:", session.get(Member, 1) is None)
+engine.dispose()
+```
+
+```output
+after rollback: True True
+reloaded: Mina
+scheduled: True False
+flushed deletion: True
+restored: True Mina
+committed deletion: True
+row absent: True
+```
+
+**Execution flow.** Rollback restores an existing row and expires its values. Scheduling a deletion and flushing it are distinct steps. Rolling back that deletion restores persistence; committing it detaches the object and removes the row.
+
+### 3. Advanced debugging: find the first failure
+
+A **uniqueness constraint** forbids two members with the same name. An `IntegrityError` reports a database constraint failure. A later `PendingRollbackError` says the session still needs cleanup after that failure. The following program deliberately mishandles the first exception, demonstrates the consequence, then repairs the session. Save as `recover.py`.
+
+```python title="recover.py"
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, PendingRollbackError
+from sqlalchemy.orm import Session
+from lesson_models import Member, make_engine
+
+engine = make_engine()
+with Session(engine) as session, session.begin():
+    session.add(Member(name="Mina"))
+
+with Session(engine) as session:
+    session.add(Member(name="Mina"))
+    try:
+        session.flush()
+    except IntegrityError:
+        print("duplicate rejected")
+    print("active after failure:", session.is_active)
+    try:
+        session.scalar(select(func.count()).select_from(Member))
+    except PendingRollbackError:
+        print("cannot continue before rollback")
+    session.rollback()
+    print("active after rollback:", session.is_active)
+    with session.begin():
+        session.add(Member(name="Omar"))
+
+with Session(engine) as session:
+    print(list(session.scalars(select(Member.name).order_by(Member.name))))
+engine.dispose()
+```
+
+```output
+duplicate rejected
+active after failure: False
+cannot continue before rollback
+active after rollback: True
+['Mina', 'Omar']
+```
+
+**Debugging procedure.** First find the original `IntegrityError`, not just the later `PendingRollbackError`. Next inspect `session.is_active`: here `False` indicates the failed transaction state, not a failed network health check. Roll back before issuing another command. Finally verify stored data through a fresh session so a surviving Python object cannot fool the check.
+
+SQLAlchemy has already rolled back the database transaction when this flush fails. The explicit `session.rollback()` also finishes the session's failed transaction bookkeeping. In normal application code, let the exception leave `session.begin()` and catch it outside. That context performs the cleanup shown manually here.
+
+### 4. Real world: one owner, two related writes
+
+A registration must either save the member and welcome award together or save neither. A helper accepts the caller's session and stages both objects. Save as `registration.py`.
+
+```python title="registration.py"
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+from lesson_models import Award, Member, make_engine
+
+
+def stage_registration(session: Session, name: str) -> Member:
+    member = Member(name=name)
+    member.awards.append(Award(label="welcome"))
+    session.add(member)
+    return member
+
+
+engine = make_engine()
+SessionFactory = sessionmaker(engine)
+try:
+    with SessionFactory.begin() as session:
+        stage_registration(session, "Mina")
+        session.flush()
+        raise ValueError("registration rejected")
+except ValueError:
+    print("registration rolled back")
+
+with SessionFactory() as session:
+    print("after failure:", session.scalar(select(func.count()).select_from(Member)),
+          session.scalar(select(func.count()).select_from(Award)))
+
+with SessionFactory.begin() as session:
+    member = stage_registration(session, "Omar")
+    session.flush()
+    member_id = member.id
+
+with SessionFactory() as session:
+    print("after success:", session.scalar(select(func.count()).select_from(Member)),
+          session.scalar(select(func.count()).select_from(Award)))
+    saved = session.get(Member, member_id)
+    assert saved is not None
+    print(saved.name)
+engine.dispose()
+```
+
+```output
+registration rolled back
+after failure: 0 0
+after success: 1 1
+Omar
+```
+
+**Execution flow.** `SessionFactory.begin()` creates a session and transaction, then commits or rolls back and closes. The helper never decides success. Even the deliberate failure after flush leaves neither row. Capture the scalar ID before leaving the success block so later code does not need to access an expired, detached object.
+
+**Alternative implementations.** `with Session(engine) as session, session.begin()` expresses the same ownership without a factory. Explicit `try`/`commit`/`except`/`rollback`/`finally`/`close` can work, but every exit path must clean up. Choose the context manager unless an integration already owns that lifecycle.
+
+Run the saved programs with the environment's interpreter:
+
+```bash
+"$lesson_tmp/venv/bin/python" -B first_identity.py
+"$lesson_tmp/venv/bin/python" -B identity.py
+"$lesson_tmp/venv/bin/python" -B states.py
+"$lesson_tmp/venv/bin/python" -B lifecycle.py
+"$lesson_tmp/venv/bin/python" -B trace_registration.py
+"$lesson_tmp/venv/bin/python" -B recover.py
+"$lesson_tmp/venv/bin/python" -B registration.py
+```
+
+Each output block above comes from executing that named program. `-B` prevents bytecode cache files. Package installation messages vary; the program output is deterministic.
+
+## Mental model
+
+> One operation gets one working set of objects and one owner of its outcome. The identity map answers “which object?”; the unit of work answers “which writes?”; the transaction answers “keep or discard?”
+
+This is a design default, not an API restriction. A session can run multiple transactions, and several flushes can occur within one transaction. Keeping these three questions separate explains why an object can be shared, persistent, and still uncommitted.
+
+## How it works underneath
+
+### From attribute edits to SQL
+
+**Attribute instrumentation** configures mapped Python attributes to participate in change tracking. Assigning `member.name` changes local state and records information the session can inspect. It does not synchronously execute an UPDATE for every assignment.
+
+During flush, the unit of work collects pending operations and orders them around mapped dependencies. A new award needs its member's key, so the member insert precedes the award insert. The database returns the generated key, and SQLAlchemy copies it into the object and dependent foreign-key value. This is why the real-world helper can link objects without manually guessing IDs.
+
+<Callout type="deeper" title="Deeper dive: identity keys across databases">
+A member numbered 1 and an award numbered 1 have different identity keys. Advanced setups can also add an **identity token**, an extra value that distinguishes rows stored in different database partitions. This lab has one database, so its class and primary key are enough to explain identity reuse.
+</Callout>
+
+<Callout type="deeper" title="Deeper dive: the map does not keep every object alive">
+A **weak reference** points to an object without keeping it alive. SQLAlchemy normally uses these for clean persistent objects. If your program drops all other references, Python can collect the object, and a later load can create another one. Pending objects, objects with pending changes, and objects marked for deletion are retained while needed. The identity examples deliberately keep named references alive.
+</Callout>
+
+### Watch flush decide what to write
+
+`writes.py` captures real SQL logging. An ORM SELECT first flushes a pending insert. Assigning the same name marks an object dirty, but flush finds no net change and emits no UPDATE. A different name records attribute history and does produce an UPDATE.
+
+```python title="writes.py"
+import io
+import logging
+from sqlalchemy import func, inspect, select
+from sqlalchemy.orm import Session
+from lesson_models import Member, make_engine
+
+engine = make_engine()
+stream = io.StringIO()
+handler = logging.StreamHandler(stream)
+logger = logging.getLogger("sqlalchemy.engine")
+previous_level = logger.level
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+try:
+    with Session(engine) as session:
+        member = Member(name="Mina")
+        session.add(member)
+        print("count after autoflush:", session.scalar(select(func.count()).select_from(Member)))
+        print("persistent:", inspect(member).persistent)
+        member.name = "Mina"
+        print("marked dirty:", member in session.dirty)
+        session.flush()
+        print("UPDATEs after same value:", stream.getvalue().count("UPDATE member"))
+        member.name = "Omar"
+        history = inspect(member).attrs.name.history
+        print("history:", list(history.deleted), list(history.added))
+        session.flush()
+        session.rollback()
+finally:
+    logger.removeHandler(handler)
+    logger.setLevel(previous_level)
+    handler.close()
+
+for line in stream.getvalue().splitlines():
+    if line.startswith(("INSERT ", "UPDATE ")):
+        print(line)
+engine.dispose()
+```
+
+```text title="Captured output, CPython 3.13.1 / SQLAlchemy 2.0.45 / SQLite 3.45.3"
+count after autoflush: 1
+persistent: True
+marked dirty: True
+UPDATEs after same value: 0
+history: ['Mina'] ['Omar']
+INSERT INTO member (name) VALUES (?)
+UPDATE member SET name=? WHERE member.id = ?
+```
+
+**Execution flow.** Attribute instrumentation records history, then the unit of work chooses SQL at flush. The final rollback cancels both writes. The SQL spelling and placeholders depend on SQLAlchemy's dialect and version; the state transitions are the lesson's prediction. A query can therefore fail while autoflushing earlier changes, before its SELECT executes.
+
+## Misconceptions
+
+<Callout type="misconception" title="Every query gives me a fresh object">
+Within a session, loading a tracked identity normally returns its existing representative. A filtered query can issue SQL and still return the same Python object. Do not treat another query as a reliable way to overwrite its loaded values.
+</Callout>
+
+<Callout type="misconception" title="Persistent means permanently saved">
+Persistent describes an object's relationship with the session. A successful flush can make a new object persistent while its row remains uncommitted. The state lab rolls such rows back successfully.
+</Callout>
+
+<Callout type="misconception" title="Leaving a Session block commits my changes">
+The session context closes. A separate transaction context commits on success. Forgetting that distinction can make a script run without errors while saving nothing.
+</Callout>
+
+<Callout type="misconception" title="Catching the database error makes the session usable">
+Catching an exception changes Python control flow, not the session's failed transaction state. Roll back explicitly or allow the transaction context to handle the exception before attempting more database work.
+</Callout>
+
+<Callout type="misconception" title="One global session will keep every request consistent">
+It mixes unrelated work and mutable objects. One request could flush another request's changes or roll them back. Separate sessions isolate working state; database transactions and constraints coordinate shared stored data.
+</Callout>
+
+<Callout type="still-confused" title="Keep three columns">
+Write three headings: Python object, current transaction, committed database. After construction, only the first column has a member. After `add()`, it still only has a Python object, now scheduled for insertion. After flush, the first two columns have the member. After commit, the third column has it too. After rollback instead, the transaction's insertion disappears even though your Python variable may still exist.
+
+Then draw two arrows to the same Python object. That is identity reuse. It changes neither of the database columns. This bookkeeping exercise separates questions that the word “saved” tends to blur together.
+</Callout>
+
+## In practice
+
+Keep the Engine and session factory at application scope. At a request or job entry point, create a session and define the transaction boundary. Pass that session to functions that participate in the same operation. Helpers may flush when they need a generated ID, but should not secretly commit the caller's work.
+
+Use a separate session per thread, and a separate `AsyncSession` per concurrently running async task. A session contains mutable transaction state and is not safe for concurrent sharing. An async session is the counterpart whose database operations can be awaited; the later async lesson covers its syntax.
+
+Keep transactions short. Waiting for user input or an external service can hold a connection and database **locks**, which restrict conflicting access by other transactions. A pool configured with a connection limit can make other requests wait when every connection is busy. Pool behavior depends on its type and settings; the lab's SQLite pool differs from a typical server-database pool.
+
+Bound the working set too. Loading a million mapped objects and keeping them in a list keeps that list and those objects alive even if the session uses weak references. For large import jobs, choose explicit batch boundaries when partial progress is acceptable. If the business rule demands all-or-nothing behavior, do not introduce commits merely to make the loop faster.
+
+For debugging, inspect `session.new`, `session.dirty`, `session.deleted`, and `inspect(obj).session`. Enable SQL logging in a controlled environment, as in the identity lab. Logs can expose parameter values, so avoid recording personal data or credentials in production. Identity reuse is not authorization: check that the caller may access the requested member before returning its data.
+
+Return a scalar ID, such as `member_id`, when the next component will open its own session. For a display-only result, copy the needed values into a plain dictionary while the session is open. Both choices make it clear which data the receiver can use.
+
+<Callout type="deeper" title="Deeper dive: reading a detached object">
+Closing a session does not erase every Python attribute. Already loaded values can remain readable. An expired value or an unloaded relationship needs a session to fetch it, however. Commit expires stored attributes by default. This is why the registration example copies the ID before committing and closing.
+</Callout>
+
+### Verify the two-connection timeline
+
+Save `interleaving.py` in the practice directory. It uses a file database and two checked-out connections so the sessions cannot accidentally share one connection. It finishes B's read transaction before A writes, matching the diagram without relying on concurrent SQLite writes.
+
+```python title="interleaving.py"
+from pathlib import Path
+from sqlalchemy import URL, create_engine, func, select
+from sqlalchemy.orm import Session
+from lesson_models import Base, Member
+
+path = Path(__file__).with_name("interleaving.sqlite")
+if path.exists():
+    raise FileExistsError("Use a fresh practice database")
+engine = create_engine(
+    URL.create("sqlite+pysqlite", database=str(path)),
+    connect_args={"autocommit": False},
+)
+try:
+    Base.metadata.create_all(engine)
+    with engine.connect() as ca, engine.connect() as cb:
+        with Session(ca) as a, Session(cb) as b:
+            a.add(Member(name="Mina"))
+            with b.begin():
+                print("before A writes:", b.scalar(select(func.count()).select_from(Member)))
+            a.flush()
+            a.commit()
+            with b.begin():
+                print("after A commits:", b.scalar(select(func.count()).select_from(Member)))
+finally:
+    engine.dispose()
+    path.unlink(missing_ok=True)
+```
+
+```output
+before A writes: 0
+after A commits: 1
+```
+
+**Common mistake.** Two sessions over this lesson's in-memory engine do not prove independent transaction isolation. This program verifies only the drawn schedule; overlapping transactions depend on database isolation rules.
+
+**When not to use this machinery.** A one-off report that runs one aggregate query and returns numbers may be clearer with SQLAlchemy Core and an Engine connection. The ORM's working-object model earns its cost when relationships, coordinated edits, and identity reuse simplify the application.
+
+To inspect versions and run the SQL trace:
+
+```bash
+"$lesson_tmp/venv/bin/python" -B -c 'import platform, sqlite3, sqlalchemy; print(platform.python_version(), sqlalchemy.__version__, sqlite3.sqlite_version)'
+"$lesson_tmp/venv/bin/python" -B writes.py
+"$lesson_tmp/venv/bin/python" -B interleaving.py
+```
+
+The version command printed `3.13.1 2.0.45 3.45.3` during verification. Your installed patch versions may differ. The remaining commands produce the captured outputs above. Keep the practice directory until cleanup after the exercises.
+
+## Design perspective
+
+After registration succeeds, both the member and welcome award must exist. After failure, neither should exist. This is a **business invariant**, a condition that must hold after every completed operation. Put both writes in one transaction to enforce it.
+
+| Approach | Benefit | Cost or failure mode |
+|---|---|---|
+| One global session | Easy to reach from anywhere | Mixes users' work; unsafe concurrent use; stale working state |
+| One session and commit per helper | Helpers look self-contained | Cannot roll back the complete operation after an earlier helper commits |
+| One session and transaction per operation | Shared identities and one outcome | Caller must define and own the operation boundary |
+| Several transactions in a batch job | Bounded resources and restart points | Partial progress becomes part of the business contract |
+| Core connection for a simple query | Less object tracking | Application handles any coordination it still needs |
+
+<Figure caption="Choose the boundary from the required outcome" alt="If mapped objects help, ask whether writes must succeed together. Group those writes in one transaction, or define independent batches. Otherwise consider a Core connection.">
+
+```mermaid alt="If mapped objects help, ask whether writes must succeed together. Group those writes in one transaction, or define independent batches. Otherwise consider a Core connection."
+flowchart TB
+  A{Do mapped objects help?} -->|no| C[Consider Core connection]
+  A -->|yes| B{Must these writes succeed together?}
+  B -->|yes| O[One operation transaction]
+  B -->|independent groups| G[One transaction per group]
+  O -->|assign owner| S[Caller commits or rolls back]
+  G -->|document partial progress| S
+```
+
+<Fragment slot="guide">
+**Components.** Questions lead to boundary choices. **How information moves.** Follow the business requirement downward. **What each step means.** Use objects when they help; group writes that must succeed together. **Why it is drawn this way.** The leaves specify where failure may leave progress. For the Core branch, revisit [declarative models](/learn/4-databases/sqlalchemy-orm/declarative-models/); for transaction choices, continue to [flush and commit](/learn/4-databases/sqlalchemy-orm/flush-commit-expire/).
+</Fragment>
+</Figure>
+
+Suppose the welcome award also triggers an email. Committing rows and sending email are two effects with different owners. Rolling back SQL cannot recall a message. For this lesson's design, keep the email outside the database transaction and explicitly decide what should happen if notification fails after registration succeeds.
+
+Suppose `register_member()` and `grant_award()` both accept the caller's session. The caller can combine them into one transaction and cancel both changes after a failure. If each helper instead opens its own session from the Engine, each gets separate transaction state. Choose the shared session when the two steps must succeed together.
+
+<Callout type="deeper" title="Deeper dive: lost updates">
+Two operations both read a balance of 10. Each adds 1 and writes 11, leaving 11 instead of 12. This is a **lost update**: one operation overwrites another's change. Separate identity maps cannot prevent it. The database operation needs an appropriate rule, such as an atomic increment, locking, or a version check that rejects a write based on outdated data.
+</Callout>
+
+<Callout type="design" title="The review question">
+“If the final database step fails, which earlier changes must disappear, and where is the single boundary that guarantees it?” Then ask whether any helper commits early or any side effect happens outside that guarantee.
+</Callout>
+
+## Exercises
+
+Use the practice environment and `lesson_models.py` from the lab. Predict each outcome before running it, especially the failure case. For the two exercises with tests, make these files in the practice directory:
+
+1. `test_rename.py`: paste your `rename_member` implementation, then append that exercise's entire test block, including its imports.
+2. `test_registration.py`: paste your `register_with_award` implementation, then append its entire test block.
+3. `run_tests.py`: save the runner below. It is also supplied beside this lesson.
+
+The runner calls every `test_*` function. Just executing a file containing function definitions would not run those tests. Keep assertions enabled: use `-B` to avoid bytecode files, but do not use Python's `-O` option, which removes assertions.
+
+```python title="run_tests.py"
+"""Run the lesson's plain test functions without an extra test dependency."""
+
+import runpy
+import sys
+
+
+def main(paths: list[str]) -> int:
+    if not paths:
+        raise SystemExit("Usage: python -B run_tests.py test_file.py [test_file.py]")
+    passed = failed = 0
+    for path in paths:
+        namespace = runpy.run_path(path)
+        tests = sorted(
+            name for name, value in namespace.items()
+            if name.startswith("test_") and callable(value)
+        )
+        if not tests:
+            raise SystemExit(f"No test functions found in {path}")
+        for name in tests:
+            try:
+                namespace[name]()
+            except Exception as error:
+                failed += 1
+                print(f"FAIL {path}:{name}: {type(error).__name__}")
+            else:
+                passed += 1
+    print(f"{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+```
+
+After saving both exercise files, run:
+
+```bash
+"$lesson_tmp/venv/bin/python" -B run_tests.py test_rename.py test_registration.py
+```
+
+With both reference solutions, the result is:
+
+```output
+7 passed, 0 failed
+```
+
+Both starters must fail this check. A failure names the test and exception; inspect that test's assertions to find the required behavior. The process exits with status 1 when a test fails, so a failed run cannot silently count as success.
+
+<Exercises />
+
+After completing the exercises, leave and remove the temporary practice directory. These commands produce no output:
+
+```bash
+cd /
+python3.13 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$lesson_tmp"
+unset lesson_tmp
+```
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A **session** tracks working objects and transactions. An **identity map** resolves a database identity to its tracked representative. A **unit of work** coordinates changes to those objects. **Flush**, **commit**, and **rollback** mean synchronize, accept, and discard, respectively. Object lifecycle states answer a different question: how an object is associated with that session.
+
+| Expression | Use |
+|---|---|
+| `session.get(Member, key)` | Load by primary key, consulting the identity map |
+| `session.add(obj)` | Associate an object and stage a new insert when appropriate |
+| `session.delete(obj)` | Schedule deletion of a persistent object |
+| `session.flush()` | Send pending changes without committing |
+| `inspect(obj).persistent` | Check whether the session tracks a persistent object |
+| `obj in session.dirty` | Check whether the object is considered potentially changed |
+| `session.rollback()` | End the current transaction by cancellation |
+| `SessionFactory.begin()` | Create a session with a transaction and automatic cleanup |
+
+Three review rules are easy to apply: keep commits out of staging helpers; never reuse a failed transaction without cleanup; and verify durability with a fresh session after the transaction ends. Keep the tests independent of particular generated ID numbers unless the fixture assigns those IDs explicitly.
+
+For an interview, explain why three loads can produce one object but two SELECT statements. Then explain why a member with a generated ID can disappear after rollback. Finally, describe how you would prevent one request from committing another request's changes. These answers connect object identity, database transactions, and ownership without relying on API memorization.
+
+The relationship lesson explains how objects point at each other. This lesson explains who tracks those objects while work happens. The next lesson separates synchronization from value freshness in more detail, including what happens when committed objects expire.
+
+<KeyPoints />
+
+## Go deeper
+
+The official [Session Basics](https://docs.sqlalchemy.org/en/20/orm/session_basics.html) and [State Management](https://docs.sqlalchemy.org/en/20/orm/session_state_management.html) pages are useful when an observation seems to contradict your object-state prediction. For boundary ownership, read [Managing Transactions](https://docs.sqlalchemy.org/en/20/orm/session_transaction.html).
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Predict object identity, SQL execution, and committed rows separately for the identity and rollback labs.
+- Implement two related writes with one caller-owned transaction, and prove that a failure after flush leaves neither row.
+- Explain who creates, finishes, and closes the session in a request or background job, including concurrent work.
+</Checkpoint>
+
+<MasteryChecklist />

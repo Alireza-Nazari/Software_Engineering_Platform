@@ -1,0 +1,690 @@
+---
+id: s4/storage-internals/query-optimizer
+code: "4.22.08"
+title: "The cost-based query planner and optimizer"
+description: "Compare candidate query plans, trace how row estimates affect their costs, and diagnose a poor plan without changing the query's result."
+stage: 4
+module: storage-internals
+slug: query-optimizer
+order: 8
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.1"
+updated: 2026-12-15
+syllabusItems: [S4-M10-I007]
+prerequisites:
+  - s4/storage-internals/row-vs-column-storage
+  - s4/query-performance/statistics-and-analyze
+related: [s4/storage-internals/btree-vs-lsm]
+usedLater: [s4/storage-internals/join-algorithms]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [query-planner, cost-based-optimization, cardinality, explain, sqlite]
+objectives:
+  - "Distinguish a logical query from a physical execution plan."
+  - "Calculate candidate costs and identify the row count at which the preferred access path changes."
+  - "Explain how estimation errors, output ordering, and search limits affect plan selection."
+  - "Inspect a SQLite plan before and after an index change and confirm that results stay equal."
+  - "Choose a targeted intervention for an expensive query using evidence from its plan."
+mastery:
+  recognize:
+    - "Identify access, filtering, sorting, and result nodes in a small plan tree."
+  explain:
+    - "Explain why the cheapest estimated plan need not be the fastest measured plan."
+  implement:
+    - "Implement a chooser that compares the total costs of eligible candidate plans."
+  debug:
+    - "Locate a large row-estimation error or unusable index condition before proposing a fix."
+  design:
+    - "Select an index or query change while accounting for ordering and write overhead."
+  evaluate:
+    - "Compare results and plan evidence across representative parameter values before accepting a change."
+references:
+  - title: "PostgreSQL 17: Planner/Optimizer"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/planner-optimizer.html
+    section: "50.5 and 50.5.1: Generating Possible Plans"
+    version: "PostgreSQL 17"
+    why: "Explains candidate paths, access methods, join sequences, and the final executable plan."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 17: Using EXPLAIN"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/using-explain.html
+    section: "14.1.1 EXPLAIN Basics; 14.1.2 EXPLAIN ANALYZE"
+    version: "PostgreSQL 17"
+    why: "Defines startup cost, total cost, estimated output rows, and actual execution measurements."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "PostgreSQL 17: Row Estimation Examples"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/row-estimation-examples.html
+    section: "68.1: Equality, range, and combined-condition estimates"
+    version: "PostgreSQL 17"
+    why: "Shows how distribution summaries become selectivities and estimated row counts."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite: EXPLAIN QUERY PLAN"
+    author: SQLite developers
+    type: docs
+    url: https://sqlite.org/eqp.html
+    section: "1.1 Table and Index Scans; 1.2 Temporary Sorting B-Trees"
+    version: "Living documentation; laboratory checked on SQLite 3.45.3"
+    why: "Decodes SCAN, SEARCH, covering indexes, and temporary sorting in the local laboratory."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "SQLite: Query Planning"
+    author: SQLite developers
+    type: docs
+    url: https://sqlite.org/queryplanner.html
+    section: "1.6 Multi-Column Indices; 1.7 Covering Indexes; 3 Searching And Sorting At The Same Time"
+    version: "Living documentation; laboratory checked on SQLite 3.45.3"
+    why: "Connects index structure to lookup work, output ordering, and avoiding table lookups."
+    free: true
+    offline: true
+    license: Public domain
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A customer-history query can return ten orders quickly, then become expensive when another customer has hundreds of thousands. The SQL has not changed, but the amount of work behind it has. Understanding how the database chooses that work lets you investigate a slow request without adding indexes at random.
+
+## Where it fits
+
+[Row-oriented and column-oriented storage](/learn/4-databases/storage-internals/row-vs-column-storage/) explained how layout changes the work of reading data. [Statistics and ANALYZE](/learn/4-databases/query-performance/statistics-and-analyze/) explained **statistics**, summaries such as how often each customer appears. The **query planner**, also called the optimizer, uses these inputs to choose how to answer a query. Its **execution plan** lists the operations to perform. The **executor** runs those operations.
+
+The next lesson studies [join algorithms](/learn/4-databases/storage-internals/join-algorithms/): concrete procedures for matching rows from two inputs. Here we consider their place in a plan, without implementing those procedures.
+
+```mermaid caption="The planner connects data estimates to execution choices" alt="Storage layout and statistics feed cost-based planning, which selects an execution plan containing access and join methods."
+flowchart TB
+  L[Storage layout] -->|cost of access| P[Cost-based planner]
+  S[Data statistics] -->|estimated row counts| P
+  P -->|selected operations| E[Execution plan]
+  E -->|matching rows| J[Join algorithms]
+```
+
+Read downward: layout describes the available work, statistics predict its size, and the plan tells the executor which operations to perform.
+
+## Intuitive explanation
+
+Imagine a warehouse with 1,000 shelves of orders. To find one customer's orders, you can walk past every shelf or use a directory that lists their locations. The directory saves work when the customer has a few scattered orders. When their orders occupy almost every shelf, following individual locations can cost more than walking through the warehouse once.
+
+The shelves correspond to database **pages**, fixed-size units of stored data. The directory corresponds to an **index**, a structure that helps locate rows by a **key**, the value used to search. Here the key is a customer number. Walking all shelves corresponds to a **table scan**, which visits the table's rows. Following selected directory entries corresponds to an **index lookup**. It finds matching entries and fetches table rows if the entries lack needed values.
+
+The warehouse manager must choose before doing the work. An old directory summary might say that ten orders will match, even though eight hundred now match. The choice can be sensible given that prediction and still perform poorly.
+
+Try this tiny, invented scoring rule: scanning costs 1,000 units; using the index costs three setup units plus four per matching row. Ten matches cost 43 through the index. Eight hundred cost 3,203. These are comparison scores, not milliseconds. The laboratory will execute this model and then inspect a real database.
+
+Notice what stays fixed: both routes must deliver the requested orders. The planner changes the route, not the meaning of the request.
+
+## Core explanation
+
+### From a request to an executable plan
+
+Ask for customer 42's order amounts, smallest first. The database could read every order, keep customer 42's rows, and sort their amounts. Or it could use an index that already groups that customer's amounts in order. Both strategies answer the same request.
+
+SQL describes the required result. A **logical plan** describes operations such as filtering orders and selecting amounts. A **physical plan**, or execution plan, chooses how to perform them. An **operator** is one operation, such as a scan or sort. Operators form a tree: children supply rows to their parents. An **access path** is a way to obtain rows, such as scanning a table or searching an index.
+
+A **cost-based optimizer** predicts work for possible physical plans and compares the resulting scores. Each possible plan is a **candidate**. The executor runs the selected candidate against the actual data.
+
+A useful conceptual pipeline is:
+
+1. Parse SQL and resolve table, column, and type names.
+2. Apply transformations that preserve the query's meaning.
+3. Generate eligible access paths and combinations of operations.
+4. Estimate row counts and the cost of each candidate.
+5. Select a candidate and produce an executable plan.
+
+<Callout type="deeper" title="Deeper dive: planning steps can overlap">
+Engines can mix these activities rather than finish each in one pass. PostgreSQL 17 compares compact **paths**, records that describe candidates without storing every execution detail. After choosing a path, it builds the executable plan. See [Planner/Optimizer](https://www.postgresql.org/docs/17/planner-optimizer.html).
+</Callout>
+
+### Estimates drive the comparison
+
+Suppose 1% of 10,000 orders belong to customer 42. The planner predicts `10,000 × 0.01 = 100` matching rows. That row count is the estimated **cardinality**. The matching fraction, `0.01`, is the **selectivity**. The condition `customer_id = 42` is a **predicate**: a test that decides whether a row qualifies.
+
+A row estimate is not a promise or a limit. A filter estimated to produce 100 rows must still return all 800 matching rows if that is what the execution finds. Nor does producing 100 rows imply reading only 100: a table scan might inspect all 10,000 first.
+
+Suppose one customer owns half the orders. Treating every customer as equally common would give a poor estimate for that customer. A **common-value list** records frequent values and their frequencies. A **histogram** summarizes how values fall into ranges. The planner uses these summaries to predict row counts without running the query first. [PostgreSQL's row-estimation examples](https://www.postgresql.org/docs/17/row-estimation-examples.html) show the calculations.
+
+If all US orders use USD, knowing the country changes what currency you expect. This relationship is **column correlation**. Multiplying the overall US and USD fractions assumes **independence**: that knowing one value does not change the chance of the other. Example 2 shows how that assumption can give the wrong row count even when both fractions are accurate.
+
+### Costs need a model and a scope
+
+Reading 1,000 pages and looking up ten rows are different kinds of work. A **cost model** assigns them comparable scores. It can charge for page reads, row processing, sorting, and repeated operations. If a sort cannot keep its working data in memory, it may write temporary data to storage. That extra work is called a **spill**.
+
+For our warehouse model, let `M` be the estimated matching rows:
+
+| Candidate | Toy cost | What the model assumes |
+|---|---|---|
+| Table scan | `1000` | Read all 1,000 pages at one unit each |
+| Index lookup | `3 + 4M` | Setup costs three; each match adds four |
+
+The crossover occurs at `3 + 4M = 1000`, so `M = 249.25`. With integer estimates, the index wins through 249 rows; the scan wins from 250 onward. This is a result of these assumptions, not a universal indexing threshold.
+
+<Callout type="deeper" title="Deeper dive: what the toy costs leave out">
+The formula omits processor work and page reuse. Two matching rows may share one page. A page may also be **cached**, already held in memory from an earlier read. These details change real access costs. The toy scores explain a choice; they do not predict how long a production query will take.
+</Callout>
+
+In PostgreSQL 17, **startup cost** estimates work before output can begin. **Total cost** estimates work through completion. A sort can have a large startup cost because it must read its input before returning sorted rows. Both numbers use relative cost units. A parent's cost includes its children, so adding every displayed cost counts some work twice. Estimated `rows` counts output rows. See [Using EXPLAIN](https://www.postgresql.org/docs/17/using-explain.html).
+
+Now request only the five smallest amounts. `LIMIT 5` caps the result at five rows. A matching ordered index can stop after finding those five. An unordered scan must examine all matching rows to know which five are smallest. The planner must compare the work needed for the requested result, including early stopping.
+
+### The cheapest piece can lose in the complete plan
+
+A scan that costs 403 may still need a sort costing 200. Another access path costing 460 might already produce the requested order. For an ordered result, compare 603 with 460, not 403 with 460.
+
+Ordering is a **physical property**, a useful characteristic of an operator's output. An optimizer may retain more than one candidate for the same logical work because their properties differ. The best complete plan need not contain the cheapest isolated scan.
+
+Suppose a report combines orders, customers, and shipping records. **Join order** decides which tables to combine first. Keeping only customer 42's orders before joining can reduce **intermediate rows**, the rows passed between operations. Less intermediate data can mean less repeated work later.
+
+<Callout type="deeper" title="Deeper dive: moving a filter can change the answer">
+An **outer join** can keep a customer who has no orders. It fills the missing order fields with `NULL`, SQL's missing-value marker. A filter such as `amount > 100` after the join removes that customer. Placing that filter in the join condition keeps them instead. Preserve duplicates and missing rows when rewriting queries; a faster answer is useful only if it answers the intended question. See [PostgreSQL's outer-join examples](https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-JOIN).
+</Callout>
+
+| Tempting approach | Better reasoning |
+|---|---|
+| Use an index whenever one exists | Compare eligible complete plans for the expected row count |
+| Pick the cheapest scan first | Include downstream sorting and other required work |
+| Treat SQL text order as execution order | Inspect the chosen physical plan |
+| Rewrite until a benchmark is faster | First establish that the result still has the same meaning |
+
+## Diagrams and flows
+
+### The data and its access structure
+
+The laboratory has customers and orders. A **primary key** (`PK`) uniquely identifies a row. A **foreign key** (`FK`) requires a referenced row to exist. Here every order has a non-null customer key, so it must belong to one existing customer. The entity-relationship diagram below shows this connection between tables.
+
+<Figure caption="The laboratory's customer and order relationship" alt="Each order references exactly one customer; a customer may have zero or many orders.">
+
+```mermaid alt="An ER diagram links CUSTOMERS.id to ORDERS.customer_id with a one-to-many places relationship."
+erDiagram
+  CUSTOMERS ||--o{ ORDERS : places
+  CUSTOMERS {
+    integer id PK
+    text name
+  }
+  ORDERS {
+    integer id PK
+    integer customer_id FK
+    integer amount
+  }
+```
+
+<Fragment slot="guide">
+Read `places` from customer to orders: one customer may have many orders, and each order has exactly one customer.
+</Fragment>
+</Figure>
+
+For customer 42, the index can hold entries for amounts 420, 1420, and so on. A **composite index** uses multiple key columns in a defined order. In `(customer_id, amount)`, entries group by customer first and then by amount. A **B-tree** is a balanced search tree with many keys per node. A search follows branches from its top node, the **root**, toward bottom nodes, the **leaves**. All leaves sit at the same depth.
+
+<Figure caption="A schematic B-tree access path for customer 42" alt="A root routes the customer 42 lookup to a leaf with ordered customer, amount, and row-location entries; the entries can lead to table pages.">
+
+```mermaid alt="A root routes keys below 42 left and keys at least 42 right; the right leaf holds amounts 420 and 1420 for customer 42 and references table pages."
+flowchart TB
+  R[Root separator: 42] -->|customer below 42| L[Earlier keys]
+  R -->|customer at least 42| K["Leaf entries<br/>42, 420, row location<br/>42, 1420, row location"]
+  K -->|row locations if needed| T[(Table pages)]
+```
+
+<Fragment slot="guide">
+Follow the branch for customer 42, then follow row locations only when the query needs values missing from the index.
+</Fragment>
+</Figure>
+
+The query needs only the customer key and amount. Both are in this index, making it a **covering index** for this query. SQLite can answer it without separate table lookups. Asking for an extra column could require those lookups again.
+
+<Callout type="deeper" title="Deeper dive: the tree is a search sketch">
+The picture omits intermediate levels and page layout. It highlights lookup work, rather than reproducing SQLite's exact on-disk tree. SQLite indexes can also store entries in internal nodes. The two amounts shown come from the laboratory's generated orders. See the [SQLite file-format description](https://sqlite.org/fileformat2.html#b_tree_pages).
+</Callout>
+
+### Two plans for the same ordered result
+
+<Figure caption="The ordered result can come from sorting or from an ordered index" alt="Plan A sorts amounts obtained by filtering a table scan. Plan B returns amounts from a covering index search. Both feed an ordered result.">
+
+```mermaid alt="Two plan trees have result nodes at the top. On the left rows flow from table scan to filter to sort to result; on the right an ordered covering index search feeds the result directly."
+flowchart TB
+  A[Plan A: ordered result]
+  S[Sort by amount] -->|sorted amounts| A
+  F[Filter customer 42] -->|matching amounts| S
+  T[Table scan] -->|all orders| F
+  B[Plan B: ordered result]
+  I[Covering index search] -->|customer 42 amounts in order| B
+```
+
+<Fragment slot="guide">
+Read upward: the left plan scans, filters, and sorts; the right search supplies matching amounts already in order.
+</Fragment>
+</Figure>
+
+The separate filter box makes the steps visible. A database may perform that filter inside its scan operator.
+
+<Stepper title="Compare candidates before executing">
+<Step title="1. Record the request">
+
+State: the result must contain customer 42's amounts in ascending order. Any candidate that omits orders or fails to provide that order is incomplete.
+</Step>
+<Step title="2. Attach estimates">
+
+State: predict 100 matches. The toy table scan costs 1,000 and the index lookup costs 403. Neither number is an observed execution time.
+</Step>
+<Step title="3. Include required properties">
+
+State: the customer-only index needs a 200-unit sort, bringing its total to 603. A candidate already ordered by amount costs 460 in this separate illustrative comparison.
+</Step>
+<Step title="4. Choose the complete candidate">
+
+State: keep the 460-unit ordered candidate for execution. Its access cost was higher, but its complete cost is lower. The executor now obtains the real rows.
+</Step>
+</Stepper>
+
+Read downward: attach estimates, add the work needed for ordering, then choose a complete plan; example 4 runs these invented scores.
+
+## Code laboratory
+
+The examples were executed with **CPython 3.13.1**. Examples 1–4 use invented teaching formulas. Example 5 uses Python's built-in `sqlite3` module, linked here to **SQLite 3.45.3**. Each block contains its own setup. PostgreSQL-specific explanations use the version 17 documentation; this laboratory runs SQLite.
+
+### 1. Minimal: choose from estimated costs
+
+Predict which row count first makes the scan win, then run the cell.
+
+```python run title="compare_costs.py"
+def costs(matched: int) -> dict[str, int]:
+    return {"table scan": 1000, "index lookup": 3 + 4 * matched}
+
+for matched in (10, 100, 800):
+    candidates = costs(matched)
+    winner = min(candidates, key=lambda name: candidates[name])
+    print(matched, winner, candidates[winner])
+```
+
+```output
+10 index lookup 43
+100 index lookup 403
+800 table scan 1000
+```
+
+**Execution flow.** Build two estimates, compare their scores, and print the winner. Nothing reads a database. With two candidates the comparison takes a fixed amount of work. With `k` supplied candidates, `min` checks all `k`: `O(k)` time. Generating candidates is separate work.
+
+### 2. Intermediate: correlated conditions
+
+This dataset has 100 US/USD rows and 900 DE/EUR rows. Estimate the combined condition from separate fractions before comparing with the actual count.
+
+```python run title="correlated_filters.py"
+rows: list[tuple[str, str]] = [("US", "USD")] * 100 + [("DE", "EUR")] * 900
+country_share = sum(country == "US" for country, _ in rows) / len(rows)
+currency_share = sum(currency == "USD" for _, currency in rows) / len(rows)
+estimated = round(len(rows) * country_share * currency_share)
+actual = sum(country == "US" and currency == "USD" for country, currency in rows)
+print("Independent estimate:", estimated)
+print("Actual rows:", actual)
+print("Underestimate factor:", actual // estimated)
+```
+
+```output
+Independent estimate: 10
+Actual rows: 100
+Underestimate factor: 10
+```
+
+**Common mistake.** Both individual fractions are accurate: US rows are 10%, and USD rows are 10%. The same 100 rows satisfy both conditions. Multiplying the fractions predicts only ten rows because it assumes independence. Recounting each column separately would not fix that assumption.
+
+### 3. Debugging: replay the decision with observed rows
+
+Suppose a plan predicted ten matches and produced eight hundred. Keep the chosen plan fixed while replacing its row estimate; otherwise you hide the decision that caused the incident.
+
+```python run title="debug_estimate.py"
+estimated, actual = 10, 800
+predicted = {"table scan": 1000, "index lookup": 3 + 4 * estimated}
+chosen = min(predicted, key=lambda name: predicted[name])
+with_actual_rows = {"table scan": 1000, "index lookup": 3 + 4 * actual}
+print("Chosen:", chosen, "estimated cost:", predicted[chosen])
+print("Chosen plan with actual rows:", with_actual_rows[chosen])
+print("Alternative with actual rows:", with_actual_rows["table scan"])
+print("Actual / estimated rows:", actual // estimated)
+```
+
+```output
+Chosen: index lookup estimated cost: 43
+Chosen plan with actual rows: 3203
+Alternative with actual rows: 1000
+Actual / estimated rows: 80
+```
+
+The arithmetic explains why the index looked attractive. It does not prove that the real query is 3.203 times slower: these remain modeled costs. Find where the estimate diverged, investigate distribution changes or correlated conditions, then collect a new plan after the targeted fix. Changing the chooser from `min` to `max` would not repair the bad input.
+
+### 4. Advanced: preserve an ordering alternative
+
+All three paths below return the same matching rows. The illustrative sort costs 200 units for either unordered path. Only the complete-plan comparison answers the ordered query.
+
+```python run title="complete_plan.py"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Path:
+    name: str
+    access_cost: int
+    ordered: bool
+
+paths = [Path("table scan", 1000, False),
+         Path("customer index", 403, False),
+         Path("customer and amount index", 460, True)]
+
+def total_cost(path: Path) -> int:
+    return path.access_cost + (0 if path.ordered else 200)
+
+print("Cheapest access:", min(paths, key=lambda p: p.access_cost).name)
+for path in paths:
+    print(path.name, total_cost(path))
+print("Cheapest complete plan:", min(paths, key=total_cost).name)
+```
+
+```output
+Cheapest access: customer index
+table scan 1200
+customer index 603
+customer and amount index 460
+Cheapest complete plan: customer and amount index
+```
+
+**Alternative implementations.** A loop could track the cheapest complete plan seen so far; Python's `min` does that selection for us. A real optimizer also builds combinations of paths. It can keep separate winners for ordered and unordered output, then compare them when it knows what the parent needs.
+
+<Callout type="deeper" title="Deeper dive: sorting does not have a fixed real cost">
+The 200-unit charge is an input to this example. Real sorting work depends on row count, row size, available memory, and whether input is already partly ordered. The example isolates one mistake: forgetting required work when comparing candidates.
+</Callout>
+
+### 5. Real world: inspect and repair an access path
+
+Run this complete program locally with Python 3.13. It creates 100 customers and 1,000 orders in memory. Each customer has ten orders. `EXPLAIN QUERY PLAN` reports SQLite's strategy; separate `SELECT` calls retrieve results. The `?` is a **bound parameter**: a value passed separately from the SQL text. No server or external package is needed.
+
+```python title="sqlite_plan.py"
+import sqlite3
+
+def show_plan(db: sqlite3.Connection, query: str, customer: int) -> None:
+    for row in db.execute("EXPLAIN QUERY PLAN " + query, (customer,)):
+        print(str(row[3]))
+
+db = sqlite3.connect(":memory:", cached_statements=0)
+db.execute("PRAGMA foreign_keys = ON")
+db.executescript("""
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES customers(id),
+        amount INTEGER NOT NULL
+    );
+""")
+db.executemany("INSERT INTO customers VALUES (?, ?)",
+               [(i, f"Customer {i}") for i in range(1, 101)])
+db.executemany("INSERT INTO orders VALUES (?, ?, ?)",
+               [(i, (i - 1) % 100 + 1, i * 10) for i in range(1, 1001)])
+query = "SELECT amount FROM orders WHERE customer_id = ? ORDER BY amount"
+print("Before index:")
+show_plan(db, query, 42)
+before = db.execute(query, (42,)).fetchall()
+customers_to_check = (0, 1, 42, 100, 101)
+baseline = {customer: db.execute(query, (customer,)).fetchall()
+            for customer in customers_to_check}
+db.execute("CREATE INDEX orders_customer_amount ON orders(customer_id, amount)")
+db.execute("ANALYZE")
+print("After index:")
+show_plan(db, query, 42)
+after = db.execute(query, (42,)).fetchall()
+assert before == after
+print("Same result:", before == after)
+print("Amounts:", [row[0] for row in after])
+
+wrapped = "SELECT amount FROM orders WHERE customer_id + 0 = ? ORDER BY amount"
+print("Wrapped column:")
+show_plan(db, wrapped, 42)
+wrapped_result = db.execute(wrapped, (42,)).fetchall()
+assert wrapped_result == after
+print("Same result with wrapped column:", wrapped_result == after)
+
+print("Restored predicate:")
+show_plan(db, query, 42)
+repaired = db.execute(query, (42,)).fetchall()
+assert repaired == wrapped_result
+print("Same result after repair:", repaired == wrapped_result)
+for customer in customers_to_check:
+    assert db.execute(query, (customer,)).fetchall() == baseline[customer]
+    assert db.execute(wrapped, (customer,)).fetchall() == baseline[customer]
+print("Customers checked:", list(customers_to_check))
+db.close()
+```
+
+```text title="Observed output: CPython 3.13.1, SQLite 3.45.3"
+Before index:
+SCAN orders
+USE TEMP B-TREE FOR ORDER BY
+After index:
+SEARCH orders USING COVERING INDEX orders_customer_amount (customer_id=?)
+Same result: True
+Amounts: [420, 1420, 2420, 3420, 4420, 5420, 6420, 7420, 8420, 9420]
+Wrapped column:
+SCAN orders
+USE TEMP B-TREE FOR ORDER BY
+Same result with wrapped column: True
+Restored predicate:
+SEARCH orders USING COVERING INDEX orders_customer_amount (customer_id=?)
+Same result after repair: True
+Customers checked: [0, 1, 42, 100, 101]
+```
+
+**Execution flow.** The first plan scans and sorts. The composite index adds a way to find the customer and read amounts in order. `ANALYZE` gathers statistics. SQLite then selects a covering search. Adding `+ 0` to the indexed column loses that direct search in this run. Restoring the original predicate restores the search.
+
+**Debugging procedure.** Compare the predicate with the index key. Remove the unnecessary `+ 0`, inspect the new plan, and compare complete results. The program checks three existing customers and two IDs with no orders. It checks every returned value, including order and duplicates, rather than only counting rows.
+
+`PRAGMA foreign_keys = ON` enables enforcement of the customer relationship. The program also sets `cached_statements=0`, disabling Python's reuse of prepared SQL statements for this demonstration. It concatenates only a fixed diagnostic prefix and SQL defined in the program. Customer values always use parameters. See [Python's sqlite3 connection options](https://docs.python.org/3.13/library/sqlite3.html#sqlite3.connect).
+
+Read `SEARCH` as access restricted by a search condition. `COVERING` means the index supplies the needed values without table lookups. `USE TEMP B-TREE FOR ORDER BY` reports a separate sorting structure. Its absence after the index change shows that this plan avoids that separate sort. See [EXPLAIN QUERY PLAN](https://sqlite.org/eqp.html).
+
+<Callout type="deeper" title="Deeper dive: limits of this laboratory">
+SQLite's plan wording and choices can change across releases. `SCAN` can include a full index scan, so it does not always mean “no index.” These strings are diagnostic output, not a stable interface for applications.
+
+Removing `+ 0` preserves the result for these integer values. On mixed-type data, arithmetic can convert values and change comparison behavior. An **expression index** indexes a calculation's result and can support a matching expression when removing it is inappropriate. See [SQLite's expression-index rules](https://sqlite.org/expridx.html).
+
+This small, evenly distributed, in-memory dataset demonstrates strategy and result checks. It measures no speedup and cannot establish how the query performs for a customer with a million orders.
+</Callout>
+
+## Mental model
+
+**The optimizer buys a route using an estimate; the executor pays for the actual trip.**
+
+Ask three questions: Which routes were available? How many rows did the planner expect? What work did the complete route require?
+
+<Callout type="deeper" title="Deeper dive: a route can be reused">
+The route analogy simplifies when planning happens. A **prepared plan** is a plan saved for later executions. PostgreSQL 17 can reuse a plan for a prepared statement or choose one using the current parameter values. Reusing the plan does not freeze the data it reads. See [PREPARE](https://www.postgresql.org/docs/17/sql-prepare.html).
+</Callout>
+
+## How it works underneath
+
+### Search is itself work
+
+Three tables, A, B, and C, have six possible linear orders: ABC, ACB, BAC, BCA, CAB, and CBA. Each order can also offer different indexes and ways to join rows. Adding more tables quickly increases the choices. Exploring every choice could take longer than running a small query.
+
+Suppose several larger plans need the result of joining A and B. The planner can reuse its work comparing ways to join that pair. This is **dynamic programming**: solving a larger problem using results for smaller problems. **Pruning** discards a candidate when another is no worse on the properties being compared. Keep useful differences such as ordering, or the search repeats example 4's mistake.
+
+A **heuristic** is a shortcut that reduces search work without guaranteeing the best result. PostgreSQL 17 can use a **genetic search** for large join problems: it tries join orders and uses promising ones to generate more candidates. The chosen plan wins the estimated comparison among explored candidates. That does not prove it is the fastest possible plan. See [PostgreSQL's genetic optimizer](https://www.postgresql.org/docs/17/geqo-pg-intro.html).
+
+### Estimates accumulate through the tree
+
+Suppose each order triggers a lookup costing five units. Predict ten orders and those lookups cost fifty units. Receive ten thousand orders and they cost fifty thousand units in the same model. An early row-count error can therefore create much more repeated work later.
+
+This is why a diagnosis starts near the inputs. A large estimate error at a final sort may be inherited from a filter below it. An accurate row count with unexpectedly expensive execution points elsewhere: page access, memory pressure, competing work, or an unsuitable cost assumption.
+
+### Statistics do not determine visibility
+
+One session inserts orders while another reads them. A **transaction** groups operations to commit or roll back together. **Commit** makes its changes available to other transactions under their visibility rules. A **snapshot** determines which row versions a statement can read.
+
+This conceptual PostgreSQL 17 timeline uses **READ COMMITTED**, an isolation level in which an ordinary `SELECT` sees committed data as of the statement's start. The first read begins before the writer commits. The second begins afterward. Assume the reader has made no changes of its own and statistics are refreshed only at the last step. See [Read Committed](https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED).
+
+<Figure caption="Committed data can change before planner statistics are refreshed" alt="A read before the writer commits excludes the new orders. A second read after commit includes them even while planner statistics remain old.">
+
+```mermaid alt="Time flows downward. A writer inserts orders; a first reader statement excludes those uncommitted orders. After commit, a second reader statement uses a new snapshot but old statistics. Maintenance later refreshes statistics."
+sequenceDiagram
+  participant W as Writer transaction
+  participant D as Database
+  participant R as Reader transaction
+  participant M as Maintenance
+  W->>D: Insert many orders
+  R->>D: Start first SELECT, take snapshot
+  D-->>R: Matching rows without new orders
+  W->>D: COMMIT
+  R->>D: Start second SELECT, take new snapshot
+  Note over D: Plan with old statistics, execute in this snapshot
+  D-->>R: All matching visible orders
+  M->>D: ANALYZE refreshes statistics
+```
+
+<Fragment slot="guide">
+Follow time downward: commit changes what the second read can see; the later statistics refresh changes planning evidence.
+</Fragment>
+</Figure>
+
+The second read includes the newly committed matching rows even if its plan predicts too few. It uses its statement snapshot during execution; it does not take a fresh snapshot at every operator. Old statistics can affect strategy without hiding visible rows.
+
+## Misconceptions
+
+<Callout type="misconception" title="An index makes every query faster">
+An index adds an option. Fetching many scattered rows can cost more than scanning, and maintaining the index adds write work. Inspect the complete plan for the actual request.
+</Callout>
+
+<Callout type="misconception" title="The optimizer tries every plan and times them">
+Ordinary planning compares estimates without executing every candidate. Search may also be bounded. Running all candidates would itself be prohibitively expensive for many queries.
+</Callout>
+
+<Callout type="misconception" title="A cost of 460 means 460 milliseconds">
+A cost is a score within a model. Neither the toy scores nor PostgreSQL's planner costs are milliseconds. Elapsed time needs a separate execution measurement.
+</Callout>
+
+<Callout type="misconception" title="Estimated rows limits how many rows come back">
+Estimates guide strategy. The query's conditions determine the result. A condition estimated to match ten orders can return eight hundred without violating the plan.
+</Callout>
+
+<Callout type="misconception" title="Fresh statistics guarantee a good plan">
+Fresh summaries can still miss a relationship between columns. A useful access path might be absent, or its cost might be modeled poorly. Diagnose the specific gap before choosing an intervention.
+</Callout>
+
+<Callout type="still-confused" title="Separate the four numbers">
+Write four labels: estimated rows, actual rows, estimated cost, and elapsed time. Put `10`, `800`, `43`, and “not measured” beside them for example 3. Now compute `3203` using the actual rows: that is still a modeled cost, not a measured time. Keeping these labels separate prevents the most common plan-reading mistakes.
+</Callout>
+
+## In practice
+
+Start with the exact request that is slow. Record the SQL and parameter values, such as customer 42. A customer with ten orders may need a different strategy from one with a million. Save the engine version, indexes, data size, and plan so another engineer can repeat the comparison. The mix of reads and writes the application performs is its **workload**.
+
+The SQLite program contains the diagnostic commands: `EXPLAIN QUERY PLAN` inspects strategy, `CREATE INDEX` adds an access path, and `ANALYZE` refreshes summaries. Change the generated data and run it again. Its assertions compare results for the tested customers. Its plan output shows which operations the database chose.
+
+When actual row counts are available, compare them with estimates starting at the scan and working upward. In PostgreSQL 17, `EXPLAIN ANALYZE` runs the statement and reports execution measurements. A statement that changes data still changes data under this command. Use a suitable test dataset when collecting these measurements. [Using EXPLAIN](https://www.postgresql.org/docs/17/using-explain.html) explains the fields.
+
+<Callout type="deeper" title="Deeper dive: count repeated operations">
+A lookup can run once for each row from another operator. PostgreSQL 17 reports actual rows and times as averages per execution, plus a `loops` count. An average of two rows over 100 loops means about 200 rows in total; displayed averages can be rounded. Compare estimated rows with actual rows per execution, then include loops when assessing total work.
+</Callout>
+
+Test several queries running at once, not only one query on an idle database. This is **concurrency**. Several sorts compete for memory and storage resources. An extra index also occupies space and must be maintained during writes. A report that needs most rows may be cheaper to serve with a scan.
+
+Keep parameter values separate from SQL text, as the laboratory does. Before sharing plans, check for sensitive literals and business identifiers. These are concrete concerns when collecting a production incident example.
+
+**When not to tune.** Leave a tiny, infrequent query alone if it already meets its response-time target. If the application does not need all requested rows or columns, correct that requirement first. Avoid forcing one favorite plan merely because its name looks efficient.
+
+## Design perspective
+
+Choose the intervention that matches the evidence. A new index addresses an unavailable or expensive access path; it does not automatically repair an inaccurate row estimate.
+
+| Evidence | Intervention to investigate | Cost or limitation |
+|---|---|---|
+| Distribution changed after a large load | Refresh statistics | Collection does work; summaries remain approximate |
+| Fresh estimates miss related columns | Improve the statistical model where supported | Extra collection and maintenance; engine-dependent support |
+| A selective lookup has no suitable path | Add a targeted index | Storage, write overhead, and deployment work |
+| A predicate wraps the indexed key | Use an equivalent searchable predicate or an expression index | Must preserve types, nulls, and meaning |
+| Estimates are reasonable but a sort dominates | Consider an index supporting the required order | A wider index may be expensive to maintain |
+
+```mermaid caption="Choose a change from the observed failure" alt="Start from an expensive query. Check result requirements, row estimates, and required access or ordering before testing a targeted change."
+flowchart TB
+  Q[Expensive query] -->|first check| N{All requested data needed?}
+  N -->|no| R[Reduce the request correctly]
+  N -->|yes| E{Large row-estimate error?}
+  E -->|yes| S[Inspect statistics and correlation]
+  E -->|no| A[Inspect access and ordering costs]
+  R -->|candidate change| T[Test results and workload]
+  S -->|targeted change| T
+  A -->|targeted change| T
+```
+
+Follow the arrows: check the request, locate the costly work or wrong estimate, then test a change against the same workload.
+
+For the customer-history case, `(customer_id, amount)` supports this filter and order together. If the application later orders by a different column or returns many additional columns, reassess coverage and sorting. Do not keep widening the index without considering the write workload.
+
+Test data needs more than an average customer. Ten orders for every customer cannot show what happens for a customer with a million. Include small and large customers, plus unusual concentrations of values. Decide which result checks and response-time targets the change must pass before accepting it.
+
+<Callout type="design" title="The review question">
+“Which estimate or required operation explains this choice, and what happens for our largest customer?” Ask for the before-and-after results, plans, representative measurements, and write cost of the proposed change.
+</Callout>
+
+## Exercises
+
+Predict first, then implement the chooser and repair its ordering bug. Finish by designing an investigation for a workload with very different customer sizes.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terminology and syntax
+
+Keep **cardinality** (row count), **selectivity** (matching fraction), and **cost** (modeled work) distinct. An **access path** describes how rows are obtained; a **physical property**, such as ordering, describes what the next operator receives. A **covering index** supplies all columns needed for a particular query.
+
+| Syntax used in the laboratory | Purpose |
+|---|---|
+| `EXPLAIN QUERY PLAN` before a SQLite query | Describe the chosen strategy without returning its data |
+| `CREATE INDEX orders_customer_amount ON orders(customer_id, amount)` | Add an access path ordered by a composite key |
+| `ANALYZE` | Collect optimizer statistics |
+| `WHERE customer_id = ?` | Bind the customer value separately from SQL text |
+| `ORDER BY amount` | Require ascending amount order explicitly |
+
+### Rules and interview checks
+
+Do not infer output order merely because one observed plan uses an index. Keep `ORDER BY` when order is part of the requirement. Do not add cumulative parent and child costs, and do not confuse a changed plan with a demonstrated speedup.
+
+Be ready to answer: Why can an index lose to a scan? Why can accurate single-column summaries give a poor combined estimate? Why retain an ordered candidate that has a higher access cost? Use the numerical examples rather than naming operators alone.
+
+Connect this lesson backward to storage: the cost of obtaining rows depends on layout and caching. Connect it forward to [join algorithms](/learn/4-databases/storage-internals/join-algorithms/): the number and order of incoming rows influence which matching procedure is attractive.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Calculate the toy scan/index crossover and explain why it is not a universal threshold.
+- Reproduce the SQLite plan change, identify the avoided work, and confirm equal results.
+- Separate an estimation failure from an access-path problem and justify one targeted intervention.
+</Checkpoint>
+
+<MasteryChecklist />

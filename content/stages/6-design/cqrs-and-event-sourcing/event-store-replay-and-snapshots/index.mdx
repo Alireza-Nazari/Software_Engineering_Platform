@@ -1,0 +1,858 @@
+---
+id: s6/cqrs-and-event-sourcing/event-store-replay-and-snapshots
+code: "6.19.05"
+title: "The event store, replaying events and snapshots"
+description: "Build an ordered event store, reconstruct inventory from its history, and restore snapshots without losing or applying events twice."
+stage: 6
+module: cqrs-and-event-sourcing
+slug: event-store-replay-and-snapshots
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-15
+syllabusItems: [S6-M02-I041, S6-M02-I042, S6-M02-I043]
+prerequisites: [s6/cqrs-and-event-sourcing/events-as-source-of-truth]
+related: [s6/cqrs-and-event-sourcing/command-and-query-models]
+usedLater:
+  - s6/cqrs-and-event-sourcing/event-sourced-projections
+  - s6/cqrs-and-event-sourcing/versioning-events
+forwardRefs: []
+estimatedMinutes: 50
+difficulty: intermediate
+tags: [event-sourcing, event-store, replay, snapshots, concurrency, recovery]
+objectives:
+  - "Explain what an event store must guarantee about ordering, durability, and concurrent appends."
+  - "Reconstruct a stream's state by applying its committed events in revision order."
+  - "Implement snapshot restoration with an exclusive replay boundary and compatibility checks."
+  - "Diagnose duplicate application, missing revisions, and accidental external effects during replay."
+  - "Choose a snapshot interval from a recovery budget and explain its operational costs."
+mastery:
+  recognize:
+    - "Distinguish a stream revision, event identifier, event format version, and snapshot format version."
+  explain:
+    - "Trace why a snapshot at revision 2 already includes event 2 and must resume at event 3."
+  implement:
+    - "Write a replay function that detects gaps and restores the same state with or without a snapshot."
+  debug:
+    - "Find an inclusive snapshot boundary by comparing full replay with snapshot-plus-tail replay."
+  design:
+    - "Specify an atomic append contract and a recovery path when snapshots are unavailable."
+  evaluate:
+    - "Calculate whether a proposed snapshot interval meets a stated recovery budget under explicit assumptions."
+references:
+  - title: "Event Sourcing pattern"
+    author: Microsoft Azure Architecture Center
+    type: docs
+    url: https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing
+    section: "Issues and considerations: event storage, entity state re-creation, and idempotency"
+    version: "Living architecture guidance, accessed 2026-12-15"
+    why: "Explains the event-store contract and why snapshots accelerate recovery without replacing history."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: Python Software Foundation
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#transaction-control
+    section: "Transaction control; Connection.autocommit; SQL placeholders"
+    version: "Python 3.13; examples tested on CPython 3.13.1"
+    why: "Documents the explicit transaction mode and parameter binding used by the event-store lab."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "Transaction"
+    author: SQLite Project
+    type: docs
+    url: https://sqlite.org/lang_transaction.html
+    section: "2.1 Read transactions versus write transactions; 2.2 DEFERRED, IMMEDIATE, and EXCLUSIVE transactions"
+    version: "SQLite 3; lab tested with SQLite 3.45.3"
+    why: "Explains why BEGIN IMMEDIATE protects the revision check and why SQLite still permits only one writer at a time."
+    free: true
+    offline: true
+    license: "Public domain"
+    verified: true
+    verifiedAt: "2026-12-15"
+  - title: "The LMAX Architecture"
+    author: Martin Fowler
+    type: article
+    url: https://martinfowler.com/articles/lmax.html#KeepingItAllInMemory
+    section: "Business Logic Processor: Keeping it all in memory"
+    version: "July 12, 2011 architecture report based on discussions with the LMAX team"
+    why: "A concrete historical system that recovers in-memory state using a durable input journal and snapshots."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-15"
+---
+
+## Why this matters
+
+A warehouse service restarts after receiving ten books and reserving three. It must recover the correct count: seven available books. Reading the reservation twice would leave the wrong count of four. Reading years of history could also take too long, so the service needs a safe way to resume from saved state.
+
+## Where it fits
+
+[Events as the source of truth](/learn/6-design/cqrs-and-event-sourcing/events-as-source-of-truth/) established that stored facts determine current state. Here you build the storage and recovery mechanism behind that promise. **CQRS** means Command Query Responsibility Segregation. It separates handling requests to change data from handling requests to read data. CQRS does not require storing state as events.
+
+A stock-count page is a **projection**: a view calculated from stored facts for a particular query. The [next lesson](/learn/6-design/cqrs-and-event-sourcing/event-sourced-projections/) develops those views. Older facts must also remain readable after their data format changes. That is **event versioning**, covered in [versioning events](/learn/6-design/cqrs-and-event-sourcing/versioning-events/). Here you load one product's stock record correctly.
+
+<Figure caption="From durable facts to recoverable state" alt="Events as truth leads to storage and recovery, then to projections and event versioning.">
+
+```mermaid alt="The earlier events-as-truth lesson feeds this lesson; two later lessons build on it."
+flowchart TB
+  A["Events as truth"] -->|persist facts| B["Store, replay, snapshots"]
+  B -->|derive query views| C["Projections"]
+  B -->|preserve old meanings| D["Event versioning"]
+```
+
+<Fragment slot="guide">
+**Components.** Each box is a lesson linked above. **How information moves.** Read downward from durable facts to recovery. **What each step means.** Recovery supplies state to views and depends on readable event formats. **Why it is drawn this way.** The fork separates query design from compatibility work.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a stockroom notebook with numbered lines. Line 1 says ten books arrived. Line 2 says three books were reserved. Line 3 says five more arrived. Start at zero and follow the notebook: ten, seven, twelve available books.
+
+| Notebook line | Recorded fact | Available afterward |
+|---|---|---|
+| 1 | Received 10 | 10 |
+| 2 | Reserved 3 | 7 |
+| 3 | Received 5 | 12 |
+
+Each notebook line is an **event**, a recorded fact. The notebook is the **event store**: a record kept for later recovery. Reading the numbered lines again to reconstruct the count is **replay**. A note that says "seven available after line 2" is a **snapshot**: saved state together with the exact point it includes.
+
+The note saves work. Read seven from the note, then apply line 3 to get twelve. Reading line 2 again would subtract three twice. Saving just "seven" would be insufficient because you would not know where to resume.
+
+The smallest calculation shows the bookmark rule. List slicing with `[2:]` skips the first two entries; the snapshot already includes them.
+
+```python run title="notebook.py"
+deltas = [10, -3, 5]
+saved_revision, saved_units = 2, 7
+print("from zero:", sum(deltas))
+print("from snapshot:", saved_units + sum(deltas[saved_revision:]))
+```
+
+```output
+from zero: 12
+from snapshot: 12
+```
+
+Two clerks might both see seven books and each promise five. A snapshot speeds up reading; the store must separately reject decisions made against a superseded revision.
+
+## Core explanation
+
+### The event-store contract
+
+"Reserve five books" is a **command**, a request that the service may reject. `BooksReserved(quantity=3)` is an event: it records a decision already accepted. Replay reads those facts. It does not submit the old requests again. **Event sourcing** means using this history of events as the source from which state is reconstructed.
+
+For `book-7`, the available count must never fall below zero. The stock record and the rules protecting it form an **aggregate**. Its **stream** is the ordered sequence of events for that product. Each event's position is its **stream revision**. We number events from 1 and use revision 0 for an empty stream.
+
+A **transaction** groups storage operations into one unit that succeeds or fails together. To **commit** is to finish that transaction successfully so its changes become accepted history. The **head** is the stream's last committed revision.
+
+A useful event record carries several distinct pieces of information:
+
+| Field | Example | Purpose |
+|---|---|---|
+| Stream ID | `book-7` | Select the aggregate's history |
+| Stream revision | `2` | Locate the event in that history |
+| Event ID | `e2` | Identify this particular fact, including during retries |
+| Event type | `BooksReserved` | Select how to apply the fact |
+| Payload | `quantity: 3` | The event's data: values needed to reproduce its effect |
+| Event format version | `1` | Identify how to interpret the payload |
+
+Format version 1 tells the reader how to interpret the payload. Revision 2 tells it where the event belongs. Restore in revision order. A **timestamp**, a recorded clock reading, cannot replace that order: clocks can disagree or give two events the same time.
+
+<Callout type="deeper" title="Revision conventions">
+Some stores number the first event from zero. Follow your store's documented convention. Positions also belong to individual streams: revision 2 in `book-7` does not tell you whether it preceded revision 2 in `pen-9`.
+</Callout>
+
+An event store needs more than an append-shaped API:
+
+1. **Durability:** acknowledged events survive the failures covered by the storage configuration. A Python list is not durable.
+2. **Ordered reads:** callers can read one stream after a specified revision in a stable order.
+3. **Atomic appends:** a **batch**, a group of events submitted together, commits completely or contributes no events. Readers must not see a partly committed batch.
+4. **Concurrency checks:** append succeeds only if the stream still has the revision the caller used to decide.
+5. **History protection:** normal application operations append facts instead of rewriting previously accepted ones.
+
+A relational database, which stores data in tables, can implement this contract. A delivery queue may remove messages after a consumer reads them. Such a queue cannot supply the history needed for recovery. Check whether a product retains the needed events, reads streams in order, and rejects stale writes before choosing it as an event store.
+
+### Reject stale decisions at append time
+
+Two clerks each try to reserve five of the seven available books. Each request reaches a **command handler**, the code that checks the request and chooses the events to append. Both handlers read revision 2. The first appends a reservation at revision 3. The second must now reload, find only two units left, and reject its request.
+
+The caller supplies an **expected revision**: the position that must still be current when the store appends. Both handlers expected revision 2, so only the first append succeeds. This is **optimistic concurrency**: do the decision work first, then check at write time that the starting state is still current.
+
+The check and write must be one atomic operation. Checking the revision in Python and inserting later leaves time for another writer to intervene. A **uniqueness constraint** is a database rule that rejects duplicate values in selected columns. It prevents two events sharing a position, but the revision check and the whole batch still need one transaction.
+
+After a conflict, reconsider the command against the new state. Merely changing the expected revision would let the second handler reserve books that are no longer available.
+
+<Callout type="deeper" title="A timeout is different from a conflict">
+A client may time out after the store commits but before the reply arrives. It does not yet know whether its request succeeded. Use a stable request ID and a stored result, or the store's documented retry rules, to resolve that outcome. An event ID alone does not make repeating a business request safe. **Idempotency** means repeating an operation has the same effect as performing it once.
+</Callout>
+
+### Replay is a state calculation
+
+Start with ten books and apply `BooksReserved(quantity=3)`: the next count is seven. The function doing that calculation is a **reducer**. It takes the previous state and one event, then returns the next state. Applying it repeatedly to a sequence is called a **fold**.
+
+The general process is:
+
+1. Choose an initial state and a target stream revision.
+2. Read committed events through that target, in increasing revision order.
+3. Check that the next revision is the one you expect.
+4. Apply the recorded fact and advance the revision.
+5. Return the resulting state and its revision together.
+
+Replay the notebook from zero twice. Both runs should return twelve. This is **determinism**: the same initial state, ordered events, and interpretation rules produce the same result. Reading today's clock or a changing product service could change the result. Record the values needed for replay when creating the event.
+
+Keep external effects out of the reducer. Reconstructing `BooksReserved` must not send another confirmation email or initiate another warehouse shipment. Applying a stored reservation to memory and acting on a newly accepted reservation are different responsibilities.
+
+Also distinguish replay from duplicate delivery. Starting from zero and folding the entire stream twice in two separate runs is safe. Folding the same reservation twice into one state is not. Within this lesson's stream loader, a repeated revision signals an error instead of being silently applied or ignored.
+
+### A snapshot replaces a prefix of replay
+
+Our snapshot contains seven books at revision 2. Events 1 and 2 form its **prefix**, the beginning of the stream already included. Event 3 is its **tail**, the part still to apply. In general, a snapshot at revision `k` includes every event through `k`. Resume strictly after `k`.
+
+> A snapshot through revision `k`, followed by each event from `k + 1` through `n` exactly once in order, must equal full replay through `n`.
+
+Both methods must use the same event meanings and end at the same target revision. Compare the returned revision as well as the state: different revisions can coincidentally have equal totals.
+
+Save the stream ID, last included revision, state, and snapshot format version together. If the state represents revision 20 but its label says 21, recovery skips event 21. Capture state and revision as one consistent pair. Saving that pair later is fine: it still describes the same completed prefix.
+
+To recover through revision 20, choose a snapshot at revision 20 or earlier. Check its stream ID and format version too. If no usable snapshot exists, start from zero and replay the retained history. If an event needed for that replay is missing, stop with an error. Returning zero would hide the lost history.
+
+<Callout type="deeper" title="A matching label does not prove correct contents">
+Snapshot identity, revision, and format are **metadata**: information describing the saved state. Valid metadata cannot prove that the count is correct. The snapshot writer must capture a consistent state and revision. Copy mutable state while preventing concurrent changes, or use immutable values, whose contents cannot change. Full replay through the same revision provides an independent comparison when compatible history remains available.
+</Callout>
+
+| Goal | Common wrong way | Correct approach |
+|---|---|---|
+| Resume after revision 2 | Apply revisions `>= 2` | Apply revisions `> 2` |
+| Detect incomplete replay | Trust whatever events arrived | Check each next revision and the final target |
+| Append two related facts | Keep the first when the second fails | Roll back the entire batch |
+| Handle a conflict | Retry stale events at a new revision | Reload and reconsider the command |
+
+Snapshots are disposable accelerators while the full history and compatible reducer remain available. They are not backups of the entire event store. Microsoft's [Event Sourcing pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing) makes this same distinction between state recovery and snapshot optimization.
+
+## Diagrams and flows
+
+<Figure caption="Container view of one inventory service" alt="A warehouse client calls an inventory service, which reads and appends to an event store and reads or writes a separate snapshot cache.">
+
+```mermaid alt="Client above inventory service, with authoritative event storage and disposable snapshot storage below it."
+flowchart TB
+  C["Warehouse client"] -->|reserve books| A(["Inventory service<br/>commands and replay"])
+  A -->|read and append facts| E[("Event store<br/>authoritative history")]
+  A -->|load and save state| S[("Snapshot cache<br/>derived state")]
+```
+
+<Fragment slot="guide">
+**Components.** A client, a service, and two storage roles. **How information moves.** Requests reach the service; it reads history and conditionally appends facts. **What each step means.** Only an event-store commit accepts a decision. **Why it is drawn this way.** Separate cylinders distinguish authoritative history from derived state. **Simplification.** Both roles can live in one database.
+</Fragment>
+</Figure>
+
+<Figure caption="Numbered request flow: restore, decide, and append" alt="A client sends a reservation command. The handler loads a snapshot, reads the remaining events, decides, conditionally appends, and replies only after commit.">
+
+```mermaid alt="Top-down recovery and append flow; a revision conflict loops back to reloading, while only a commit reaches the accepted reply."
+flowchart TB
+  C["1. Reserve five"] --> S["2. Load snapshot<br/>rev 2, units 7"]
+  S --> E["3. Fix target head<br/>Read tail through it"]
+  E --> D["4. Restore and decide"]
+  D -->|enough stock| A{"5. Append at<br/>expected revision"}
+  D -->|insufficient| R["Reject request"]
+  A -->|conflict| S
+  A -->|committed| K["6. Reply accepted"]
+```
+
+<Fragment slot="guide">
+**Components.** Numbered handler phases and two decision points. **How information moves.** Restore before deciding; commit before replying. **What each step means.** A conflict reloads history and checks the request again, possibly rejecting it. **Why it is drawn this way.** The loop makes reconsideration visible. **Simplification.** Storage failures and ambiguous timeouts need separate handling.
+</Fragment>
+</Figure>
+
+<Figure caption="State after each recovery step" alt="Three steps restore seven units at revision two, select only event three, then apply its five units to reach twelve at revision three." download={false}>
+<Stepper title="Resume from a saved revision">
+<Step title="1. Restore the saved pair">
+
+| State field | Value |
+|---|---|
+| Revision | 2 |
+| Available units | 7 |
+| Next expected event | 3 |
+
+Events 1 and 2 are already represented. Predict which revision the reader should select next.
+</Step>
+<Step title="2. Read the tail">
+
+| State field | Value |
+|---|---|
+| Revision | 2 |
+| Available units | 7 |
+| Selected event | Revision 3: received 5 |
+
+Reading an event does not apply it yet. The state still represents exactly revision 2.
+</Step>
+<Step title="3. Apply and advance together">
+
+| State field | Value |
+|---|---|
+| Revision | 3 |
+| Available units | 12 |
+| Remaining events | None through target 3 |
+
+Add five and advance the revision to three. The saved seven was an initial state, not another event to add.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components.** Three states of the same recovery. **How information moves.** The saved pair initializes replay; the tail changes it. **What each step means.** Selecting event 3 leaves state unchanged; applying it advances both fields. **Why it is drawn this way.** Read revision and count together to catch an overlapping boundary.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The examples use the standard library and were checked on **CPython 3.13.1 / SQLite 3.45.3**. Interactive cells are independent; the final local regression script imports the saved `snapshot.py`. The SQL example requires Python 3.12+ for `autocommit`. A **delta** is a change in count, positive for receipts and negative for reservations. Deltas stand in for named events; this storage lab trusts their meaning and omits payload decoding.
+
+### 1. Minimal: fold one stream
+
+Start with the three notebook lines. The revision check catches missing, repeated, and out-of-order events instead of returning a plausible but untrustworthy count.
+
+```python run title="replay.py"
+events: list[tuple[int, int]] = [(1, 10), (2, -3), (3, 5)]
+revision = 0
+units = 0
+for event_revision, delta in events:
+    if event_revision != revision + 1:
+        raise ValueError("missing, repeated, or out-of-order revision")
+    units += delta
+    revision = event_revision
+    print(f"revision={revision} units={units}")
+```
+
+```output
+revision=1 units=10
+revision=2 units=7
+revision=3 units=12
+```
+
+**Execution flow.** Validate the next position, apply its delta, and advance the revision. Each loop iteration returns to a state that includes one more event. These additions happen to give the same total in any order. Many events do not: opening an order and then closing it differs from closing it first. Keep the revision check even in this simple example.
+
+### 2. Intermediate: append a batch atomically
+
+This example stores the stream in **SQLite**, a database library included with Python's `sqlite3` module. First it appends two events. Then it rejects a stale write and rolls back a batch with a duplicate event ID. **Rollback** discards the transaction's changes. The final append proves that the failed batch left no event behind.
+
+The `:memory:` database disappears when its connection closes. Use it to learn transaction behavior; it does not demonstrate recovery after a restart. A deployed event store needs persistent storage.
+
+```python run title="store.py"
+import sqlite3
+
+
+class Conflict(Exception):
+    pass
+
+
+def reserve(units: int, quantity: int) -> int:
+    if quantity <= 0 or quantity > units:
+        raise ValueError("insufficient stock or invalid quantity")
+    return -quantity
+
+
+def append(
+    db: sqlite3.Connection,
+    stream: str,
+    expected: int,
+    batch: list[tuple[str, int]],
+) -> int:
+    if expected < 0 or not batch:
+        raise ValueError("need a nonnegative revision and a nonempty batch")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.execute(
+            "SELECT COALESCE(MAX(revision), 0) FROM events WHERE stream = ?",
+            (stream,),
+        ).fetchone()
+        head = int(row[0])
+        if head != expected:
+            raise Conflict(f"expected {expected}, found {head}")
+        for offset, (event_id, delta) in enumerate(batch, start=1):
+            db.execute(
+                "INSERT INTO events VALUES (?, ?, ?, ?)",
+                (stream, head + offset, event_id, delta),
+            )
+        db.execute("COMMIT")
+        return head + len(batch)
+    except Exception:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+db = sqlite3.connect(":memory:", autocommit=True)
+db.execute("""
+    CREATE TABLE events (
+        stream TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        event_id TEXT NOT NULL UNIQUE,
+        delta INTEGER NOT NULL,
+        PRIMARY KEY (stream, revision)
+    )
+""")
+print("head:", append(db, "book-7", 0, [("e1", 10), ("e2", -3)]))
+try:
+    append(db, "book-7", 0, [("e3", 5)])
+except Conflict as error:
+    print("conflict:", error)
+
+try:
+    append(db, "book-7", 2, [("e3", 5), ("e2", 99)])
+except sqlite3.IntegrityError:
+    print("duplicate ID: entire batch rolled back")
+
+print("head:", append(db, "book-7", 2, [("e3", 5)]))
+rows = db.execute(
+    "SELECT revision, delta FROM events WHERE stream = ? ORDER BY revision",
+    ("book-7",),
+).fetchall()
+print("history:", rows)
+
+# Both handlers decided to reserve eight using the same revision-3 state.
+delta = reserve(sum(change for _, change in rows), 8)
+append(db, "book-7", 3, [("e4", delta)])
+try:
+    append(db, "book-7", 3, [("e5", delta)])
+except Conflict:
+    current_units = int(db.execute(
+        "SELECT COALESCE(SUM(delta), 0) FROM events WHERE stream = ?",
+        ("book-7",),
+    ).fetchone()[0])
+    try:
+        reserve(current_units, 8)
+    except ValueError:
+        print("second reservation rejected; available:", current_units)
+db.close()
+```
+
+```output
+head: 2
+conflict: expected 0, found 2
+duplicate ID: entire batch rolled back
+head: 3
+history: [(1, 10), (2, -3), (3, 5)]
+second reservation rejected; available: 4
+```
+
+**Execution flow.** `BEGIN IMMEDIATE` starts a write transaction before reading the head. Another writer cannot change it between the check and insertion. The **primary key**, the columns identifying a row, is `(stream, revision)`. It prevents two facts occupying one position. The duplicate event ID triggers the exception handler, whose explicit `ROLLBACK` removes the first insertion too. The following append confirms that `e3` was not left behind.
+
+The `?` markers are SQL **placeholders**. Python supplies the separate parameter tuple as values rather than treating those values as SQL code.
+
+<Callout type="deeper" title="Explicit SQL transactions and retries">
+The program uses `autocommit=True` and sends SQL `BEGIN`, `COMMIT`, and `ROLLBACK` explicitly. In this Python mode, the connection's `commit()` and `rollback()` methods have no effect. See Python's [transaction control documentation](https://docs.python.org/3.13/library/sqlite3.html#transaction-control). SQLite allows only one writer at a time. `BEGIN IMMEDIATE` can fail with a busy error if another connection already has a write transaction. The caller must handle that storage failure; see SQLite's [transaction documentation](https://sqlite.org/lang_transaction.html).
+
+A repeated event ID raises an error here. A production retry protocol must also verify the original request's stream, payload, and outcome before treating a duplicate as success. The lab gives each call a connection with no transaction already active.
+</Callout>
+
+**Common mistake.** Moving the head query above `BEGIN IMMEDIATE` leaves the decision unprotected between reading and writing. Keep both operations inside the same transaction.
+
+The final conflict reloads committed stock and rejects the second reservation. Changing only its expected revision would instead accept eight more and produce negative stock. `reserve` checks new requests; replay only applies their accepted deltas. A real retry must reload both state and revision before attempting another append.
+
+### 3. Advanced: restore a compatible snapshot
+
+Recover through revision 3 from a snapshot at revision 2. Then try the same recovery with event 3 missing: it must fail. The caller supplies the target revision separately, so a shortened list cannot silently redefine success.
+
+A **dataclass** is a Python class whose declared fields generate methods such as initialization. `frozen=True` blocks ordinary field assignment. These records contain only integers and strings, so replay can update its local variables without changing the saved record. The result is `(revision, units, events_applied)`. Counting applied events shows the saved work without a timing benchmark.
+
+```python run title="snapshot.py"
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Event:
+    revision: int
+    delta: int
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    stream: str
+    revision: int
+    units: int
+    format_version: int = 1
+
+
+def load(
+    stream: str,
+    history: list[Event],
+    target: int,
+    snapshot: Snapshot | None = None,
+) -> tuple[int, int, int]:
+    if target < 0:
+        raise ValueError("negative target")
+    usable = (
+        snapshot is not None
+        and snapshot.stream == stream
+        and snapshot.format_version == 1
+        and 0 <= snapshot.revision <= target
+    )
+    revision, units = 0, 0
+    if usable and snapshot is not None:
+        revision, units = snapshot.revision, snapshot.units
+    # Select once so later validation still sees repeated tail revisions.
+    tail = [event for event in history if revision < event.revision <= target]
+    applied = 0
+    for event in tail:
+        if event.revision != revision + 1:
+            raise ValueError("noncontiguous history")
+        units += event.delta
+        revision = event.revision
+        applied += 1
+    if revision != target:
+        raise ValueError("incomplete history")
+    return revision, units, applied
+
+
+if __name__ == "__main__":
+    history = [Event(1, 10), Event(2, -3), Event(3, 5)]
+    prefix_revision, prefix_units, _ = load("book-7", history, 2)
+    saved = Snapshot("book-7", prefix_revision, prefix_units)
+    print("full:", load("book-7", history, 3))
+    print("snapshot:", load("book-7", history, 3, saved))
+    old_format = Snapshot("book-7", 2, 7, format_version=0)
+    print("fallback:", load("book-7", history, 3, old_format))
+    try:
+        load("book-7", history[:2], 3, saved)
+    except ValueError as error:
+        print("missing final event:", error)
+```
+
+```output
+full: (3, 12, 3)
+snapshot: (3, 12, 1)
+fallback: (3, 12, 3)
+missing final event: incomplete history
+```
+
+**Execution flow.** Build a snapshot through revision 2, validate its identity and format when loading, then apply only event 3. The unsupported format triggers full replay. The final check rejects a missing last event, even when the tail is empty. That check needs the independently supplied target.
+
+The `__name__` guard runs the demonstration when this file is executed directly, but lets the next script import its loader without printing the demonstration again.
+
+<Callout type="deeper" title="What the snapshot example trusts">
+The caller supplies events from one stream and a target obtained from the store's head or a historical query. The loader checks the required tail, not events already covered by the snapshot. Its metadata checks trust that the saved state was produced correctly. Also, `frozen=True` does not freeze a mutable list placed inside a record; these records avoid that problem by storing only immutable values. See Python's [frozen dataclass documentation](https://docs.python.org/3.13/library/dataclasses.html#frozen-instances).
+
+The fixture scans a list to select the tail. A database should query just the required range, using the snapshot revision and fixed target. For a large tail, read bounded pages, or groups of rows, through that target. Fewer reducer calls in this lab do not demonstrate fewer database reads.
+</Callout>
+
+### 4. Debugging: find the duplicated boundary event
+
+An operator reports nine available units after recovery, but a full replay says twelve. Inspect selected revisions before changing the reducer.
+
+```python run title="boundary.py"
+history: list[tuple[int, int]] = [(1, 10), (2, -3), (3, 5)]
+saved_revision, saved_units = 2, 7
+wrong_tail = [(r, d) for r, d in history if r >= saved_revision]
+right_tail = [(r, d) for r, d in history if r > saved_revision]
+wrong = saved_units + sum(delta for _, delta in wrong_tail)
+right = saved_units + sum(delta for _, delta in right_tail)
+full = sum(delta for _, delta in history)
+print("selected revisions:", [r for r, _ in wrong_tail])
+print("buggy:", wrong)
+print("fixed:", right)
+print("matches full replay:", right == full)
+```
+
+```output
+selected revisions: [2, 3]
+buggy: 9
+fixed: 12
+matches full replay: True
+```
+
+Use this procedure on a real mismatch:
+
+1. Hold the input history and target revision fixed so writes cannot change the comparison.
+2. Recover once from zero and once from the suspect snapshot.
+3. Record the snapshot's included revision and the first tail revision.
+4. Check for an overlap or gap before inspecting event handling logic.
+5. Add a regression test for that exact boundary.
+
+Here `>=` includes the reservation already represented in seven units. Subtracting three again explains the entire difference. Do not repair the symptom by adding three to the stored count.
+
+### 5. Real world: check every snapshot cut in a fixture
+
+A recovery bug can make a warehouse reserve stock that no longer exists. Test the actual loader so a future boundary change cannot slip past a separate arithmetic demonstration. Save the previous advanced cell as `snapshot.py` and this script beside it as `recovery_check.py`; run the commands in **In practice**. It compares revision and state at every valid snapshot cut for every target in this fixture.
+
+```python title="recovery_check.py"
+from snapshot import Event, Snapshot, load
+
+
+history = [Event(1, 10), Event(2, -3), Event(3, 5), Event(4, -4)]
+checks = 0
+for target in range(len(history) + 1):
+    expected = load("book-7", history, target)[:2]
+    for cut in range(target + 1):
+        revision, units, _ = load("book-7", history, cut)
+        saved = Snapshot("book-7", revision, units)
+        actual = load("book-7", history, target, saved)
+        assert actual[:2] == expected
+        assert actual[2] == target - cut
+        checks += 1
+print("target/snapshot pairs checked:", checks)
+
+unusable = [
+    Snapshot("pen-9", 2, 999),
+    Snapshot("book-7", 2, 999, format_version=0),
+    Snapshot("book-7", 5, 999),
+]
+for candidate in unusable:
+    assert load("book-7", history, 4, candidate) == (4, 8, 4)
+print("snapshot fallbacks checked:", len(unusable))
+
+saved = Snapshot("book-7", 2, 7)
+invalid_tails = [
+    [],
+    [Event(3, 5)],
+    [Event(4, -4)],
+    [Event(3, 5), Event(3, 5), Event(4, -4)],
+    [Event(4, -4), Event(3, 5)],
+]
+for tail in invalid_tails:
+    try:
+        load("book-7", tail, 4, saved)
+    except ValueError:
+        continue
+    raise AssertionError("invalid tail accepted")
+print("invalid tails rejected:", len(invalid_tails))
+```
+
+```output
+target/snapshot pairs checked: 15
+snapshot fallbacks checked: 3
+invalid tails rejected: 5
+```
+
+**Common mistake.** Testing only a snapshot at the latest event never exercises a nonempty tail. These checks cover earlier targets, invalid metadata, and bad tails using the loader itself. They do not prove snapshot contents are truthful or test disk durability. Add representative domain events and recovery drills against the deployed storage configuration.
+
+**Alternative implementations.** A loop makes revision validation explicit. `functools.reduce` can express the state fold but provides no persistence, ordering, or concurrency guarantee. A dedicated event database can supply those storage guarantees; it still cannot choose your business rules or make an effectful reducer safe.
+
+## Mental model
+
+**The event stream is the numbered notebook; a snapshot is the running total with a bookmark. Start after the bookmark.**
+
+This is a simplification: real state may contain many fields, and a snapshot must preserve all fields needed by future decisions. Saving only the visible stock count would be insufficient if later rules also depend on outstanding reservation IDs.
+
+## How it works underneath
+
+### Storage order and transaction boundaries
+
+To load `book-7`, the database can use an **index**, a lookup structure, to find that product's events. The lab's two-column primary key creates an index ordered by stream and revision. This allows a query to locate one stream without scanning unrelated products. `ORDER BY revision` still states the order the caller requires. See SQLite's [query planning guide](https://sqlite.org/queryplanner.html).
+
+**Append-only** describes the history exposed to the application. It does not mean that the database never rewrites an index page or reorganizes its files.
+
+The database transaction is the boundary between proposed and committed history. Before commit, an event must not be announced as accepted. If a batch fails, rollback restores the pre-append state. After commit, a lost response leaves the client uncertain but does not undo the events. This distinction is why retries and conflicting decisions need different handling.
+
+Inspect the access path with SQLite's [`EXPLAIN QUERY PLAN`](https://sqlite.org/eqp.html). This standalone script creates the same key and asks how the database selects the bounded tail; no event data is needed to inspect this plan.
+
+```python title="query_plan.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=True)
+db.execute("""
+    CREATE TABLE events (
+        stream TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        delta INTEGER NOT NULL,
+        PRIMARY KEY (stream, revision)
+    )
+""")
+plan = db.execute(
+    "EXPLAIN QUERY PLAN SELECT revision, delta FROM events "
+    "WHERE stream = ? AND revision > ? AND revision <= ? ORDER BY revision",
+    ("book-7", 2, 3),
+).fetchall()
+for _, _, _, detail in plan:
+    print(detail)
+db.close()
+```
+
+```text title="Query-plan output, CPython 3.13.1 / SQLite 3.45.3"
+SEARCH events USING INDEX sqlite_autoindex_events_2 (stream=? AND revision>? AND revision<?)
+```
+
+`SEARCH` shows an indexed range lookup, not a scan of all streams. The plan's terse upper-bound label is not literal SQL: our query still includes the target via `<=`. SQLite versions can change diagnostic wording and index choices; do not make application logic depend on this output.
+
+<Callout type="deeper" title="Other databases protect writers differently">
+SQLite permits only one write transaction at a time across the database. Another store may conditionally update a row holding the stream head and insert the events in one transaction. Check its **isolation rules**, which govern what concurrent transactions can see and change, before adapting this SQL.
+</Callout>
+
+### Bound the recovery work
+
+Suppose recovery has a budget of 100 milliseconds. Loading a snapshot takes 10 milliseconds, and each tail event takes 0.2 milliseconds. The remaining 90 milliseconds permit at most 450 tail events. Leave room for slower storage and larger events, then measure representative histories. These numbers are planning estimates, not benchmark results.
+
+Let `n` be the stream length, `k` the saved revision, and `c` the average cost of reading and applying one event. Full replay costs approximately `n × c`. Restoring a snapshot costs its load time plus `(n - k) × c`. These estimates assume event costs are reasonably similar.
+
+| Path | Events applied | Extra state storage |
+|---|---|---|
+| Full replay | `n` | No snapshots |
+| Snapshot at `k` | `n - k` | Saved aggregate state |
+| Snapshot every `m` events | At most `m - 1` after the latest completed boundary | Snapshot writes every `m` events |
+
+The last row assumes the new snapshot is ready as soon as each boundary is reached. For example, with an interval of 300, revision 599 has 299 events after snapshot 300. Revision 600 uses a newly completed snapshot 600 and has no tail.
+
+<Callout type="deeper" title="Worker lag breaks the interval bound">
+A snapshot worker is a background task that writes saved states. If it falls behind, revision 600 might still have to use snapshot 300. The tail then has 300 events and keeps growing until a newer snapshot is ready. Track actual tail length and recovery time. The configured interval alone cannot guarantee either one.
+</Callout>
+
+Saving a count is cheap; saving thousands of reservation records may be expensive. **Serialization** converts in-memory values into stored bytes. **Deserialization** reconstructs the values. Measure both costs when choosing a snapshot interval. A large snapshot can take longer to load than a short history takes to replay.
+
+### Publish a consistent recovery point
+
+A crash while saving revision 20 must not leave the old count labeled as revision 20. Store the count and revision atomically. Before that write commits, readers can use the previous snapshot. Afterward, they can use the complete new one. Build either snapshot only from committed events.
+
+A worker that finishes snapshot 20 late should not replace snapshot 30. The older snapshot could still recover correctly, but it would require more replay. For a historical query through revision 20, however, snapshot 30 is too new. Select snapshot 20 or earlier; this loader cannot run events backward.
+
+<Callout type="deeper" title="Changing the reducer can invalidate snapshots">
+Suppose a new reducer tracks reservation IDs as well as a total. A snapshot containing only the total may no longer be sufficient. Give the new snapshot format a version and decide which older versions the loader accepts. Rebuild rejected snapshots from history only when the retained events contain the needed information and remain readable.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="A snapshot means I can delete the earlier events">
+A snapshot saves recovery work but does not preserve every historical fact or support arbitrary new projections. Removing history changes the recovery and audit contract. It requires a separate retention and archival design, including what happens if the remaining snapshot becomes unusable.
+</Callout>
+
+<Callout type="misconception" title="Replaying means sending all the old commands again">
+Commands express requests under business rules. Events record what was accepted. Replay applies facts using compatible event meanings; it does not ask today's policy to approve yesterday's decisions again.
+</Callout>
+
+<Callout type="misconception" title="My reducer must make applying every event twice harmless">
+A reservation naturally subtracts again if applied twice. The stream loader must supply each required revision once. Duplicate delivery to a separate consumer needs **deduplication**, recognizing and suppressing repeated processing; determinism alone does not provide it.
+</Callout>
+
+<Callout type="misconception" title="The latest timestamp tells me the latest stream position">
+Timestamps describe time under a clock's assumptions. Stream revisions describe the store's ordering. Equal timestamps and clock disagreements do not justify skipping or reordering committed facts.
+</Callout>
+
+<Callout type="misconception" title="If replay succeeds, my notification code is safe too">
+Correct reconstructed state does not prove that no email, shipment, or other external action ran again. Make the replay dependency boundary exclude those effects, and test that boundary separately.
+</Callout>
+
+<Callout type="still-confused" title="Cross out what is already counted">
+Write event numbers 1, 2, and 3 on paper. Under them write the deltas +10, -3, and +5. A snapshot labeled revision 2 means the first two numbers have already contributed to its value of seven. Cross them out. Only +5 remains, so the restored value is twelve. If no numbers remain after crossing out a complete prefix, return the saved state unchanged.
+</Callout>
+
+## In practice
+
+**Local checks.** Save the named Python examples together. The following commands were run with the laboratory versions and **mypy 2.4.1**, a static type checker. The [`--strict` option](https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict) enables its additional checks; all example files pass. It checks types, so it cannot detect the intentionally wrong `>=` boundary in `boundary.py`.
+
+```bash
+python3 --version
+python3 store.py
+python3 snapshot.py
+python3 recovery_check.py
+python3 query_plan.py
+python3 -m mypy --strict notebook.py replay.py store.py snapshot.py boundary.py recovery_check.py query_plan.py
+```
+
+The first command identifies your interpreter. The next four check rollback and conflicts, restoration, regression cases, and the query plan, respectively. The last requires mypy installed in your Python environment. Run assertions without Python's `-O` flag, which removes them.
+
+**Recovery drills.** Teams need to know whether a fresh process can recover within its time budget. Use a copy of representative event data in an isolated recovery environment. Compare full replay and snapshot restoration at the same target revision, then repeat with snapshots unavailable. Record duration, events applied, and the recovered revision. A fast recovery to the wrong revision is still a failure.
+
+**Operate the event contract.** Track conditional-append conflicts, storage errors, missing revisions, unsupported event types, and snapshot failures separately. A rising conflict rate may indicate that many commands compete for one aggregate. Snapshotting helps load cost, but it does not remove contention on that aggregate's next revision.
+
+**Keep replay bounded.** Capture a target head before a multi-page replay, then read only through that position. Otherwise a busy stream can keep extending the work. A live handler can catch up or attempt a conditional append afterward; that append still checks whether its decision used current state.
+
+**Security and retention.** An old event can keep a customer's address after the current address changes. Store only needed values, restrict access, and keep passwords or service credentials out of events. Snapshots may copy sensitive data and need the same protection. Python's `pickle` format can execute code when loaded; [never unpickle untrusted data](https://docs.python.org/3.13/library/pickle.html). Choose a data format with explicit field validation.
+
+**When not to add snapshots.** If the longest realistic stream replays comfortably within budget, full replay is simpler to operate and test. If the application does not need durable business history at all, conventional current-state tables may be the better architecture. Neither CQRS nor an audit log automatically requires event sourcing.
+
+## Design perspective
+
+| Approach | Benefit | Cost or limitation | Good fit |
+|---|---|---|---|
+| Current-state table | Direct reads and simple updates | Full domain history must be designed separately | Ordinary record management |
+| Event store, full replay | One recovery path and explicit history | Load cost grows with stream length | Short streams with useful history |
+| Event store with snapshots | Shorter recovery for long histories | Snapshot storage, compatibility, and fallback paths | Measured replay bottlenecks |
+| Events plus query projections | Query-specific shapes and indexes | More derived data to rebuild and operate | Read workloads unlike command state |
+
+<Figure caption="Choose a recovery path from requirements and measurements" alt="Choose current-state tables when history is unnecessary, full replay when it is fast enough, and snapshots after measuring a replay bottleneck.">
+
+```mermaid alt="A top-down decision tree first asks whether replayable history is needed, then whether full replay meets the recovery budget."
+flowchart TB
+  A{"Need replayable<br/>business history?"} -->|no| B["Current-state table"]
+  A -->|yes| C{"Full replay meets<br/>recovery budget?"}
+  C -->|yes| D["Start with full replay"]
+  C -->|no| E["Measure snapshot<br/>and tail costs"]
+  E -->|choose interval| F["Snapshots plus<br/>fallback drills"]
+```
+
+<Fragment slot="guide">
+**Components.** Two questions and three outcomes. **How information moves.** Follow the answer supported by requirements or measurement. **What each step means.** Justify history before optimizing recovery. **Why it is drawn this way.** Each branch adds operational cost only for a stated need. Revisit [current-state transactions](/learn/4-databases/transactions/acid/) for the table branch, [events as truth](/learn/6-design/cqrs-and-event-sourcing/events-as-source-of-truth/) for full replay, and [event versioning](/learn/6-design/cqrs-and-event-sourcing/versioning-events/) for compatibility when adding snapshots.
+</Fragment>
+</Figure>
+
+**A public system: LMAX.** Martin Fowler's 2011 report describes a trading system that kept its working state in memory. An **input journal**, a durable log of incoming inputs, supplied its recovery history. Recovery loaded a snapshot and processed the later entries. Multiple processors received the same inputs, but the system used only one processor's output. See [Keeping it all in memory](https://martinfowler.com/articles/lmax.html#KeepingItAllInMemory).
+
+This illustrates a useful separation: durable history rebuilds memory, while a separate rule controls which processor may produce external effects.
+
+<Callout type="deeper" title="Scope of the LMAX comparison">
+These are facts from the 2011 report, not a description of today's deployment. Its journal records inputs to a business processor. Our lab records accepted inventory facts. Both need a clear recovery boundary, but their recorded data and decision logic are different.
+</Callout>
+
+**Architectural impact.** Next year's software may need to read this year's reservation events. Changing the code must not make those facts unreadable. Snapshots add another stored format to maintain. Document when each format is supported, when to rebuild saved states, and how recovery works if the newest snapshot fails.
+
+<Callout type="design" title="The design-review question">
+"Can a fresh process reconstruct this aggregate through revision N without repeating an external action, and can it do so when the latest snapshot is unusable?" Answer with the append contract, replay boundary, compatibility policy, and a measured recovery drill.
+</Callout>
+
+## Exercises
+
+Work from naming the stored fields to fixing recovery, then design a snapshot policy. For coding exercises, include the missing-event and empty-tail cases before trusting a successful example.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and compact reference
+
+An event store retains accepted facts. A stream groups one aggregate's ordered facts. Its revision identifies a position. Replay folds facts into state. A snapshot stores that state at an included revision; the tail starts afterward.
+
+| Expression or operation | Meaning in this lesson |
+|---|---|
+| `expected == head` | The append still uses the state the caller observed |
+| `revision > snapshot_revision` | Select events not included in the snapshot |
+| `next_revision == revision + 1` | Detect gaps, duplicates, or disorder |
+| `(stream, revision, state, format_version)` | Snapshot identity, boundary, contents, and compatibility |
+| `full_state == restored_state` | Recovery equivalence at the same target revision |
+
+### Rules and review prompts
+
+Keep the replay reducer free of external effects. Publish snapshots from committed prefixes. Never silently skip an unknown event type, because it may change later decisions. Treat unavailable snapshots as a recoverable optimization failure only when history is sufficient.
+
+For an interview, explain why an expected revision prevents two handlers from reserving the same last units. Then explain why a timed-out request still needs a stable ID and outcome handling before it can be safely retried. Contrast deterministic replay with idempotent request handling: one makes reconstruction repeatable, while the other prevents a repeated request from reserving twice.
+
+For a code review, ask which revision a snapshot includes, which event is applied first afterward, and which state fields future decisions require. These questions connect persistence correctness to business rules rather than just to serialization syntax.
+
+<KeyPoints />
+
+## Go deeper
+
+Use the pattern reference for the architectural contract, the Python and SQLite references to inspect the transaction choices, and the historical LMAX report to compare recovery boundaries in another domain.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+
+- Reconstruct the notebook example from zero and from revision 2, explaining why both end at twelve units.
+- Reject a stale append and diagnose a recovery mismatch caused by an overlapping or missing event.
+- Choose whether snapshots are needed, then describe their compatibility checks, recovery budget, and fallback path.
+
+</Checkpoint>
+
+<MasteryChecklist />

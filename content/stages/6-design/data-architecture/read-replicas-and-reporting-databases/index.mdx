@@ -1,0 +1,727 @@
+---
+id: s6/data-architecture/read-replicas-and-reporting-databases
+code: "6.23.03"
+title: "Read replicas and reporting databases"
+description: "Choose where reads run, preserve read-after-write behavior, and design reporting data with an explicit freshness contract."
+stage: 6
+module: data-architecture
+slug: read-replicas-and-reporting-databases
+order: 3
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-16
+syllabusItems: [S6-M02-I082, S6-M02-I087]
+prerequisites: [s6/data-architecture/database-per-service-vs-shared]
+related: [s6/data-architecture/data-ownership]
+usedLater: [s6/data-architecture/caching-layers]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [read-replicas, reporting, replication-lag, read-routing, freshness]
+objectives:
+  - "Trace a committed write until a replica can answer a read that depends on it."
+  - "Choose between a primary, a read replica, and a reporting database for a given request."
+  - "Implement a routing rule that checks applied progress and handles unknown replica health."
+  - "Build a reporting summary that tolerates retries without counting an order twice."
+  - "Specify freshness, failure behavior, and recovery responsibilities for a reporting pipeline."
+mastery:
+  recognize:
+    - "Distinguish a same-schema read replica from a database designed for reports."
+  explain:
+    - "Explain why a successful commit can precede visibility on a replica."
+  implement:
+    - "Route a dependent read using a required position and the selected replica's applied position."
+  debug:
+    - "Locate a stale-read bug by comparing required, received, and applied positions."
+  design:
+    - "Place checkout, browsing, and daily reports on stores with explicit freshness and outage policies."
+  evaluate:
+    - "Assess whether replication lag, report age, and fallback load meet a workload's requirements."
+references:
+  - title: "PostgreSQL 17: Log-Shipping Standby Servers"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/warm-standby.html
+    section: "26.2.5 Streaming Replication; 26.2.6 Replication Slots; 26.2.8 Synchronous Replication"
+    version: "PostgreSQL 17"
+    why: "Explains how standbys receive changes and the durability and latency trade-offs of replication."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "PostgreSQL 17: Hot Standby"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/hot-standby.html
+    section: "26.4.1 User's Overview; 26.4.2 Handling Query Conflicts"
+    version: "PostgreSQL 17"
+    why: "Describes read visibility and why a long report can conflict with replay."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "PostgreSQL 17: Write Ahead Log"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT
+    section: "19.5.1 Settings: synchronous_commit"
+    version: "PostgreSQL 17"
+    why: "Separates remote write, durable flush, and replay acknowledgments."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "PostgreSQL 17: Logical Replication Restrictions"
+    author: PostgreSQL Global Development Group
+    type: docs
+    url: https://www.postgresql.org/docs/17/logical-replication-restrictions.html
+    section: "29.7 Restrictions: schema changes and sequence data"
+    version: "PostgreSQL 17"
+    why: "Shows why a reporting subscriber needs its own migration and recovery plan."
+    free: true
+    offline: true
+    license: PostgreSQL License
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Database load balancing"
+    author: GitLab
+    type: docs
+    url: https://docs.gitlab.com/development/database/load_balancing/
+    section: "Query routing; Primary sticking; Sidekiq sticking"
+    version: "Living developer documentation, accessed 2026-12-16"
+    why: "Provides a public example of application-aware routing and replica catch-up checks."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+A customer places order 42, sees “Order confirmed,” and refreshes the page: the order has vanished. The write reached one database, but the refresh read a copy that had not caught up. Meanwhile, a monthly revenue query scans millions of orders and slows checkout. Both problems require a decision: where should each read run, and how old may its answer be?
+
+## Where it fits
+
+[A database per module or service vs a shared database](/learn/6-design/data-architecture/database-per-service-vs-shared/) establishes who owns data. Here, that owner keeps authority over writes while other stores serve selected reads. A second copy does not give a second team permission to change the business record.
+
+The next lesson covers [caching layers](/learn/6-design/data-architecture/caching-layers/): stores that reuse earlier results to avoid repeated work. Replicas and reports introduce the same question you will ask of a cache: how can a reader tell whether an answer is fresh enough?
+
+<Figure caption="Ownership comes before copying" alt="Data ownership leads to choosing read destinations in this lesson, then to caching previously computed results.">
+
+```mermaid alt="Three learning steps connect ownership, replicated reads, and caching."
+flowchart TB
+  O["Earlier: who owns writes?"] --> R["Here: where do reads run?"]
+  R --> C["Next: when can results be reused?"]
+```
+
+<Fragment slot="guide">
+**Components:** three lesson topics. **How information moves:** arrows show learning order. **What each step means:** establish authority, route reads, then reuse results. **Why it is drawn this way:** copying follows ownership. **Simplification:** these are learning dependencies, not network connections.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shop with an order ledger at the counter. A clerk copies new entries into a second ledger at the information desk. Another clerk prepares a daily totals sheet for the manager.
+
+The counter can confirm order 42 before the information desk has copied it. Asking the information desk immediately can produce “no such order.” The daily sheet can be correct for yesterday while saying nothing about today's orders.
+
+The counter is the **primary**, the database that accepts authoritative writes. The information desk is a **read replica**, a database copy maintained from the primary and used to answer reads. The totals sheet represents a **reporting database**, a store organized to answer analytical questions, such as revenue by day.
+
+The analogy has a useful boundary: copying is a separate action. A successful write does not magically update every reader. Computers copy much faster than clerks, but the separation remains.
+
+### Minimal: a copy catches up later
+
+Predict the middle line before running this small model:
+
+```python run title="A copy catches up later"
+primary = {42: "pending"}
+replica = dict(primary)
+primary[42] = "paid"
+print("primary:", primary[42])
+print("replica:", replica[42])
+replica[42] = primary[42]
+print("after replay:", replica[42])
+```
+
+```output
+primary: paid
+replica: pending
+after replay: paid
+```
+
+**Execution flow.** The two dictionaries are independent. The final assignment models **replay**, applying a received change to the replica. Actual replication transfers database change records; this dictionary assignment only illustrates delayed application.
+
+## Core explanation
+
+### Copies solve different problems
+
+“What happened to order 42?” looks up one order. “How much did each region sell last month?” combines thousands of orders. The first is an **operational workload**: database work for an individual business action. The second is a **reporting workload**: work that combines many records to answer a broader question.
+
+A read replica can reduce reads on the primary while keeping its **schema**, the definitions of tables, columns, and relationships. A reporting database may use a different schema: fewer private fields, daily totals, or data combined from several owners. It can also use its own **indexes**, lookup structures that help find rows. A replica can serve reports: “replica” describes how a copy is maintained, while “reporting” describes its purpose.
+
+A **transaction** groups operations into one database unit of work. A **commit** completes the transaction. Its **durability** policy specifies which failures the saved changes should survive.
+
+| Request | Starting choice | Reason |
+|---|---|---|
+| Confirm the order just placed | Primary | The answer depends on a just-committed write. |
+| Browse descriptions where small delays are acceptable | Read replica | Many independent reads can share the workload. |
+| Group a year of sales by region | Reporting database | Long scans and different data organization deserve separate resources. |
+| Reserve the last item in stock | Primary transaction | A stale read must not authorize a competing sale. |
+
+Two buyers can both see “one left” before either reserves it. Reading from the primary does not prevent this race. Use **concurrency control**, rules for coordinating overlapping operations. For example, decrease stock only if stock is still positive, with the check and decrease performed as one database operation.
+
+### Follow one write
+
+Order 42 can be saved while a replica still shows yesterday's data. In **asynchronous replication**, commit acknowledgment does not wait for a standby acknowledgment. **Replication lag** is the gap between source and replica progress. A broken connection or slow replay can make it grow. Synchronous replication can also lag in application if its acknowledgment requires only receipt or durable storage.
+
+One possible order of events is:
+
+1. The primary commits order 42 and returns success.
+2. The replica receives records describing the transaction.
+3. The replica applies those records and reaches the commit.
+4. A new read sees the updated order.
+
+Receipt and application are separate milestones. **Read-your-writes** means that a client's later reads include its own successful writes. Asynchronous replication alone does not provide that guarantee.
+
+“Show order 42” is a **dependent read**: its answer must include an earlier write. The simplest route is the primary with a fresh view of the data. A **snapshot** is the database view a query or transaction reads. Start a new snapshot that includes the write; an old transaction's snapshot can stay old even on the primary.
+
+To use a replica, record a **replication position**, an ordered marker in the source's change stream. Suppose order 42 needs position 103. A replica at applied position 102 is behind. At 103 it has applied the needed changes. Check the replica that will serve the read, then start a new query snapshot. The required position must include the write's commit record.
+
+> In one compatible history, a dependent read is safe only when its chosen server has applied the required commit and its snapshot includes that commit.
+
+<Callout type="deeper" title="Positions have a history">
+Position 103 includes earlier positions in this model's single ordered stream. It does not mean “103 seconds.” Positions from unrelated databases or incompatible histories cannot be compared. After a primary change or reconnection, reestablish which server and history the check describes. A query may reuse a transaction's old snapshot, so merely sending another query is not always enough.
+Promoting an asynchronous standby to primary can lose acknowledged writes it never received. Routing cannot recover them; recovery and acceptable data loss need a separate policy.
+</Callout>
+
+| Goal | Common wrong way | Better rule |
+|---|---|---|
+| Show a new order | Send every read to any replica | Identify dependent reads and require their writes to be visible. |
+| Wait for freshness | Sleep for a fixed second | Check progress with a deadline, then use an agreed alternative. |
+| Accept a replica | Check that its socket answers | Check health and the progress relevant to this request. |
+| Keep checkout alive | Send all failed reports to the primary | Limit redirected load; delay or reject expensive reports. |
+
+### Give reports their own contract
+
+At 10:10, the manager opens a report containing every source change committed through 10:00. Its complete cutoff is ten minutes old. It meets a fifteen-minute **freshness budget**, the maximum permitted age of that cutoff. A refresh job that started at 10:09 proves nothing about which changes reached the report.
+
+A **watermark** records a boundary through which processing is complete. Seeing one event from 10:09 is not enough: an event from 09:55 might still be missing. Show the complete cutoff and last successful refresh on the dashboard. If the cutoff gets too old, label the report stale or stop serving it according to the agreed policy.
+
+For example, the source can emit a marker after all commits through 10:00. Publish that cutoff only after processing everything through the marker. With parallel workers, wait for every affected worker, not just the fastest. This measures source commit time; a sale entered tomorrow with yesterday's business date can still revise yesterday's total.
+
+A reporting pipeline typically has four steps:
+
+1. Capture a consistent starting dataset and its change boundary.
+2. Load later changes without leaving a gap after that boundary.
+3. Transform rows into the report's shape, including corrections and deletions.
+4. Publish the data and its completed boundary together.
+
+Reading yesterday's orders, calculating daily totals, and saving those totals is **ETL**: extract, transform, load. **Change data capture**, or **CDC**, obtains a stream of source changes for ongoing processing. A scheduled snapshot can be enough for a daily report. CDC helps when repeatedly copying all rows costs too much or takes too long.
+
+Order 42 changes from 1,200 cents to 1,000 cents. If the 1,000-cent update arrives twice, the order should still contribute only 1,000 cents. An **idempotent** operation has the same effect when repeated. Store one state per order and replace it only with a newer **version**, a counter that increases when that order changes. A version orders that order's changes; it does not prove that the whole report is complete.
+
+## Diagrams and flows
+
+<Figure caption="Containers and data ownership in the shop" alt="The shop application writes to the orders primary and reads a replica; a reporting loader feeds a separate database used by a dashboard.">
+
+```mermaid alt="Application services are rounded boxes; three database stores are cylinders; asynchronous feeds point away from the authoritative primary."
+flowchart TB
+  U["Customer"] -->|requests| A("Shop application")
+  A -->|writes and dependent reads| P[("Orders primary")]
+  A -->|eligible reads| R[("Read replica")]
+  P -.->|replicated changes| R
+  P -.->|captured changes| L("Reporting loader")
+  L ==>|transformed rows| D[("Reporting database")]
+  M["Manager"] -->|report request| B("Dashboard")
+  B -->|summary query| D
+```
+
+<Fragment slot="guide">
+**Components:** people, applications, and three stores. **How information moves:** solid arrows request data; dotted arrows copy changes. **What each step means:** the primary owns writes, the replica serves eligible reads, and the loader reshapes reports. **Why it is drawn this way:** query paths differ from update paths. **Simplification:** retries and authentication are omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="A confirmed write can precede a visible row" alt="The primary commits order 42 at position 103; a read at replica position 102 misses it, receipt alone changes nothing, and replay through 103 makes it visible to a new snapshot.">
+
+```mermaid alt="Five states separate acknowledgment, a stale read, receipt, replay, and visibility."
+flowchart TB
+  C["1. Primary commits 103<br/>Customer sees confirmation"] --> Q["2. Replica applied = 102<br/>New read: order absent"]
+  Q --> D["3. Replica receives 103<br/>Applied still 102: absent"]
+  D --> A["4. Replica applies 103<br/>Commit is replayed"]
+  A --> R["5. New snapshot<br/>Order 42 is visible"]
+```
+
+<Fragment slot="guide">
+**Components:** five database states. **How information moves:** downward in time. **What each step means:** acknowledgment precedes delivery, then replay enables visibility. Predict the result at step 3. **Why it is drawn this way:** receipt and application remain separate. **Simplification:** one possible ordering; records can also arrive before acknowledgment.
+</Fragment>
+</Figure>
+
+<Figure caption="Eligibility for one read, not permanent replica health" alt="A replica moves from unknown to behind or eligible based on applied progress for a particular request, and returns to unknown after a connection or history change.">
+
+```mermaid alt="Unknown, Behind, and Eligible are request-specific routing states."
+stateDiagram-v2
+  Unknown --> Behind: valid progress below requirement
+  Unknown --> Eligible: valid progress meets requirement
+  Behind --> Eligible: replay reaches requirement
+  Behind --> Unknown: connection or history changes
+  Eligible --> Unknown: connection or history changes
+  Eligible --> Behind: next request needs a later position
+```
+
+<Fragment slot="guide">
+**Components:** three eligibility states. **How information moves:** labeled checks change the state. **What each step means:** compare applied progress with this request's requirement; invalidate evidence after reconnection. **Why it is drawn this way:** eligibility belongs to a request. **Simplification:** transitions assume usable health and a new snapshot before reading.
+</Fragment>
+</Figure>
+
+<Figure caption="Illustrative deployment with separate compute and storage" alt="Three separate hosts run the primary, read replica, and reporting database with loader; feeds connect them over the network.">
+
+```mermaid alt="Host A contains the primary, host B the read replica, and host C the reporting loader and database."
+flowchart TB
+  subgraph H1["Host A: operational resources"]
+    P[("Primary")]
+  end
+  subgraph H2["Host B: read resources"]
+    R[("Read replica")]
+  end
+  subgraph H3["Host C: reporting resources"]
+    L("Loader")
+    D[("Reporting database")]
+  end
+  P -.->|network replication| R
+  P -.->|network change feed| L
+  L ==>|publish summaries| D
+```
+
+<Fragment slot="guide">
+**Components:** three hosts and their stores. **How information moves:** feeds cross resource boundaries. **What each step means:** copy the primary to B; transform changes on C. **Why it is drawn this way:** report scans consume C's resources. **Simplification:** shared network capacity and recovery infrastructure are omitted.
+</Fragment>
+</Figure>
+
+<Callout type="deeper" title="Separation has limits">
+These hosts separate CPU and disk work. Shared networking and source extraction still connect the workloads. Placing all three databases on one small machine removes much of that separation. Keeping the service available during host failures also needs a recovery design beyond this picture.
+</Callout>
+
+## Code laboratory
+
+The Python cells, diagnostic command, and quiz snippets were run with **CPython 3.13.1** and **SQLite 3.45.3** on 2026-12-16; cells and exercise solutions pass **mypy 2.4.1 `--strict`**. The first example above is the minimal lab. Cells are independent standard-library models, not a live PostgreSQL replication test.
+
+### Intermediate: route by applied progress
+
+For a read requiring position 103, try a replica at 102 and then at 103. `healthy` says whether the replica is usable; `applied=None` means its applied progress is unknown. The function assumes the primary is available. Zero is a valid known position.
+
+```python run title="Route a dependent read"
+def read_target(required: int, applied: int | None, healthy: bool) -> str:
+    if not healthy or applied is None:
+        return "primary"
+    return "replica" if applied >= required else "primary"
+
+samples: list[tuple[int, int | None, bool]] = [
+    (103, 102, True),
+    (103, 103, True),
+    (103, None, True),
+    (103, 110, False),
+]
+for required, applied, healthy in samples:
+    print(read_target(required, applied, healthy))
+```
+
+```output
+primary
+replica
+primary
+primary
+```
+
+**Execution flow.** Reject unknown or unhealthy progress, then compare the required boundary with the selected replica's applied boundary. Equality is sufficient. This check must describe the same replica connection used for the read; checking replica A and reading replica B defeats the guarantee.
+
+**Alternative implementations.** Keep dependent reads on the primary for simplicity. A bounded wait can use more replica capacity, but it spends the request's time budget. A fixed period of primary routing after each write reduces stale reads without proving that the replica has caught up when that period ends.
+
+<Callout type="deeper" title="Dependencies versus age">
+Passing this check proves only that the required position was applied. With `required=0`, this model has no preceding write requirement. A five-second browsing budget needs separate evidence of completeness through a recent source cutoff. An idle source's old last-transaction timestamp does not by itself prove lag; check source progress too. Treat missing evidence as unknown freshness.
+</Callout>
+
+### Intermediate: bound waiting and fallback
+
+These observations simulate timed checks on one healthy replica; no actual sleeping occurs. After one second it is still behind. `primary_allowed` represents a capacity and workload policy: expensive reports cannot fall back to checkout.
+
+```python run title="Spend a deadline without assuming catch-up"
+def bounded_target(
+    observations: list[tuple[int, int | None]],
+    required: int,
+    deadline_ms: int,
+    primary_allowed: bool,
+) -> str:
+    for elapsed_ms, applied in observations:
+        if elapsed_ms > deadline_ms:
+            break
+        if applied is not None and applied >= required:
+            return "replica"
+    return "primary" if primary_allowed else "defer"
+
+observations: list[tuple[int, int | None]] = [(0, 100), (1000, 102), (2000, 103)]
+print("short wait:", bounded_target(observations, 103, 1000, True))
+print("protect primary:", bounded_target(observations, 103, 1000, False))
+print("longer wait:", bounded_target(observations, 103, 2000, False))
+```
+
+```output
+short wait: primary
+protect primary: defer
+longer wait: replica
+```
+
+**Execution flow.** Check chronological observations until the deadline, then use an allowed fallback. Production checks need timeouts within the remaining request budget; every retry must revalidate its destination.
+
+### Debugging: received is not applied
+
+An on-call engineer sees a healthy connection and thinks the missing order is an application cache bug. Inspect the progress stages before changing the cache.
+
+```python run title="Expose the incorrect freshness check"
+required = 103
+received = 108
+applied = 102
+buggy_target = "replica" if received >= required else "primary"
+fixed_target = "replica" if applied >= required else "primary"
+print("required/received/applied:", required, received, applied)
+print("buggy:", buggy_target)
+print("fixed:", fixed_target)
+```
+
+```output
+required/received/applied: 103 108 102
+buggy: replica
+fixed: primary
+```
+
+To investigate a missing order:
+
+1. Find the write that the read depends on.
+2. Record which server actually answered the read.
+3. Compare that server's received and applied progress with the required position.
+4. Check whether the read used a snapshot taken before the write.
+
+In a test environment, delay replay deliberately. Check both the lagging case and the exact boundary where replay reaches the requirement.
+
+### Advanced: make reporting updates safe to retry
+
+Order 42 starts at 1,200 cents and is corrected to 1,000 cents. Each tuple holds an order ID, its version, and its complete current amount. The source promises increasing versions for each order and identical amounts for repeated deliveries of the same version.
+
+```python run title="Apply order states without double counting"
+def summarize(events: list[tuple[int, int, int]]) -> int:
+    latest: dict[int, tuple[int, int]] = {}
+    for order_id, version, cents in events:
+        previous = latest.get(order_id)
+        if previous is None or version > previous[0]:
+            latest[order_id] = (version, cents)
+    return sum(cents for version, cents in latest.values())
+
+events = [(42, 1, 1200), (43, 1, 800), (42, 2, 1000)]
+print("with retry:", summarize(events + [events[-1]]))
+print("with old delivery:", summarize(events + [events[0]]))
+print("after cancellation:", summarize(events + [(42, 3, 0), events[0]]))
+```
+
+```output
+with retry: 1800
+with old delivery: 1800
+after cancellation: 800
+```
+
+**Common mistake.** Summing every delivered amount counts corrections as new sales. The dictionary keeps one state per order. A newer zero amount cancels that order's contribution. Keeping its version prevents an older delivery from bringing the canceled amount back.
+
+<Callout type="deeper" title="Replacement state and recovery">
+This function recomputes from the supplied events. A running consumer must persist both its latest order states and its processing progress so a restart can recover safely. Define separately how refunds and deletions affect the report, and whether it shows current order values or historical sales events. Those are business rules, not consequences of replication.
+</Callout>
+
+### Real world: publish a separate daily summary
+
+The source holds three orders. The report holds one total per day: an **aggregate**, a value combined from several rows. Two in-memory SQLite databases keep these datasets separate. The loader reads all source rows again on each refresh. Dates use UTC, the common world time reference, and amounts use integer cents to avoid fractional rounding.
+
+```python run title="Publish a reporting snapshot"
+import sqlite3
+
+source = sqlite3.connect(":memory:")
+report = sqlite3.connect(":memory:")
+source.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, day TEXT, cents INTEGER)")
+source.executemany("INSERT INTO orders VALUES (?, ?, ?)", [
+    (42, "2026-12-01", 1200),
+    (43, "2026-12-01", 800),
+    (44, "2026-12-02", 500),
+])
+source.commit()
+report.execute("CREATE TABLE daily_sales (day TEXT PRIMARY KEY, cents INTEGER)")
+report.execute("CREATE TABLE refresh_state (batch INTEGER)")
+
+def refresh(batch: int, fail_after_delete: bool = False) -> None:
+    # One SELECT reads a consistent source snapshot for this single-table example.
+    rows = source.execute(
+        "SELECT day, SUM(cents) FROM orders GROUP BY day ORDER BY day"
+    ).fetchall()
+    # Publish both the replacement data and its batch label in one transaction.
+    with report:
+        report.execute("DELETE FROM daily_sales")
+        if fail_after_delete:
+            raise RuntimeError("simulated loader failure")
+        report.executemany("INSERT INTO daily_sales VALUES (?, ?)", rows)
+        report.execute("DELETE FROM refresh_state")
+        report.execute("INSERT INTO refresh_state VALUES (?)", (batch,))
+
+def report_state() -> tuple[int, int]:
+    # Read the total and its publication label from the same snapshot.
+    row = report.execute(
+        "SELECT (SELECT COALESCE(SUM(cents), 0) FROM daily_sales), batch "
+        "FROM refresh_state"
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+refresh(1)
+print("initial:", report_state())
+source.execute("UPDATE orders SET cents = 1000 WHERE id = 42")
+source.commit()
+print("before refresh:", report_state())
+try:
+    refresh(2, fail_after_delete=True)
+except RuntimeError:
+    print("after failed refresh:", report_state())
+refresh(2)
+refresh(2)
+print("after retry:", report_state())
+source.close()
+report.close()
+```
+
+```output
+initial: (2500, 1)
+before refresh: (2500, 1)
+after failed refresh: (2500, 1)
+after retry: (2300, 2)
+```
+
+**Execution flow.** Each pair is `(total_cents, batch)`. A failed loader could otherwise leave a blank dashboard. Here `with report:` publishes **atomically**: rows and label commit or roll back together. Injecting failure after deletion preserves `(2500, 1)`; retrying publishes `(2300, 2)`. Reading both fields in one statement also prevents mixing publications. Repeat this failure check when changing the loader.
+
+<Callout type="deeper" title="Batch labels versus watermarks">
+This is a full refresh, not SQLite replication. Batch 2 names a publication; it proves no particular source time is complete. Repeating batch 2 after another source change would produce different totals. To retry an exact publication, retain its input snapshot. Multiple source queries also need a shared snapshot if their results must agree.
+</Callout>
+
+**Alternative implementation.** A large report can load **staging tables**, working tables used before publication, then switch readers to the finished version. Updating only changed rows avoids full rescans but needs saved progress and retry rules.
+
+Use one publisher or reject older source boundaries: atomic transactions alone do not prevent a slow, older snapshot from replacing a newer report.
+
+## Mental model
+
+**Every copy needs two answers: who may change the truth, and how far has this copy caught up?** Picture a bookmark in an ordered change stream: received marks delivery, applied marks visibility. This simplifies real routing, which also needs usable health, compatible history, and a suitable snapshot.
+
+Our shop has one owner for orders. If a report also includes shipments from another service, track a complete boundary for that source too. One source's progress cannot prove the other is ready.
+
+## How it works underneath
+
+PostgreSQL 17 records changes in a **write-ahead log**, or **WAL**, for recovery and replication. **Streaming replication** sends those records to a **standby**, a server following the primary. **Physical replication** reproduces storage changes. A physical standby follows the primary's structure and cannot accept analysts' own tables or indexes while in standby mode. [PostgreSQL streaming replication](https://www.postgresql.org/docs/17/warm-standby.html)
+
+Suppose checkout waits for a standby before confirming an order. This is **synchronous replication**: a write commit waits for the configured standby acknowledgment. PostgreSQL 17 offers different acknowledgment levels. A **durable flush** saves the log to persistent storage; replay applies it for queries. With synchronous standbys configured, `synchronous_commit = remote_apply` waits for replay on the required standbys. [PostgreSQL acknowledgment settings](https://www.postgresql.org/docs/17/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+
+| Setting with synchronous standbys configured | Required remote milestone |
+|---|---|
+| `remote_write` | Written to the standby operating system; not necessarily durable. |
+| `on` | Flushed to durable storage; not necessarily replayed. |
+| `remote_apply` | Durably stored and replayed; visible to new snapshots. |
+
+<Callout type="deeper" title="Acknowledgment boundaries">
+`remote_apply` does not update every other replica or replace an old query snapshot. Waiting for more replication work adds commit latency, the time the client waits for success. If the required standbys cannot acknowledge, writes can wait indefinitely. Availability policy must account for that wait.
+</Callout>
+
+**Logical replication** copies changes to data objects, such as table rows, rather than storage blocks. A reporting loader can use those rows to calculate daily totals. PostgreSQL's built-in logical replication does not calculate those totals for you; transformation is separate work.
+
+Adding a column at the source is a **schema migration**, a change to the database structure. PostgreSQL 17's logical replication does not copy schema changes automatically. If incoming data no longer fits the destination table, replication fails until the schema is corrected. Coordinate both migrations. [Logical replication restrictions](https://www.postgresql.org/docs/17/logical-replication-restrictions.html)
+
+<Callout type="deeper" title="Generated IDs on subscribers">
+A **sequence** generates numbers, often row IDs. Logical replication copies the stored ID values but does not advance the subscriber's sequence to match the source. Before using that subscriber for new writes, handle its sequence state as well as its tables.
+</Callout>
+
+Suppose a replica receives 800 change records per second but applies only 600. Its **backlog**, the received work still waiting to be applied, grows by 200 records each second. After 30 seconds, 6,000 extra records are waiting. Faster networking cannot increase apply capacity. Reduce competing report work or give replay more resources.
+
+**Hot standby** lets PostgreSQL serve reads while following the primary. A long report may need old row versions just as replay needs to remove them. The standby must delay replay or cancel the conflicting query. A separate host does not remove this conflict. [Hot standby query conflicts](https://www.postgresql.org/docs/17/hot-standby.html)
+
+The reporting lab's transaction guarantee is visible in SQLite's actual statement trace. Predict the final count:
+
+```python run title="Inspect rollback with SQLite's trace callback"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE totals (cents INTEGER)")
+db.set_trace_callback(print)
+try:
+    with db:
+        db.execute("INSERT INTO totals VALUES (2300)")
+        raise RuntimeError("stop before publication")
+except RuntimeError:
+    pass
+db.set_trace_callback(None)
+print("rows after rollback:", db.execute("SELECT COUNT(*) FROM totals").fetchone()[0])
+db.close()
+```
+
+```output
+BEGIN 
+INSERT INTO totals VALUES (2300)
+ROLLBACK
+rows after rollback: 0
+```
+
+**Execution flow.** With this connection's default transaction mode, the insert opens a transaction and the escaping exception triggers rollback. SQLite versions or connection settings can change traced statements; the trace above is from SQLite 3.45.3. [Python's connection context manager](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager)
+
+## Misconceptions
+
+<Callout type="misconception" title="If the write succeeded, every replica has it">
+Success describes the configured commit acknowledgment. A later read still needs a destination and snapshot that include the write.
+</Callout>
+
+<Callout type="misconception" title="Read-only queries cannot affect checkout">
+Large reads consume CPU, memory, and disk bandwidth. A year-long scan can leave less capacity for checkout. Separate resources help, but the source still does work to feed the copy.
+</Callout>
+
+<Callout type="misconception" title="A reporting database is always just another replica">
+A replica can serve reports, but a reporting database can combine sources and hold a different schema. Its transformations and freshness promises need their own owner.
+</Callout>
+
+<Callout type="misconception" title="Adding replicas gives us more write capacity">
+The authoritative writes still go through the primary, and replicas must process their changes. Replicas may free primary resources by moving reads; they do not divide the write stream among independent writers.
+</Callout>
+
+<Callout type="misconception" title="The replica is also our backup">
+A live copy can faithfully reproduce an accidental deletion. Recovery needs retained history or backups with tested restore procedures, not only another current copy.
+</Callout>
+
+<Callout type="still-confused" title="Use a progress ledger">
+Write three numbers on paper: the read requires 103, the replica has received 108, and it has applied 102. Cross out “received”: queries cannot read unapplied changes. Compare 102 with 103; the read is not eligible. Advance applied to 103, start a new snapshot, and check again. No estimate of elapsed seconds is needed for this particular dependency.
+</Callout>
+
+## In practice
+
+Start with two requests: “show a product description” and “check whether this user still has access.” Both read data, but stale permissions can have much worse consequences. For each request, record its write dependencies, acceptable data age, and **fallback**: what happens when the preferred store cannot answer safely.
+
+Monitor primary write volume, replica receive and apply progress, read latency, report backlog, and refresh failures. Record the last complete report cutoff. Distinguish “cannot connect” from “can connect, but the data is too old.” Those conditions need different repairs.
+
+For a copyable offline diagnostic, run this in a terminal with Python 3.13. The records model two healthy replicas, each with a fresh query snapshot in the same history:
+
+```bash title="Compare monitoring samples without a database server"
+python3 - <<'PY'
+required = 103
+for name, received, applied in [("A", 108, 102), ("B", 108, 103)]:
+    target = "replica" if applied >= required else "primary"
+    print(f"{name}: received={received} applied={applied} route={target}")
+PY
+```
+
+```output
+A: received=108 applied=102 route=primary
+B: received=108 applied=103 route=replica
+```
+
+`python3 -` executes the supplied input without creating a file. In production, collect these fields from the selected server; do not check B and then read A. [Python command-line interface](https://docs.python.org/3.13/using/cmdline.html#interface-options)
+
+If ten replicas fail, their reads may overwhelm one primary. Reserve primary capacity for essential requests and limit retries. Optional dashboards can show a saved report with its age, or become temporarily unavailable. This protects checkout while operators restore the failed store.
+
+Give reporting users read-only access to the reporting store. Give the loader only the source access and destination write privileges it needs. Copy only necessary fields; a dashboard rarely needs payment credentials or raw addresses. Apply access controls, retention, and deletion requirements to derived copies as well as the primary.
+
+Assign an owner to the feed. Document how to rebuild it and how to compare source and report totals after a repair. A PostgreSQL **replication slot** tracks a consumer's needs and can retain WAL for it. A stalled consumer can therefore fill source disk space. Monitor that space and choose retention limits with a recovery plan. [Replication slots](https://www.postgresql.org/docs/17/warm-standby.html)
+
+**When not to add another database.** If the primary has spare capacity, investigate the slow query first. Adding an index may solve it. A small overnight report may need only a scheduled export. Extra copies add machines, credentials, migrations, monitoring, and failure paths.
+
+## Design perspective
+
+| Choice | Useful when | Cost or limitation |
+|---|---|---|
+| Primary with tuned queries | Load is modest; reads need current business state | Reports compete with operational work. |
+| Same-schema read replica | Many reads tolerate lag or can check dependencies | Adds replication work and routing complexity. |
+| Separate reporting database | Large scans, history, or custom summaries dominate | Requires a feed, transformations, and freshness tracking. |
+| Scheduled snapshot or export | Daily or weekly answers are enough | Freshness is limited by the capture and publication schedule. |
+
+<Figure caption="Choose by the read's contract" alt="Heavy analytical reads use a reporting path; operational reads then choose a primary or caught-up replica according to dependencies and load.">
+
+```mermaid alt="Decisions ask about analytical shape, write dependencies, and measured read pressure."
+flowchart TB
+  A{"Heavy scan or<br/>custom report shape?"} -->|yes| D["Reporting store<br/>or scheduled export"]
+  A -->|no| Q{"Depends on a write?"}
+  Q -->|yes| P["Primary or<br/>caught-up replica"]
+  Q -->|no| L{"Primary read pressure?"}
+  L -->|yes| R["Replica with<br/>freshness policy"]
+  L -->|no| S["Keep primary path"]
+```
+
+<Fragment slot="guide">
+**Components:** three decisions and four destinations. **How information moves:** follow yes/no arrows. **What each step means:** separate analytics, enforce dependencies, then consider load. **Why it is drawn this way:** a fresh report must not overload checkout. **Simplification:** reporting dependencies require waiting for its published boundary or declining the request.
+
+Follow the leaves to [primary ownership](/learn/6-design/data-architecture/database-per-service-vs-shared/), [replica routing](#intermediate-route-by-applied-progress), or [report publication](#real-world-publish-a-separate-daily-summary).
+</Fragment>
+</Figure>
+
+### Public system case: GitLab
+
+GitLab documents **load balancing**, distributing work across database servers. After a write, it keeps reads on the primary and tracks WAL progress for replica catch-up. Its background jobs can wait for catch-up, then fall back to the primary. [GitLab database load balancing](https://docs.gitlab.com/development/database/load_balancing/)
+
+<Callout type="deeper" title="GitLab's timeout policy">
+GitLab calls keeping reads on the primary “sticking.” Its documented web sticking expires after thirty seconds regardless of replica progress. That timeout alone cannot guarantee read-your-writes during longer lag. This describes the linked documentation checked on 2026-12-16, not a timeless property of GitLab.
+</Callout>
+
+Our design inference is to put routing near code that understands write dependencies. A network distributor alone cannot infer that “show the order” depends on “place the order.”
+
+### Apply the choice to the shop
+
+Keep order creation and stock reservation on the primary. Initially keep order confirmation reads there too. Send eligible browsing reads to a replica after measuring their freshness requirements. Publish sales summaries into a separate reporting database with a fifteen-minute budget and an explicit source cutoff.
+
+If reporting falls behind, checkout continues. The dashboard displays its last complete cutoff and stops presenting stale data as current. If replica traffic falls back, essential order reads take priority over browsing. These choices trade some read availability and operational simplicity for predictable write capacity and understandable data age.
+
+<Callout type="design" title="The design-review question">
+“For this exact read, what evidence makes the chosen copy fresh enough, and what will we do if that evidence or the copy is unavailable?” Require an answer for both normal operation and an outage.
+</Callout>
+
+## Exercises
+
+Work from role recognition to routing repairs and a reporting design. Run the tests after predicting which boundary cases matter.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A **primary** owns authoritative writes. A **replica** follows its change stream. **Replay** makes received changes usable by new reads. A **reporting database** serves analytical questions, and a **watermark** records a completed processing boundary. Keep these words separate in logs and design documents.
+
+| Lab expression | Meaning |
+|---|---|
+| `applied >= required` | This stream includes the requested dependency. |
+| `applied is None` | Progress is unknown; do not claim freshness. |
+| `version > previous[0]` | A replacement order state is newer. |
+| `with report:` | Commit or roll back the report update as one unit. |
+| `GROUP BY day` | Combine input rows into one result per day. |
+
+Keep writes and their decision-making reads together. Publish data and progress together. Test lag, duplicates, older deliveries, restarts, and overload behavior. Label batch identifiers separately from source watermarks.
+
+An interview may ask, “Why can a healthy replica return no row after a successful insert?” Explain acknowledgment, delivery, application, and snapshot visibility in order. For “Why not run every report on a replica?” discuss schema needs, replay contention, freshness, and failure isolation.
+
+These choices preserve the ownership boundary from the previous lesson. They also prepare you to reason about caches, where reusing a result creates another copy with a freshness obligation.
+
+<KeyPoints />
+
+## Go deeper
+
+The references describe concrete PostgreSQL 17 behavior and GitLab's published routing design. Use them to distinguish a database guarantee from an application policy.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace the missing-order incident from commit through replica replay, and choose a read path that includes the write.
+- Repair a routing check and a duplicate-counting report, then demonstrate the boundary cases with tests.
+- Design a reporting pipeline with a freshness budget, a complete source boundary, and an outage policy that protects checkout.
+</Checkpoint>
+
+<MasteryChecklist />

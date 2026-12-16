@@ -1,0 +1,695 @@
+---
+id: s4/caching-patterns/distributed-locks
+code: "4.25.07"
+title: "Distributed locks, Redlock and its caveats"
+description: "Build a Redis lease, diagnose expired-owner races, and decide whether Redlock or a resource-level constraint fits the job."
+stage: 4
+module: caching-patterns
+slug: distributed-locks
+order: 7
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-16
+syllabusItems: [S4-M04-I016, S4-M04-I016-04]
+prerequisites: [s4/caching-patterns/redis-queues]
+related: [s4/caching-patterns/cache-stampede, s4/redis-advanced/replication-and-sentinel]
+usedLater: [s4/mongodb/documents-bson-objectid]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: advanced
+tags: [redis, distributed-locks, leases, redlock, fencing, concurrency]
+objectives:
+  - "Explain why expiry restores progress without stopping an old worker."
+  - "Acquire a Redis lease atomically and release it only with the matching owner token."
+  - "Calculate whether a Redlock attempt has both a majority and remaining validity."
+  - "Trace a stale write and distinguish owner tokens from fencing tokens."
+  - "Choose coordination based on the consequences of overlapping work."
+mastery:
+  recognize:
+    - "Identify separate SETNX/EXPIRE calls and unconditional DEL as unsafe lock patterns."
+  explain:
+    - "Explain the single-primary failover race and Redlock's timing assumptions."
+  implement:
+    - "Implement token-checked release and a remaining-validity calculation."
+  debug:
+    - "Reproduce the sequence acquire, pause, expire, reacquire, stale release."
+  design:
+    - "Place a stale-write check at the resource that accepts the write."
+  evaluate:
+    - "Compare a single Redis lease, Redlock, and a database constraint for a concrete workload."
+references:
+  - title: "Distributed Locks with Redis"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/
+    section: "The Redlock Algorithm; Safety Arguments; Disclaimer about consistency"
+    version: "Living documentation, checked 2026-12-16; lab uses Redis 8.10.3"
+    why: "Defines the protocol, failure assumptions, recovery concerns, and current consistency caveats."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "SET"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/set/
+    section: "Options; Return information; History"
+    version: "Redis 8.10.3 lab; NX and PX options available since 2.6.12"
+    why: "Specifies conditional creation and expiry in one command."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Scripting with Lua"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/programmability/eval-intro/
+    section: "Introduction (atomic execution); Getting started; Script parameterization"
+    version: "Redis 8.10.3 lab, embedded Lua 5.1"
+    why: "Explains why a server-side comparison and deletion cannot be interleaved by another client."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "How to do distributed locking"
+    author: Martin Kleppmann
+    type: article
+    url: https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html
+    section: "What are you using that lock for?; Making the lock safe with fencing"
+    version: "2016-02-08"
+    why: "Presents the critique of Redlock and the storage-side fencing argument."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Is Redlock safe?"
+    author: Salvatore Sanfilippo
+    type: article
+    url: https://antirez.com/news/101
+    section: "Distributed locks, auto release, and tokens; Network delays & co"
+    version: "2016 response to Kleppmann"
+    why: "Gives the algorithm author's counterargument and separates acquisition delays from pauses during work."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+Two workers, programs that handle background jobs, both find a missing sales report and start rebuilding it. A Redis lock lets one worker reserve the job. But the reservation can expire while that worker is paused. When it resumes, it might delete the new worker's reservation or overwrite the new report.
+
+## Where it fits
+
+[Redis queues](/learn/4-databases/caching-patterns/redis-queues/) distribute jobs among workers. This lesson handles a different question: what if two jobs, retries, or scheduled tasks touch the same resource? [Cache stampedes](/learn/4-databases/caching-patterns/cache-stampede/) introduced many requests rebuilding the same missing entry; here we inspect the coordination mechanism itself.
+
+Redis's common uses include cache-aside, sessions, rate limiting, leaderboards, counters, and queues. Cache-aside loads missing data from its source. Sessions store user state. A sliding-window limiter counts requests in a moving time window. Sorted sets keep leaderboard entries ordered by score, counters accumulate totals, and queues hand off jobs. These operations do not all need locks. For example, Redis can increment a counter in one command without a separate lock.
+
+The next lesson introduces [MongoDB documents and collections](/learn/4-databases/mongodb/documents-bson-objectid/): records grouped in a document database. Carry this question forward: can the database reject a conflicting write even when two workers run?
+
+<Figure caption="From job delivery to protected effects" alt="Queues deliver jobs to workers, leases coordinate workers, and a resource checks accepted effects.">
+```mermaid alt="Job delivery leads to a worker with separate lease and resource connections."
+flowchart TB
+  Q["Redis queues"] -->|deliver jobs| W["Workers"]
+  W -->|request temporary ownership| L["Redis reservation"]
+  W -->|submit a write| R[("Protected resource")]
+  L -->|grant or refuse| W
+```
+
+<Fragment slot="guide">
+**Components:** queue, workers, Redis, resource. **How information moves:** workers request leases and submit writes on separate paths. **What each step means:** delivery starts work; acquisition grants temporary permission; storage accepts an effect. **Why it is drawn this way:** the split exposes two enforcement points. **Simplification:** retries are omitted.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shared workshop with one reservation board. Alice reserves a bench until noon and puts a unique claim ticket on the board. Bob sees the reservation and waits. If Alice leaves without clearing it, the reservation ends at noon so Bob can take over.
+
+The board cannot physically remove Alice from the bench. If she falls asleep and wakes after noon, she may continue working beside Bob. Erasing her old reservation must also require her claim ticket; otherwise she could erase Bob's new reservation.
+
+The bench is the shared resource. The board is Redis. The ticket is a value identifying one acquisition attempt. Noon is an expiry deadline. The analogy's limit is useful: a board coordinates cooperative people, but a separate guard must enforce who can change the finished product.
+
+Here is the smallest ownership check. It models one uninterrupted operation, without network communication or expiration:
+
+```python run title="A ticket belongs to one attempt"
+def release(current: str | None, mine: str) -> str | None:
+    return None if current == mine else current
+
+print(release("bob-ticket", "alice-ticket"))
+print(release("alice-ticket", "alice-ticket"))
+```
+
+```output
+bob-ticket
+None
+```
+
+The first release leaves Bob's ticket intact. This is the rule we will move into Redis, where other workers cannot interrupt the comparison and deletion.
+
+## Core explanation
+
+### A lock with an expiration is a lease
+
+Worker A reserves report 42 while worker B waits. The workers might run on different machines. A **distributed lock** coordinates their access to the shared report. The **critical section** is the work that should not overlap. **Mutual exclusion** means at most one participant is in that work at a time.
+
+A **lease** grants ownership for a limited duration. Its **time to live**, or **TTL**, is how long the server keeps the grant before it expires. Redis lock patterns usually implement leases. Calling them locks must not hide the deadline.
+
+If A crashes, B should eventually get a turn. This property is **liveness**: useful work can eventually continue. If A later resumes, it must not overwrite B's newer report. This property is **safety**: a forbidden outcome never happens. Expiration helps liveness by freeing the reservation. It cannot stop A from sending a later write.
+
+> Expiry changes who may acquire next; only a check at the destination can reject an old worker's effect.
+
+First decide what overlap costs. Rebuilding an immutable thumbnail, an image whose content never changes, twice wastes computation. Selling the last seat twice breaks a business rule. The database that records the sale must reject the second reservation. A lease can still reduce contention, meaning workers competing for the same resource.
+
+### Acquire, work, release
+
+For one Redis server, the basic lifecycle is:
+
+1. Choose a resource-specific key and a fresh, hard-to-guess **owner token**, a value unique to this acquisition attempt.
+2. Send one `SET` with `NX` and `PX`. `NX` permits creation only when the key is absent; `PX` supplies a positive TTL in milliseconds.
+3. Begin work only after a successful response and while useful lease time remains. Treat a network timeout as an unknown outcome, not proof of failure.
+4. Release with one atomic comparison and deletion: remove the key only if its value still matches your token.
+
+`SET` returns `OK` on acquisition and a **nil reply** (no value) when `NX` refuses it. An error is neither. Start an elapsed-time timer **before** sending the request: the full TTL is not available after the reply arrives. Even a single-server lease needs a conservative remaining budget, with allowance for clock error.
+
+**Atomic** means another client's command cannot run between the parts of the operation. Two ordinary client calls, `GET` followed by `DEL`, do not provide this property. A short Lua script executed by Redis can combine them. Lua is the scripting language embedded in Redis; the real lab includes the complete scripts.
+
+[The SET reference](https://redis.io/docs/latest/commands/set/) defines `NX` and `PX`. The lab uses Redis 8.10.3 and Lua release. `DEL` deletes a key; `PEXPIRE` changes its expiry in milliseconds. **Renewal** extends a lease's deadline while the caller still owns it.
+
+`SETNX` creates a key only if absent, but sets no expiry. `EXPIRE` adds an expiry in seconds. Calling them separately leaves a gap where the worker could crash.
+
+<Callout type="deeper" title="Deeper dive: conditional deletion">
+Redis 8.4 added `DELEX key IFEQ token`, which deletes only a matching value. The [DELEX reference](https://redis.io/docs/latest/commands/delex/) documents this alternative. The Lua version also works on older Redis versions that support scripting.
+</Callout>
+
+| Goal | Common wrong way | Required behavior |
+|---|---|---|
+| Create a lease | `SETNX`, then `EXPIRE` | One `SET` containing both `NX` and expiry |
+| Release ownership | Unconditional `DEL` | Atomic token comparison and deletion |
+| Identify an attempt | Reuse a worker name | Generate a new token per attempt |
+| Handle lost replies | Assume the command failed | Do no protected work without confirmed authority |
+| Renew a lease | Apply `PEXPIRE` to any current key | Atomically check the owner before extending |
+
+A crash between separate creation and expiration commands leaves a key with no deadline. A stale `DEL` has the opposite problem: it removes a valid new lease. This is a **race condition**, a bug caused by the order in which concurrent operations happen. Atomic acquisition closes the crash gap; guarded release prevents the stale-delete race.
+
+### Redlock adds independent lease servers
+
+Suppose A asks five separate Redis servers to reserve report 42. Three agree. **Redlock** is the client-side algorithm that combines these grants into one lease. A **quorum** is the required number of grants: a majority, or three out of five. Each server is an independent primary, a server that accepts writes. A replica copies a primary's data; five replicas of one primary do not count as five independent grants.
+
+Three replies alone are not enough. For a 1,000 ms lease acquired in 120 ms, subtracting another 10 ms for clock error leaves 870 ms. This is the **remaining validity**, the time budget left for protected work. Three positive replies after 1,010 ms leave no usable time.
+
+The acquisition procedure is:
+
+1. Start the elapsed-time timer before sending requests.
+2. Send the same key, token, and TTL to all configured servers, using short timeouts.
+3. Count distinct successful servers and subtract elapsed time and the allowance from TTL.
+4. Proceed only with a majority and positive remaining validity.
+
+The 10 ms allowance above is illustrative; it is not a universal setting.
+
+On failure, attempt token-checked cleanup on every server. A server may have created a grant even if its reply was lost. After successful work, clean up every server too. Wait a randomized delay before retrying so competing workers do not keep trying together.
+
+The [Redis specification](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/) bases this on bounded differences in clock rates and work completed within validity. A majority is not a permanent entitlement. We examine what happens when those assumptions fail below.
+
+## Diagrams and flows
+
+Follow worker A's request from Redis to the report store. These are separate destinations. A successful lock check in Redis cannot prevent the store from accepting a delayed write.
+
+<Figure caption="A paused worker outlives its lease" alt="Worker A acquires, pauses, and expires. Worker B acquires and writes. A then attempts a stale write at the resource.">
+```mermaid alt="Six events end at a resource guard that either rejects a stale write or allows an overwrite."
+flowchart TB
+  A["1. Redis grants A"] --> B["2. A pauses"]
+  B --> C["3. A's lease expires"]
+  C --> D["4. Redis grants B"]
+  D --> E["5. B publishes fresh data"]
+  E --> F["6. A sends old data"]
+  F --> G{"Resource checks generation?"}
+  G -->|yes| H["Reject A's older write"]
+  G -->|no| I["Old data overwrites fresh"]
+```
+<Fragment slot="guide">
+**Components:** two workers, Redis, and the resource's guard. **How information moves:** read downward in event order. **What each step means:** A's pause lets B acquire and publish before A resumes. **Why it is drawn this way:** the final branch makes the acceptance rule visible. **Simplification:** B's newer generation is already stored.
+</Fragment>
+</Figure>
+
+<Figure caption="The client's authority has an end" alt="Idle moves to acquiring, acquiring to held only on confirmed valid success, and held becomes lost on expiry or uncertain renewal.">
+```mermaid alt="Client states Idle, Acquiring, Held, and Lost with labeled transitions."
+flowchart TB
+  Idle -->|fresh attempt| Acquiring
+  Acquiring -->|grant plus time| Held
+  Acquiring -->|failed or unknown| Cleanup["Guarded cleanup"]
+  Held -->|work done| Cleanup
+  Held -->|valid renewal| Held
+  Held -->|expiry or uncertainty| Lost["Lost: stop issuing work"]
+  Lost --> Cleanup
+  Cleanup --> Idle
+```
+<Fragment slot="guide">
+**Components:** client states and cleanup. **How information moves:** arrows follow changes in evidence. **What each step means:** only Held authorizes work; failed acquisition and lost authority require cleanup. **Why it is drawn this way:** renewal loops back only on confirmed validity. **Simplification:** cleanup may fail; expiry bounds stranded grants, and in-flight writes still need guarding.
+</Fragment>
+</Figure>
+
+<Figure caption="One expired attempt, two distinct bugs" alt="Four snapshots track the lease, the paused worker's belief, and the stored report separately." download={false}>
+<Stepper title="Track three separate facts after each event">
+<Step title="1. A acquires">
+
+| Redis lease | A's local belief | Resource value |
+|---|---|---|
+| Token A, expires at 10 | I have permission | old |
+
+The time values are logical units. They let us reproduce the race without relying on real scheduling.
+</Step>
+<Step title="2. A pauses; time reaches 10">
+
+| Redis lease | A's local belief | Resource value |
+|---|---|---|
+| Absent | Unchanged while paused | old |
+
+Redis cannot update a paused program's local variables or cancel a write already traveling across the network.
+</Step>
+<Step title="3. B acquires and publishes">
+
+| Redis lease | A's local belief | Resource value |
+|---|---|---|
+| Token B | Still unchanged | fresh |
+
+Predict the effect of A's unconditional deletion before moving on.
+</Step>
+<Step title="4. A resumes">
+
+| Operation from A | Result |
+|---|---|
+| Unconditional delete | Incorrectly erases B's lease |
+| Token-checked release | Leaves B's lease intact |
+| Unguarded resource write | Can still replace fresh with old |
+
+Fixing release does not by itself fix publication.
+</Step>
+</Stepper>
+<Fragment slot="guide">
+**Components:** lease, local belief, and stored value. **How information moves:** advance through the event snapshots. **What each step means:** expiry changes ownership without changing A's belief. **Why it is drawn this way:** separate columns distinguish stale deletion from stale publication. **Simplification:** logical time replaces clocks; the final step compares alternative outcomes.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+All Python outputs were checked on **CPython 3.13.1**, and the cells and lab pass **mypy 2.4.1 `--strict`**. The intentionally unsafe deletion is labeled in the debugging cell. Each cell runs independently. The cells use logical time: supplied numbers instead of waiting for a clock, making each event order repeatable.
+
+<Callout type="deeper" title="Deeper dive: what the models leave out">
+Each Python function represents one uninterrupted operation at a server. Ordinary Python statements do not make a check and a write atomic across threads or machines. The real Redis lab below executes the check and write together inside Redis.
+</Callout>
+
+### 1. Minimal: model one atomic acquisition
+
+Before adding expiration, predict which attempt gets the single empty slot:
+
+```python run title="One slot, two contenders"
+def acquire(slots: dict[str, str], key: str, token: str) -> bool:
+    if key in slots:
+        return False
+    slots[key] = token
+    return True
+
+slots: dict[str, str] = {}
+print(acquire(slots, "report:42", "A"))
+print(acquire(slots, "report:42", "B"))
+print(slots["report:42"])
+```
+
+```output
+True
+False
+A
+```
+
+**Execution flow.** A fills the slot, so B fails. B's attempt leaves A's value unchanged.
+
+### 2. Intermediate: reproduce and debug stale release
+
+A tuple contains the token and expiry time. Reading at or after the deadline removes the expired lease from this model.
+
+```python run title="Expiry changes the owner"
+class Lease:
+    def __init__(self) -> None:
+        self.entry: tuple[str, int] | None = None
+
+    def owner(self, now: int) -> str | None:
+        if self.entry is not None and now >= self.entry[1]:
+            self.entry = None
+        return None if self.entry is None else self.entry[0]
+
+    def acquire(self, token: str, now: int, ttl: int) -> bool:
+        if ttl <= 0:
+            raise ValueError("ttl must be positive")
+        if self.owner(now) is not None:
+            return False
+        self.entry = (token, now + ttl)
+        return True
+
+    def release(self, token: str, now: int) -> bool:
+        if self.owner(now) != token:
+            return False
+        self.entry = None
+        return True
+
+lease = Lease()
+print("A acquired:", lease.acquire("A", 0, 10))
+print("B at expiry:", lease.acquire("B", 10, 10))
+print("A safe release:", lease.release("A", 11))
+print("Owner:", lease.owner(11))
+lease.entry = None  # BUG: models an unconditional DEL from stale A.
+print("After unsafe release:", lease.owner(11))
+```
+
+```output
+A acquired: True
+B at expiry: True
+A safe release: False
+Owner: B
+After unsafe release: None
+```
+
+**Debugging procedure.** Record the resource key, attempt identifier, acquisition result, deadline, and release result. Reconstruct the order of ownership changes. Reproduce the boundary by advancing logical time to exactly the deadline. Then check that the old attempt cannot remove the new one. This isolates ownership from unrelated job logic.
+
+A release returning zero is useful evidence: the lease may have expired or changed hands. It does not prove that the earlier work succeeded or failed. Avoid hiding this result behind a generic “cleanup complete” message.
+
+### 3. Advanced: count time as well as votes
+
+Give this function one Boolean per configured server. `True` means that server granted this attempt; `False` covers refusal or a missing reply. The list always includes all configured servers. Otherwise, three replies from five servers could be mistaken for a three-server configuration. The function only calculates validity; it does not contact Redis.
+
+```python run title="A majority can arrive too late"
+def validity(
+    replies: list[bool], ttl_ms: int, elapsed_ms: int, allowance_ms: int
+) -> int:
+    if not replies or ttl_ms <= 0 or min(elapsed_ms, allowance_ms) < 0:
+        raise ValueError("invalid attempt measurements")
+    majority = len(replies) // 2 + 1
+    remaining = ttl_ms - elapsed_ms - allowance_ms
+    if sum(replies) < majority or remaining <= 0:
+        return 0
+    return remaining
+
+print(validity([True, True, True, False, False], 1000, 120, 10))
+print(validity([True, True, True, False, False], 1000, 1010, 10))
+print(validity([True, True, False, False, False], 1000, 120, 10))
+```
+
+```output
+870
+0
+0
+```
+
+**Common mistake.** Starting the timer after the successful replies discards the very delay that consumes validity. Use a monotonic elapsed-time clock in the client: one that does not jump when the wall clock is adjusted. This does not change how Redis servers measure expiration.
+
+### 4. Advanced: reject an older generation at the resource
+
+B sends report generation 8. A later sends generation 7. The store remembers 8 and refuses A's older report. A **fencing token** is this increasing generation number attached to an ownership grant. The store must compare the number and update the report in one atomic operation.
+
+This example permits one accepted publication per generation. It rejects equal numbers too, so repeating generation 8 does not publish again.
+
+```python run title="The destination enforces ordering"
+class ReportStore:
+    def __init__(self) -> None:
+        self.generation = 0
+        self.value = "empty"
+
+    def publish(self, generation: int, value: str) -> bool:
+        if generation <= self.generation:
+            return False
+        self.generation, self.value = generation, value
+        return True
+
+store = ReportStore()
+print("B accepted:", store.publish(8, "fresh"))
+print("A accepted:", store.publish(7, "old"))
+print("B repeated:", store.publish(8, "fresh"))
+print("Stored:", store.value)
+```
+
+```output
+B accepted: True
+A accepted: False
+B repeated: False
+Stored: fresh
+```
+
+**Execution flow.** B advances the store to generation 8. A's delayed generation 7 cannot undo it. The numbers represent grants issued by a service that assigns increasing numbers and remembers them across failures. This cell tests the store's check; it does not implement that service.
+
+<Callout type="deeper" title="Deeper dive: fencing has a precise promise">
+Before the store has accepted generation 8, it may still accept 7. Fencing stops older work from overwriting an already accepted newer generation. It does not check whether a lease has expired.
+
+The grant service must bind each number to its acquisition. Reading an arbitrary counter afterward is unsafe: a paused old owner could read it late and receive a newer number. The stored greatest generation must also survive failures. Systems that allow several writes per generation need additional rules for ordering those writes and recognizing retries.
+</Callout>
+
+### 5. Real world: execute the Redis commands
+
+The companion file **`redis_lab.py`** uses only Python's standard library plus `redis-server` and `redis-cli`. In production, a stalled report builder might overwrite a newer cache entry. This lab prevents that stale publication at Redis itself. Run it from the repository root on macOS or Linux:
+
+```bash title="Run the isolated Redis lab"
+python3 content/stages/4-databases/caching-patterns/distributed-locks/redis_lab.py
+```
+
+```output
+A acquired: True
+B acquired: False
+B release: 0
+A still owns: True
+A release: 1
+Stale A release: 0
+Stale A publish: 0
+B publish: 1
+Cache: fresh
+Lock exists: 0
+```
+
+The lab starts Redis on a **Unix socket**, a local communication endpoint named by a filesystem path. It opens no TCP network port. Persistence, saving data for a later restart, is disabled. The script stops Redis and deletes its temporary directory when finished. It checks each result before printing it and raises an error if Redis returns an unexpected result.
+
+You need `python3`, `redis-server`, and `redis-cli` installed. The script installs nothing. To reuse an existing scratch directory, pass `--scratch` with its path and delete that directory afterward. Both launch modes were checked; the output above came from the displayed command.
+
+The file contains the actual `SET`, `EVAL`, and Lua bodies. `EVAL` executes a script; its key count separates key names from ordinary arguments. The script reads keys through `KEYS` and arguments through `ARGV`, both indexed from one in Lua. Redis runs the comparison and subsequent commands without another client interleaving, as described in [Scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/).
+
+The lab uses `PEXPIRE` with zero to delete A's lease immediately, as specified by [EXPIRE](https://redis.io/docs/latest/commands/expire/). This forces a repeatable handoff to B without a timed sleep. Random tokens change on each run but are never printed, so the output stays the same.
+
+The publication script checks the current lease, writes the cached result, and removes the lease in one operation on the same Redis server. A's stale publication fails. B's publication stores `fresh` and removes B's lease. Keep this stale-owner assertion as a regression check when changing publication logic.
+
+<Callout type="deeper" title="Deeper dive: the script protects these Redis keys">
+The script cannot guard a separate database or undo a payment already sent. In Redis Cluster, which distributes keys across servers, both script keys must share a **hash slot**, the group used to place keys. The matching `{report:42}` portions are hash tags that place these keys together. See the [Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags). This lab runs one server, not a cluster.
+</Callout>
+
+**Alternative implementations.** A maintained client library can provide acquisition, token management, renewal, and cleanup. Inspect its guarantees and timeout behavior. A database conditional update changes a record only if a condition still holds. It can enforce a business rule directly. Use the small script to understand the mechanics before choosing a library.
+
+## Mental model
+
+> A lease is a ticket with a deadline; the destination still needs a rule for accepting effects.
+
+Keep the ticket and report on separate pieces of paper. Expiring the ticket does not erase unfinished work. Redlock adds tickets with different deadlines and computes their shared validity. This picture simplifies away lost replies, clock error, and lost server state; it does not prove that authority survives those failures.
+
+## How it works underneath
+
+### Inspect the server's state
+
+The lab's `--inspect` mode runs the wrong/right patterns from the core table. Its first results are:
+
+```text title="Redis inspection output, Redis 8.10.3"
+Separate SETNX leaves PTTL: -1
+Atomic SET has positive PTTL: True
+After forced handoff PTTL: -2
+```
+
+[`PTTL`](https://redis.io/docs/latest/commands/pttl/) reads remaining milliseconds: `-1` means a key without expiry; `-2` means absent. Those meanings apply since Redis 2.8; older versions conflated them. The Boolean avoids printing a changing timer. An expiry deadline is server state, not a notification that stops a worker. `PEXPIRE 0` forces deletion here; this is a controlled handoff, not a test of real clock pauses.
+
+The Lua checks prevent interleaving, not arbitrary failure. The inspection lab deliberately writes a value and then triggers a script error: the earlier write remains. Keep scripts short and validate arguments before mutation; the lab uses fixed positive TTLs. Atomic execution also does not make an acknowledged grant durable across a restart.
+
+### A replica can forget a grant
+
+A acquires a lease on the primary. Before its replica receives the key, the primary crashes. The replica takes over and lets B acquire the same key. A still believes its grant is valid.
+
+This is possible because Redis replication is normally **asynchronous**: the primary can answer without waiting for the replica to receive the change. **Failover** means a replacement server takes over after failure. [Replication and Sentinel](/learn/4-databases/redis-advanced/replication-and-sentinel/) explain that process.
+
+Replicas can help keep a service reachable, but they do not prevent this missing-key race. Redlock instead asks independent servers for grants. Running all five on one machine still leaves one failure that can stop all five.
+
+### Why majority overlap is only part of the proof
+
+A gets grants from servers 1, 2, and 3. B tries servers 3, 4, and 5. Server 3 must refuse B while A's grant remains valid. Any two groups of three among five share at least one member. This overlap is why Redlock requires a majority.
+
+<Callout type="deeper" title="Deeper dive: clocks, restarts, and unreachable servers">
+Suppose server 3 restarts and forgets A's grant. It can now grant B's request too early. Recovery must preserve outstanding grants or delay the server's return until those grants can no longer be valid. Merely enabling occasional disk writes does not guarantee that the last grant survives a crash.
+
+A **network partition** prevents some machines from communicating. Grants on unreachable servers may remain until expiry. A longer TTL makes that wait longer; a shorter TTL leaves less time for work. Continued communication failures can prevent progress indefinitely.
+
+**Clock drift** means clocks run at different rates. The allowance budgets for a bounded difference. A sudden clock jump is different: Redis may expire a key early. Measuring elapsed time with a monotonic client clock does not fix a server's clock jump. The [Redis locking guide](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/) documents these timing and recovery assumptions.
+</Callout>
+
+### The disputed guarantee
+
+[Kleppmann's critique](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) distinguishes saving work from preserving correctness and argues for resource-enforced fencing when pauses and delays are unbounded. [Sanfilippo's response](https://antirez.com/news/101) defends Redlock under its timing model and points out that elapsed acquisition time already accounts for delays before the final validity check. These positions differ in the assumptions they accept.
+
+Our design recommendation is to name the failures the system must tolerate, then put the final acceptance check at the destination. For example, the report store can refuse generation 7 after accepting 8. Renewing a lease reduces routine expirations. A worker can still pause just after renewal.
+
+A random owner token answers “is this my attempt?” A fencing token answers “is this request older than one already accepted?” Redlock's random token does not supply that ordering. Both the grant service and the resource need to preserve their generation records across failures.
+
+## Misconceptions
+
+<Callout type="misconception" title="When the TTL ends, my worker stops">
+Only the lease ends. The process may resume with unchanged local variables or a delayed request may still reach storage. The resource needs a rule for that request.
+</Callout>
+
+<Callout type="misconception" title="I can delete the key because I created it">
+You created an earlier value of that key. After expiration, the same key may represent someone else's attempt. Compare the token and delete atomically.
+</Callout>
+
+<Callout type="misconception" title="A random token is already a fencing token">
+Randomness distinguishes attempts but does not order them. Fencing requires an ordered grant and a destination that checks it.
+</Callout>
+
+<Callout type="misconception" title="Three replies out of five always means success">
+Replies must leave usable validity. Server independence, retained state, and clock assumptions also matter. Replicas of one primary are not independent Redlock participants.
+</Callout>
+
+<Callout type="misconception" title="A timeout proves Redis never created the key">
+The command may have executed before its response disappeared. Do not begin work on an unknown result. Attempt guarded cleanup and allow TTL expiry to finish cleanup when communication fails.
+</Callout>
+
+<Callout type="still-confused" title="Keep two ledgers">
+Write a lease ledger containing the current token and deadline. Separately write a resource ledger containing the last accepted generation and value. Expiration edits only the first ledger. Publishing edits only the second. After B publishes generation 8, cross out every later request carrying 7; comparing A's random token during release never performs that crossing-out for the resource.
+</Callout>
+
+## In practice
+
+Run these checks from the repository root; the CLI versions and both lab modes were checked on Redis 8.10.3:
+
+```bash title="Check the tools and reproduce unsafe patterns"
+python3 --version
+redis-server --version
+redis-cli --version
+python3 content/stages/4-databases/caching-patterns/distributed-locks/redis_lab.py --inspect
+```
+
+The version commands identify your tools. `--inspect` demonstrates missing expiry, reused-token deletion, a discarded successful reply, guarded renewal, and `DELEX` (requires Redis 8.4+). Discarding a reply models uncertainty; it does not inject a network failure. The [CLI](https://redis.io/docs/latest/develop/tools/cli/) uses `-s` for the private socket, `--raw` for plain replies, and `-e` to fail on command errors.
+
+```text title="Inspection mode output, Redis 8.10.3"
+Separate SETNX leaves PTTL: -1
+Atomic SET has positive PTTL: True
+After forced handoff PTTL: -2
+Reused token lets old release delete new lease: 1
+Discarded reply can hide a grant: 1
+Unknown attempt cleanup: 1
+Wrong owner unguarded renewal: 1
+Wrong owner guarded renewal: 0
+Current owner guarded renewal: 1
+DELEX wrong owner: 0
+DELEX current owner: 1
+Script error keeps earlier write: before-error
+```
+
+Choose the lock key at the same scope as the conflict. A single global report lock makes unrelated customers wait. One key per report permits independent work, but the key must include every dimension that makes reports distinct, such as tenant and reporting period.
+
+For cache rebuilding, check the cache again after acquisition. Another worker may have filled it between your initial miss and your grant. Define what losers do: serve an allowed stale value, retry within a request deadline, or return a controlled response. A retry limit bounds waiting; **jitter**, a small random delay, prevents contenders from repeatedly retrying together.
+
+Measure how long acquisition takes, how often workers compete, and how long work holds a lease. Record renewal failures and rejected stale publications too. Use these measurements to choose a TTL and an allowance. A worker must atomically compare its token before renewing. If renewal has an unknown outcome, stop issuing protected work.
+
+<Callout type="deeper" title="Deeper dive: renewal does not remove the deadline">
+Even if 99 out of 100 jobs finish within a second, the next job might pause much longer. Measurements help choose a practical TTL; they cannot prove a maximum pause.
+
+For Redlock, renewal must confirm a majority before the old validity interval ends and leave a positive new validity budget. One successful extension is insufficient. Limit repeated extensions so one owner cannot keep everyone waiting forever. A destination guard remains necessary for requests already sent before renewal failed.
+</Callout>
+
+If Redis discards A's lease to make room for a cache entry, B can acquire too soon. This removal under memory pressure is **eviction**. Configure lease storage to retain active leases. The lab uses [`noeviction`](https://redis.io/docs/latest/develop/reference/eviction/), which rejects commands that add data when memory is exhausted. Reads and cleanup can still work. A refused acquisition never permits protected work.
+
+Every extra Redis request and response adds waiting time. Redlock contacts multiple servers and must clean up partial successes. Parallel requests can reduce waiting, but the client still needs deadlines and a policy for late replies. Do not let a retry loop outlive the caller's useful work budget.
+
+For security, restrict who can reach Redis and which keys and commands each application can use. An application able to delete arbitrary lock keys can bypass coordination. Use encrypted, authenticated connections across untrusted networks and avoid logging owner tokens. The lab's private local socket is only a local teaching setup.
+
+Do not add a lease around one atomic counter increment or a database uniqueness check. Such a lease adds failure modes without strengthening the rule already enforced at the destination. When every effect belongs to one database transaction, start with that database's concurrency controls.
+
+## Design perspective
+
+Two workers try to reserve seat 12 for the same show. The database must accept at most one reservation. This rule is an **invariant**: it must stay true for every accepted state. A database **constraint** is a rule the database checks when records change. A unique constraint can reject a second record for that show and seat.
+
+Now suppose the first worker loses the success reply and retries. **Idempotency** means the retry does not repeat the intended effect. An **idempotency key** identifies the same logical operation across attempts, so the destination can recognize it and return its earlier result.
+
+| Approach | Useful when | Cost or limitation |
+|---|---|---|
+| Single Redis lease | Occasional duplicate work is tolerable | Simple; failover or expiry can permit overlap |
+| Redlock | Independent lease servers and timing assumptions fit | More servers, communication, and recovery rules |
+| Database constraint or conditional transaction | The rule belongs to records in one database | Database must own the relevant decision |
+| Ordered grants plus resource fencing | Delayed old writes must be rejected | Both grant service and destination need support |
+| Idempotency at the destination | Retries must not repeat one logical effect | Does not serialize unrelated operations |
+
+<Figure caption="Choose the enforcement point before the lock library" alt="Decision flow locates the component that can enforce the invariant.">
+```mermaid alt="Choose duplicate work, database enforcement, guarded effects, or redesign based on the consequences of overlap."
+flowchart TB
+  A{"Does overlap break a rule?"} -->|no| B["Consider a simple lease<br/>or tolerate duplicate work"]
+  A -->|yes| C{"Can one database enforce it?"}
+  C -->|yes| D["Use its constraint<br/>or conditional transaction"]
+  C -->|no| E{"Can the destination guard effects?"}
+  E -->|yes| F["Use ordered grants or<br/>operation-specific guards"]
+  E -->|no| G["Redesign the workflow<br/>before relying on expiry"]
+```
+
+<Fragment slot="guide">
+**Components:** invariant questions and enforcement choices. **How information moves:** follow yes/no branches downward. **What each step means:** locate who can reject an invalid effect. **Why it is drawn this way:** consequences precede server count. **Simplification:** a workflow may combine leaves. Revisit [cache stampedes](/learn/4-databases/caching-patterns/cache-stampede/) for duplicate work, [constraints](/learn/4-databases/keys-and-constraints/column-constraints/) for database rules, and [fencing](#4-advanced-reject-an-older-generation-at-the-resource) for guarded writes; redesign starts by restating the invariant.
+</Fragment>
+</Figure>
+
+For the report service, two builds may waste time without causing harm. Publishing an older report over a newer one can still be wrong. Use the lease to reduce simultaneous builds and the store's publication check to protect the result.
+
+<Callout type="deeper" title="Deeper dive: a newer grant can carry older data">
+B might acquire a newer grant but read an out-of-date copy of the source data. If report freshness matters, compare source versions too. A fencing generation orders grants; it does not measure the age of the data used to build the report.
+</Callout>
+
+For a seat sale, require both show and seat identifiers and make their pair unique. The database then rejects a conflicting reservation. For a payment retry, reuse the same payment identifier so the recipient recognizes the operation. A fresh lock token would identify a new attempt, not the original payment.
+
+Put each rejection rule where the write is committed. A lease can then reduce wasted work while the destination prevents invalid records.
+
+<Callout type="design" title="The review question">
+If this worker pauses immediately after its last ownership check, what will reject its eventual write, and where is that rejection atomic?
+</Callout>
+
+## Exercises
+
+Use the logical-time exercises before running the local Redis lab. Predict the stale owner's action before revealing a solution.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A lease is temporary authority; an owner token identifies an attempt; a fencing token orders grants. A quorum counts participating servers, while remaining validity measures how much time their grants still share. Safety and liveness are separate review questions.
+
+| Syntax or rule | Meaning |
+|---|---|
+| `SET key token NX PX milliseconds` | Conditional creation with expiry in one command |
+| `EVAL script 1 key token` | Execute a script with one key and one ordinary argument |
+| Compare then delete inside Redis | Release only the matching attempt |
+| `TTL - elapsed - allowance` | Conservative remaining time under the timing assumptions |
+| Resource rejects older generations | Fencing enforcement at the write boundary |
+
+Keep three operational rules: never proceed on an unknown acquisition, never renew someone else's token, and never interpret release failure as evidence about the business effect. Cleanup and the effect have different outcomes.
+
+Two interview prompts test the mechanism. Why can a lock survive its worker? Because server-side state outlives the process, until expiry or release. Why can a worker survive its lock? Because the server cannot stop its execution or retract a request. Explain both before proposing a longer TTL.
+
+The connection to queues is retries: delivery can repeat a job, so the destination still needs an effect policy. The connection to database transactions is atomic acceptance: checking a condition and changing the record must share one concurrency boundary.
+
+<KeyPoints />
+
+## Go deeper
+
+Read the Redis protocol specification alongside the critique and response. For each argument, write down the assumed clock behavior, recovery behavior, and destination capabilities. These references are linked rather than bundled; offline redistribution permission has not been established here.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Reproduce an expired-owner race and fix release without claiming that the fix also protects external writes.
+- Calculate usable Redlock validity and explain why five replicas of one primary are not five independent participants.
+- Choose an acceptance rule for a report publication or seat reservation, and identify the component that enforces it atomically.
+</Checkpoint>
+
+<MasteryChecklist />

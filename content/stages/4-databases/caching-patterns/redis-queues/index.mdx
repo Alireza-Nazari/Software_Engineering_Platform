@@ -1,0 +1,597 @@
+---
+id: s4/caching-patterns/redis-queues
+code: "4.25.06"
+title: "Simple queues with Redis"
+description: "Build a Redis list queue, trace worker failures, and choose an acknowledgment and retry policy."
+stage: 4
+module: caching-patterns
+slug: redis-queues
+order: 6
+origin: roadmap
+awareness: false
+status: complete
+version: "1.1.0"
+updated: 2026-12-16
+syllabusItems: [S4-M04-I016-07]
+prerequisites: [s4/caching-patterns/rate-limiter]
+related: [s2/stacks-and-queues/queues]
+usedLater:
+  - s4/caching-patterns/distributed-locks
+  - s5/background-processing/task-queues-and-celery
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [redis, queues, workers, acknowledgment, retries, idempotency]
+objectives:
+  - "Choose matching push and pop ends to preserve FIFO order."
+  - "Use blocking reads without polling an empty queue."
+  - "Trace a job through ready, processing, completion, and acknowledgment."
+  - "Diagnose lost jobs and duplicate effects at worker crash boundaries."
+  - "Choose recovery, retry, and capacity policies for a small background task."
+mastery:
+  recognize:
+    - "Distinguish a work queue from a cache and a broadcast channel."
+  explain:
+    - "Explain why removing a job does not prove that its effect happened."
+  implement:
+    - "Run RPUSH, BLPOP, BLMOVE, and LREM with the intended list ends."
+  debug:
+    - "Find an acknowledgment that happens before successful work and move it after success."
+  design:
+    - "Specify stable job identifiers, bounded retries, and a recovery owner."
+  evaluate:
+    - "Decide whether a list queue's failure and operational costs fit a task."
+references:
+  - title: "Redis lists"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/data-types/lists/
+    section: "First steps with Redis Lists; Blocking operations on lists"
+    version: "Living documentation; examples tested on Redis 8.10.3"
+    why: "Review list endpoints and the commands used to build a simple queue."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "BLPOP"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/blpop/
+    section: "Blocking behavior; reliable queues"
+    version: "Available since Redis 2.0; tested on 8.10.3"
+    why: "Check the key-and-value reply, timeout behavior, and loss after removal."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "LMOVE"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/lmove/
+    section: "Pattern: reliable queue"
+    version: "Available since Redis 6.2; tested on 8.10.3"
+    why: "Read the atomic move and processing-list pattern behind the recovery lab."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "BLMOVE"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/blmove/
+    section: "Required arguments; return information"
+    version: "Available since Redis 6.2; tested on 8.10.3"
+    why: "Check blocking move syntax and distinguish its value reply from BLPOP's pair."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Redis persistence"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/
+    section: "How durable is the append only file?"
+    version: "Living documentation; Redis 8.10 baseline"
+    why: "Separate worker recovery from the durability of Redis itself."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+import redisLabSource from './redis_lab.py?raw';
+
+## Why this matters
+
+A customer requests a report that takes twenty seconds to generate. A queue holds the request so another process can generate the report later. If that process takes the request and crashes, the customer may wait forever. Retrying the work can also send the report twice.
+
+## Where it fits
+
+The [previous lesson's rate limiter](/learn/4-databases/caching-patterns/rate-limiter/) controls how much work enters a system. A **worker** is a process that handles queued work. The [queue lesson](/learn/2-dsa/stacks-and-queues/queues/) introduces taking the oldest entry first; here Redis stores the entries outside the process that submits them.
+
+<Figure caption="From accepting work to coordinating workers" alt="Rate limiting leads to a Redis work queue, which leads to worker coordination.">
+
+```mermaid alt="Rate limiter, Redis queue, distributed locks, and task queues."
+flowchart TB
+  R["Rate limiter"] -->|accept work| Q["Redis queue"]
+  Q -->|coordinate ownership| L["Distributed locks"]
+  Q -->|manage background jobs| T["Task queues"]
+```
+
+<Fragment slot="guide">**Components:** admission, storage, and coordination. **How information moves:** downward. **Steps:** accept, queue, coordinate. **Why:** queueing introduces worker responsibilities.</Fragment>
+</Figure>
+
+Next, [distributed locks](/learn/4-databases/caching-patterns/distributed-locks/) coordinate temporary exclusive access to a shared resource. Later, [task queues with Celery](/learn/5-backend/background-processing/task-queues-and-celery/) introduce a framework that manages background jobs and workers.
+
+## Intuitive explanation
+
+Imagine report requests written on cards. An assistant adds new cards to the right end of a tray. A worker takes the leftmost card. Request A arrives before B, so the worker takes A first.
+
+The assistant is the **producer**, the code that adds jobs. The worker is the **consumer**, the code that takes jobs. A **job** describes one unit of work. The tray is the **queue** of waiting jobs.
+
+This Python model shows the order before adding a network:
+
+```python run title="The two ends"
+from collections import deque
+
+ready: deque[str] = deque()
+ready.append("report-A")
+ready.append("report-B")
+print(ready.popleft())
+print(list(ready))
+```
+
+```output
+report-A
+['report-B']
+```
+
+Now imagine the worker drops the card into a second tray labeled “processing” before starting. The card stays there until the report is finished. That second tray is the crucial addition: an unfinished request remains visible even if the worker disappears.
+
+## Core explanation
+
+### Choose the ends deliberately
+
+Add A, then B, on the right. Taking from the left returns A first. **FIFO**, first in, first out, means removing jobs in their insertion order. A Redis **list** is an ordered sequence stored under a key, a name such as `ready`. `RPUSH` adds on the right; `LPOP` removes from the left. `LPUSH` adds on the left and `RPOP` removes from the right, which also gives FIFO.
+
+| Goal | Common wrong way | Suitable operation |
+|---|---|---|
+| Preserve arrival order | Push right and pop right | `RPUSH` plus `LPOP` or `BLPOP` |
+| Wait for work | Repeatedly call `LPOP` in a tight loop | `BLPOP` with a finite timeout |
+| Keep unfinished jobs visible | Pop, then separately push to processing | One `BLMOVE` to move the job |
+| Mark successful completion | Remove from processing before work | Remove only after work succeeds |
+
+If the tray is empty, the worker can keep checking or wait to be notified. **Polling** means repeatedly checking for work. A **blocking read** waits on one connection instead. `BLPOP ready 2` returns the list's key and its leftmost value. If no value arrives during the two-second wait, it returns null, meaning no value. A timeout of zero means wait indefinitely. Other connections can still use Redis. See the [BLPOP reference](https://redis.io/docs/latest/commands/blpop/).
+
+Worker 1 takes slow A. Worker 2 takes fast B and finishes first. FIFO describes removal order, so this is allowed. A shared queue distributes jobs among workers. A **broadcast** sends each message to every subscriber, which is a different task.
+
+### Taking is different from finishing
+
+A worker pops A, then crashes before generating its report. A has already left the queue. This is **at-most-once delivery** for that entry: the queue offers it no more than once, even if the worker fails.
+
+Use two lists to keep unfinished work visible. The **ready list** holds jobs waiting to be taken. The **processing list** holds taken jobs whose success has not been reported:
+
+1. The producer adds a uniquely identified job to ready.
+2. The worker uses `BLMOVE ready processing LEFT RIGHT 2` to **claim** it: move it into processing and take responsibility for it.
+3. The worker performs the job's **effect**, such as storing a generated report.
+4. After success, it acknowledges the job by removing its exact value from processing.
+
+Popping A and then pushing it to processing leaves a gap: the worker could crash between those commands. `BLMOVE` combines both changes in one **atomic** operation. Other clients cannot see an intermediate state with A in neither list.
+
+An **acknowledgment** records successful handling. Here the worker uses `LREM` to remove its exact job value from processing after success. Redis lists have no separate acknowledgment command. [LMOVE describes this pattern](https://redis.io/docs/latest/commands/lmove/).
+
+For a database result, **commit** completes its transaction; survival of failures also depends on storage and durability settings. Commit the result before acknowledging its job.
+
+`LREM` matches bytes, not worker ownership. Preserve the exact claimed value; identical entries cannot identify separate attempts. Overlapping recovery needs per-attempt claim identities and an ownership check performed atomically with acknowledgment, while the logical job ID stays stable for **deduplication**, recognizing repeated logical work.
+
+### Recovery allows duplicates
+
+A worker stores A's report, then crashes before removing A from processing. A replacement sees A there and tries it again. A **retry** is another attempt at the same work. **Recovery** finds abandoned claims and makes them available to workers again.
+
+An **at-least-once delivery** design keeps offering unacknowledged jobs until a worker handles them. It requires retained queue data and working recovery. A processing list is only part of that design: it does not track worker ownership, start times, or retry counts.
+
+Store A's report under ID A. When A returns, keep the existing report. This is an **idempotent effect**: repeating the same work leaves the same intended result. Keep the job's ID unchanged across retries.
+
+<Callout type="deeper" title="Delivery is not successful completion">
+At-most-once applies to each queue entry. A producer that submits twice can still create duplicate entries. At-least-once requires recovery and surviving data; a second list alone cannot promise it. Neither label makes an invalid job succeed. Bounded retries need a recorded final failure, and Redis storage failures need a separate durability policy.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="The queue pattern has two lists and a separate result store" alt="Producer appends to ready. A worker atomically moves a job from ready to processing, stores a result, and removes the processing entry.">
+
+```mermaid alt="Producer, ready list, processing list, worker, and result database with labeled operations."
+flowchart TB
+  P("Producer") -->|1. RPUSH| R[["Ready list"]]
+  W("Worker") -->|2. BLMOVE claim| R
+  R ==>|atomic move| I[["Processing list"]]
+  I -->|claimed value| W
+  W -->|3. store report| D[("Result database")]
+  W -->|4. LREM after success| I
+```
+
+<Fragment slot="guide">
+**Components:** producer, worker, two lists, result store. **How information moves:** follow numbered arrows. **Steps:** enqueue, claim, store, acknowledge. **Why:** storing the result and removing the claim are separate operations.
+</Fragment>
+</Figure>
+
+Predict the next state before pressing Next. Each picture shows the state after one operation; result storage and acknowledgment deliberately have separate steps.
+
+<Stepper title="Track one job across the failure boundary">
+<Step title="1. Accept A">
+<Figure caption="A is ready to claim" alt="Ready contains A; processing and reports are empty.">
+<MemoryDiagram
+  alt="Ready contains A; processing and reports are empty."
+  frames={[{ label: 'Logical stores', names: [{ name: 'ready', ref: 'R' }, { name: 'processing', ref: 'P' }, { name: 'reports', ref: 'D' }] }]}
+  objects={[{ id: 'R', type: 'list', items: ['A'], state: 'new' }, { id: 'P', type: 'list', items: [] }, { id: 'D', type: 'store', items: [] }]}
+/>
+<Fragment slot="guide">**Components:** ready, processing, reports. **How information moves:** append A to ready. **Step:** accept. **Why:** acceptance precedes execution.</Fragment>
+</Figure>
+</Step>
+<Step title="2. Claim A">
+<Figure caption="An atomic move retains the unresolved job" alt="Ready is empty; processing contains A; no report exists.">
+<MemoryDiagram
+  alt="Ready is empty, processing contains A, reports are empty."
+  frames={[{ label: 'Logical stores', names: [{ name: 'ready', ref: 'R' }, { name: 'processing', ref: 'P' }, { name: 'reports', ref: 'D' }] }]}
+  objects={[{ id: 'R', type: 'list', items: [], state: 'changed' }, { id: 'P', type: 'list', items: ['A'], state: 'changed' }, { id: 'D', type: 'store', items: [] }]}
+/>
+<Fragment slot="guide">**Components:** the same stores. **How information moves:** ready to processing. **Step:** claim. **Why:** a crash here leaves evidence of unfinished work.</Fragment>
+</Figure>
+</Step>
+<Step title="3. Store A's report">
+<Figure caption="The result exists before acknowledgment" alt="Processing still contains A; the report store now contains A's result.">
+<MemoryDiagram
+  alt="Ready is empty; processing contains A; reports contains result A."
+  frames={[{ label: 'Logical stores', names: [{ name: 'ready', ref: 'R' }, { name: 'processing', ref: 'P' }, { name: 'reports', ref: 'D' }] }]}
+  objects={[{ id: 'R', type: 'list', items: [] }, { id: 'P', type: 'list', items: ['A'] }, { id: 'D', type: 'store', items: ['result A'], state: 'changed' }]}
+/>
+<Fragment slot="guide">**Components:** claim and result coexist. **How information moves:** work creates result A. **Step:** commit. **Why:** a crash here can cause duplicate effects on recovery.</Fragment>
+</Figure>
+</Step>
+<Step title="4. Acknowledge A">
+<Figure caption="Acknowledgment removes only the processing record" alt="Both lists are empty; A's result remains stored.">
+<MemoryDiagram
+  alt="Ready and processing are empty; result A remains in reports."
+  frames={[{ label: 'Logical stores', names: [{ name: 'ready', ref: 'R' }, { name: 'processing', ref: 'P' }, { name: 'reports', ref: 'D' }] }]}
+  objects={[{ id: 'R', type: 'list', items: [] }, { id: 'P', type: 'list', items: [], state: 'changed' }, { id: 'D', type: 'store', items: ['result A'] }]}
+/>
+<Fragment slot="guide">**Components:** empty lists, retained result. **How information moves:** remove A from processing. **Step:** acknowledge. **Why:** completed work no longer needs recovery.</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+**Simplification:** these are logical contents, not physical memory. Redis deletes a list key when its last entry is removed; an empty box also means an absent key.
+
+<Figure caption="Recovery revisits a possibly completed effect" alt="A claim leads to storing a result, then either acknowledgment or a crash and recovery that may repeat the effect.">
+
+```mermaid alt="Claim, idempotent result storage, acknowledgment, and a crash recovery loop."
+flowchart TB
+  C["Claim A"] --> S["Store result under ID A"]
+  S --> D{"Worker survives to ack?"}
+  D -->|yes| A["Remove processing entry"]
+  D -->|no| P["A stays in processing"]
+  P --> R["Recovery requeues A"]
+  R --> C
+```
+
+<Fragment slot="guide">**Components:** claim, result, acknowledgment, recovery. **How information moves:** follow the crash branch back to claim. **Steps:** retry storage using the same ID. **Why:** the loop exposes repetition. **Simplification:** safe ownership recovery is assumed, not supplied by lists.</Fragment>
+</Figure>
+
+## Code laboratory
+
+Outputs were rechecked on macOS with **CPython 3.13.1 and Redis server/CLI 8.10.3**. The move commands require Redis 6.2 or newer; use the tested tools for this lab. The supplied `redis_lab.py` uses Python's standard library and `redis-cli`, Redis's command-line client. It starts and stops its own Redis process through a **Unix socket**, a local connection named by a filesystem path. It disables TCP network connections and saving data to disk, and never connects to an existing Redis instance.
+
+<Callout type="deeper" title="Complete Redis lab program">
+Use the file beside this lesson, or save this source as `redis_lab.py`. Install Python 3.13 and [Redis server and CLI](https://redis.io/docs/latest/operate/oss_and_stack/install/) first; no Python packages are needed. This local lab requires macOS or Linux with Unix sockets.
+
+<CodeBlock code={redisLabSource} lang="python" title="redis_lab.py" />
+</Callout>
+
+Run the shell commands from this lesson's directory, in the same terminal. Create one temporary directory for the four Redis experiments:
+
+```bash title="One workspace for the lab"
+queue_lab=$(mktemp -d)
+```
+
+This setup produces no terminal output. Every scenario starts with empty lists. Command lines show Redis commands and their replies in **JSON**, a text format for values: quotes surround strings, brackets hold arrays, and `null` means no value. Transcript commands are sent by the script.
+
+### Minimal: enqueue and consume
+
+Predict which of two report IDs leaves first, then run:
+
+```bash
+python3 redis_lab.py "$queue_lab" fifo
+```
+
+```output
+RPUSH lesson:{jobs}:ready A B -> 2
+BLPOP lesson:{jobs}:ready 1 -> ["lesson:{jobs}:ready", "A"]
+BLPOP lesson:{jobs}:ready 1 -> ["lesson:{jobs}:ready", "B"]
+LLEN lesson:{jobs}:ready -> 0
+```
+
+**Execution flow.** Appending A then B returns the new length, two. Each pop removes the oldest entry. `LLEN` counts remaining entries.
+
+<Callout type="deeper" title="Why the key names contain braces">
+**Redis Cluster** spreads keys across servers using numbered **hash slots**. A **hash tag** is the nonempty text between braces in these keys. Both lists use `{jobs}`, so Cluster assigns them to the same slot. This satisfies the [same-slot rule for multi-key operations](https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/). The lab runs one standalone server; it does not demonstrate Cluster operation.
+</Callout>
+
+### Intermediate: wait without stopping Redis
+
+Observe an empty timeout, then wake a waiting connection:
+
+```bash
+python3 redis_lab.py "$queue_lab" blocking
+```
+
+```output
+BLPOP lesson:{jobs}:ready 0.05 -> null
+blocked_clients:1
+PING -> "PONG"
+RPUSH lesson:{jobs}:ready A -> 1
+waiting BLPOP -> ["lesson:{jobs}:ready", "A"]
+```
+
+**Execution flow.** First an empty read times out. Then a separate connection waits; the script confirms that it is blocked before issuing `PING` and adding A. The timeout limits waiting, not job execution.
+
+### Advanced: inspect and recover an abandoned claim
+
+Find a stranded job and recover it with the original worker stopped:
+
+```bash
+python3 redis_lab.py "$queue_lab" recovery
+```
+
+```output
+RPUSH lesson:{jobs}:ready A -> 1
+BLMOVE lesson:{jobs}:ready lesson:{jobs}:processing LEFT RIGHT 1 -> "A"
+Simulated crash before storing A; no worker is active.
+LLEN lesson:{jobs}:ready -> 0
+LLEN lesson:{jobs}:processing -> 1
+LRANGE lesson:{jobs}:processing 0 9 -> ["A"]
+LMOVE lesson:{jobs}:processing lesson:{jobs}:ready LEFT RIGHT -> "A"
+BLMOVE lesson:{jobs}:ready lesson:{jobs}:processing LEFT RIGHT 1 -> "A"
+Stored report: report ready
+LREM lesson:{jobs}:processing 1 A -> 1
+LLEN lesson:{jobs}:processing -> 0
+LREM lesson:{jobs}:processing 1 A -> 0
+```
+
+**Debugging procedure.** Start with the missing job's ID. Check both list lengths, then inspect up to ten entries with `LRANGE processing 0 9`. The end index, 9, is included. Here A is claimed but unfinished. The lab simulates a crash by skipping work after its first claim. No worker runs concurrently, so we can safely move A back. The next attempt records a report in a Python dictionary before acknowledging it.
+
+Recovery appends A at the right, behind any waiting jobs; FIFO removal does not preserve original arrival order across retries.
+
+The `1` in `LREM processing 1 A` limits removal to one match, searching from the left. Its reply counts removed entries. Repeating the acknowledgment returns zero: nothing matched. A zero *count argument* has a different meaning: remove every match. See the [LREM contract](https://redis.io/docs/latest/commands/lrem/).
+
+**Common mistake.** Do not move processing entries back while live workers may still be using them. A slow worker may still be completing A.
+
+<Callout type="deeper" title="A slow worker can look abandoned">
+Concurrent automatic recovery commonly uses ownership records and a **lease**, a time-limited claim, with expiry and renewal rules. Expiry does not stop the old worker. It may resume after a replacement starts, so repeated effects still need protection. Lists supply none of this machinery. The lab's dictionary also disappears when the process exits; it only illustrates the order of work and acknowledgment.
+</Callout>
+
+### Debugging: reproduce the four wrong ways
+
+This intentionally unsafe scenario exercises each wrong-way table row. Crashes are simulated by skipping the following action.
+
+```bash
+python3 redis_lab.py "$queue_lab" pitfalls
+```
+
+```output
+1. Same-end removal reverses order
+RPUSH lesson:{jobs}:ready A B -> 2
+RPOP lesson:{jobs}:ready -> "B"
+RPOP lesson:{jobs}:ready -> "A"
+2. Empty polling repeatedly returns nothing
+LPOP lesson:{jobs}:ready -> null
+LPOP lesson:{jobs}:ready -> null
+3. Crash between pop and push loses the claim
+RPUSH lesson:{jobs}:ready A -> 1
+LPOP lesson:{jobs}:ready -> "A"
+LLEN lesson:{jobs}:ready -> 0
+LLEN lesson:{jobs}:processing -> 0
+4. Acknowledgment before work erases recovery evidence
+RPUSH lesson:{jobs}:ready A -> 1
+BLMOVE lesson:{jobs}:ready lesson:{jobs}:processing LEFT RIGHT 1 -> "A"
+LREM lesson:{jobs}:processing 1 A -> 1
+Simulated crash before storing A.
+LLEN lesson:{jobs}:processing -> 0
+```
+
+**Debugging procedure.** Predict each reply, locate the first operation that violates the intended rule, then replace it using the earlier experiments. After failures, inspect both claims and results; empty lists alone cannot distinguish success from loss.
+
+Clean up after the four experiments; this prints nothing:
+
+```bash
+rm -r -- "$queue_lab"
+unset queue_lab
+```
+
+### Real world: make the stored result idempotent
+
+After a worker restart, customers might receive duplicate reports. Prevent duplicate stored results by trying report 42 twice. The following example, tested with **SQLite 3.45.3**, keeps one row by using the job ID as its unique key. [`ON CONFLICT ... DO NOTHING`](https://www.sqlite.org/lang_upsert.html) skips a second insertion with that ID.
+
+```python run title="One stored report per job"
+from contextlib import closing
+import sqlite3
+
+def store_report(db: sqlite3.Connection, job_id: str, body: str) -> bool:
+    with db:
+        cursor = db.execute(
+            "INSERT INTO reports VALUES (?, ?) ON CONFLICT(job_id) DO NOTHING",
+            (job_id, body),
+        )
+    return cursor.rowcount == 1
+
+with closing(sqlite3.connect(":memory:")) as db:
+    db.execute("CREATE TABLE reports (job_id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
+    print("first delivery:", store_report(db, "report-42", "ready"))
+    print("retry:", store_report(db, "report-42", "ready"))
+    print("stored reports:", db.execute("SELECT COUNT(*) FROM reports").fetchone()[0])
+```
+
+```output
+first delivery: True
+retry: False
+stored reports: 1
+```
+
+**Execution flow.** The first delivery stores a row and commits when the `with db` block exits. The retry inserts nothing, so [`rowcount`](https://docs.python.org/3.13/library/sqlite3.html#sqlite3.Cursor.rowcount) is zero and the function returns `False`. The worker can acknowledge either successful path. Keep each ID tied to the same requested report.
+
+<Callout type="deeper" title="Storage and external effects">
+The example's in-memory database disappears when closed. A real service needs persistent storage, which survives process restarts. A Python set does not provide that protection either.
+
+**Alternative implementations.** A completion flag in Redis cannot prevent every duplicate email: the sender can crash between emailing and recording the flag. Use the destination's support for deduplicating requests by ID, or check uncertain results before retrying. The unique report row protects the stored report itself; it does not protect a separate email.
+</Callout>
+
+## Mental model
+
+> Move the claim before work; remove it only after success.
+
+Ready is the waiting tray; processing is the unresolved tray. This picture simplifies reality: a processing entry may represent finished but unacknowledged work. Redis cannot infer the truth about an external report or email from list membership.
+
+## How it works underneath
+
+Redis executes a list move as one command, so other clients cannot observe the job between the two lists. A blocking command registers interest in a key when it cannot proceed. Other connections continue issuing commands; a later push allows the waiting read to complete. The blocking lab reads [`INFO clients`](https://redis.io/docs/latest/commands/info/) until it observes this actual server field:
+
+```text title="INFO clients excerpt, Redis 8.10.3"
+blocked_clients:1
+```
+
+It counts waiting connections, not running jobs. INFO fields can differ across versions; clients should read named fields, not fixed line positions.
+
+Suppose Redis accepts a push, but the reply never reaches the producer. Submitting again can enqueue a duplicate. A missing reply does not prove failure. Likewise, a lost claim reply can leave A in processing without the worker knowing it claimed A.
+
+For fixed-size job IDs, the important costs are:
+
+| Operation | Cost | Design consequence |
+|---|---|---|
+| Push one item or pop one end | O(1) | Suitable for small, frequent jobs |
+| Move one item between lists | O(1) | Retaining a claim is inexpensive |
+| Read list length | O(1) | Cheap backlog measurement |
+| Remove one matching processing entry | O(n) worst case | Large processing lists make acknowledgment costlier |
+
+Here `n` is the processing-list length. `O(1)` means the work does not grow with list length; `O(n)` means it can grow in proportion to that length. The table counts command work, excluding time waiting for a job. Larger messages and network transfers add costs.
+
+## Misconceptions
+
+<Callout type="misconception" title="An empty ready list means every job finished">
+It means nothing is waiting there. Inspect processing entries and completed results before declaring success.
+</Callout>
+
+<Callout type="misconception" title="A blocking pop freezes Redis">
+It waits on that client's connection. The blocking lab's successful `PING` shows that another connection remains usable.
+</Callout>
+
+<Callout type="misconception" title="An atomic move makes the whole job exactly once">
+It protects the move between lists. The report can still be stored before a crash that prevents acknowledgment.
+</Callout>
+
+<Callout type="misconception" title="Redis will automatically retry processing entries">
+A list has no worker timer or acknowledgment tracker. Recovery must be supplied by your application or queue framework.
+</Callout>
+
+<Callout type="still-confused" title="Track two independent facts">
+Draw two columns: “result stored?” and “acknowledged?” A crash can leave yes/no. Retrying that row explains duplicates. Acknowledging before work can leave no/yes, which explains lost work. Keeping these facts separate is more useful than calling the queue “reliable.”
+</Callout>
+
+## In practice
+
+The lab's [CLI options](https://redis.io/docs/latest/develop/tools/cli/) and diagnostic commands were checked against documentation and run on Redis 8.10.3. Re-run the recovery scenario to inspect `LLEN` and bounded `LRANGE` replies.
+
+Put a report ID and input location in each message. Avoid storing entire reports or credentials there. Check job types and message sizes before processing. Restrict Redis access to trusted clients and use [access-control rules](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/) to limit each service's keys and commands.
+
+Track list lengths, failures, and how long the oldest job has waited. Store submission times and outcomes alongside job IDs; lists do not supply them. One old job can reveal a problem even when the queue is short.
+
+Suppose producers add 50 jobs per second and workers finish 40. The backlog grows by ten per second, or 600 per minute. A queue absorbs a burst; it cannot fix permanently insufficient capacity. **Backpressure** means slowing or rejecting new work when downstream capacity is exhausted. Set a capacity policy and handle rejected writes explicitly.
+
+A cache entry can often be rebuilt from its source. A queued request may be the only record of accepted work. Use a separate Redis instance for work that must outlive disposable cache entries. **Eviction** means removing keys to free memory. A [`noeviction` policy](https://redis.io/docs/latest/develop/reference/eviction/) protects existing keys from that removal, but can reject additions when memory is full. Producers must handle those errors.
+
+<Callout type="deeper" title="Retaining keys is not disk durability">
+**Persistence** means saving Redis data so it can be recovered after restart. An **append-only file** logs changes for replay. Syncing it to disk once per second can still lose recent writes on a crash. Review the [persistence choices](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) for the work's value. Different key prefixes or logical databases in the same Redis process do not isolate its memory policy. The lab disables persistence deliberately.
+</Callout>
+
+After temporary failures, wait one second, then two, then four; cap the delay. Send permanently invalid input straight to investigation. **Backoff** increases the delay between attempts. Limit the total attempts. Move exhausted jobs to a **dead-letter queue**, a holding area for failures needing investigation. These are application policies; lists do not schedule retries.
+
+When not to bother: keep a short operation **synchronous**, meaning the caller waits for its result, if that result is needed immediately. For work confined to one process, a local queue can avoid Redis entirely.
+
+## Design perspective
+
+| Approach | Benefit | Cost or limitation |
+|---|---|---|
+| Do the work in the request | Few moving parts | Caller waits for completion |
+| Redis list with plain pop | Small shared queue | Worker failure can lose taken work |
+| Lists with claim and acknowledgment | Retains unresolved work | You own recovery, retries, and duplicate handling |
+| Managed task framework | Packages worker and retry policies | More configuration; guarantees still need review |
+
+<Figure caption="Choose according to failure consequences" alt="Decide whether work must be deferred, whether losing a taken job is acceptable, and whether the team can operate recovery.">
+
+```mermaid alt="Decide between synchronous work, plain pop, recoverable claims, and a task framework."
+flowchart TB
+  A{"Must work happen later?"} -->|no| S["Keep it synchronous"]
+  A -->|yes| B{"Can taken jobs be lost?"}
+  B -->|yes| P["Consider plain pop"]
+  B -->|no| C{"Can you own recovery?"}
+  C -->|yes| R["Claim, retry, acknowledge"]
+  C -->|no| F["Use a task framework"]
+```
+
+<Fragment slot="guide">**Components:** decisions and alternatives. **How information moves:** downward along labeled edges. **Steps:** defer, tolerate loss, assign recovery. **Why:** operational cost follows the failure requirement.</Fragment>
+</Figure>
+
+For synchronous or local work, revisit [queues](/learn/2-dsa/stacks-and-queues/queues/). For list-based leaves, use the [code laboratory](#code-laboratory); for managed recovery, continue to [task queues](/learn/5-backend/background-processing/task-queues-and-celery/).
+
+Return “accepted” with a job ID when the report request is stored. Show “completed” only after the result exists. Give callers a way to check success or failure.
+
+<Callout type="deeper" title="Accepted but never enqueued">
+The producer saves a request in its database, then crashes before pushing to Redis. No worker can claim that request yet. Keep the accepted request record and arrange to find and submit missing jobs. This recovery may also repeat a submission, so it needs the same stable IDs and safe repeated effects.
+</Callout>
+
+<Callout type="design" title="The review question">
+If the worker stops immediately before or after the effect, who finds the job, and what makes repeating it safe?
+</Callout>
+
+## Exercises
+
+Identify the states, fix acknowledgment order, implement retries, and then analyze a crash before designing a service. The Python exercises model decisions locally; they do not simulate Redis concurrency. Solutions and lab source pass `mypy --strict` on mypy 2.4.1; buggy starters are intentional. Allow about 40 minutes including practice.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to retain:** producer submits; consumer handles; ready waits; processing retains unresolved work; acknowledgment follows success; idempotency makes repetition safe.
+
+| Command form | Meaning |
+|---|---|
+| `RPUSH ready A` | Append A on the right |
+| `BLPOP ready 2` | Remove leftmost value; request a two-second wait if empty |
+| `BLMOVE ready processing LEFT RIGHT 2` | Claim by moving left to right; return the value |
+| `LREM processing 1 A` | Remove one exact matching value after success |
+| `LLEN ready` | Count waiting entries |
+| `LRANGE processing 0 9` | Inspect up to ten entries, with an inclusive end index |
+
+Keep IDs stable across retries. Quote keys containing braces in shell commands. Use a connection dedicated to waiting rather than tying up a connection needed for other work. Never interpret a pop timeout as a job failure.
+
+Interview check: why can job B finish before A in a FIFO queue? Workers can take jobs in order and execute them for different durations. Why can a recovered job repeat an effect? Its earlier effect may have committed before acknowledgment was recorded.
+
+The rate limiter controls admission; this queue controls waiting work. Neither one increases the worker's processing capacity.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Run the FIFO and blocking experiments and explain every returned value.
+- Draw the two lists at a worker crash and distinguish possible loss from possible duplication.
+- Specify who recovers abandoned claims and how repeated work avoids duplicate effects.
+</Checkpoint>
+
+<MasteryChecklist />

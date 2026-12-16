@@ -1,0 +1,591 @@
+---
+id: s4/mongodb/change-streams
+code: "4.26.14"
+title: "Change streams"
+description: "Read MongoDB change events and design a consumer that resumes without silently skipping work or repeating its effects."
+stage: 4
+module: mongodb
+slug: change-streams
+order: 14
+origin: roadmap
+awareness: false
+status: complete
+version: "1.2.0"
+updated: 2026-12-16
+syllabusItems: [S4-M05-I011]
+prerequisites: [s4/mongodb/sharding]
+related:
+  - s4/mongodb/pymongo-and-motor
+  - s4/mongodb/replica-sets
+  - s4/mongodb/transactions-and-limits
+usedLater: [s4/mongodb/when-to-use-documents]
+forwardRefs: []
+estimatedMinutes: 30
+difficulty: intermediate
+tags: [mongodb, change-streams, resume-tokens, checkpoints, idempotency]
+objectives:
+  - "Distinguish a changed document's identity from an event's resume token."
+  - "Read insert, update, replace and delete events without assuming every event contains a full document."
+  - "Open a filtered PyMongo change stream and resume it from a saved token."
+  - "Diagnose skipped or repeated work by tracing the checkpoint across a crash."
+  - "Choose a recovery policy for a consumer that falls behind retained history."
+mastery:
+  recognize:
+    - "Identify operationType, documentKey, updateDescription and the event _id in a change event."
+  explain:
+    - "Explain why updateLookup can return a newer document or null."
+  implement:
+    - "Implement a tested handler that stores its checkpoint only after successful processing."
+  debug:
+    - "Reproduce the lost-work window caused by saving a token before applying its event."
+  design:
+    - "Design a replay-safe consumer with durable receipts and a resynchronization policy."
+  evaluate:
+    - "Compare change streams with periodic queries for a dashboard freshness requirement."
+references:
+  - title: "MongoDB Change Streams"
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/changestreams/#availability
+    section: "Availability; Watch a Collection, Database, or Deployment; Resume a Change Stream; Access Control"
+    version: "MongoDB 8.0"
+    why: "Defines supported deployments, watch scope, resume tokens and required privileges."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "update Event"
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/reference/change-events/update/#description
+    section: "Description: documentKey, fullDocument and updateDescription"
+    version: "MongoDB 8.0"
+    why: "Explains event fields and why a document lookup can differ from the original update."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Change Streams Production Recommendations"
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/administration/change-streams-production-recommendations/#indexes-and-performance
+    section: "Replica Sets; Sharded Clusters; Indexes and Performance"
+    version: "MongoDB 8.0"
+    why: "Connects retained history, shard ordering and server work to operational decisions."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "change_stream — Watch changes on a collection, database, or cluster"
+    author: MongoDB, Inc.
+    type: docs
+    url: https://pymongo.readthedocs.io/en/4.15.5/api/pymongo/change_stream.html#pymongo.change_stream.ChangeStream.try_next
+    section: "ChangeStream.next, try_next, alive and resume_token"
+    version: "PyMongo 4.15.5"
+    why: "Documents iteration, empty batches and the driver's current resume token."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "$changeStream (aggregation stage)"
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/reference/operator/aggregation/changestream/#definition
+    section: "Definition and fullDocument, resumeAfter, startAfter options"
+    version: "MongoDB 8.0"
+    why: "Distinguishes ordinary lookups from explicitly enabled pre-images and post-images."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+An order changes from `pending` to `paid`, but the support dashboard still shows `pending`. MongoDB can send an **event**, a document describing that change, through a **change stream**. A **consumer** is a program that reads these events and updates the dashboard. Its restart logic matters: a crash can make it skip an update or count the same payment twice.
+
+## Where it fits
+
+[Sharding](/learn/4-databases/mongodb/sharding/) distributes documents across servers. Change streams let a consumer observe changes across those servers. We use the synchronous driver introduced in [PyMongo](/learn/4-databases/mongodb/pymongo-and-motor/): each call waits for its result before the next statement runs.
+
+The next lesson, [when to use documents](/learn/4-databases/mongodb/when-to-use-documents/), evaluates whether a document database fits an application's access patterns. Here, the access pattern is “tell me what changed after my last successful update.”
+
+<Figure caption="From distributed data to a maintained display" alt="A sharded collection supplies events to a consumer that updates a dashboard.">
+```mermaid alt="A sharded collection leads to a change-stream consumer, which leads to a dashboard copy."
+flowchart TB
+  S[("Sharded collection")] -->|change events| C(["Consumer"])
+  C -->|completed updates| D[("Dashboard copy")]
+```
+<Fragment slot="guide">
+**Components:** source, consumer, copy. **How information moves:** downward along the arrows. **What each step means:** a source change triggers work on the copy. **Why it is drawn this way:** the separate stores explain dashboard lag. **Simplification:** retries are omitted.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shop keeping a notebook of order changes. A clerk reads an entry, updates a display board, and places a bookmark after the entry. The notebook is the change history. The clerk is the consumer. The bookmark records where the clerk finished.
+
+If the clerk moves the bookmark before updating the board, an interruption loses work. If the board changes first, an interruption can make the clerk repeat that update. Replacing “pending” with “paid” twice is harmless; adding $20 twice is not.
+
+MongoDB's bookmarks are **resume tokens**, values returned by the server that mark stream positions. They are **opaque**: keep the complete value without interpreting its contents. The example uses a made-up token so you can distinguish it from the order's ID.
+
+```python run title="Two identities"
+from typing import Any
+
+event: dict[str, Any] = {
+    "_id": {"_data": "teaching-token-A"},
+    "operationType": "update",
+    "documentKey": {"_id": "order-17"},
+    "updateDescription": {"updatedFields": {"status": "paid"}, "removedFields": []},
+}
+print(event["documentKey"]["_id"])
+print(event["_id"])
+```
+
+```output
+order-17
+{'_data': 'teaching-token-A'}
+```
+
+The order can change many times. Each change has its own token while the order's identity stays the same.
+
+## Core explanation
+
+### What a stream returns
+
+A stream might return “order-17 was inserted,” then “its status changed,” then “it was deleted.” You read these notifications through a **cursor**, an iterator that asks the server for more results. This lesson targets MongoDB **8.0** and PyMongo **4.15.5**; the live example was tested on MongoDB **8.0.17**.
+
+Use a **replica set**, a group of MongoDB servers maintaining the same data, or a sharded cluster. A standalone server cannot provide change streams. Watch one collection with `collection.watch()`, one database with `database.watch()`, or the deployment with `client.watch()`. For our orders dashboard, the collection is enough. Opening a fresh stream does not copy existing orders. See the [server guide](https://www.mongodb.com/docs/v8.0/changestreams/).
+
+<Callout type="deeper" title="Supported collections and deployments">
+MongoDB 8.0 requires the WiredTiger storage engine and replica-set protocol version 1. System collections, time-series collections, and collections in `admin`, `local`, and `config` cannot be watched. A one-member development replica set supports this lab but provides no redundant copy.
+</Callout>
+
+| Field | What it answers |
+|---|---|
+| Event `_id` | Which event position can I resume after? |
+| `operationType` | What kind of change happened? |
+| `ns` | Which namespace (database and collection name) changed? |
+| `documentKey` | Which document changed, including shard-key fields when applicable? |
+| `updateDescription` | Which values changed or were removed in an update? |
+| `fullDocument` | What document is included, if this event and configuration provide one? |
+
+An `insert` or `replace` event includes the new document. An `update` normally describes changed fields. A `delete` identifies the removed document without providing its old body by default. Read `operationType` before choosing fields.
+
+Suppose a writer increases quantity from 2 to 3. The update event's `updatedFields` reports `quantity: 3`, the resulting value. It does not tell your consumer to add 3. `removedFields` lists deleted fields. The display exercise practices these two cases.
+
+An order changes to `paid`, then to `shipped` before your consumer reads it. With `full_document="updateLookup"`, the update event can describe `paid` while `fullDocument` already says `shipped`. This option fetches the current **majority-committed** document: a version persisted to the replica set's required majority. Deletion before the lookup can produce `None`. See the [update-event reference](https://www.mongodb.com/docs/v8.0/reference/change-events/update/).
+
+<Callout type="deeper" title="Exact before and after images">
+A **pre-image** is the document just before a change; a **post-image** is its immediate result. Enable `changeStreamPreAndPostImages` on the collection before the writes. In PyMongo, request `full_document_before_change="required"` for pre-images or `full_document="required"` for post-images. `required` fails when unavailable; `whenAvailable` permits missing images. Retention limits availability. Deletes can include `fullDocumentBeforeChange`, but have no post-image. See the [stage reference](https://www.mongodb.com/docs/v8.0/reference/operator/aggregation/changestream/).
+
+An update command can produce a replacement event when MongoDB represents the change as a whole-document replacement. Handle the event's operation type. Nested fields and arrays also require more than the flat-field logic used in our exercise.
+</Callout>
+
+### Receiving is different from finishing
+
+After finishing event A, save A's token so a restarted process knows where to continue. This saved position is a **checkpoint**. It must survive process failure and cover a **completed prefix**: every event through that position has finished.
+
+> A checkpoint may claim only positions whose required effects have all committed.
+
+Follow this order:
+
+1. Read an event without discarding its `_id`.
+2. Apply the event's effect successfully.
+3. Save its token as the checkpoint.
+4. On restart, pass that token as `resume_after` with the same watched scope, pipeline, and options. A **pipeline** is a sequence of stages that selects or transforms events.
+
+Setting a display to `paid` twice leaves it at `paid`. This effect is **idempotent**: repeating it has the same result as doing it once. Adding $20 twice instead produces $40. For an increment, store a **receipt**, a record that the event's effect was applied. A **replay** is processing a previously delivered event again; its receipt lets you skip the repeated effect.
+
+| Goal | Wrong way | Right way |
+|---|---|---|
+| Track progress | Save `documentKey._id` | Preserve the complete event token |
+| Avoid lost work | Save token, then process | Process successfully, then checkpoint |
+| Avoid duplicate increments | Trust restart to be exact | Commit receipt and effect together |
+| Filter events | Match a top-level `status` | Match event fields; preserve event `_id` |
+
+Store the receipt and increment in one **transaction**, a group of changes that succeeds or fails together. The **destination** is the database holding those results. If the receipt and increment commit separately, a crash between them still loses or repeats work.
+
+<Callout type="deeper" title="Ordering and external effects">
+Setting a value twice is safe for an immediate replay. An old `paid` event replayed after `shipped` could still move the display backward. Preserve event order, or reject older versions. A destination transaction also cannot cover an unrelated email or payment request; that service needs its own duplicate-request protection.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="Source identity, event identity and consumer progress" alt="An order has many events; consumers have receipts for events and one checkpoint each.">
+```mermaid alt="Order-17 produces events A and B. Consumer receipts identify each applied event, while checkpoint A claims only A is complete."
+flowchart TB
+  O["Order-17"] --> A["Event A: paid"]
+  O --> B["Event B: shipped"]
+  A --> R["Receipt:<br/>consumer + A"]
+  B --> S["Receipt:<br/>consumer + B"]
+  C["Checkpoint:<br/>consumer → A"] -. completed through .-> A
+```
+<Fragment slot="guide">
+**Components:** one order, two events, receipts, checkpoint. **How information moves:** each event produces its own receipt. **What each step means:** both effects finished, but only A was checkpointed. **Why it is drawn this way:** restarting replays B safely. **Simplification:** A and B stand for opaque tokens.
+</Fragment>
+</Figure>
+
+MongoDB encodes documents in **BSON**, a binary document format. The live script preserves complete BSON tokens; these diagrams model consumer state, not server storage.
+
+<Figure caption="Two commits and one crash window" alt="A committed source event causes a destination transaction; a crash before checkpointing replays the event, whose receipt prevents a second effect.">
+```mermaid alt="Top-down timeline: source commit, delivery, destination commit, crash, replay, receipt check, checkpoint."
+flowchart TB
+  S["Source: majority commit"] --> E["Deliver event A"]
+  E --> D["Destination transaction:<br/>receipt A + $20"]
+  D --> X["Crash before checkpoint"]
+  X --> R["Restart: replay A"]
+  R --> K["Receipt exists: skip $20"]
+  K --> C["Save checkpoint A"]
+```
+<Fragment slot="guide">
+**Components:** source commit, destination commit, checkpoint. **How information moves:** time runs downward. **What each step means:** the crash loses progress bookkeeping, not the committed $20. **Why it is drawn this way:** the receipt connects replay to the earlier effect. **Simplification:** one sequential consumer.
+</Fragment>
+</Figure>
+
+<Stepper title="Predict the restart state">
+<Step title="Event received">
+The destination total is $0; checkpoint is before A; receipt A is absent. A crash here must cause A to be processed later. Predict the total and receipt before pressing Next.
+</Step>
+<Step title="Destination transaction committed">
+The total is $20; receipt A exists; checkpoint is still before A. A replay finds the receipt and leaves the total at $20.
+</Step>
+<Step title="Checkpoint saved">
+The total is $20; receipt A exists; checkpoint is A. Resuming after A starts with later changes, while retained history remains available.
+</Step>
+</Stepper>
+
+## Code laboratory
+
+Python examples and exercise tests were run on **CPython 3.13.1**; cells, solutions, and the companion script pass **mypy 2.4.1 `--strict`**. The early-checkpoint cell is deliberately logically buggy. Offline events use fictional tokens; never pass them to MongoDB.
+
+### Minimal: invalidate a cached value
+
+The cache below still holds `pending` for order-17. A **cache** is a copy kept for reuse. **Invalidation** removes that copy so the next request must fetch current data. Removing an already absent key is safe to repeat.
+
+```python run title="Replay-safe cache invalidation"
+from typing import Any
+
+cache = {"order-17": "pending", "order-18": "paid"}
+events: list[dict[str, Any]] = [
+    {"operationType": "update", "documentKey": {"_id": "order-17"}},
+    {"operationType": "update", "documentKey": {"_id": "order-17"}},
+    {"operationType": "delete", "documentKey": {"_id": "order-18"}},
+]
+for event in events:
+    cache.pop(event["documentKey"]["_id"], None)
+print(cache)
+```
+
+```output
+{}
+```
+
+**Execution flow.** Each notification removes a key. The duplicate update causes no extra effect.
+
+<Callout type="deeper" title="Concurrent cache readers">
+A request can read an old order, pause, then put that old value into the cache after invalidation. Production caches need coordination or version checks to prevent that race. Removing the key alone only demonstrates safe repeated removal.
+</Callout>
+
+### Intermediate: debug a checkpoint written too early
+
+This simulation treats the dictionaries as state that survives the modeled consumer crash.
+
+```python run title="Lost work after an early checkpoint"
+checkpoint = {"token": "before-A"}
+destination: list[str] = []
+try:
+    checkpoint["token"] = "A"  # BUG: claims work finished.
+    raise RuntimeError("crash before applying A")
+except RuntimeError:
+    pass
+print("checkpoint:", checkpoint["token"])
+print("destination:", destination)
+print("restart skips A:", checkpoint["token"] == "A")
+```
+
+```output
+checkpoint: A
+destination: []
+restart skips A: True
+```
+
+**Debugging procedure.** Compare the stored checkpoint with destination effects. Inject a failure before processing, then after processing but before checkpointing. The first must leave the checkpoint unchanged; the second must allow replay without a repeated effect. The debugging exercise tests the first condition; the receipt cell below demonstrates the second.
+
+### Intermediate: select events by their fields
+
+This offline check uses the same field paths as a MongoDB event filter. Keep the token attached to the selected event.
+
+```python run title="Filter event fields, not source fields"
+from typing import Any
+
+event: dict[str, Any] = {
+    "_id": {"_data": "teaching-token-A"},
+    "operationType": "update",
+    "updateDescription": {"updatedFields": {"status": "paid"}, "removedFields": []},
+}
+print("top-level match:", event.get("status") == "paid")
+fields = event["updateDescription"]["updatedFields"]
+selected = [event] if fields.get("status") == "paid" else []
+print("event-field match:", len(selected))
+print("token preserved:", selected[0]["_id"] == event["_id"])
+```
+
+```output
+top-level match: False
+event-field match: 1
+token preserved: True
+```
+
+**Common mistake.** Selecting only transitions *into* `paid` is insufficient to maintain the set of currently paid orders. Departures need processing too.
+
+### Advanced: a receipt and its effect share one transaction
+
+Event A adds $20. The consumer sees A twice, but the total should rise only once. Python's `sqlite3` module gives us a real database transaction without a separate server.
+
+```python run title="Atomic receipt and effect"
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE receipts (token TEXT PRIMARY KEY);
+CREATE TABLE totals (id INTEGER PRIMARY KEY, cents INTEGER NOT NULL);
+INSERT INTO totals VALUES (1, 0);
+""")
+
+def apply_once(token: str, cents: int) -> bool:
+    with db:
+        receipt = db.execute(
+            "INSERT INTO receipts(token) VALUES (?) ON CONFLICT(token) DO NOTHING",
+            (token,),
+        )
+        if receipt.rowcount == 0:
+            return False
+        db.execute("UPDATE totals SET cents = cents + ? WHERE id = 1", (cents,))
+    return True
+
+checkpoint = "before-A"
+print("first application:", apply_once("A", 2000))
+# Model a consumer crash here: committed destination state survives.
+print("checkpoint before restart:", checkpoint)
+print("replay application:", apply_once("A", 2000))
+checkpoint = "A"
+print("total cents:", db.execute("SELECT cents FROM totals").fetchone()[0])
+print("checkpoint:", checkpoint)
+db.close()
+```
+
+```output
+first application: True
+checkpoint before restart: before-A
+replay application: False
+total cents: 2000
+checkpoint: A
+```
+
+**Execution flow.** The first call inserts receipt A and increments the total in one transaction. The second call finds A and returns `False` without changing the total.
+
+**Alternative implementations.** Replace a stored value instead of incrementing it when that matches the task. An **upsert** inserts the destination record if missing and updates it otherwise. For an external service, use its supported **idempotency key**, a request identifier that lets it recognize retries.
+
+<Callout type="deeper" title="What the SQLite example models">
+The `:memory:` database disappears when this Python process exits. The example models a consumer restart while keeping the destination alive. Production needs persistent destination storage, and receipt keys must distinguish consumers that perform different work. Its in-memory checkpoint is also only a teaching model.
+</Callout>
+
+### Real world: open, checkpoint and resume with PyMongo
+
+The companion `watch_demo.py` demonstrates how resumption retrieves a change made while disconnected:
+
+1. Open a stream, insert order-17, and read its insert event.
+2. Save the complete token and close the cursor.
+3. Change the order to `paid` while disconnected.
+4. Reload the token and resume to read that missed update.
+5. Replace the order, then delete it, reading each event.
+
+The checkpoint uses **Extended JSON**, a JSON notation that preserves BSON-specific types. The script also checks that the saved token round-trips unchanged.
+
+Run from the repository root using the development replica set from [replica sets](/learn/4-databases/mongodb/replica-sets/). The default URI is `mongodb://127.0.0.1:27017/?replicaSet=rs0`; set `MONGODB_URI` for another deployment. You need permission to create, watch, write, and drop a disposable collection in `change_stream_lesson`. The script removes only its uniquely named collection.
+
+```bash title="Terminal: isolated live-driver exercise"
+(
+set -eu
+lesson_scratch="$(mktemp -d)"
+trap 'rm -rf "$lesson_scratch"' EXIT
+mkdir "$lesson_scratch/pip-tmp"
+export TMPDIR="$lesson_scratch/pip-tmp"
+export PYTHONDONTWRITEBYTECODE=1
+python3 -m pip install --quiet --disable-pip-version-check --no-cache-dir --no-compile --target "$lesson_scratch/packages" 'pymongo==4.15.5'
+PYTHONPATH="$lesson_scratch/packages" python3 -B content/stages/4-databases/mongodb/change-streams/watch_demo.py --state-dir "$lesson_scratch"
+)
+```
+
+The command installs the pinned driver into temporary storage and removes that storage on exit. Output from MongoDB **8.0.17**, PyMongo **4.15.5**, and a local one-member replica set:
+
+```output
+insert order-17 pending
+checkpoint restored: True
+update order-17 paid
+updated fields: {'status': 'paid'}
+removed fields: []
+replace order-17 shipped
+delete order-17 (no fullDocument)
+```
+
+**Common mistake.** `try_next()` can return `None` while the stream remains alive. Keep reading according to your waiting policy. A server-selection timeout suggests an unreachable server or mismatched replica-set name; a standalone server needs conversion to a replica set. See [PyMongo's iterator contract](https://pymongo.readthedocs.io/en/4.15.5/api/pymongo/change_stream.html).
+
+<Callout type="deeper" title="Limits of the live demonstration">
+Printing is this consumer's only effect. It saves one checkpoint to demonstrate resumption; it does not persist business results or checkpoint every later event. The file write flushes data and replaces the previous file, but does not demonstrate recovery from a machine power failure. Temporary state is deliberately deleted on exit.
+
+`max_await_time_ms` limits a server wait, not the whole job. The loop checks a deadline between calls; network operations can extend the elapsed time. The driver also has connection and socket timeouts.
+</Callout>
+
+## Mental model
+
+**Save the bookmark only after finishing the work.**
+
+The bookmark analogy simplifies retention: a real server can discard old history. A bookmark cannot recover a page that no longer exists.
+
+## How it works underneath
+
+When order-17 changes, MongoDB records replication information in its **oplog**, the operation log used to replicate writes. The server derives change events from this retained history. It delivers them after majority commitment.
+
+PyMongo's `watch()` inserts `$changeStream` before your pipeline. Our `$match` selects operation types. A filter sees event documents: status belongs under `fullDocument.status` or `updateDescription.updatedFields.status`, not top-level `status`. Removing or changing the event `_id` breaks resumption and is rejected.
+
+<Figure caption="Logical stream query plan" alt="Oplog records feed change-event generation, a match filter and the consumer.">
+```mermaid alt="Retained oplog feeds changeStream, then an operationType match filter, then the consumer cursor."
+flowchart TB
+  O[("Retained oplog")] -->|committed changes| S["$changeStream"]
+  S -->|event documents| F["$match: operationType"]
+  F -->|selected events| C(["Consumer cursor"])
+```
+<Fragment slot="guide">
+**Components:** log, event generator, filter, cursor. **How information moves:** downward. **What each step means:** committed changes become selected notifications. **Why it is drawn this way:** filtering acts on events, not the orders collection. **Simplification:** a logical plan, not captured `explain()` output.
+</Fragment>
+</Figure>
+
+The live script prints this server-produced update description:
+
+```text title="Selected event fields, MongoDB 8.0.17 / PyMongo 4.15.5"
+updated fields: {'status': 'paid'}
+removed fields: []
+```
+
+The event exposes resulting values, not the writer's `$set` command. Exact token bytes and event fields can vary with server versions. An orders index cannot accelerate this event filter; a destination receipt index only detects duplicates. See [production recommendations](https://www.mongodb.com/docs/v8.0/administration/change-streams-production-recommendations/).
+
+Filtering a dashboard stream to only `fullDocument.status="paid"` loses departures from that state, including deletes. Consume all relevant changes and decide membership in the handler. A source transaction changing two documents produces separate events; the dashboard must explicitly group them if readers need both changes visible together.
+
+On a sharded cluster, **`mongos`**, MongoDB's query router, merges shard streams into one ordered stream. A slow or idle shard can delay delivery. Your workers may still finish out of order: if B finishes before A, keep the checkpoint before A. Advance it only after every earlier event has finished.
+
+## Misconceptions
+
+<Callout type="misconception" title="The token is my order's ID">
+The document key identifies the order. The event token identifies a position. Deduplicating on order ID would discard later, legitimate changes to that same order.
+</Callout>
+
+<Callout type="misconception" title="Resuming means my handler runs exactly once">
+A crash after the effect but before the checkpoint can repeat processing. Test that boundary explicitly. Driver recovery cannot make your separate destination and checkpoint one transaction.
+</Callout>
+
+<Callout type="misconception" title="A full document shows the event's exact historical state">
+An update lookup can observe later committed changes or find no document. Decide whether you need current state or an exact historical image before choosing an option.
+</Callout>
+
+<Callout type="misconception" title="Starting a watch copies the whole collection">
+A fresh watch observes subsequent changes. Copying existing data is a separate initialization problem, requiring coordination with incoming changes to avoid a gap.
+</Callout>
+
+<Callout type="still-confused" title="Keep two progress columns">
+Write “received” and “finished” on paper. Receiving A changes only the first column. Committing A's destination effect changes the second. Your saved checkpoint may follow the finished column but must never jump ahead of it. If B finishes before A, the shared checkpoint still waits for A.
+</Callout>
+
+## In practice
+
+Start with one consumer processing one event at a time. Reuse its client. If a reader queues work for other workers, limit the queue size so a slow destination cannot exhaust memory. Monitor processing delay, destination failures, and checkpoint age. Add workers only after deciding how to preserve each document's event order and track unfinished work.
+
+With six hours of retained history, a day-long outage needs a rebuild, not ordinary resumption. For a dashboard that needs current state:
+
+1. Pause all writers and let in-flight writes become majority committed.
+2. Read the primary with majority read concern and build a complete replacement dashboard, removing stale records.
+3. Open a fresh stream while writes remain paused. Obtain `stream.resume_token`, calling `try_next()` if needed. Publish the copy and initial checkpoint together, then release writers.
+
+If setup fails or no token is available, keep the dashboard stale and retry. Without an initial checkpoint, a crash before saving the first event can leave no restart position. This rebuild sacrifices availability and cannot reconstruct lost transitions. The design exercise expands it.
+
+<Callout type="deeper" title="Invalidation and empty batches">
+Dropping or renaming a watched collection can **invalidate** its stream: the server ends that watch. `resume_after` cannot resume after an invalidation event. `start_after` can open a new stream after it. Decide separately whether a recreated collection belongs to the same application workflow.
+
+PyMongo can recover some connection interruptions. Handler errors and expired history still need application recovery. A **batch** is a group of results returned by one server request. Even an empty batch can advance `stream.resume_token`. Save that progress only when all earlier delivered events are finished. A quiet collection can otherwise leave an event-only checkpoint unnecessarily old.
+</Callout>
+
+**Security and cost.** Grant the watcher `find` and `changeStream` on its collection. Keep credentials outside code, encrypt remote connections, and avoid logging customer bodies. Full-document lookups add reads; many streams consume connections and server work. Events have a 16 MiB BSON limit; large images may require the documented event-splitting stage. Retain receipts for every position recovery may replay.
+
+**When not to bother.** A daily report can query current data on a schedule. A database change notification also lacks the business intent of a command such as “ship this order”; it should not be mistaken for permission to perform every possible downstream action.
+
+## Design perspective
+
+| Approach | Fits | Main cost or limitation |
+|---|---|---|
+| Periodic query | Reports tolerating stale current state | Repeated reads; may miss intermediate states |
+| Change stream | Refreshing a dashboard or search copy | Checkpoints, retained history, replay handling |
+| Explicit work record | Business actions requiring deliberate delivery | Application must write and process work records reliably |
+
+An explicit work record might say “send a shipping email for order-17.” That states the intended action. A changed status field alone does not. Write the work record and business change in the same source transaction so a crash cannot leave one without the other.
+
+<Figure caption="Choose the signal your consumer actually needs" alt="Current state leads to periodic queries; reactions to changes lead to streams; business commands lead to explicit work records.">
+```mermaid alt="A decision tree asks whether current state is enough and then whether intent is required."
+flowchart TB
+  Q{"Occasional state<br/>enough?"} -->|yes| P["Periodic query"]
+  Q -->|no| I{"Need business<br/>intent?"}
+  I -->|yes| W["Write a work record"]
+  I -->|no| S["Stream + recovery"]
+```
+<Fragment slot="guide">
+**Components:** freshness and intent decisions. **How information moves:** follow the yes/no edges. **What each step means:** choose a signal matching the requirement. **Why it is drawn this way:** freshness alone cannot supply business intent. Leaves connect to [queries](/learn/4-databases/mongodb/crud-and-query-operators/), [transactional work records](/learn/4-databases/mongodb/transactions-and-limits/), and the stream recovery procedure above.
+</Fragment>
+</Figure>
+
+<Callout type="design" title="The review question">
+“If this consumer crashes after applying the effect, what prevents a duplicate, and how do we recover when its saved position is too old?” Answer both before claiming reliable delivery.
+</Callout>
+
+## Exercises
+
+Predict first, then test. The exercises use synthetic event tokens so the reliability logic works offline.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+**Terms to keep distinct:** an event describes a change; a token marks a stream position; a receipt proves an effect was applied; a checkpoint claims a completed prefix. None substitutes for the others.
+
+| PyMongo syntax | Purpose |
+|---|---|
+| `collection.watch(pipeline)` | Open a collection stream |
+| `stream.try_next()` | Attempt to obtain an event with bounded server waiting |
+| `resume_after=token` | Restart after a saved position |
+| `full_document="updateLookup"` | Request current document lookup for updates |
+| `stream.resume_token` | Inspect the driver's cached progress token |
+
+**Rules:** preserve complete tokens; process before checkpointing; persist duplicate protection; rebuild explicitly after history loss.
+
+**Interview check:** why can “save first” lose data while “save last” duplicates data? Walk through the exact crash location. Then explain how a destination transaction and receipt fix the repeated effect, and why that fix does not automatically cover an external API call.
+
+**Connection:** the all-or-nothing guarantee, or **atomicity**, learned in [transactions](/learn/4-databases/mongodb/transactions-and-limits/) applies inside that transaction. A change stream delivers work to another process. Draw the new transaction boundary around the consumer's own writes.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Identify the event token and document key, and choose fields appropriate to an update or deletion.
+- Demonstrate a failed handler leaving its checkpoint unchanged and a replay leaving its effect unchanged.
+- Explain what your consumer does when it cannot resume from retained history.
+</Checkpoint>
+
+<MasteryChecklist />

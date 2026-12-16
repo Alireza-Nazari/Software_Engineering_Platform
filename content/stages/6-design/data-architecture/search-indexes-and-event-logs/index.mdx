@@ -1,0 +1,682 @@
+---
+id: s6/data-architecture/search-indexes-and-event-logs
+code: "6.23.05"
+title: "Derived stores: search indexes and event logs"
+description: "Design a searchable copy of authoritative data and keep it recoverable through event capture, safe replay, and explicit freshness guarantees."
+stage: 6
+module: data-architecture
+slug: search-indexes-and-event-logs
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-16
+syllabusItems: [S6-M02-I084, S6-M02-I085]
+prerequisites: [s6/data-architecture/caching-layers]
+related: [s6/data-architecture/read-replicas-and-reporting-databases]
+usedLater: [s6/integration-styles/shared-database-file-transfer-rpc]
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [data-architecture, search, inverted-index, event-log, replay, outbox]
+objectives:
+  - "Distinguish a search projection, a change log, and an authoritative event history."
+  - "Build a small inverted index and trace an event through a search update."
+  - "Diagnose duplicate delivery, stale updates, and missing delete handling."
+  - "Design a rebuild that coordinates a source snapshot with ongoing changes."
+  - "Choose freshness and recovery guarantees that match a product's needs."
+mastery:
+  recognize:
+    - "Identify the authoritative store and every derived copy in a catalog diagram."
+  explain:
+    - "Explain why a successful database commit does not imply immediate search visibility."
+  implement:
+    - "Implement a projection that rejects duplicate and older full-state events, including deletes."
+  debug:
+    - "Trace a missing or resurrected document through capture, delivery, application, and checkpointing."
+  design:
+    - "Specify a snapshot boundary, catch-up procedure, and validation gate for rebuilding an index."
+  evaluate:
+    - "Compare database search with a separate search service using freshness, recovery, and operating cost."
+references:
+  - title: "Elasticsearch index fundamentals"
+    author: Elastic
+    type: docs
+    url: https://www.elastic.co/docs/manage-data/data-store/index-basics
+    section: "Index components; documents, mappings, and shards"
+    version: "Elasticsearch 9.x documentation, accessed 2026-12-16"
+    why: "Connects the simplified search model to the document and shard boundaries of a real search service."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Near real-time search"
+    author: Elastic
+    type: docs
+    url: https://www.elastic.co/docs/manage-data/data-store/near-real-time-search
+    section: "Segments and refresh"
+    version: "Elasticsearch 9.x documentation, accessed 2026-12-16"
+    why: "Explains the separate step that makes indexed changes visible to search."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Apache Kafka Design"
+    author: Apache Software Foundation
+    type: docs
+    url: https://kafka.apache.org/44/design/design/
+    section: "Consumer Position; Message Delivery Semantics; Log Compaction"
+    version: "Apache Kafka 4.4 documentation"
+    why: "Details replay positions, delivery failures, and the limits of retained history."
+    free: true
+    offline: true
+    license: "Apache License 2.0"
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Pattern: Transactional outbox"
+    author: Chris Richardson
+    type: article
+    url: https://microservices.io/patterns/data/transactional-outbox.html
+    section: "Problem; Solution; Result context"
+    version: "Living pattern description, accessed 2026-12-16"
+    why: "Describes the database-to-message failure gap and why a relay still needs safe retries."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "The Log: What every software engineer should know about real-time data's unifying abstraction"
+    author: "Jay Kreps, LinkedIn Engineering"
+    type: article
+    url: https://www.linkedin.com/blog/engineering/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying
+    section: "Part Two: Data integration; At LinkedIn"
+    version: "December 16, 2013"
+    why: "Provides a historical production case of feeding specialized stores from shared change streams."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+A seller renames “Red mug” to “Blue mug,” but customers still find it when searching for red. The database saved the edit; the search copy missed it. If the team cannot identify the missing change and rebuild the copy safely, every repair risks losing another update or bringing back a deleted product.
+
+## Where it fits
+
+[Caching layers](/learn/6-design/data-architecture/caching-layers/) introduced copies that make reads cheaper. A cached product still answers “What is product 7?” A search copy answers “Which products mention blue?” It organizes the same facts for a different question. Decide which copies you can rebuild and which original records you must preserve.
+
+The next lesson covers [integration through databases, files, and RPC](/learn/6-design/integration-styles/shared-database-file-transfer-rpc/). **Integration** means moving information between independently running parts of a system. A **remote procedure call (RPC)** requests work from another process. Here, we ask how to recover when that movement stops halfway.
+
+<Figure caption="From copied reads to recoverable data movement" alt="Caching leads to search projections and replay, which lead to integration between independently running systems.">
+
+```mermaid alt="Learning path: caching, search and replay, then integration."
+flowchart TB
+  C["Previously: caching"] --> S["Here: search + replay"]
+  S --> I["Next: integration"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are lessons. **How information moves:** arrows show learning order. **What each step means:** copied reads lead to maintaining a different query shape, then connecting systems. **Why it is drawn this way:** the vertical path separates prerequisites from later applications.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a shop with a master product ledger, a card catalog arranged by words, and a numbered notebook of changes. The ledger says product 7 is now “Blue mug.” The catalog still has its card under “red.” A clerk reads “7 renamed to Blue mug” from the notebook and moves the card.
+
+The ledger is the **source of truth**: the record trusted when copies disagree. The catalog is a **derived store**: data calculated from another record. The notebook is an **event log**: a retained sequence of facts or changes that readers can process again. The clerk is a **consumer**, a program that reads those records and acts on them.
+
+If the catalog falls off the shelf, the clerk can rebuild it from the ledger. If the notebook contains only today's changes, it cannot recreate every product ever sold. If the shop instead records every accepted business action only in that notebook, the notebook itself becomes authoritative. A log's role depends on the design, not its name.
+
+The smallest model shows the delay. The later labs add failures and recovery.
+
+```python run title="copy_delay.py"
+source = {7: "Red mug"}
+search = source.copy()
+source[7] = "Blue mug"
+print("before delivery:", search[7])
+events = [(7, source[7])]
+for product_id, title in events:
+    search[product_id] = title
+print("after delivery:", search[7])
+```
+
+```output
+before delivery: Red mug
+after delivery: Blue mug
+```
+
+> A source edit changes search only after its captured change reaches the projection and becomes searchable.
+
+## Core explanation
+
+### Search indexes answer a different question
+
+A product table answers “What is product 7?” A **search index** organizes data to answer questions such as “Which products mention blue?” A search **document** is the unit indexed, often assembled from several database rows. Product title, category name, and public description might become one document.
+
+| Document | Title | Terms |
+|---|---|---|
+| 7 | Red mug | red, mug |
+| 8 | Blue mug | blue, mug |
+| 9 | Blue bowl | blue, bowl |
+
+Look up `blue` and get `[8, 9]`. Look up `mug` and get `[7, 8]`. Their **intersection**, the IDs present in both lists, is `[8]`. Product 8 contains both words. We can find it without rereading every title.
+
+This word-to-document lookup is an **inverted index**. Each searchable word is a **term**, and its document IDs form a **posting list**. An **analyzer** turns text into terms. Our examples lowercase text and split on whitespace, including spaces, tabs, and newlines.
+
+Real search also needs **ranking**, ordering matches by estimated relevance. Term presence alone cannot distinguish a passing mention from a useful result. Phrase search needs word positions, and spelling variation needs richer analysis. The tiny index below deliberately promises only whole-term matching.
+
+If the index stores `Blue` but the query asks for `blue`, exact term matching misses the product. Analyze documents and queries compatibly. A **mapping** specifies how each field is stored and indexed. Changing a field's type can require a new index and reloading its documents. See [Elastic's mapping documentation](https://www.elastic.co/docs/manage-data/data-store/mapping).
+
+<Callout type="deeper" title="Deeper dive: words and product codes">
+A product code such as `AB-12` may need exact matching. Splitting it at punctuation changes what it means. Text fields often need richer [analysis](https://www.elastic.co/docs/manage-data/data-store/text-analysis), such as treating “mugs” and “mug” alike. Choose rules for each field instead of analyzing every string as prose.
+</Callout>
+
+Suppose each product document stores the category name “Kitchen.” Renaming that category to “Home” now requires updating every affected document. Copying shared data into each record is **denormalization**. It saves lookups during reads but adds update work. A search copy is a **projection**: a representation computed from source data. Capture changes to every input used to build it.
+
+### Event logs preserve a route from change to copy
+
+Suppose the source emits these records: product 7 version 1 is “Red mug”; version 2 is “Blue mug”; version 3 is deleted. A consumer can replay them to reconstruct the final searchable state. **Replay** means reading retained records again, usually to recover or build a new projection.
+
+A useful event identifies the product, the change, and its format. An **entity** is the thing that changed, such as product 7. A stable event ID identifies one change across retries. The **payload** holds its data, such as the new title. A **schema version** identifies the payload format. An **entity version** orders changes to that product. Version 3 of a product can still use format version 1.
+
+Record 12 might say “delete product 7 at version 3.” Here, 12 is an **offset**, a position in one **partition**, or ordered portion of a log. The consumer saves a **checkpoint** so it can resume after stopping. We save the next offset to read: after processing 12, save 13. The offset locates the record; the product version tells us which state is newer.
+
+Send each product's changes to the same partition. The log orders records within that partition, not across the whole system. The **producer**, the program publishing events, must send them in the intended order too. A timestamp from another machine does not establish that order.
+
+A search consumer and a reporting consumer need independent progress. Search finishing a record should not remove it before reporting reads it. **Retention** specifies how long or how much history remains available. In Kafka 4.4, use separate **consumer groups**, named sets of consumers sharing one job, for these independent jobs. Saving a group's progress does not extend retention; a slow group can still lose unread history. See Kafka's [consumer design](https://kafka.apache.org/44/design/design/).
+
+### Capture changes without losing the handoff
+
+The tempting implementation saves a product, then calls the search service. A crash between those actions leaves a permanent disagreement. This is a **dual write**: one logical change requires independent writes to two systems.
+
+A **transactional outbox** saves both “product 7 is Blue mug” and “publish this change” in one database **transaction**, a group of writes committed or rolled back together. **Commit** means accepting the transaction; **rollback** means undoing it. A **relay** later publishes the saved event. If the relay stops, the database still holds its unfinished work.
+
+A relay can crash after publishing but before recording success, so it must be safe to publish again. This consequence is part of the [transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html), not an implementation accident.
+
+Another option is **change data capture (CDC)**, reading committed database changes through a supported change stream. CDC can feed a log without application code publishing each write. Row changes still need translation into the search document, and capturing a row change does not automatically explain the business reason behind it.
+
+| Goal | Common wrong way | Safer approach |
+|---|---|---|
+| Publish every accepted change | Save, then send once | Outbox or supported CDC, with retries |
+| Handle repeated delivery | Apply an old replacement again | Use versioned state replacement |
+| Handle deletion | Remove the document and forget its version | Retain a deletion version through the replay window |
+| Resume after failure | Save progress before applying the record | Make application durable before advancing progress |
+
+Receiving “product 7, version 2, Blue mug” twice should leave one blue mug in search. This is **idempotent** application: repeating an event has the same effect as applying it once. A **full-state event** carries all fields needed to replace the document. For these events, accept only a strictly newer entity version. After deletion, retain a **tombstone**, a record of the deletion version, to reject old updates.
+
+“Add five items” is different from “the quantity is fifteen.” The first is a **delta event**, an instruction to change the current value. Skipping it loses five items. Every needed delta must take effect once. Preserve order when changing the order changes the result.
+
+<Callout type="deeper" title="Deeper dive: when delta order matters">
+Starting at 10, adding 5 then 2 gives the same 17 as adding 2 then 5. Deduplicating these additions by stable event ID can handle either order. Adding 5 then multiplying by 2 gives 30; reversing them gives 25. Those operations also need ordering. A highest-version guard alone cannot handle either sequence of deltas.
+</Callout>
+
+## Diagrams and flows
+
+A **projector** is a consumer that builds a projection. The catalog **API** is the application programming interface through which clients request reads and edits. The diagram separates running programs from the data they store.
+
+<Figure caption="Container view: each component has one responsibility" alt="A shopper calls the catalog API. The API uses an authoritative database and a derived search index. A relay reads the database outbox and publishes into an event log. A projector consumes the log and updates search.">
+
+```mermaid alt="Catalog system containers and their synchronous calls or asynchronous event paths."
+flowchart TB
+  U["Shopper client"] -->|requests| A("Catalog API")
+  subgraph SYS["Catalog system"]
+    A -->|authoritative reads and writes| D[("Product database + outbox")]
+    A -->|search queries| S[("Search index")]
+    R("Outbox relay") -->|read pending events| D
+    R -.->|publish events| L[["Retained event log"]]
+    L -.->|deliver events| P("Search projector")
+    P -->|replace or delete document| S
+  end
+```
+
+<Fragment slot="guide">
+**Components:** cylinders store data; rounded boxes run code. **How information moves:** solid arrows request work; dashed arrows carry events. **What each step means:** commit, publish, then project. **Why it is drawn this way:** the query path and update path can fail independently. **Simplification:** machines and replication are omitted.
+</Fragment>
+</Figure>
+
+The container diagram groups application responsibilities. It does not assign them to particular machines.
+
+<Figure caption="One edit crosses commit, delivery, and visibility boundaries" alt="Source commit permits both API acknowledgment and relay publication. After the projector applies the event durably, checkpointing and refresh can occur in either order.">
+
+```mermaid alt="Vertical flow: commit and accept the edit, publish, consume, apply durably, then checkpoint; refresh separately exposes the update."
+flowchart TB
+  A["1. Seller requests rename"] --> B["2. Commit product + outbox"]
+  B --> C["3. API accepts edit"]
+  B --> D["4. Relay reads outbox"]
+  D --> E["5. Append event durably"]
+  E --> F["Mark publication complete"]
+  E --> G["6. Read at checkpoint"]
+  G --> H["7. Apply durably to search"]
+  H --> I["8. Save next offset"]
+  H --> J["9. Refresh exposes update"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are operations. **How information moves:** arrows mean prerequisites, not a global schedule. **What each step means:** source commit permits acknowledgment and publication; durable output permits checkpointing. **Why it is drawn this way:** branches show that refresh and checkpoint can finish in either order. **Simplification:** retries are omitted.
+</Fragment>
+</Figure>
+
+A **durable** write survives the failures the system promises to tolerate. An **acknowledgment** reports that a requested operation succeeded. A **refresh** exposes recent index changes to search queries. These are separate events: a consumer can save progress before a refresh makes its output searchable.
+
+<Callout type="deeper" title="Deeper dive: acknowledgments and progress">
+Step 7 must acknowledge a durable write before step 8 saves progress. Check the destination's durability settings. A refresh may happen before or after step 8. With concurrent processing, save progress only past a completed prefix: finishing offset 13 cannot justify skipping an unfinished offset 12. The relay's publication record is separate from the consumer's checkpoint.
+</Callout>
+
+Predict the next offset before opening each step. These tables model durable state, not Python objects in memory.
+
+<Stepper title="One product across a crash and retry">
+<Step title="1. Source commits version 2">
+
+| Source | Search | Next offset |
+|---|---|---|
+| 7: Blue mug, v2 | 7: Red mug, v1 | 12 |
+
+Offset 12 contains the replacement. Search is temporarily stale, even though saving succeeded.
+</Step>
+<Step title="2. Apply, then crash before checkpointing">
+
+| Source | Search | Next offset |
+|---|---|---|
+| 7: Blue mug, v2 | 7: Blue mug, v2 | 12 |
+
+The durable search write succeeded. Progress still points to the same event.
+</Step>
+<Step title="3. Restart and receive version 2 again">
+
+| Source | Search | Next offset |
+|---|---|---|
+| 7: Blue mug, v2 | 7: Blue mug, v2 | 13 |
+
+The version check treats the duplicate as a safe no-op. The consumer can now checkpoint 13.
+</Step>
+</Stepper>
+
+*Trace caption: durable output can be ahead of saved progress.* Read each row as the state after the named step; the unchanged checkpoint explains the retry.
+
+## Code laboratory
+
+All Python examples were run on **CPython 3.13.1** with **SQLite 3.45.3**, using only the standard library, and checked with **mypy 2.4.1 --strict**. Outputs come from those runs. Dictionaries model documents; SQLite stays in memory. Restarting Python loses this state: these are processing models, not durability tests.
+
+### Minimal: build and query postings
+
+Predict the two lists before running. A set prevents repeated words in one title from creating repeated matches.
+
+```python run title="postings.py"
+documents = {7: "Red mug", 8: "Blue mug", 9: "Blue bowl"}
+postings: dict[str, set[int]] = {}
+for product_id, title in documents.items():
+    for term in set(title.lower().split()):
+        postings.setdefault(term, set()).add(product_id)
+
+print(sorted(postings["blue"]))
+print(sorted(postings["blue"] & postings["mug"]))
+```
+
+```output
+[8, 9]
+[8]
+```
+
+**Execution flow.** Build term-to-ID sets once, then intersect two sets for the query. A linear scan of titles is a simpler alternative for a tiny catalog. Sorting here makes output deterministic; it is not relevance ranking.
+
+### Intermediate: replay to two different positions
+
+This log is a list of complete replacement states. `None` represents deletion. The list index acts as the offset in one partition.
+
+```python run title="replay.py"
+events: list[tuple[int, str | None]] = [
+    (7, "Red mug"), (8, "Blue bowl"), (7, "Blue mug"), (8, None)
+]
+
+def replay(stop: int) -> dict[int, str]:
+    view: dict[int, str] = {}
+    for product_id, title in events[:stop]:
+        if title is None:
+            view.pop(product_id, None)
+        else:
+            view[product_id] = title
+    return view
+
+print("search:", replay(2))
+print("caught up:", replay(4))
+print("rebuilt:", replay(len(events)))
+```
+
+```output
+search: {7: 'Red mug', 8: 'Blue bowl'}
+caught up: {7: 'Blue mug'}
+rebuilt: {7: 'Blue mug'}
+```
+
+**Execution flow.** Each call starts empty and applies a prefix in order. An incremental consumer retains its view and resumes at its checkpoint. This complete, ordered history needs no version guard; arbitrary redelivery does. Real retention can remove offset zero, and compaction can leave gaps between offsets.
+
+### Advanced and debugging: stop an old event from undoing a delete
+
+The deliberately buggy loop trusts arrival order. The corrected projector retains a version even when it removes the document.
+
+```python run title="version_guard.py"
+events: list[tuple[int, int, str | None]] = [
+    (7, 1, "Red mug"),
+    (7, 2, "Blue mug"),
+    (7, 2, "Blue mug"),
+    (7, 3, None),
+    (7, 1, "Red mug"),
+]
+buggy: dict[int, str] = {}
+for key, version, title in events:
+    if title is None:
+        buggy.pop(key, None)
+    else:
+        buggy[key] = title  # BUG: old deliveries overwrite newer state.
+print("buggy:", buggy)
+
+view: dict[int, str] = {}
+versions: dict[int, int] = {}
+for key, version, title in events:
+    if version <= versions.get(key, 0):
+        continue
+    if title is None:
+        view.pop(key, None)
+    else:
+        view[key] = title
+    versions[key] = version  # Keep the version after deletion too.
+print("fixed:", view)
+print("remembered:", versions)
+```
+
+```output
+buggy: {7: 'Red mug'}
+fixed: {}
+remembered: {7: 3}
+```
+
+**Debugging procedure.** Inspect the source's latest product version. List deliveries for that ID, including retries. Compare each incoming version with the stored version, then check whether deletion erased the guard. Finally, replay the sequence into an empty view to verify the repair.
+
+<Callout type="deeper" title="Deeper dive: a production version guard">
+The source assigns positive versions that increase for each product. One product/version pair must always carry the same payload. Advance the version when any projected field changes, including a copied category name. Keep versions increasing even if a product ID is reused after deletion.
+
+The version check, document update, and saved version must be **atomic**: one indivisible change. Otherwise, two workers can both pass the check and the older write can finish last. Separate dictionary assignments only demonstrate the rule in one running process.
+
+Keep deletion versions as long as old events can return through retries, replay, or backups. Elasticsearch 9.x keeps its built-in deleted-document version only temporarily; see [delete versioning](https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete). Do not assume deleting a search document creates the lasting tombstone used in this lesson.
+</Callout>
+
+### Advanced: put durable output before progress
+
+Each return simulates a crash between two writes. Predict which restart loses product 7's update.
+
+```python run title="checkpoint_gap.py"
+def crash_between_writes(checkpoint_first: bool) -> tuple[int, dict[int, str]]:
+    next_offset = 12
+    destination: dict[int, str] = {}
+    if checkpoint_first:
+        next_offset = 13
+        return next_offset, destination  # Crash before applying offset 12.
+    destination[7] = "Blue mug"
+    return next_offset, destination  # Crash before saving offset 13.
+
+print("checkpoint first:", crash_between_writes(True))
+print("output first:", crash_between_writes(False))
+```
+
+```output
+checkpoint first: (13, {})
+output first: (12, {7: 'Blue mug'})
+```
+
+**Common mistake.** Resuming at 13 skips missing output in the first case. Resuming at 12 repeats completed work in the second; the version guard makes that retry safe.
+
+### Real world: make the publication obligation transactional
+
+SQLite's in-memory database lets us test the outbox boundary without disk files. The first call fails after changing the product but before recording its event. The transaction rolls the change back.
+
+```python run title="outbox.py"
+import sqlite3
+
+connection = sqlite3.connect(":memory:", autocommit=False)
+connection.executescript("""
+CREATE TABLE product (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE outbox (id INTEGER PRIMARY KEY, product_id INTEGER, title TEXT);
+INSERT INTO product VALUES (7, 'Red mug');
+""")
+connection.commit()  # Finish setup before testing a failed rename.
+
+def rename(title: str, fail: bool = False) -> None:
+    with connection:
+        connection.execute("UPDATE product SET title = ? WHERE id = 7", (title,))
+        if fail:
+            raise RuntimeError("simulated interruption")
+        connection.execute(
+            "INSERT INTO outbox(product_id, title) VALUES (7, ?)", (title,)
+        )
+
+try:
+    rename("Blue mug", fail=True)
+except RuntimeError:
+    print("rolled back")
+print(connection.execute("SELECT title FROM product").fetchall())
+print(connection.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+rename("Blue mug")
+print(connection.execute("SELECT title FROM product").fetchall())
+print(connection.execute("SELECT product_id, title FROM outbox").fetchall())
+connection.close()
+```
+
+```output
+rolled back
+[('Red mug',)]
+0
+[('Blue mug',)]
+[(7, 'Blue mug')]
+```
+
+**Execution flow.** With `autocommit=False` (Python 3.12+), a transaction is already open. Commit setup first. The [connection context manager](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager) then commits both rename writes on success or rolls back on the exception. It does not close the connection; `connection.close()` does. This prevents a saved rename without its publication obligation.
+
+<Callout type="deeper" title="Deeper dive: beyond the outbox demonstration">
+This in-memory database tests rollback after a Python exception. It does not test recovery after a machine crash. A production outbox also needs event IDs, entity versions, a rule for which relay handles each event, retries, and cleanup. CDC offers another way to capture changes; consumers still need safe recovery.
+</Callout>
+
+## Mental model
+
+**The source decides what is true; the projection decides how to find it; the log records a path between states.**
+
+Ask “Where can I reconstruct this?” for each box in a design. The rule is a simplification: in **event sourcing**, accepted events are the authoritative record, and current tables are projections too. Merely adding a log to a database does not make the application event sourced.
+
+## How it works underneath
+
+Inspect a real inverted index using SQLite's **FTS5**, its full-text search module. This terminal command uses an in-memory table; `fts5vocab` exposes its indexed terms. `doc` counts matching documents and `cnt` counts occurrences. These columns come from the [FTS5 vocabulary interface](https://www.sqlite.org/fts5.html#the_fts5vocab_virtual_table_module).
+
+```bash title="Inspect indexed terms without running a service"
+python3 - <<'PY'
+import sqlite3
+
+connection = sqlite3.connect(":memory:")
+connection.executescript("""
+CREATE VIRTUAL TABLE catalog USING fts5(title);
+INSERT INTO catalog(rowid, title) VALUES
+    (7, 'Red mug'), (8, 'Blue blue mug'), (9, 'Blue bowl');
+CREATE VIRTUAL TABLE terms USING fts5vocab(catalog, 'row');
+""")
+for row in connection.execute("SELECT term, doc, cnt FROM terms ORDER BY term"):
+    print(row)
+print(connection.execute(
+    "SELECT rowid FROM catalog WHERE catalog MATCH ? ORDER BY rowid",
+    ("blue AND mug",),
+).fetchall())
+connection.close()
+PY
+```
+
+```text title="Vocabulary output, CPython 3.13.1 / SQLite 3.45.3 with FTS5"
+('blue', 2, 3)
+('bowl', 1, 1)
+('mug', 2, 2)
+('red', 1, 1)
+[(8,)]
+```
+
+The repeated “blue” adds an occurrence, not another document. Unlike our Python sets, real indexes can retain frequencies and positions for ranking and phrases. FTS5's default analyzer also handles punctuation differently from `split()`. Builds without FTS5 cannot run this inspection.
+
+Product 7 can be saved in the database and applied to search while a query still returns “Red mug.” Elasticsearch 9.x writes indexed data into groups called **segments**. A refresh opens new segments for searches to read. That visibility step is separate from saving the source edit or the consumer checkpoint. See [Near real-time search](https://www.elastic.co/docs/manage-data/data-store/near-real-time-search).
+
+An edit waits for capture, publication, consumer processing, and search visibility. Measure the total delay. Being only one event behind can still mean being minutes behind if that event is slow to process.
+
+Suppose the log contains three titles for product 7. **Compaction** can remove earlier records for that key and keep its last appended value. This saves space for restoring current state, but loses the steps between states. “Append-only” describes how records arrive; it does not promise to keep them forever.
+
+<Callout type="deeper" title="Deeper dive: limits of storage guarantees">
+Kafka compaction follows log position, not the entity version inside a payload. If version 2 is appended after version 3, compaction can retain version 2 and remove 3. Preserve source order before compaction or keep another valid starting state for rebuilds.
+
+A Kafka **tombstone** has a key and a null record value; a JSON object containing a null title is still a non-null record. Kafka's deletion markers expire, unlike our retained projector deletion versions. Slow consumers can miss them. Combining compaction with time-based deletion can remove even the last value for a key. Match retention to outage and rebuild needs; see [Kafka's compaction guarantees](https://kafka.apache.org/44/design/design/#what-guarantees-does-log-compaction-provide).
+
+**Exactly-once processing** gives each processed event one committed effect despite retries. Kafka can coordinate output records and consumer progress within its transactions. Writes to external search require the destination's cooperation. The dictionary examples make no such transaction across systems.
+</Callout>
+
+## Misconceptions
+
+<Callout type="misconception" title="Search accepted my write, so every query must see it">
+Application of an update and search visibility can be separate steps. Define whether success means source commit, destination application, or searchable visibility; those are different promises.
+</Callout>
+
+<Callout type="misconception" title="Every event log is a disposable copy">
+A database change stream may be derived, while an event-sourced history may be authoritative. Deleting the latter can erase business facts that no current table preserves.
+</Callout>
+
+<Callout type="misconception" title="A retry means the first attempt failed">
+The first attempt may have succeeded and lost its acknowledgment. Repeated delivery is expected; make the repeated effect safe.
+</Callout>
+
+<Callout type="misconception" title="A higher offset means a newer product version">
+Offsets order positions within a partition. A delayed older product event can arrive at a later offset; product versions and stream positions have different jobs.
+</Callout>
+
+<Callout type="misconception" title="I can always replay from the beginning">
+The beginning may have expired, schemas may have changed, and a projection may depend on data that was never captured. A rebuild requires a retained starting state and compatible transformations.
+</Callout>
+
+<Callout type="still-confused" title="Compare two receipts">
+Write two receipts for the same edit: “database accepted product version 2” and “search serves product version 2.” Between those receipts, the edit exists but search can be stale. Now record a third fact: “consumer resumes at offset 13.” That fact tracks processing progress, not the user's saved product or search visibility.
+</Callout>
+
+## In practice
+
+Before the local FTS5 inspection, check the SQLite version and whether this build enables FTS5. These [Python sqlite3 CLI commands](https://docs.python.org/3.13/library/sqlite3.html#command-line-interface) were run here; they printed `SQLite version 3.45.3` and `(1,)` respectively. A zero means the compile-time FTS5 option is absent; use an FTS5-enabled build for the inspection.
+
+```bash title="Check the local search tooling"
+python3 -m sqlite3 -v
+python3 -m sqlite3 ':memory:' "SELECT sqlite_compileoption_used('ENABLE_FTS5');"
+```
+
+A catalog might promise that ordinary edits appear in search within five seconds. That is its **freshness budget**, the acceptable delay from source commit to searchable visibility. Measure it with known edits and repeated search checks. Decide what users see during an outage. A refresh setting alone does not bound the delay. Checkout must validate price and stock against authoritative data before accepting a purchase.
+
+Watch the oldest unpublished outbox event, publication failures, consumer progress in each partition, and total search delay. Also compare selected source products with their search documents. This is **reconciliation**: checking copies against their source. Compare IDs, fields, versions, and deletes. Two indexes can both hold 100 products while disagreeing about which products they contain.
+
+If an event has an unreadable format, save its payload and error in a protected failure store. Alert an owner. Either stop that partition or record a gap that must be repaired. Skipping the event and reporting “caught up” hides missing data.
+
+Keep transformations deterministic: replaying an old event must not silently fetch today's category or use today's clock. Record needed input or use a consistent snapshot with subsequent changes. Preserve readers for retained schema versions, and test old events before deploying a new projector.
+
+Index only the fields search needs. If a seller makes a product private, an old search document may still say “public.” Check current permissions before returning sensitive results. That check must also cover snippets and counts that could reveal private data. Send deletions to search, restrict access to event payloads, and choose how long those payloads remain available.
+
+More partitions can increase processing parallelism, but one heavily updated product remains one ordering problem. Batch writes to reduce overhead, then measure the extra delay. For a small catalog with modest text queries, built-in database search can avoid operating a separate service and update pipeline entirely.
+
+## Design perspective
+
+| Choice | Helps with | Main cost or limit |
+|---|---|---|
+| Search in the authoritative database | Simple ownership and recovery | Search work competes with other database work |
+| Separate search projection | Specialized relevance and independent read capacity | Capture, lag, rebuilds, and another service |
+| Periodic snapshot rebuild | Simple batch freshness contract | Updates remain stale until the next successful rebuild |
+| Retained event stream plus projection | Incremental updates and independent consumers | Retention, schema compatibility, and replay operations |
+
+<Figure caption="Choose the smallest design that meets the query and recovery needs" alt="Use database search when adequate. Otherwise choose a snapshot projection when periodic freshness suffices, or captured changes and an incremental projection when continuous updates are required.">
+
+```mermaid alt="Decision flow from query needs to database search, snapshots, or an incremental search projection."
+flowchart TB
+  Q{"Database search meets<br/>query and load needs?"} -->|yes| D["Keep search in database"]
+  Q -->|no| F{"Periodic freshness<br/>is acceptable?"}
+  F -->|yes| B["Build from snapshots"]
+  F -->|no| E["Capture changes<br/>and project incrementally"]
+  B -->|verify recovery| R["Test rebuild and cutover"]
+  E -->|verify recovery| R
+```
+
+<Fragment slot="guide">
+**Components:** diamonds ask questions; boxes name designs. **How information moves:** follow yes/no downward. **What each step means:** query needs select storage; freshness selects propagation. **Why it is drawn this way:** both derived designs converge on recovery testing. **Simplification:** measure capacity before choosing a branch.
+</Fragment>
+</Figure>
+
+For the database leaf, revisit [read replicas and reporting databases](/learn/6-design/data-architecture/read-replicas-and-reporting-databases/) to compare read workloads. For snapshot and incremental leaves, [integration styles](/learn/6-design/integration-styles/shared-database-file-transfer-rpc/) develops the transfer choices.
+
+### Rebuild without dropping concurrent changes
+
+Imagine copying the catalog at stream position 40. An edit at 41 changes “Red mug” to “Blue mug,” and a delete at 42 removes another product. Load the copy, then apply 41 and 42 before serving the new index. Missing that joining point can lose either change.
+
+A **snapshot** is a consistent view of source data at a chosen point. A **cutover** switches which index serves queries. Use this procedure:
+
+1. Obtain a consistent source snapshot tied to a change-stream position, using the capture system's supported procedure. Retain all changes after that boundary.
+2. Load the snapshot, including entity versions, into a new index with the new mapping. Keep the existing index serving requests and receiving changes.
+3. Replay changes after the boundary into the new index, including deletes. Use entity versions to tolerate intentional overlap. Give the new index independent consumer progress; in Kafka, use a separate consumer group.
+4. Check sample queries, expected IDs, versions, permissions, and freshness. Reach an explicit cutover target and keep new changes flowing.
+5. Switch the search route to the new index. Keep the old one receiving changes during the rollback period so it is ready to serve again.
+
+<Callout type="deeper" title="Deeper dive: finding a safe snapshot boundary">
+A timestamp such as “10:00” does not identify which transactions the copy includes. Use a documented capture procedure. For example, [Debezium's PostgreSQL snapshot procedure](https://debezium.io/documentation/reference/3.7/connectors/postgresql.html#postgresql-snapshots) connects a consistent copy to a database log position. Mapping that position to several log partitions needs the capture system's rules.
+
+An outbox alone does not supply this boundary. Do not assume its largest row ID is a commit boundary: overlapping transactions can allocate IDs and commit in different orders. Without a supported procedure, pause writes while establishing the snapshot and stream boundary. Budget the extra disk space and source reads needed for two indexes.
+</Callout>
+
+### Historical case: LinkedIn's specialized stores
+
+In his [2013 engineering account](https://www.linkedin.com/blog/engineering/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying), Jay Kreps describes LinkedIn moving from a centralized database toward specialized systems including search and a social graph. Databus exposed changes from Oracle tables so those systems could subscribe. The article explains how shared logs became a way to organize data movement across consumers.
+
+Our design lesson from this historical case is simple: building search also means building its update and recovery path. Choose the smallest system that meets the application's measured needs.
+
+<Callout type="design" title="The review question">
+“If this index disappears tonight, exactly which retained data, transformation version, and stream boundary let us rebuild it while users keep editing?” A box labeled “event log” is not a recovery plan.
+</Callout>
+
+## Exercises
+
+Start by naming the authority. Then trace failures before designing recovery.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A projection optimizes a read shape; an event log preserves a retained sequence; a checkpoint records consumer progress. Keep these terms separate in incident reports.
+
+| Operation in the labs | Meaning |
+|---|---|
+| `postings[a] & postings[b]` | Documents containing both terms |
+| `events[:stop]` | Prefix ending before the next offset |
+| `version <= stored_version` | Duplicate or stale full-state replacement |
+| `view.pop(key, None)` | Remove a document even if it is already absent |
+| `with connection:` | Commit or roll back the example's database transaction |
+
+**Review rules.** Version deletes as carefully as updates. Keep checkpoints and deletion guards for the promised recovery window. Expired history can make a checkpoint unusable. For deltas, keep every required change and handle duplicates; preserve order when the operation needs it.
+
+**Interview checks.** Why can a search miss follow a successful edit? Name each asynchronous boundary. Why is retaining a log insufficient for recovery? Name the starting state, retained interval, transformation, and cutover boundary.
+
+The connection to caching is copied state; the extra responsibility here is maintaining a different query shape through a stream of changes.
+
+<KeyPoints />
+
+## Go deeper
+
+The references separate search internals, delivery semantics, reliable capture, and a historical production design. No external service is needed to complete the exercises.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain a stale search result by locating the missing change between source commit and search visibility.
+- Repair a projector so duplicate, stale, and delete events cannot corrupt its final state.
+- Describe a rebuild with a consistent starting point, retained changes, validation, and cutover.
+</Checkpoint>
+
+<MasteryChecklist />

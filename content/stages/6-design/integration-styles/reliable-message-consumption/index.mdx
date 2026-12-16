@@ -1,0 +1,744 @@
+---
+id: s6/integration-styles/reliable-message-consumption
+code: "6.24.05"
+title: "Dead letter channels, competing consumers and idempotent receivers"
+description: "Design message consumers that share work, survive duplicate delivery, and preserve failed messages for controlled recovery."
+stage: 6
+module: integration-styles
+slug: reliable-message-consumption
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-16
+syllabusItems: [S6-M02-I091, S6-M02-I091-07, S6-M02-I091-11, S6-M02-I091-12]
+prerequisites: [s6/integration-styles/request-reply-and-pub-sub]
+related:
+  - s6/principles/idempotency-as-design-property
+  - s6/patterns-beyond-gof/saga-and-outbox-preview
+usedLater:
+  - s6/evolutionary-architecture/incremental-and-reversible-change
+  - s8/event-driven-patterns/transactional-outbox-and-inbox
+forwardRefs: []
+estimatedMinutes: 40
+difficulty: intermediate
+tags: [messaging, dead-letter-channel, competing-consumers, idempotency, retries]
+objectives:
+  - "Distinguish sharing work among competing consumers from broadcasting work to subscribers."
+  - "Trace a crash before or after a database commit and choose when to acknowledge a message."
+  - "Implement a duplicate check and business update in one database transaction."
+  - "Classify failures and choose bounded retries or a dead letter channel."
+  - "Design a replay procedure that preserves identity, ordering requirements, and operator accountability."
+mastery:
+  recognize:
+    - "Identify the three reliability patterns in an order-processing diagram."
+  explain:
+    - "Explain why acknowledging after commit can cause redelivery without requiring a second business effect."
+  implement:
+    - "Use a unique message key and transaction to apply a local database change once across repeated deliveries."
+  debug:
+    - "Find the crash window in separate processed-marker and business commits, and make both writes atomic."
+  design:
+    - "Specify workers, retry limits, quarantine ownership, and replay identity for a fulfillment queue."
+  evaluate:
+    - "Evaluate whether an external effect lies inside the claimed idempotency guarantee."
+references:
+  - title: "Dead Letter Channel"
+    author: "Gregor Hohpe and Bobby Woolf"
+    type: article
+    url: https://www.enterpriseintegrationpatterns.com/patterns/messaging/DeadLetterChannel.html
+    section: "Pattern definition; Example: Dead Letter Queue in Amazon SQS"
+    version: "Online Enterprise Integration Patterns catalog, accessed 2026-12-16"
+    why: "Introduces a separate destination for messages the messaging system cannot deliver."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Competing Consumers"
+    author: "Gregor Hohpe and Bobby Woolf"
+    type: article
+    url: https://www.enterpriseintegrationpatterns.com/patterns/messaging/CompetingConsumers.html
+    section: "Pattern definition and competing consumers sequence"
+    version: "Online Enterprise Integration Patterns catalog, accessed 2026-12-16"
+    why: "Explains how multiple receivers share a point-to-point channel."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Idempotent Receiver"
+    author: "Gregor Hohpe and Bobby Woolf"
+    type: article
+    url: https://www.enterpriseintegrationpatterns.com/patterns/messaging/IdempotentReceiver.html
+    section: "Pattern definition; explicit deduplication and message semantics"
+    version: "Online Enterprise Integration Patterns catalog, accessed 2026-12-16"
+    why: "Separates duplicate detection from operations whose meaning already makes repetition safe."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Amazon SQS at-least-once delivery"
+    author: "Amazon Web Services"
+    type: docs
+    url: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html
+    section: "Amazon SQS at-least-once delivery"
+    version: "SQS Standard queues, living documentation accessed 2026-12-16"
+    why: "Gives a concrete distributed-storage reason that a message can be delivered again."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "sqlite3 — DB-API 2.0 interface for SQLite databases"
+    author: "Python Software Foundation"
+    type: docs
+    url: https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager
+    section: "How to use the connection context manager; Transaction control via the autocommit attribute"
+    version: "Python 3.13; examples checked with CPython 3.13.1 and SQLite 3.45.3"
+    why: "Documents the commit and rollback behavior used to protect the receiver's two writes."
+    free: true
+    offline: true
+    license: "PSF License Agreement; code examples additionally under Zero-Clause BSD"
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+A warehouse program takes an order from a queue, a waiting list of work, and records a shipment. It crashes before telling the queue it finished. Another instance of the program receives the same order and creates a second shipment. Meanwhile, one malformed order keeps retrying and consumes capacity that valid orders need.
+
+## Where it fits
+
+[Request–reply and publish–subscribe](/learn/6-design/integration-styles/request-reply-and-pub-sub/) established who should receive a message. Here the question is what happens when that receiver is slow, crashes, or cannot process the message.
+
+This lesson connects three jobs: divide incoming work, avoid doing completed work twice, and keep failed work available for repair. One order can need all three protections.
+
+<Figure caption="From message routing to durable recovery" alt="Request–reply and publish–subscribe lead to reliable consumption, which leads to transactional outbox and inbox.">
+```mermaid alt="Three lesson topics connected from top to bottom."
+flowchart TB
+  A["Who receives a message?"] --> B["What survives failure?"]
+  B --> C["How do we hand off durably?"]
+```
+<Fragment slot="guide">
+**Components:** boxes are learning questions. **How information moves:** arrows show prerequisites. **What each step means:** choose recipients, protect effects, then coordinate handoffs. **Why it is drawn this way:** reliability builds on routing. **Simplification:** these are topics, not network components.
+</Fragment>
+</Figure>
+
+Next, [incremental and reversible change](/learn/6-design/evolutionary-architecture/incremental-and-reversible-change/) studies small changes that can be undone; keeping failed work makes consumer changes easier to recover from. Later, [transactional outbox and inbox](/learn/8-distributed/event-driven-patterns/transactional-outbox-and-inbox/) develops durable records of outgoing and processed incoming messages.
+
+## Intuitive explanation
+
+Imagine a booking desk with numbered requests. Several clerks take requests from one tray. Each request asks for one reservation, so handing copies to every clerk would waste work. The tray corresponds to a queue. The clerks are **competing consumers**: workers that divide the work from one queue.
+
+A clerk saves a reservation under request 42, then returns a receipt. If the receipt disappears, the desk may issue request 42 again. The next clerk finds the reservation under 42 and returns its receipt. An **idempotent receiver** handles repeated delivery without repeating the business effect: here, creating another reservation.
+
+A request with an unreadable address goes into an exception tray for investigation. It stays visible to a supervisor without preventing other reservations. A **dead letter channel** plays this role in messaging: a separate destination for work removed from normal delivery.
+
+The smallest ledger is a dictionary keyed by request number. Predict its size after the repeat:
+
+```python run title="reservation_ledger.py"
+reservations: dict[str, str] = {}
+for request_id in ("42", "42"):
+    reservations[request_id] = "one seat"
+print("reservations:", len(reservations))
+```
+
+```output
+reservations: 1
+```
+
+**Common mistake:** this dictionary illustrates identity, not persistence. The lab adds database protection; recording a reservation still does not perform an external action such as charging a card.
+
+## Core explanation
+
+### A small vocabulary for the whole route
+
+An order service sends “ship order 7.” It is the **producer**, the application sending the message. A warehouse application reads that request later. This exchange is **messaging**. A **broker** is the service that accepts and delivers messages. A **consumer** is an application that receives them; a **worker** is one running instance of that application. The message body, or **payload**, holds the request data.
+
+The earlier vocabulary fits around a single order:
+
+| Term | Job in the order route |
+|---|---|
+| Message channel | Carries messages between applications. |
+| Endpoint | Connects application code to a channel. |
+| Translator | Converts an incoming format into the warehouse's expected format. |
+| Message router | Chooses the next destination. |
+| Content-based router | Chooses using message data, such as destination country. |
+| Splitter / aggregator | Breaks an order into item messages / combines related results. |
+| Correlation identifier | Connects a reply or partial result to the original request. |
+| Request–reply | Sends a request and receives a corresponding response. |
+| Publish–subscribe | Gives each independent subscription, a registered interest in messages, its own copy of an event. |
+
+One program can perform several of these jobs. For example, a warehouse worker can translate an order and then process it. It still needs to recognize repeated work. A correlation identifier might cover several messages in one conversation, so using it to reject duplicates could discard distinct messages.
+
+### Competing consumers: share the work
+
+Worker A handles order 7 while worker B handles order 8. They make progress at the same time. A **point-to-point channel** assigns each delivery to one eligible receiver. Multiple workers sharing it are competing consumers. The [Competing Consumers pattern](https://www.enterpriseintegrationpatterns.com/patterns/messaging/CompetingConsumers.html) describes this arrangement.
+
+After saving order 7, worker A sends an **acknowledgment**, or **ack**, to tell the broker that this delivery is finished. If A crashes before sending it, another worker may receive order 7. Sharing a queue therefore does not prevent repeated work.
+
+<Callout type="deeper" title="Deeper dive: broker claims differ">
+A **lease** is a time-limited claim to work. SQS uses a **visibility timeout** to hide received work temporarily, but Standard queues can still deliver duplicates during that interval. [SQS visibility rules](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html).
+
+RabbitMQ with manual acknowledgments requeues unfinished deliveries when their channel or connection closes. Configure acknowledgment after processing; automatic acknowledgment can end delivery before work finishes. [RabbitMQ acknowledgment rules](https://www.rabbitmq.com/docs/confirms) (4.4 documentation checked 2026-12-16). In SQS, deleting the received message plays the acknowledgment role. Neither arrangement promises equal work for every worker.
+</Callout>
+
+Two workers can finish messages in a different order from receipt. If “cancel order” must follow “create order,” process related messages one at a time in the required order, or reject stale updates using a stored version number. Adding a duplicate check does not solve ordering.
+
+### Idempotent receivers: repeat delivery without repeating the effect
+
+“Set shipment status to packed” leaves the same status when repeated. “Add one shipment” creates another shipment. An operation is **idempotent** when repeating it has the same business effect as applying it once. The [Idempotent Receiver pattern](https://www.enterpriseintegrationpatterns.com/patterns/messaging/IdempotentReceiver.html) offers two approaches: choose naturally repeatable operations, or detect duplicates explicitly.
+
+**Deduplication** means recognizing deliveries of an already handled logical message. The producer supplies a **stable message ID** that stays the same on retries. Use a scope such as `(consumer_name, message_id)` so shipping and billing can each process the same event independently.
+
+An **inbox** is a stored record of processed incoming messages. For a database effect, use this sequence:
+
+1. Validate the message's structure and required fields.
+2. Begin a **transaction**, a set of database changes saved or discarded together.
+3. Insert the message key into a table with a uniqueness constraint, which forbids duplicate keys.
+4. If the key is new, perform the business update in that same transaction.
+5. Otherwise, check that the existing key's saved content matches. A matching duplicate needs no business update. Reject conflicting content under the same ID.
+6. **Commit**, saving any writes together, then acknowledge the delivery. If any step fails, do not acknowledge success.
+
+A **rollback** discards unfinished transaction changes. **Atomicity** means the marker and business effect cannot become committed separately. **Durability** means committed data survives the failures promised by the storage system. Production deduplication requires both; an in-memory set provides neither across a restart.
+
+> Acknowledge only after the effect or its recovery handoff is durable; treat a matching committed key as evidence to skip the effect.
+
+| Goal | Common wrong way | Reliable approach |
+|---|---|---|
+| Finish a delivery | Ack before doing the work | Commit the effect before acking |
+| Detect repeats | Check a private set in each worker | Use shared storage with a unique key |
+| Save completion | Commit the marker, then update the order | Commit marker and effect together |
+| Retry a timeout | Generate a new ID | Reuse the original logical operation ID |
+| Distinguish events | Deduplicate all events by order ID | Give each distinct event its own ID |
+
+### Dead letter channels: stop the loop, preserve the problem
+
+Order 9 uses a format the worker cannot read. Retrying the same bytes will fail again. A dead letter channel preserves this work outside normal delivery so someone can investigate. A queue used for this purpose is a **dead letter queue**, or **DLQ**. The [original pattern](https://www.enterpriseintegrationpatterns.com/patterns/messaging/DeadLetterChannel.html) covers messages the messaging system cannot deliver.
+
+Applications also send processing failures to these destinations. **Quarantine** means preserving failed work outside the normal work stream. A **poison message** repeatedly triggers failure, such as a message with an unsupported **schema**, the rules for its fields and types. A **permanent failure** needs a change to the message, code, or configuration before retrying can help.
+
+A brief database outage may clear before the next attempt. This is a **transient failure**, a problem that may disappear without changing the message. Give such failures a limited number of retries. Define whether the limit counts retries or total attempts: three total attempts means one initial attempt and two retries. **Backoff** increases the delay between attempts; **jitter** varies delays to avoid every worker retrying simultaneously.
+
+Preserve the original body, stable ID, destination, attempt count, error category, and useful timestamps. Assign an owner to investigate. **Replay** means submitting preserved work for another attempt after addressing its failure. First fix order 9's format problem; then try a small batch.
+
+<Callout type="deeper" title="Deeper dive: dead-letter rules vary">
+A broker may move work because it expired, was rejected, or exceeded a delivery limit. Those triggers and the safety of the move depend on configuration. For example, RabbitMQ's default dead-letter publication can lose work when the destination is unavailable. Check the [RabbitMQ 4.4 dead-letter safety rules](https://www.rabbitmq.com/docs/dlx#safety). A queue named “DLQ” alone does not guarantee durable recovery.
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="Container view: two workers share one fulfillment queue" alt="An order service publishes to a broker. Two fulfillment workers consume the same work queue, share one database, and can send failures to a dead letter queue for an operator.">
+```mermaid alt="Order service, broker queues, worker processes, shared database, and operator."
+flowchart TB
+  P(["Order service"]) -.->|publish| Q[["Broker: work queue"]]
+  Q -.->|delivery| A(["Worker A"])
+  Q -.->|delivery| B(["Worker B"])
+  A -->|marker and effect| DB[("Shared database")]
+  B -->|marker and effect| DB
+  A -.->|terminal failure| D[["Dead letter queue"]]
+  B -.->|terminal failure| D
+  D -->|inspect| O(["Operator"])
+  O -.->|controlled replay| Q
+```
+<Fragment slot="guide">
+**Components:** rounded nodes are actors, double-sided boxes are queues, and the cylinder is storage. **How information moves:** dashed arrows carry messages; solid arrows access stored state. **What each step means:** deliver, commit, or preserve failure for replay. **Why it is drawn this way:** both workers meet at one database. **Simplification:** acknowledgments and broker-specific handoffs are omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="Numbered delivery flow: the commit succeeds but the ack is lost" alt="Worker A commits m1 and a shipment, then crashes before ack. Worker B receives m1, verifies the committed payload, and acknowledges without another shipment.">
+```mermaid alt="Vertical timeline with separate commit, crash, redelivery, duplicate check, and acknowledgment steps."
+flowchart TB
+  A["1. Broker delivers m1 to A"] --> B["2. A commits marker + shipment"]
+  B --> C["3. A crashes before ack"]
+  C --> D["4. Broker redelivers m1 to B"]
+  D --> E["5. B finds key; checks payload"]
+  E --> F["6. B acks; shipment count stays 1"]
+```
+<Fragment slot="guide">
+**Components:** boxes are numbered events. **How information moves:** follow time downward. **What each step means:** commit survives the crash; the next worker checks that evidence. **Why it is drawn this way:** separating commit and ack exposes the failure window. **Simplification:** waiting and network traffic are omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="Intended delivery lifecycle with bounded recovery" alt="A ready message becomes in flight; it can finish, return for retry, or enter quarantine. Quarantined work returns only through an approved replay.">
+```mermaid alt="States Ready, InFlight, Done, and Quarantined with labeled transitions."
+stateDiagram-v2
+  Ready --> InFlight: receive
+  InFlight --> Done: committed work or duplicate; ack
+  InFlight --> Ready: recoverable failure; retry allowed
+  InFlight --> Quarantined: permanent failure or exhausted budget
+  Quarantined --> Ready: cause fixed; controlled replay
+```
+<Fragment slot="guide">
+**Components:** nodes are delivery states. **How information moves:** labeled arrows are decisions. **What each step means:** finish, retry, or preserve unresolved work. **Why it is drawn this way:** quarantine is recoverable, not success. **Simplification:** a later duplicate can start another lifecycle; durable handoff is assumed.
+</Fragment>
+</Figure>
+
+<Stepper title="Predict durable state after each crash point">
+<Step title="Before commit">
+
+The transaction fails after inserting the marker. After rollback, the marker is absent, shipments remain zero, and no ack was sent. Redelivery must attempt the work again.
+
+Before pressing Next, predict the same three facts if both writes commit but the ack is lost.
+
+</Step>
+<Step title="After commit, before ack">
+
+The marker exists, shipments equal one, and the broker still has unfinished delivery state. A crash here must cause a harmless duplicate, not a second shipment.
+
+</Step>
+<Step title="After duplicate recognition">
+
+The marker still exists, shipments still equal one, and the second worker sends the ack. Nothing in the business database needs to be repeated.
+
+</Step>
+</Stepper>
+
+The stepper's reading rule is to track three facts separately: marker, business effect, and acknowledgment. Its states correspond to the numbered sequence above.
+
+## Code laboratory
+
+These independent examples need Python 3.12+ for `autocommit`. Outputs were produced with **CPython 3.13.1 / SQLite 3.45.3**. Each cell starts fresh. Queue examples simulate decisions, not broker delivery or timing. The database examples record shipments; they do not ship packages.
+
+All Python examples and exercise tests also passed their expected checks in the course harness on **Pyodide CPython 3.14.2 / SQLite 3.39.0**. Solutions pass **mypy 2.4.1 `--strict`**; tests reject the faulty starters.
+
+### Minimal: recognize the same logical message
+
+Two deliveries of `m1` should add ten units once. Predict the total before running.
+
+```python run title="recognize_duplicates.py"
+seen: set[str] = set()
+total = 0
+deliveries = [("m1", 10), ("m1", 10), ("m2", 5)]
+for message_id, amount in deliveries:
+    if message_id not in seen:
+        total += amount
+        seen.add(message_id)
+print("deliveries:", len(deliveries))
+print("effects:", len(seen))
+print("total:", total)
+```
+
+```output
+deliveries: 3
+effects: 2
+total: 15
+```
+
+**Execution flow:** all three deliveries run through the receiver, but only two distinct keys change the total. **Common mistake:** treating this set as production protection. It disappears on restart and is private to one process.
+
+### Intermediate: expose bad identity and acknowledgment policies
+
+This fault model counts effects under four duplicate policies, then crashes immediately after an early ack. Each input tuple contains a worker, message ID, and order ID. Both distinct messages legitimately target the same order. Predict which policies lose work or repeat it.
+
+```python run title="unsafe_policies.py"
+deliveries = [("A", "m1", "o7"), ("B", "m1", "o7"), ("A", "m2", "o7")]
+for policy in ("shared ID", "private worker set", "fresh retry ID", "order ID"):
+    seen: set[str] = set()
+    effects = 0
+    for delivery, (worker, message_id, order_id) in enumerate(deliveries):
+        key = message_id
+        if policy == "private worker set":
+            key = worker + ":" + message_id
+        elif policy == "fresh retry ID":
+            key = str(delivery)
+        elif policy == "order ID":
+            key = order_id
+        if key not in seen:
+            seen.add(key)
+            effects += 1
+    print(policy + ":", effects)
+
+pending = ["m1"]
+pending.clear()  # Early ack: the broker forgets the work.
+effects = 0      # Crash here, before any business effect.
+print("early ack: pending", len(pending), "effects", effects)
+```
+
+```output
+shared ID: 2
+private worker set: 3
+fresh retry ID: 3
+order ID: 1
+early ack: pending 0 effects 0
+```
+
+**Execution flow:** only shared message identity gives two intended effects. Prefixing IDs with worker names models private sets. Worker-local evidence and fresh IDs repeat work; order identity suppresses a legitimate event. Early ack leaves nothing to recover. The next database example protects shared evidence; the debugging exercise tests split commits.
+
+### Intermediate: sharing a queue does not preserve completion order
+
+This schedule gives each worker one message. We explicitly finish B first to model a faster operation.
+
+```python run title="competing_schedule.py"
+from collections import deque
+
+ready = deque(["order-1", "order-2", "order-3"])
+in_flight: dict[str, str] = {}
+for worker in ("A", "B"):
+    in_flight[worker] = ready.popleft()
+    print("assigned:", worker, in_flight[worker])
+for worker in ("B", "A"):
+    print("finished:", worker, in_flight.pop(worker))
+print("waiting:", list(ready))
+```
+
+```output
+assigned: A order-1
+assigned: B order-2
+finished: B order-2
+finished: A order-1
+waiting: ['order-3']
+```
+
+**Execution flow:** assignment order and completion order differ. This script uses no threads; it makes one possible concurrent schedule reproducible. A real queue must also recover unfinished claims. A plain `popleft()` loses that recovery record.
+
+### Advanced: make the duplicate marker and effect atomic
+
+Message `m1` asks for a shipment record for `order-7`. The receiver saves that record and an inbox marker together. `PRIMARY KEY` rejects repeated IDs; `NOT NULL` rejects missing values. `ON CONFLICT(message_id) DO NOTHING` skips an insert only for that duplicate-key conflict. The receiver checks the stored order before accepting a duplicate.
+
+SQL `?` placeholders bind values separately from query text. `rowcount` reports inserted rows; `fetchone()` returns one row as a tuple, or `None` when absent.
+
+Here the entire payload is one order ID. Both IDs must be nonempty strings. A larger payload needs validation and a comparison of all fields that determine its effect.
+
+```python run title="atomic_receiver.py"
+import sqlite3
+
+
+def receive(
+    db: sqlite3.Connection,
+    message_id: str,
+    order_id: str,
+    fail_before_commit: bool = False,
+) -> str:
+    if not isinstance(message_id, str) or not message_id:
+        raise ValueError("message_id must be a nonempty string")
+    if not isinstance(order_id, str) or not order_id:
+        raise ValueError("order_id must be a nonempty string")
+    with db:
+        inserted = db.execute(
+            "INSERT INTO inbox VALUES (?, ?) "
+            "ON CONFLICT(message_id) DO NOTHING",
+            (message_id, order_id),
+        ).rowcount
+        if inserted == 0:
+            saved = db.execute(
+                "SELECT order_id FROM inbox WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if saved != (order_id,):
+                raise ValueError("message ID reused with different content")
+            return "duplicate"
+        db.execute("INSERT INTO shipments VALUES (?)", (order_id,))
+        if fail_before_commit:
+            raise RuntimeError("injected failure")
+    return "applied"
+
+
+db = sqlite3.connect(":memory:", autocommit=False)
+with db:
+    db.execute(
+        "CREATE TABLE inbox (message_id TEXT PRIMARY KEY NOT NULL, "
+        "order_id TEXT NOT NULL)"
+    )
+    db.execute("CREATE TABLE shipments (order_id TEXT NOT NULL)")
+try:
+    try:
+        receive(db, "m1", "order-7", fail_before_commit=True)
+    except RuntimeError:
+        print("rolled back:", db.execute("SELECT * FROM inbox").fetchall())
+        print("shipments:", db.execute("SELECT * FROM shipments").fetchall())
+
+    print("first commit:", receive(db, "m1", "order-7"))
+    # Model a crash before ack by delivering the same message again.
+    print("redelivery:", receive(db, "m1", "order-7"))
+    print("shipments:", db.execute("SELECT * FROM shipments").fetchall())
+    try:
+        receive(db, "m1", "order-8")
+    except ValueError as error:
+        print("rejected:", error)
+finally:
+    db.close()
+```
+
+```output
+rolled back: []
+shipments: []
+first commit: applied
+redelivery: duplicate
+shipments: [('order-7',)]
+rejected: message ID reused with different content
+```
+
+**Execution flow:** the first attempt rolls back both inserts. The second saves both. Redelivery finds the committed key. Only after `receive` returns successfully should the code that talks to the broker send an ack. If commit raises an error, let the caller handle the failure without acknowledging.
+
+With `autocommit=False`, Python maintains a transaction; `with db` commits on successful exit and rolls back on an escaping exception. It does not close the connection. Those rules are documented in the [Python 3.13 connection context manager reference](https://docs.python.org/3.13/library/sqlite3.html#how-to-use-the-connection-context-manager).
+
+<Callout type="deeper" title="Deeper dive: what this transaction protects">
+The in-memory database lets you observe rollback, but it disappears when the process ends. Production workers need shared durable storage. This table serves one logical consumer; include the consumer name in the key if several consumers share it.
+
+Give `receive` a connection with no unrelated pending changes: its `with db` block commits or rolls back the connection's whole transaction. SQLite allows nulls in some primary keys, so this schema adds `NOT NULL` explicitly. [SQLite primary-key rules](https://www.sqlite.org/lang_createtable.html#the_primary_key).
+</Callout>
+
+**Debugging demonstration:** a message ID exists, but its shipment is missing. Compare the inbox row and shipment row for that ID. Find where each write commits. If the marker commits first, a crash can leave a marker for work that never finished.
+
+Use this repeatable procedure: (1) reproduce with one ID, (2) compare its marker and effect, (3) trace commit boundaries, (4) inject failure before commit and require neither row, (5) redeliver after commit and require one shipment. The split-commit exercise supplies the faulty receiver; the trace below exposes its boundary.
+
+**Alternative implementations:** use a business table's unique operation ID when that table already records exactly the effect you need. A separate inbox makes sense when one message changes several rows. A naturally idempotent status assignment may avoid the inbox, but still needs rules for stale, out-of-order updates.
+
+### Real world: retries, quarantine, and duplicate recognition together
+
+In production, a poison order can consume retry capacity indefinitely. This simulation bounds that load: `slow` recovers on attempt three; `stuck` exhausts all three attempts. `bad` fails validation immediately. The repeated `ok` has the same logical ID. Predict which two messages reach quarantine. The program prints delays without waiting.
+
+```python run title="fulfillment_policy.py"
+from collections import deque
+
+ready = deque([("slow", 1), ("bad", 1), ("ok", 1), ("ok", 1), ("stuck", 1)])
+processed: set[str] = set()
+dead_letters: list[tuple[str, int, str]] = []
+limit = 3  # Total attempts, including the initial attempt.
+turn = 0
+
+while ready:
+    message_id, attempt = ready.popleft()
+    worker = ("A", "B")[turn % 2]
+    turn += 1
+    if message_id in processed:
+        print(worker, message_id, "duplicate: ack")
+        continue
+
+    failure = ""
+    if message_id == "bad":
+        failure = "invalid address"
+    elif message_id == "stuck" or (message_id == "slow" and attempt < 3):
+        failure = "temporary outage"
+
+    if failure:
+        retryable = failure == "temporary outage"
+        if retryable and attempt < limit:
+            delay = 2 ** (attempt - 1)
+            print(worker, message_id, "retry delay:", delay, "s")
+            ready.append((message_id, attempt + 1))
+        else:
+            dead_letters.append((message_id, attempt, failure))
+            print(worker, message_id, "quarantined")
+        continue
+
+    processed.add(message_id)
+    print(worker, message_id, "applied: ack")
+
+print("completed:", sorted(processed))
+print("dead letters:", dead_letters)
+```
+
+```output
+A slow retry delay: 1 s
+B bad quarantined
+A ok applied: ack
+B ok duplicate: ack
+A stuck retry delay: 1 s
+B slow retry delay: 2 s
+A stuck retry delay: 2 s
+B slow applied: ack
+A stuck quarantined
+completed: ['ok', 'slow']
+dead letters: [('bad', 1, 'invalid address'), ('stuck', 3, 'temporary outage')]
+```
+
+**Execution flow:** the second `ok` skips its effect. `slow` succeeds after two retries. `bad` and `stuck` enter quarantine for different reasons.
+
+<Callout type="deeper" title="Deeper dive: turn the policy into a service">
+The lists and set disappear on restart. Worker assignment is fixed, and no delays actually occur. A real system needs durable attempt tracking and delayed delivery, supplied by broker features or application code. Protect effects with a transaction and add jitter to retry delays. Confirm a durable retry or quarantine handoff before acknowledging the source delivery.
+</Callout>
+
+## Mental model
+
+**Share the work, remember the effect, preserve the failure.** Workers increase capacity; durable evidence prevents a repeated effect; quarantine keeps failure available for repair.
+
+This is a simplification. No single component provides all three properties. A queue can redeliver correctly while application code still creates duplicate shipments.
+
+## How it works underneath
+
+### Two independent records of progress
+
+The database says “shipment saved,” but the broker still says “delivery unfinished.” Saving the shipment does not automatically send an ack. An **at-least-once delivery** policy permits repeated delivery while trying to deliver each accepted message. A crash in this gap can therefore cause a repeat.
+
+Acking first creates the opposite problem: the broker may forget work before the database saves it. Commit first and make a repeated delivery harmless.
+
+<Callout type="deeper" title="Deeper dive: name the guarantee">
+“At least once” does not override expiration, retention limits, or deliberate deletion. “Exactly once” also needs a stated scope. Here the goal is one committed local database effect per key while its evidence remains stored. It says nothing about a physical shipment or an email.
+</Callout>
+
+### Concurrent attempts must meet at one constraint
+
+Worker A checks for `m1`: absent. Worker B checks: absent. Both could now create a shipment. This is a **race condition**: the result depends on how concurrent operations overlap. The unique constraint must decide who may insert the key; the transaction must connect that decision to the effect. On conflict, establish whether a committed matching operation exists. Unexpected constraint failures must remain errors.
+
+Do not treat every database exception as evidence of a duplicate. A broken connection says nothing about whether an operation committed. Retry under the same ID or consult durable state. The lab targets a specific conflict and verifies the stored content.
+
+SQLite serializes writers: a competing connection may wait or raise a lock error, not immediately report a duplicate. Roll back a failed attempt and retry the whole transaction with the same key. **Isolation** governs which changes concurrent transactions can observe; verify those rules for your database. [SQLite isolation](https://www.sqlite.org/isolation.html).
+
+### Observe the commit boundary
+
+[`set_trace_callback`](https://docs.python.org/3.13/library/sqlite3.html#sqlite3.Connection.set_trace_callback) exposes executed SQL, including implicit transaction control. This complete probe uses two writes to show what must stay inside one commit:
+
+```python title="transaction_trace.py"
+import sqlite3
+
+db = sqlite3.connect(":memory:", autocommit=False)
+try:
+    with db:
+        db.execute("CREATE TABLE inbox (id TEXT PRIMARY KEY NOT NULL)")
+        db.execute("CREATE TABLE shipments (order_id TEXT NOT NULL)")
+    db.set_trace_callback(print)
+    with db:
+        db.execute("INSERT INTO inbox VALUES (?)", ("m1",))
+        db.execute("INSERT INTO shipments VALUES (?)", ("o7",))
+    db.set_trace_callback(None)
+finally:
+    db.close()
+```
+
+```text title="SQL trace, CPython 3.13.1 / SQLite 3.45.3"
+INSERT INTO inbox VALUES ('m1')
+INSERT INTO shipments VALUES ('o7')
+COMMIT
+BEGIN
+```
+
+**Execution flow:** the commit follows both writes; the final `BEGIN` maintains `autocommit=False`. A `COMMIT` between the inserts reveals the split-commit bug. This trace was checked on CPython 3.13.1 / SQLite 3.45.3; defaults or trace formatting can differ elsewhere. Trace only synthetic data: bound values appear in the output.
+
+### The boundary of the guarantee
+
+A payment service can charge a card before your local database rolls back. Calling its **API**, the interface your code uses to request that charge, inside `with db` does not include the charge in the database transaction. The database may roll back after the external system acted. Use the provider's idempotency contract, or persist an outgoing intent with the local update and deliver it separately. An **outbox** stores outgoing requests in the same transaction as the local changes that require them. The [outbox introduction](/learn/6-design/patterns-beyond-gof/saga-and-outbox-preview/) covers that latter approach; its receiver still needs safe repetition.
+
+An **idempotency key** identifies one operation to an external service. Check how long that service remembers it. If a carrier forgets keys after 48 hours, a day-20 retry may buy another label. When the old outcome is unknown, inspect carrier records before buying again.
+
+Keep duplicate records for at least the period during which an old message can return, including manual replay. Deleting a key removes its protection. If indefinite replay is required, retain durable business operation IDs or make the business operation intrinsically repeatable.
+
+## Misconceptions
+
+<Callout type="misconception" title="Two workers means every order gets processed twice">
+Competing workers share one logical subscription's work. Independent publish–subscribe subscriptions each receive their own work. Retries can repeat delivery within either arrangement.
+</Callout>
+
+<Callout type="misconception" title="Acking first prevents duplicates, so it is safer">
+It can lose work when the worker crashes before saving the result. Ack after commit, and make the possible redelivery harmless.
+</Callout>
+
+<Callout type="misconception" title="I saved the processed ID, so the receiver is idempotent">
+The ID and local effect must share a transaction. A separately committed marker can hide missing work; a separately committed effect can be applied twice.
+</Callout>
+
+<Callout type="misconception" title="Anything in the DLQ is a bad message">
+Valid messages can exhaust attempts during an outage. Classify the recorded reason before deciding whether to fix the payload, repair infrastructure, or change consumer code.
+</Callout>
+
+<Callout type="misconception" title="Replaying with fresh IDs is a clean restart">
+Fresh IDs bypass the old duplicate record. Preserve the logical operation ID for an unchanged replay. A corrected payload needs explicit versioning or a new operation with an audit link to the original.
+</Callout>
+
+<Callout type="still-confused" title="Track two checkboxes">
+Draw one checkbox for “database committed” and another for “broker received ack.” Neither checked means work remains. Only the database checked means redelivery should skip the effect. Both checked means this delivery is finished. Only the ack checked is the dangerous state: work may have been lost. The inbox record tells a new worker which database state actually survived.
+</Callout>
+
+## In practice
+
+Define the failure policy before deploying more workers. Validation errors usually go directly to quarantine; temporary unavailability gets a limited retry budget. A widespread outage may justify pausing consumption instead of exhausting every message's budget.
+
+Monitor queue age as well as length. Track in-flight deliveries (received but not yet finished), attempts per successful operation, duplicate detections, and dead-letter arrivals. Record stable IDs and error categories in logs so an operator can trace one operation without printing sensitive payloads.
+
+For a local diagnostic, save the advanced cell as `atomic_receiver.py` and run these commands from its directory. The first records runtime versions; the second reproduces rollback and lost-ack recovery. Both were run for this lesson. Python's [`-c` and script interface](https://docs.python.org/3.13/using/cmdline.html#interface-options) documents this invocation.
+
+```bash
+python3 -c 'import platform, sqlite3; print(platform.python_version(), sqlite3.sqlite_version)'
+python3 atomic_receiver.py
+```
+
+**Capacity:** if one worker needs 0.2 seconds per independent operation, its ideal rate is five operations per second. Four workers offer at most twenty before shared bottlenecks. If each operation needs one database commit, a twelve-commit-per-second database caps the rate at twelve operations per second. Actual throughput can be lower. Retries consume part of that capacity too. Limit outstanding claims so slow workers do not hold most of the queue.
+
+**Recovery procedure:** inspect a small sample, identify the cause, fix it, and replay a small batch under the original logical IDs. Check effects and error rates before increasing the batch. If quarantine uses a separate publication, acknowledge the source only after the destination confirms durable acceptance; a crash between those actions can duplicate quarantine entries, so keep their IDs too.
+
+Never silently replace an already committed ID's payload. Corrected work needs a version or linked new operation after checking the original effect. If a carrier intent already committed locally, replay that pending intent: replaying the incoming message merely finds its inbox marker and skips creating another intent.
+
+**Security:** restrict who can read payloads or replay work. Validate message size and schema before expensive processing. Keep credentials out of failure records, apply retention rules to dead letters, and record who authorized a replay. Duplicate detection is not authentication: an untrusted sender must not be allowed to reserve someone else's operation ID.
+
+**When not to add machinery:** a low-volume task inside one application may need only a database transaction and one worker. Add a broker when independent execution, buffering, or separate scaling is useful. Even a single worker can need idempotency if it receives retries.
+
+## Design perspective
+
+| Choice | Helps with | Cost or limitation |
+|---|---|---|
+| One worker | Simple sequencing and debugging | Limited capacity; crashes still need recovery |
+| Competing workers | Independent tasks and uneven work durations | More concurrent pressure; completion can reorder |
+| Idempotent state assignment | Repeating the same desired state | Old updates may overwrite newer state |
+| Transactional inbox | Duplicate effects across worker attempts | Storage, key retention, and shared transaction scope |
+| Dead letter channel | Isolation and investigation of terminal failures | Operational ownership and replay procedure required |
+
+<Figure caption="Choose the protection around the business effect" alt="A decision flow first asks whether repetition is safe, then whether effect and marker can commit together; otherwise the design needs safe remote retries, optionally coordinated through a stored outgoing request.">
+```mermaid alt="Decision flow for choosing receiver protection."
+flowchart TB
+  A{"Repeat safe?"} -->|yes| B["Order check; ack"]
+  A -->|no| C{"One transaction?"}
+  C -->|yes| D["Unique key + commit"]
+  C -->|no| E["Safe remote retries"]
+  B --> F["Bound retries; quarantine"]
+  D --> F
+  E --> F
+```
+<Fragment slot="guide">
+**Components:** diamonds are decisions; rectangles are actions. **How information moves:** follow yes/no edges. **What each step means:** choose effect protection, then failure handling. **Why it is drawn this way:** every branch needs recovery. **Simplification:** ordering and retention remain separate requirements.
+</Fragment>
+</Figure>
+
+The repeatable-effect leaf connects to [idempotency](/learn/6-design/principles/idempotency-as-design-property/), the transaction leaf to the [inbox lesson](/learn/8-distributed/event-driven-patterns/transactional-outbox-and-inbox/), and the remote-effect leaf to the [outbox introduction](/learn/6-design/patterns-beyond-gof/saga-and-outbox-preview/). More workers trade sequencing simplicity for capacity; an outbox adds durable handoff state and a separate completion owner.
+
+### Public system case: Amazon SQS Standard
+
+Amazon documents that SQS stores message copies on several servers. If a server is unavailable during receipt or deletion, a remaining copy can later be delivered. Its guidance is to design consumers to tolerate repeats. This is a concrete storage mechanism behind the abstract duplicate-delivery problem. [AWS: at-least-once delivery](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html).
+
+Our design consequence is an inference: a shipment receiver using this service should use a stable application operation ID and durable effect protection even when its normal path deletes messages successfully. This example makes no claim that Amazon's internal application code uses the lab's schema.
+
+<Callout type="design" title="The review question">
+“If this worker stops after any line, what durable evidence tells the next worker whether to repeat, skip, or quarantine the operation?” Also ask who owns recovery and how long the evidence remains available.
+</Callout>
+
+## Exercises
+
+Start by naming responsibilities, then trace failures, repair an atomicity bug, implement a retry decision, and design recovery for external work.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+An acknowledgment ends a delivery; an inbox records a completed logical operation; a dead letter channel preserves unresolved work. Keep these records distinct in designs and incident reports.
+
+| Operation or field | Rule to remember |
+|---|---|
+| `(consumer_name, message_id)` | Scope identity to one logical receiver |
+| `PRIMARY KEY` | Let storage arbitrate duplicate inserts |
+| `with db` with `autocommit=False` | Commit on success; roll back on an escaping error |
+| `ON CONFLICT(message_id) DO NOTHING` | Handle this uniqueness conflict, not every failure |
+| `attempt < limit` | Retry only while total-attempt budget remains |
+| Replay metadata | Preserve ID and original failure history |
+
+For an interview, explain why moving the ack cannot eliminate both lost work and duplicates. Then explain why two separate database commits do not close that gap. Finally, name an external effect that a local transaction cannot protect.
+
+These patterns connect back to [idempotency as a design property](/learn/6-design/principles/idempotency-as-design-property/): the business operation defines what “same effect” means. Queue settings alone cannot decide it.
+
+<KeyPoints />
+
+## Go deeper
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace crashes before commit and after commit, explaining what the next worker must do.
+- Implement and test one atomic duplicate marker plus local business effect.
+- Choose retry limits, quarantine ownership, and a replay identity policy for a work queue.
+</Checkpoint>
+
+<MasteryChecklist />

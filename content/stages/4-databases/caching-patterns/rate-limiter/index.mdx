@@ -1,0 +1,711 @@
+---
+id: s4/caching-patterns/rate-limiter
+code: "4.25.05"
+title: "A sliding-window rate limiter"
+description: "Implement and test a Redis sliding-window rate limiter that shares one budget across workers."
+stage: 4
+module: caching-patterns
+slug: rate-limiter
+order: 5
+origin: roadmap
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-16
+syllabusItems: [S4-M04-I016-03]
+prerequisites: [s4/caching-patterns/sessions-counters-leaderboards]
+related: []
+usedLater: [s4/caching-patterns/redis-queues, s8/building-blocks-services/rate-limiter-algorithms]
+forwardRefs: []
+estimatedMinutes: 45
+difficulty: intermediate
+tags: [redis, rate-limiting, sliding-window, sorted-sets, atomicity]
+objectives:
+  - "Trace admissions at both boundaries of a rolling time window."
+  - "Implement a sliding log using timestamps and unique attempt identifiers."
+  - "Make pruning, counting and insertion one atomic Redis decision."
+  - "Diagnose duplicate-member and concurrent-admission bugs."
+  - "Choose a clock, cleanup policy and outage behavior for a shared limiter."
+mastery:
+  recognize:
+    - "Distinguish a fixed window, an exact sliding log and an approximate sliding counter."
+  explain:
+    - "Explain why a key's TTL cannot replace removal of old sorted-set members."
+  implement:
+    - "Write a limiter that admits at most three requests in any trailing ten-second window."
+  debug:
+    - "Reproduce a two-worker race and a timestamp-as-member undercount."
+  design:
+    - "Specify the identity, scope, time source and outage policy for a shared request budget."
+  evaluate:
+    - "Estimate stored events from active identities and their limits, and judge whether an exact log is affordable."
+references:
+  - title: "Redis sorted sets"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/data-types/sorted-sets/
+    section: "Examples; Operating on ranges; Performance"
+    version: "Living documentation; examples checked with Redis 8.10.3"
+    why: "Explains unique members, ordered scores and range operations used to store request admissions."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Scripting with Lua"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/develop/programmability/eval-intro/
+    section: "Opening overview; Script parameterization; Script cache"
+    version: "Redis 8.10.3; embedded Lua 5.1"
+    why: "Explains why one server-side script can make a conditional admission decision without another client intervening."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "ZREMRANGEBYSCORE"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/zremrangebyscore/
+    section: "Required arguments; Time complexity"
+    version: "Redis 8.10.3; command available since 1.2.0"
+    why: "Specifies inclusive score bounds and the cost of removing expired admissions."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "PEXPIRE"
+    author: Redis
+    type: docs
+    url: https://redis.io/docs/latest/commands/pexpire/
+    section: "Required arguments; Return information"
+    version: "Redis 8.10.3; command available since 2.6.0"
+    why: "Distinguishes a key lifetime in milliseconds from the timestamps stored inside that key."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "RFC 6585: Additional HTTP Status Codes"
+    author: "Mark Nottingham and Roy T. Fielding (IETF)"
+    type: spec
+    url: https://www.rfc-editor.org/rfc/rfc6585.html#section-4
+    section: "4. 429 Too Many Requests"
+    version: "April 2012"
+    why: "Defines the response for an exceeded request limit and the optional Retry-After header."
+    free: true
+    offline: true
+    license: "IETF Trust Legal Provisions; retain the RFC notices"
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+A report service allows three expensive exports per account every ten seconds. Two application workers, the processes handling requests, each approve three exports for the same account. The account gets six approvals instead of three. A **rate limiter** checks a shared allowance before granting permission to do work.
+
+## Where it fits
+
+The previous lesson, [session stores, counters and leaderboards](/learn/4-databases/caching-patterns/sessions-counters-leaderboards/), introduced Redis sorted sets: collections of unique members ordered by numeric scores. Here, the score becomes an admission time instead of a leaderboard score.
+
+<Figure caption="One admission budget before expensive work" alt="Two application workers consult the same Redis budget before starting export work.">
+```mermaid alt="Workers A and B both request admission from a Redis sorted set, which returns permission to start export work."
+flowchart TB
+  A(["Worker A"]) -->|check account budget| R[("Redis admission log")]
+  B(["Worker B"]) -->|check account budget| R
+  R -->|admit| E(["Export work"])
+```
+<Fragment slot="guide">
+**Components:** two workers, one budget, and expensive export work. **How information moves:** workers submit admission requests to Redis. **What each step means:** Redis checks the shared history and returns permission before a worker starts work. **Why it is drawn this way:** converging arrows show that adding a worker adds no allowance. **Simplification:** Redis does not run the export; the worker acts on the reply.
+</Fragment>
+</Figure>
+
+The next lesson covers [Redis queues](/learn/4-databases/caching-patterns/redis-queues/): stored work that a worker processes later. A limiter answers whether work may start; a queue answers where waiting work lives. Later, [rate-limiter algorithms](/learn/8-distributed/building-blocks-services/rate-limiter-algorithms/) compare rules for spending and replenishing request allowances; this lesson builds one exact policy end to end.
+
+## Intuitive explanation
+
+Imagine a receptionist with a notebook for each account. Whenever they approve an export, they write down the approval time. Before approving another, they cross out entries at least ten seconds old. If three entries remain, they say “wait”; otherwise, they add the new entry and say “go.”
+
+Each permission is an **admission**. The notebook is the **sliding log**: a record of individual admissions inside a moving interval. The receptionist makes one decision at a time. A rejected request creates no notebook entry in our policy.
+
+Suppose the entries are at seconds 0, 4 and 9. At second 9, all three are still recent, so another request must wait. At second 10, the entry at 0 is exactly ten seconds old. Cross it out, keep 4 and 9, then admit the new request. The stored entries become 4, 9 and 10.
+
+Compare this with a counter reset at every multiple of ten seconds. That **fixed window** can admit three requests at 9.9 and three more at 10.1. Six exports start within 0.2 seconds. A moving notebook has no calendar boundary that grants fresh capacity.
+
+```python run title="Which admissions are still recent?"
+admitted_ms = [0, 4_000, 9_000]
+now_ms = 10_000
+window_ms = 10_000
+recent = [t for t in admitted_ms if t > now_ms - window_ms]
+print(recent)
+print("room:", len(recent) < 3)
+```
+
+```output
+[4000, 9000]
+room: True
+```
+
+**Execution flow.** The filter removes the entry at the left boundary. It assumes these are previous admissions, so none lies in the future. This tiny calculation defines the rule the Redis implementation must preserve.
+
+## Core explanation
+
+### Write the policy before the code
+
+Account 42 gets three export admissions per ten seconds. Here, account 42 is the **identity**, the subject sharing an allowance. Exports are the **scope**, the operations that spend it. Page reads could use a separate allowance. The **rate limit** is the rule bounding admissions over time.
+
+Let `L` be the positive integer limit, `W` the positive window length in milliseconds and `t` the current time. Count admitted requests whose timestamps are in `(t - W, t]`: strictly newer than the left edge, up to and including now.
+
+> Prune admissions at or before `t - W`; admit and record exactly one new event only when fewer than `L` remain.
+
+This policy counts admissions, even if the export later fails or never starts. It does not count rejected attempts. Decide which event spends a slot before writing code.
+
+An empty log can approve all three exports at once. “Exact” means the count matches the chosen interval at millisecond resolution. It does not mean requests are evenly spaced.
+
+<Callout type="deeper" title="Deeper dive: permissions and work start times">
+An approval at second 0 might reach a paused worker at second 12. The recorded time is the approval time, not the later work start. This limiter bounds admissions. Strict control of actual start times needs coordination with the worker that starts the work. Long-running exports can also overlap across several windows; a rate limit does not cap the number of active exports.
+</Callout>
+
+### Store identity separately from time
+
+Use one Redis key per identity and scope, such as `rl:v1:exports:account-42`. A key names the stored budget. A **member** identifies one attempt inside its sorted set. The member's **score** is its admission time in milliseconds. Generate a fresh attempt ID in trusted application code for every new decision.
+
+Two requests can have equal timestamps. They must still have different members. Redis permits equal scores, but adding an existing member updates that member instead of increasing the count. The [sorted-set documentation](https://redis.io/docs/latest/develop/data-types/sorted-sets/) describes this distinction.
+
+| Requirement | Common wrong way | Correct approach |
+|---|---|---|
+| Count simultaneous requests | Use the timestamp as both member and score | Unique member; timestamp score |
+| Count only recent admissions | Count first, clean later | Remove old entries before counting |
+| Enforce one account budget | Separate counters on each worker | Same Redis key for every worker |
+| Share one last slot safely | Read count, decide locally, then write | Decide and write in one atomic operation |
+| Release unused memory | Keep every old key forever | Refresh a key lifetime after admission |
+
+### The admission operation
+
+**Atomic execution** means another client's command cannot run between the parts of this decision. A Lua script is a small program Redis executes on the server. It can conditionally perform these steps as one operation:
+
+1. Read the chosen time once and compute `cutoff = t - W`.
+2. Remove scores less than or equal to `cutoff`.
+3. Count the remaining members.
+4. If the count is already `L`, reject without adding an entry.
+5. Otherwise, add a new unique member at score `t` and set a cleanup deadline.
+
+Removing expired entries is called **pruning**. It frees slots before the count check.
+
+An **invariant** is a rule that remains true after every operation. Here, the log contains at most `L` recent admissions after each decision. Removing entries and rejecting requests cannot increase the count. Insertion happens only when fewer than `L` entries remain. The proof assumes one atomic decision, unique members, retained history, an unchanged policy, and a clock that advances with elapsed time.
+
+### Cleanup and waiting are different clocks
+
+A **time to live**, or **TTL**, is how long the whole key remains available before expiry. Set it to `W` after each accepted request. If no more requests are admitted, every entry is irrelevant by that deadline. TTL saves memory for inactive accounts; removing old scores maintains the rule for active accounts. [PEXPIRE](https://redis.io/docs/latest/commands/pexpire/) sets this lifetime in milliseconds.
+
+Do not set the TTL only on the first insertion. An admission near that original deadline would disappear too early. Rejected requests need not refresh the deadline because they add no recent history.
+
+Suppose the oldest admission is at second 4. With a ten-second window, it stops counting at second 14. A rejected caller at second 10 must wait at least four seconds. In milliseconds, the formula is `oldest + W - t`. **Remaining capacity** counts the unused slots just after this decision. Another caller can spend them before your next request arrives; neither value reserves a slot.
+
+## Diagrams and flows
+
+<Figure caption="A request log stores distinct events, even at equal times" alt="A Redis key identifies one sorted set containing three unique attempt members; two members have score zero.">
+```mermaid alt="Key rl:v1:exports:account-42 points to a sorted set with members a, b and c at scores 0, 0 and 9000."
+flowchart TB
+  K["Account + scope key"] -->|selects| Z[("Sorted set")]
+  Z -->|ordered score| A["a: 0 ms"]
+  Z -->|ordered score| B["b: 0 ms"]
+  Z -->|ordered score| C["c: 9000 ms"]
+```
+<Fragment slot="guide">
+**Components:** one account-and-scope key, its sorted set, and three member-score pairs. **How information moves:** the key selects the set; each branch identifies a stored event. **What each step means:** count `a`, `b`, and `c` separately, even though `a` and `b` share a score. **Why it is drawn this way:** branching separates event identity from time. **Simplification:** these are logical entries, not memory pointers.
+</Fragment>
+</Figure>
+
+Predict the contents before advancing each step. These states use a three-request limit and a ten-second window.
+
+<Stepper title="The left edge moves; the budget does not reset">
+<Step title="At 9 seconds: full">
+<Figure caption="Three recent admissions occupy all slots" alt="The active log holds admissions at 0, 4 and 9 seconds.">
+<MemoryDiagram alt="A log points to the sequence 0, 4000, 9000 milliseconds." frames={[{ label: 'Account 42', names: [{ name: 'log', ref: 'events' }] }]} objects={[{ id: 'events', type: 'ordered admissions', items: ['0', '4000', '9000'] }]} />
+<Fragment slot="guide">**Components:** an account and three timestamp cells. **How information moves:** read left to right in time order. **What each step means:** all three exceed the cutoff of −1000 ms, so another request is rejected. **Why it is drawn this way:** the unchanged cells show that rejection adds nothing. **Simplification:** member IDs are omitted.</Fragment>
+</Figure>
+</Step>
+<Step title="At 10 seconds: prune">
+<Figure caption="Only the admission at the left edge expires" alt="The log now holds admissions at 4 and 9 seconds after removing the admission at 0.">
+<MemoryDiagram alt="The changed log contains 4000 and 9000 milliseconds." frames={[{ label: 'Account 42', names: [{ name: 'log', ref: 'events' }] }]} objects={[{ id: 'events', type: 'ordered admissions', items: ['4000', '9000'], state: 'changed' }]} />
+<Fragment slot="guide">**Components:** the same account and two surviving timestamp cells. **How information moves:** move the cutoff to zero. **What each step means:** remove score zero inclusively, leaving one free slot. **Why it is drawn this way:** the changed outline marks pruning, before any insertion. **Simplification:** this is an intermediate teaching state inside one atomic operation.</Fragment>
+</Figure>
+</Step>
+<Step title="At 10 seconds: admit">
+<Figure caption="The new admission consumes the single available slot" alt="The log holds admissions at 4, 9 and 10 seconds.">
+<MemoryDiagram alt="The changed log contains 4000, 9000 and 10000 milliseconds." frames={[{ label: 'Account 42', names: [{ name: 'log', ref: 'events' }] }]} objects={[{ id: 'events', type: 'ordered admissions', items: ['4000', '9000', '10000'], state: 'changed' }]} />
+<Fragment slot="guide">**Components:** the two survivors and a new 10000 ms cell. **How information moves:** append only after checking capacity. **What each step means:** one admission fills the available slot. **Why it is drawn this way:** the three cells predict that a second request at this instant must wait. **Simplification:** the cells show logical order, not Redis storage layout.</Fragment>
+</Figure>
+</Step>
+</Stepper>
+
+The memory drawings show the logical admission order, not Redis's physical memory layout. Pruning and insertion are separate teaching steps but one indivisible operation in Redis.
+
+<Figure caption="The broken interleaving: two workers spend one slot" alt="Two workers both read count two before either inserts, so both admit and the count reaches four.">
+```mermaid alt="Worker A and worker B both read two from Redis, then each inserts a distinct member, exceeding limit three."
+flowchart TB
+  S["Start: count 2; limit 3"] --> A["A reads 2: room"]
+  A --> B["B reads 2: room"]
+  B --> C["A inserts: count 3"]
+  C --> D["B inserts: count 4"]
+  D --> F["Budget exceeded"]
+```
+<Fragment slot="guide">
+**Components:** workers A and B acting on one shared count. **How information moves:** time runs downward; each box is the next operation. **What each step means:** both reads precede both writes, so two approvals spend one slot. **Why it is drawn this way:** a single column exposes the interleaving even on a narrow screen. **Simplification:** pruning is omitted because both existing events are recent.
+</Fragment>
+</Figure>
+
+<Figure caption="The corrected interaction: one script owns each decision" alt="Worker A receives permission from an atomic Redis script; worker B's subsequent script sees the updated log and rejects.">
+```mermaid alt="Worker A invokes one prune-count-insert script, then worker B invokes the same script and sees a full log."
+flowchart TB
+  S["Start: count 2; limit 3"] --> A["A: prune, count, insert"]
+  A --> R["A allowed; count 3"]
+  R --> B["B: prune, count, reject"]
+  B --> D["B denied; count stays 3"]
+```
+<Fragment slot="guide">
+**Components:** two script executions and their results. **How information moves:** follow the decisions downward in Redis execution order. **What each step means:** A spends the last slot; B then sees a full log. **Why it is drawn this way:** each script is one box because another client cannot enter midway. **Simplification:** A happens to win here; request arrival order at the application does not guarantee execution order.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+The Python outputs were run with **CPython 3.13.1**. The Redis lab was run with **Redis server and redis-cli 8.10.3**, using its embedded **Lua 5.1** interpreter. Python cells are self-contained and use only the standard library. The Redis lab uses a disposable local instance. Typed Python examples and exercise solutions were checked with **mypy 2.4.1, `--strict`**. The intentionally wrong examples demonstrate logic bugs, not recommended implementations.
+
+### 1. Minimal: expose a fixed-window burst
+
+The following requests occupy two fixed buckets but fit in one ten-second moving interval. Integer division selects the fixed bucket.
+
+```python run title="A boundary can double a fixed-window burst"
+counts: dict[int, int] = {}
+accepted = 0
+for now_ms in [9_900] * 3 + [10_100] * 3:
+    bucket = now_ms // 10_000
+    count = counts.get(bucket, 0)
+    if count < 3:
+        counts[bucket] = count + 1
+        accepted += 1
+print("fixed-window admissions:", accepted)
+print("elapsed milliseconds:", 10_100 - 9_900)
+```
+
+```output
+fixed-window admissions: 6
+elapsed milliseconds: 200
+```
+
+**Common mistake.** Calling this a bug in integer division. The arithmetic implements a fixed-window contract correctly; the contract permits the burst. Changing the data structure cannot fix an unstated requirement.
+
+### 2. Intermediate: an exact local model
+
+A `deque` is a double-ended queue with efficient insertion and removal at either end. Input times must stay the same or increase; they cannot go backward. Old admissions therefore sit at the front, ready to remove. Repeated timestamps remain separate entries.
+
+```python run title="Trace an exact sliding log"
+from collections import deque
+
+class SlidingLog:
+    def __init__(self, limit: int, window_ms: int) -> None:
+        if limit <= 0 or window_ms <= 0:
+            raise ValueError("limit and window must be positive")
+        self.limit = limit
+        self.window_ms = window_ms
+        self.events: deque[int] = deque()
+        self.last_ms = -1
+
+    def admit(self, now_ms: int) -> tuple[bool, int, int]:
+        if now_ms < 0 or now_ms < self.last_ms:
+            raise ValueError("time must be nonnegative and nondecreasing")
+        self.last_ms = now_ms
+        cutoff = now_ms - self.window_ms
+        while self.events and self.events[0] <= cutoff:
+            self.events.popleft()
+        if len(self.events) >= self.limit:
+            wait_ms = self.events[0] + self.window_ms - now_ms
+            return False, 0, wait_ms
+        self.events.append(now_ms)
+        return True, self.limit - len(self.events), 0
+
+limiter = SlidingLog(3, 10_000)
+for now in [0, 4_000, 9_000, 9_000, 10_000, 10_000]:
+    print(now, limiter.admit(now), list(limiter.events))
+```
+
+```output
+0 (True, 2, 0) [0]
+4000 (True, 1, 0) [0, 4000]
+9000 (True, 0, 0) [0, 4000, 9000]
+9000 (False, 0, 1000) [0, 4000, 9000]
+10000 (True, 0, 0) [4000, 9000, 10000]
+10000 (False, 0, 4000) [4000, 9000, 10000]
+```
+
+**Execution flow.** Each result is `(allowed, remaining, retry_ms)`. The fourth request does not extend the history. At 10,000 ms, one old admission expires and one new admission replaces it.
+
+This model handles one identity and one caller at a time. Separate workers would each get their own allowance. A shared Redis log lets them spend one budget.
+
+### 3. Advanced: one Redis operation
+
+Save this complete Lua script as `limiter.lua` in the temporary directory created in the next step. `KEYS[1]` is the budget key. `ARGV` holds the window, limit and unique attempt ID. A fourth argument supplies a synthetic time, a value chosen by the test. Omit it in application calls so `TIME` reads Redis's clock.
+
+Lua arrays begin at one. `local` declares a local variable, `tonumber` converts a string to a number, and `redis.call` invokes a Redis command. The returned array has the same three fields as the Python model, with 1 or 0 for permission.
+
+```lua title="limiter.lua"
+local window = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local attempt = ARGV[3]
+if not window or window <= 0 or window ~= math.floor(window)
+   or not limit or limit <= 0 or limit ~= math.floor(limit)
+   or not attempt or attempt == '' then
+    return redis.error_reply('invalid policy or attempt ID')
+end
+
+local now
+if ARGV[4] then
+    now = tonumber(ARGV[4])
+else
+    local clock = redis.call('TIME')
+    now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+end
+if not now or now < 0 or now ~= math.floor(now) then
+    return redis.error_reply('invalid time')
+end
+
+local key = KEYS[1]
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+if redis.call('ZSCORE', key, attempt) then
+    return redis.error_reply('attempt ID already recorded')
+end
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    local wait = tonumber(oldest[2]) + window - now
+    return {0, 0, wait}
+end
+redis.call('ZADD', key, now, attempt)
+redis.call('PEXPIRE', key, window)
+return {1, limit - count - 1, 0}
+```
+
+**Execution flow.** Pruning removes scores equal to the cutoff as well as older scores. This matches the excluded left edge. Reusing an ID still in the log raises an error. [ZREMRANGEBYSCORE](https://redis.io/docs/latest/commands/zremrangebyscore/) documents these score bounds.
+
+<Callout type="deeper" title="Deeper dive: assumptions behind the script">
+Use a key dedicated to this sorted set and small positive integer settings controlled by the application. The guards catch ordinary invalid inputs; they are not a validator for hostile numbers or enormous limits. Keep the same policy for the key's lifetime. Increasing the window cannot recover deleted history. Switching to a new key grants a fresh allowance.
+
+Redis's clock is a **wall clock**, the system's date and time. Clock corrections can move it forward or backward. A forward jump can discard recent admissions; a backward jump can leave scores later than now. `ZCARD` counts those future scores too, so it no longer counts exactly `(t - W, t]` and may reject too conservatively. Unlike the Python model, this script does not reject backward time. Its exact elapsed-time guarantee assumes a stable clock, retained history and one shared Redis server making each key's decisions. Synthetic tests check the counting rule; they do not prove these deployment assumptions.
+</Callout>
+
+### 4. Real world: run and inspect the decision
+
+These commands work in macOS zsh with `redis-server` and `redis-cli` installed. Keep the same terminal open for all blocks. Run setup, wait for `PONG`, then save the Lua block as `"$lab_dir/limiter.lua"`. The server uses a **Unix socket**, a local connection named by a filesystem path. It opens no network port and writes no database snapshots. Startup runs in the background, so the loop waits until Redis answers before you send requests.
+
+```bash title="Create a disposable Redis lab"
+lab_dir=$(mktemp -d)
+redis-server --port 0 --unixsocket "$lab_dir/redis.sock" \
+  --unixsocketperm 700 --save '' --appendonly no --daemonize yes \
+  --pidfile "$lab_dir/redis.pid" --logfile "$lab_dir/redis.log" \
+  --dir "$lab_dir"
+for attempt in {1..100}; do
+  if redis-cli -s "$lab_dir/redis.sock" PING >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+redis-cli -s "$lab_dir/redis.sock" --raw PING
+```
+
+```text title="Setup output"
+PONG
+```
+
+If setup does not print `PONG`, stop and inspect `"$lab_dir/redis.log"` before continuing.
+
+After saving the Lua file, run this complete trace. `--eval` sends the file to Redis; the comma separates the single key from script arguments. `--raw` prints each returned array element on its own line. The one-minute window leaves ample real time for this synthetic-time demonstration.
+
+```bash title="Admit twice, reject, then release the left boundary"
+redis-cli -s "$lab_dir/redis.sock" --raw --eval "$lab_dir/limiter.lua" rl:demo , 60000 2 a 0
+redis-cli -s "$lab_dir/redis.sock" --raw --eval "$lab_dir/limiter.lua" rl:demo , 60000 2 b 0
+redis-cli -s "$lab_dir/redis.sock" --raw --eval "$lab_dir/limiter.lua" rl:demo , 60000 2 c 59999
+redis-cli -s "$lab_dir/redis.sock" --raw --eval "$lab_dir/limiter.lua" rl:demo , 60000 2 d 60000
+redis-cli -s "$lab_dir/redis.sock" --raw ZRANGE rl:demo 0 -1 WITHSCORES
+```
+
+```text title="Redis 8.10.3 output: four three-line decisions, then member and score"
+1
+1
+0
+1
+0
+0
+0
+0
+1
+1
+1
+0
+d
+60000
+```
+
+<Callout type="deeper" title="Deeper dive: two clocks in the test">
+The fourth script argument changes score calculations only. `PEXPIRE` still follows Redis's real clock. Run the entire trace within a minute. If you pause longer, clean up and repeat setup and the trace. Never mix synthetic timestamps and wall-clock timestamps in one budget.
+</Callout>
+
+Inspect this key's remaining lifetime with the following command. The result is a varying positive number of milliseconds shortly after the final admission. Redis reports `-2` if the key no longer exists and `-1` if it exists without an expiration. The [PTTL documentation](https://redis.io/docs/latest/commands/pttl/) lists these values.
+
+```bash title="Inspect the cleanup deadline"
+redis-cli -s "$lab_dir/redis.sock" --raw PTTL rl:demo
+```
+
+```text title="Observed PTTL output in milliseconds; varies with elapsed time"
+58960
+```
+
+Before cleanup, inspect the representation used by this small log. Run this immediately after the trace, while the key still exists. `OBJECT ENCODING` reports the internal encoding; here `listpack` means a compact sequence. Larger sets can switch representations, and configured thresholds or future versions can change the result. See the [command documentation](https://redis.io/docs/latest/commands/object-encoding/).
+
+```bash title="Inspect the stored representation"
+redis-cli -s "$lab_dir/redis.sock" --raw OBJECT ENCODING rl:demo
+```
+
+```text title="OBJECT ENCODING output, Redis 8.10.3 with default thresholds"
+listpack
+```
+
+Always stop the disposable server and remove the lab directory when finished:
+
+```bash title="Clean up the lab"
+redis-cli -s "$lab_dir/redis.sock" SHUTDOWN NOSAVE
+rm -rf -- "$lab_dir"
+```
+
+Successful cleanup prints nothing.
+
+### 5. Debugging: why does the count stay at one?
+
+This cell models the sorted set's unique-member rule with a dictionary. It intentionally shows the wrong member choice before the fix.
+
+```python run title="Two equal scores still need two members"
+broken: dict[str, int] = {}
+for timestamp in [500, 500]:
+    broken[str(timestamp)] = timestamp
+print("broken count:", len(broken))
+
+fixed: dict[str, int] = {}
+for attempt, timestamp in [("a", 500), ("b", 500)]:
+    fixed[attempt] = timestamp
+print("fixed count:", len(fixed))
+```
+
+```output
+broken count: 1
+fixed count: 2
+```
+
+Debug the real system in this order: reproduce two requests at the same injected time; inspect members and scores with the complete `ZRANGE` command from the lab; compare the number of admitted requests with the number of stored members; trace who generated those member IDs. Fix ID generation, then keep the equal-time test. Adding timestamp precision only makes the collision harder to reproduce.
+
+**Alternative implementations.** The Python deque is the standard-library choice for a local, ordered stream. A list filtered on every call is easier to write but scans the entire history. Redis adds shared ownership and ordered score operations; it also adds network cost and a new dependency.
+
+### 6. Debugging: replay two workers spending one slot
+
+The production symptom is occasional over-admission under load, even though sequential tests pass. Reproduce the dangerous ordering deliberately: both workers read before either writes. This cell simulates that schedule without depending on thread timing. All events are recent, so pruning would change nothing.
+
+```python run title="The check belongs inside the atomic decision"
+limit = 3
+broken = [0, 4_000]
+a_saw = len(broken)
+b_saw = len(broken)
+for seen in [a_saw, b_saw]:
+    if seen < limit:
+        broken.append(9_000)
+print("separate checks:", len(broken))
+
+fixed = [0, 4_000]
+allowed: list[bool] = []
+for worker in ["A", "B"]:
+    # Model the complete operation executing before the next worker enters.
+    fits = len(fixed) < limit
+    if fits:
+        fixed.append(9_000)
+    allowed.append(fits)
+print("serialized decisions:", allowed, len(fixed))
+```
+
+```output
+separate checks: 4
+serialized decisions: [True, False] 3
+```
+
+**Debugging procedure.** Identify the invariant, capture the order of reads and writes, force the conflicting schedule, then move the branch and write into one protected operation. This simulation explains the failure; it is not itself a concurrent implementation. The Lua script was also checked with simultaneous independent Redis clients: with one slot left, exactly one received permission. Keep that integration test alongside the deterministic reproduction.
+
+## Mental model
+
+Keep a notebook of recent **admissions**, and let one clerk erase, count and write before the next clerk touches it. Time passing removes old entries; rejected requests do not create new ones.
+
+This picture simplifies deployment. The real clerk can fail, clocks can change, and an entry can survive even when its reply is lost. Atomic admission is one guarantee, not a promise that the whole export runs exactly once.
+
+## How it works underneath
+
+### Ordered state and bounded work
+
+A lookup for member `b` finds its score. A range query finds the earliest admissions. Larger Redis sorted sets support both with a dictionary and a **skip list**, links that skip over groups of ordered entries. Redis 8.10.3's [sorted-set implementation](https://raw.githubusercontent.com/redis/redis/8.10.3/src/t_zset.c) shows these structures. The lab’s `OBJECT ENCODING` output shows the compact representation used by our small set; encoding choices are implementation details, not part of the rate-limit contract.
+
+Let `N` be stored admissions and `M` the number this decision removes. Big-O notation describes how work grows with those counts. `O(1)` stays constant; `O(M)` grows with removed entries; `O(log N)` grows slowly as the set gets larger. The command documentation gives the costs for [removal](https://redis.io/docs/latest/commands/zremrangebyscore/), [counting](https://redis.io/docs/latest/commands/zcard/) and [insertion](https://redis.io/docs/latest/commands/zadd/).
+
+| Work | Local deque | Redis sorted-set operations |
+|---|---|---|
+| Remove `M` old entries | O(M) | O(log N + M) |
+| Count current entries | O(1) | O(1) with `ZCARD` |
+| Record one admission | O(1) | O(log N) with `ZADD` |
+| Stored admissions per key | O(L) | O(L) |
+
+For the deque, each admitted entry is added once and removed once. Averaged over a long stream, cleanup costs constant work per admitted entry; one request after a pause can still remove the whole log. In Redis, a burst of cleanup also holds the script's execution slot longer. Keep limits bounded and avoid unrelated scans inside the script.
+
+For 100,000 active accounts with limit 100, plan for up to 10 million event members. That is a count, not a byte estimate: member length, Redis encoding and allocator overhead affect memory. Measure representative data before selecting a memory budget.
+
+### Atomic does not mean durable or reversible
+
+Two workers can both see one free slot and both take it. A **pipeline** sends several commands together to save network trips. It does not protect a decision made in application code between reading and writing. A script runs the check and write together, as Redis's [scripting guide](https://redis.io/docs/latest/develop/programmability/eval-intro/) explains.
+
+<Callout type="deeper" title="Deeper dive: transactions and errors">
+Redis's `MULTI/EXEC` commands queue and execute a group of commands. The client cannot read a queued count before choosing the group's later commands. `WATCH`, which detects changes to watched keys, can support a conditional transaction with retries. See the [transaction documentation](https://redis.io/docs/latest/develop/using-commands/transactions/).
+
+Atomic execution prevents other clients from intervening. It does not undo earlier writes when the script fails. Validate settings before changing state and treat script errors as errors. Our duplicate-ID guard runs after pruning, so cleanup may already have happened when it reports the duplicate.
+</Callout>
+
+A worker waits for a reply, then gives up. This is a **timeout**. Redis may already have recorded its admission. Do not start work without an allowed result. Retrying with a new ID may spend another slot. Reusing an ID still in the log raises an error; once pruned, the script forgets it. Reliable retries need a stored decision and a rule preventing the same work from running twice.
+
+If Redis loses recent history during recovery, the next request sees a fresh budget. **Eviction**, removing a key to reclaim memory, has the same effect. Protect limiter history from both; merely rejecting connection errors does not detect a successful reply from an empty replacement store. Multiple independent Redis instances also create multiple allowances unless the design divides one total budget among them.
+
+## Misconceptions
+
+<Callout type="misconception" title="A sliding window resets every minute">
+The left edge moves with every decision. No shared minute boundary grants a fresh allowance. Each admission stops counting when it becomes one full window old.
+</Callout>
+
+<Callout type="misconception" title="The timestamp uniquely identifies my request">
+Several requests can arrive in one clock tick. Put the timestamp in the score and a distinct attempt identifier in the member.
+</Callout>
+
+<Callout type="misconception" title="Redis commands are atomic, so my whole limiter is atomic">
+Another worker can run between separate commands. The check and the write must share the same atomic boundary, as the interleaving diagram demonstrates.
+</Callout>
+
+<Callout type="misconception" title="TTL makes every member expire after a window">
+TTL removes the whole key. It does not age individual members out of a busy key. Prune by score before counting, even when the key has a TTL.
+</Callout>
+
+<Callout type="misconception" title="An exact limiter smooths all bursts">
+An empty log permits the whole allowance at once. Exactness describes counting; it does not impose spacing or limit the duration of admitted work.
+</Callout>
+
+<Callout type="still-confused" title="Use an expiration ledger">
+Write an expiration time beside each admission: 0 expires at 10, 4 at 14 and 9 at 19. At time 10, cross out every row whose expiration is at or before 10. Two rows remain, so one new row fits. Give that new row expiration 20. This is the same rule expressed as deadlines instead of a moving window.
+</Callout>
+
+## In practice
+
+Choose keys from authenticated identity and a bounded operation name. A caller-controlled identity or arbitrary URL can create unlimited budgets. An IP address can group unrelated users behind one network and can change for one user. Use account IDs for account quotas, and select any additional abuse controls separately.
+
+Generate a fresh random attempt ID inside trusted application code, for example with Python's `uuid.uuid4()`. Random IDs make collisions extremely unlikely; the script also rejects any duplicate still recorded. Never let a caller choose Redis keys, limits, timestamps or script bodies. Omit the test-time argument in production and restrict Redis access to the application.
+
+An HTTP service can return **429 Too Many Requests** when it knows the budget is exhausted. [RFC 6585 section 4](https://www.rfc-editor.org/rfc/rfc6585.html#section-4) defines that status. The `Retry-After` response field suggests how long to wait. Its numeric form uses whole seconds, as [RFC 9110 section 10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) specifies. Round milliseconds upward to avoid suggesting too short a wait. A Redis failure is a service error, not proof of an exhausted budget.
+
+```python run title="Convert a waiting estimate into response fields"
+def rejection(retry_ms: int) -> tuple[int, dict[str, str]]:
+    if retry_ms <= 0:
+        raise ValueError("rejection needs a positive delay")
+    seconds = (retry_ms + 999) // 1000
+    return 429, {"Retry-After": str(seconds)}
+
+print(rejection(1))
+print(rejection(1_001))
+```
+
+```output
+(429, {'Retry-After': '1'})
+(429, {'Retry-After': '2'})
+```
+
+**Execution flow.** Ceiling division prevents a positive wait from becoming zero seconds. A client should wait, then ask again; the delay does not reserve capacity.
+
+Define outage behavior explicitly. **Fail open** means continuing when the limiter is unavailable; it favors availability and can overload exports. **Fail closed** means refusing work without a decision; it protects capacity but can turn a Redis outage into an application outage. A small local emergency allowance is a third policy, whose total grows with the number of workers.
+
+For a strict fail-closed recovery, stop all admission writers, restore one authoritative store, and keep admissions blocked for a full window measured from the last possible pre-recovery admission using a trusted elapsed-time source. Only then can an empty history be safe. This requires coordination outside the script; a missing key alone cannot distinguish a new account from lost history.
+
+Observe allowed counts, denied counts, Redis failures, decision latency and stored-key growth separately. A surge in denials can mean legitimate demand; a surge in errors means the limiter cannot reliably decide. Test equal-time bursts, the exact left boundary, separate identities, expiration after inactivity and concurrent clients. Avoid logging sensitive account data merely to diagnose a rate limit.
+
+Use a local limiter when one process owns the entire workload and losing its history on restart is acceptable. Use a shared limiter when workers must enforce one allowance. Do not add a per-event Redis log for a tiny private script, or assume a rate limiter by itself prevents every form of abuse.
+
+## Design perspective
+
+Storing three timestamps is cheap. Storing a million per account might be too expensive. A **sliding counter** saves space by combining counts from adjacent fixed buckets to estimate recent admissions. It gives up the exact event history. A **token bucket** stores a balance of permissions, refills it at a steady rate up to a capacity, and spends it on requests. Choose the behavior your service needs before choosing the smaller data structure.
+
+| Policy | State per identity | Behavior to accept |
+|---|---|---|
+| Fixed window | O(1) counter | Up to twice the allowance around a boundary |
+| Exact sliding log | O(L) admitted events | Exact trailing count; an immediate burst of L is possible |
+| Approximate sliding counter | O(1) counters | Estimate can differ from actual recent admissions |
+| Token bucket | O(1) balance and time | Explicit burst allowance plus sustained refill rate |
+
+<Figure caption="Choose the promise before choosing the storage" alt="A decision flow chooses an exact sliding log for exact trailing counts, a token bucket for burst-and-refill behavior, and counters when approximation or fixed boundaries are acceptable.">
+```mermaid alt="Ask whether an exact trailing count is required, then whether burst-and-refill behavior is required, otherwise consider simple counters."
+flowchart TB
+  Q{"Exact trailing count?"} -->|yes| L["Sliding log"]
+  Q -->|no| B{"Burst plus refill?"}
+  B -->|yes| T["Token bucket"]
+  B -->|no| C["Fixed or approximate counter"]
+```
+<Fragment slot="guide">
+**Components:** two policy questions and three choices. **How information moves:** follow the yes/no edges downward. **What each step means:** exact trailing counts select a log; burst-and-refill behavior selects a token bucket; simpler requirements permit counters. **Why it is drawn this way:** the promise comes before the storage cost. **Simplification:** multiple simultaneous quotas need another design. The sliding-log leaf leads to this lesson’s [code laboratory](#code-laboratory); the other leaves lead to [rate-limiter algorithms](/learn/8-distributed/building-blocks-services/rate-limiter-algorithms/), which compares allowance policies.
+</Fragment>
+</Figure>
+
+For the export service, the exact log makes “at most three admissions in any ten seconds” easy to explain and test. Every export waits for a Redis decision. Many callers using one account still share one key, even if other accounts use other servers. If a limit grows to millions of events, reconsider the policy before storing millions of members per account.
+
+<Callout type="design" title="The design-review question">
+Which identity spends which allowance, what event consumes a slot, and what can cause us to forget that event before its window ends?
+</Callout>
+
+## Exercises
+
+Start with the boundary trace, then implement the model before diagnosing the two failure cases. Finish by writing an outage policy that a teammate could implement without guessing.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+A sliding log stores events; a sliding counter stores an estimate. Admission is permission to start work. Atomicity prevents other clients from observing and modifying an intermediate decision. TTL controls key lifetime, while the score cutoff controls which admissions count.
+
+| Redis operation | Role in this limiter |
+|---|---|
+| `TIME` | Read one shared clock inside the script |
+| `ZREMRANGEBYSCORE key -inf cutoff` | Remove admissions at or before the left edge |
+| `ZCARD key` | Count retained admissions |
+| `ZRANGE key 0 0 WITHSCORES` | Read the oldest retained admission |
+| `ZADD key now attempt` | Record one new unique admission |
+| `PEXPIRE key window` | Set cleanup after the latest admission becomes irrelevant |
+| `PTTL key` | Inspect milliseconds until whole-key expiry |
+
+Keep time units consistent. Never use a rejected request to extend the event log. Never mistake an allowed result for proof that downstream work completed. If the policy changes, review what old events the new policy would need before deleting or resetting anything.
+
+For an interview, explain why the timestamp belongs in the score, reproduce the two-worker race, and derive the waiting estimate from the oldest admission. For a code review, ask whether adding a worker changes the allowance and whether a timeout can start work twice. These connect a familiar sorted set to ownership of shared state.
+
+<KeyPoints />
+
+## Go deeper
+
+The reference URLs and cited sections were checked on 2026-12-16. Redis’s `/latest/` pages can change; the command examples here were executed on the named version. The references describe the underlying commands and response semantics. The notebook analogy, traces, implementation and exercises are original examples. Linked Redis documentation remains online; the lesson and its Python examples require no external documentation to understand the algorithm.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Trace the admissions at 0, 4, 9 and 10 seconds and justify the exact left-boundary rule.
+- Implement the atomic prune-count-admit operation and demonstrate that equal timestamps do not merge requests.
+- Specify identity, clock, memory cost and failure behavior for a budget shared across workers.
+</Checkpoint>
+
+<MasteryChecklist />

@@ -1,0 +1,762 @@
+---
+id: s4/mongodb/transactions-and-limits
+code: "4.26.11"
+title: Multi-document transactions and their limits
+description: "Protect a stock reservation across two MongoDB documents, diagnose failed transactions, and choose a smaller atomic boundary when possible."
+stage: 4
+module: mongodb
+slug: transactions-and-limits
+order: 11
+origin: roadmap
+awareness: false
+status: complete
+version: "1.1.0"
+updated: 2026-12-16
+syllabusItems: [S4-M05-I008]
+prerequisites: [s4/mongodb/special-indexes, s4/mongodb/embedding-vs-referencing, s4/mongodb/pymongo-and-motor]
+related: [s4/mongodb/embedding-vs-referencing, s4/mongodb/pymongo-and-motor, s4/mongodb/indexes]
+usedLater: [s4/mongodb/replica-sets, s4/mongodb/sharding]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [mongodb, transactions, atomicity, snapshot, retries, limits]
+objectives:
+  - Distinguish single-document atomicity from a multi-document transaction.
+  - Implement a conditional stock decrement and reservation insert using one session.
+  - Explain why callback retries differ from commit retries and request replays.
+  - Diagnose missing session arguments, zero-match updates, and resource limits.
+  - Choose embedding, a short transaction, or a staged workflow for a business rule.
+mastery:
+  recognize:
+    - Identify which writes must succeed or fail together in a reservation workflow.
+  explain:
+    - Trace commit, abort, and unknown commit outcomes without equating a timeout with rollback.
+  implement:
+    - Pass one session to every participating operation and check matched_count before inserting a reservation.
+  debug:
+    - Inject a failure after the decrement and verify that neither document changes.
+  design:
+    - Select an atomic boundary and keep external side effects outside a retried callback.
+  evaluate:
+    - Explain why a large import or a human approval process is unsuitable for one transaction.
+references:
+  - title: Transactions
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/core/transactions/
+    section: Transactions and Atomicity; Transactions and Read Concern; Transactions and Write Concern
+    version: MongoDB 8.0 manual
+    why: Defines the transaction boundary and the effect of read and write settings.
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: Production Considerations
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/core/transactions-production-consideration/
+    section: Availability; Runtime Limit; Oplog Size Limit; WiredTiger Cache; Acquiring Locks
+    version: MongoDB 8.0 manual
+    why: Explains deployment requirements, configurable lifetime, memory pressure, and lock waits.
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "client_session — Logical sessions for sequential operations"
+    author: MongoDB, Inc.
+    type: docs
+    url: https://pymongo.readthedocs.io/en/4.15.3/api/pymongo/client_session.html#pymongo.client_session.ClientSession.with_transaction
+    section: Transactions; ClientSession.with_transaction
+    version: PyMongo 4.15.3
+    license: Apache-2.0
+    why: Specifies callback retries, commit retries, session ownership, and exception handling.
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: Atomicity and Transactions
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/core/write-operations-atomicity/
+    section: Use Cases; Details
+    version: MongoDB 8.0 manual
+    why: Shows why conditions belong in the update filter and why several writes need a larger boundary.
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: MongoDB Limits and Thresholds
+    author: MongoDB, Inc.
+    type: docs
+    url: https://www.mongodb.com/docs/v8.0/reference/limits/
+    section: BSON Documents; Multi-document Transactions
+    version: MongoDB 8.0 manual
+    why: Distinguishes the document size limit from transaction resource constraints.
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+A shop subtracts two mugs from inventory, then crashes before saving the customer's reservation. Stock has disappeared without an order to explain it. Reversing the two writes merely changes the failure: the shop can promise mugs it never reserved.
+
+## Where it fits
+
+[Special indexes](/learn/4-databases/mongodb/special-indexes/) help find documents. They do not make separate writes succeed together. This lesson builds on [embedding versus referencing](/learn/4-databases/mongodb/embedding-vs-referencing/) and [PyMongo](/learn/4-databases/mongodb/pymongo-and-motor/), MongoDB's Python **driver**: the library that lets Python communicate with the server.
+
+A **replica set** is a group of MongoDB servers maintaining copies of the same data. The [next lesson](/learn/4-databases/mongodb/replica-sets/) explains how those copies stay in step. **Sharding** distributes data across groups of servers called shards. The [sharding lesson](/learn/4-databases/mongodb/sharding/) explains why placement changes transaction cost.
+
+<Figure caption="From document design to transaction placement" alt="Embedding and PyMongo lead to transaction boundaries, which lead to replica sets and sharding.">
+
+```mermaid alt="Learning path from document modeling and driver calls through transactions to replication and sharding."
+flowchart TB
+    A["Embedding + PyMongo"] --> B["Transaction boundaries"]
+    B --> C["Replica sets"]
+    C --> D["Sharding"]
+```
+
+<Fragment slot="guide">
+**Components:** boxes are lesson topics. **How information moves:** follow arrows downward. **What each step means:** model the data, group its changes, then study deployment. **Why it is drawn this way:** placement affects cost after the business boundary is clear.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+Imagine a clerk with an inventory sheet and a reservation sheet. The clerk must cross out two available mugs and write one reservation for two mugs. The rule is: each accepted reservation accounts for exactly its stock reduction.
+
+A **transaction** groups database operations under one success-or-failure decision. **Commit** accepts the group's changes; **abort** discards them. Picture the clerk preparing both changes on a private work sheet before accepting the pair. This analogy describes the result, not MongoDB's physical storage layout.
+
+First see the failure without a transaction. This Python model uses two integers in place of two database documents. The interruption is deliberate.
+
+```python run title="A failure between writes"
+available = 3
+reserved = 0
+available -= 2
+# The process stops before recording the reservation.
+print(available, reserved)
+print("accounted for:", available + reserved)
+```
+
+```output
+1 0
+accounted for: 1
+```
+
+We started with three mugs but can account for only one. Merely catching an exception cannot reconstruct the missing database change. The transaction's purpose is to prevent this partial outcome.
+
+## Core explanation
+
+### Choose the boundary before the API
+
+Suppose one document holds both `available` and `reserved`. One update can subtract two from the first field and add two to the second. MongoDB applies both changes or neither. That all-or-nothing property is **atomicity**. It already applies to each single-document write. [Single-document atomicity](https://www.mongodb.com/docs/v8.0/core/write-operations-atomicity/).
+
+A **filter** selects the document an update may change. Our filter requires both the mug's identifier and enough available stock. This is a **guarded update**: it changes stock only when the condition holds. MongoDB checks the filter when applying the update. An earlier read can become stale, meaning another buyer has changed the stock since we read it.
+
+In our shop, with no restocks, shipments, or cancellations, available units plus reserved units must still equal three. Such a rule is an **invariant**: it must hold after every accepted operation. We store inventory and reservations in separate documents, so we need a transaction around both writes. A loop or `update_many()` alone does not make all its changes atomic. [Multi-document writes](https://www.mongodb.com/docs/v8.0/core/write-operations-atomicity/#details).
+
+A **collection** groups documents, such as all inventory items. One transaction can span collections and databases in the same MongoDB deployment. It cannot cover a separate cluster, payment provider, or email service. Transactions require a replica set or supported sharded cluster. A standalone server cannot run this lab.
+
+### Five steps that belong together
+
+A **session** identifies a sequence of operations to the driver and server. Creating one does not start a transaction. Each operation must receive the session explicitly to join its transaction.
+
+1. Validate the request before starting database work: quantity must be positive.
+2. Start a session and give its transaction helper a **callback**, a function the helper calls.
+3. Pass `session=session` to every participating read and write.
+4. Check `matched_count`, the number of documents that met the update filter. Zero is a normal result. Raise an application exception when zero means the reservation failed.
+5. Let the helper commit on success or abort when the callback raises.
+
+The application validates inputs, passes the session, and checks results; `with_transaction()` manages starting, committing, aborting, and supported retries. Let database exceptions escape the callback so the helper can respond. Run operations sequentially: a session cannot be shared by concurrent threads or callbacks. Use the client that created it. [PyMongo sessions](https://pymongo.readthedocs.io/en/4.15.3/api/pymongo/client_session.html).
+
+| Intent | Wrong way | Right way |
+|---|---|---|
+| Prevent negative stock | Read stock, then decrement unconditionally | Filter on `available >= quantity` and decrement together |
+| Include the reservation | Omit its `session` argument | Pass the same session to the insert |
+| Reject unavailable stock | Ignore a zero-match result | Raise before accepting the reservation |
+| Recover from failure | Catch every exception and return success | Let the helper see the failure |
+
+### Guarantees have settings
+
+Imagine reading inventory twice while another buyer is checking out. A **snapshot** gives the transaction a view from one point in time. The transaction also sees its own changes. **Read concern** chooses the guarantees for what reads can see; this lab selects `snapshot`.
+
+**Write concern** chooses which server acknowledgments are needed before reporting success. An acknowledgment is a server's confirmation of a write. The lab uses `majority` at commit: the required majority must acknowledge. Pairing this with `snapshot` provides the documented view of majority-committed data. Set both concerns on the transaction helper. [Snapshot read concern](https://www.mongodb.com/docs/v8.0/reference/read-concern-snapshot/).
+
+**Read preference** chooses which replica-set member handles reads. Transactions containing reads must use `PRIMARY`, the member that accepts writes. [Transaction read preference](https://www.mongodb.com/docs/v8.0/core/transactions/#transactions-and-read-preference).
+
+The name **ACID** groups four properties. Atomicity prevents partial changes. **Consistency** means preserving rules such as our stock equation; the application must express those rules. **Isolation** controls how concurrent operations interact. **Durability** concerns retaining committed changes under the chosen persistence and acknowledgment settings.
+
+## Diagrams and flows
+
+### Two documents, one business rule
+
+The field `sku` means **stock-keeping unit**, an identifier for the item being reserved.
+
+<Figure caption="One inventory item can have many reservations" alt="An inventory document has an identifier and available count. Reservation documents have an identifier, SKU, and quantity, and refer to one inventory item.">
+
+```mermaid alt="Inventory has zero or more reservations; each reservation refers to one inventory item."
+erDiagram
+    INVENTORY ||--o{ RESERVATION : "is reserved by"
+    INVENTORY {
+        string _id
+        int available
+    }
+    RESERVATION {
+        string _id
+        string sku
+        int quantity
+    }
+```
+
+<Fragment slot="guide">
+**Components:** boxes list document fields; the crow's foot means many reservations. **How information moves:** `sku` refers to inventory `_id`. **What each step means:** debit inventory and insert its reservation together. **Why it is drawn this way:** one business rule crosses two collections. **Simplification:** MongoDB does not enforce the relationship automatically.
+</Fragment>
+</Figure>
+
+### Interleaving two buyers
+
+Buyer 2 reads one remaining mug. Buyer 1 then buys it before Buyer 2 writes. This overlap is **interleaving**. Buyer 2's old snapshot now clashes with a newer write to the same document. MongoDB reports a **write conflict**, aborting that attempt. The helper retries the transaction and checks stock again.
+
+<Figure caption="A stock conflict restarts the whole transaction" alt="T2 reads one available mug. T1 decrements it, inserts a reservation, and commits. T2 attempts a conflicting update, aborts, and retries with zero stock.">
+
+```mermaid alt="Six states: Buyer 2 reads one mug; Buyer 1 commits zero stock and one reservation; Buyer 2 conflicts, retries, finds zero stock, and rejects."
+flowchart TB
+    A["T2 reads: stock 1, reservations 0"] --> B["T1 commits: stock 0, reservations 1"]
+    B --> C["T2 writes: old snapshot conflicts"]
+    C --> D["Abort T2 attempt; retry callback"]
+    D --> E["New guard: matched_count = 0"]
+    E --> F["Reject T2: stock 0, reservations 1"]
+```
+
+<Fragment slot="guide">
+**Components:** T1 and T2 are transaction attempts for different buyers. **How information moves:** time runs downward. **What each step means:** T1 wins; T2's old view fails, then its fresh guard rejects. **Why it is drawn this way:** distinguish a write conflict from a normal zero match. **Simplification:** this is one possible ordering, not a promise that every race reports a conflict.
+</Fragment>
+</Figure>
+
+## Code laboratory
+
+All Python examples were run on **CPython 3.13.1** and the four browser cells were also checked on **Pyodide (CPython 3.14.2)**. The database lab uses **MongoDB 8.0.17** and **PyMongo 4.15.3**, with a temporary single-node replica set. This checks transaction behavior; it does not test survival after losing a server. Budget 35 minutes with the tools installed; first-time server installation takes extra time.
+
+The typed examples and exercise solutions pass **mypy 2.4.1** with `--strict`.
+
+### 1. Minimal: construct a guarded update
+
+`$gte` means greater than or equal; `$inc` adds the supplied amount. A negative amount subtracts. This cell constructs the real request without connecting to a server.
+
+```python run title="Build the stock condition"
+def debit_request(sku: str, quantity: int) -> tuple[dict[str, object], dict[str, object]]:
+    if quantity <= 0:
+        raise ValueError("quantity must be positive")
+    return (
+        {"_id": sku, "available": {"$gte": quantity}},
+        {"$inc": {"available": -quantity}},
+    )
+
+condition, update = debit_request("mug", 2)
+print(condition)
+print(update)
+```
+
+```output
+{'_id': 'mug', 'available': {'$gte': 2}}
+{'$inc': {'available': -2}}
+```
+
+**Execution flow.** Validate first, then build the condition and change as one request. A negative requested quantity would otherwise increase stock.
+
+### 2. Intermediate: inspect the commit boundary
+
+This small model prepares two values and publishes them together. It demonstrates abort behavior only. It has no database, durability, or concurrent clients.
+
+```python run title="Publish both changes or neither"
+def reserve_model(state: tuple[int, int], quantity: int, fail: bool) -> tuple[int, int]:
+    available, reserved = state
+    if quantity <= 0 or available < quantity:
+        raise ValueError("invalid reservation")
+    staged = (available - quantity, reserved + quantity)
+    if fail:
+        raise RuntimeError("interrupted")
+    return staged
+
+state = (3, 0)
+try:
+    state = reserve_model(state, 2, fail=True)
+except RuntimeError:
+    print("aborted", *state)
+state = reserve_model(state, 2, fail=False)
+print("committed", *state)
+```
+
+```output
+aborted 3 0
+committed 1 2
+```
+
+**Common mistake.** Mutating the published state before the decision defeats this model's boundary. In MongoDB, omitting a session argument similarly leaves that operation outside the transaction.
+
+### 3. Advanced: retries do not unsend email
+
+A **side effect** is an observable action beyond a function's returned value. The list below represents emails already sent. We deliberately simulate one aborted attempt followed by success.
+
+```python run title="An unsafe side effect in a retried callback"
+sent_emails: list[str] = []
+committed_receipts: set[str] = set()
+for attempt in (1, 2):
+    staged_receipts = {"order-1"}
+    sent_emails.append("reservation accepted")
+    if attempt == 1:
+        continue  # Simulate abort: discard only the database work.
+    committed_receipts.update(staged_receipts)
+print("receipts:", len(committed_receipts))
+print("emails:", len(sent_emails))
+```
+
+```output
+receipts: 1
+emails: 2
+```
+
+**Execution flow.** Both attempts send an email; only one publishes a receipt. A real retry is driver-controlled, unlike this fixed loop. Keep external effects out of the callback.
+
+### 4. Real world: reserve, abort, replay, and reject
+
+The complete program below is also supplied as `transaction_lab.py` beside the lesson. It creates a unique disposable database and removes that database in `finally`. Use a disposable MongoDB 8.0 replica set; a self-contained local setup follows the program. Runtime validation rejects booleans, fractions, and nonpositive quantities; Python annotations alone do not validate incoming requests.
+
+Sending `order-1` twice should reserve two mugs, not four. A request with the same effect when repeated is **idempotent**. The caller keeps one `request_id`, and the saved reservation records success. A **replay** repeats that request later. Reusing its ID with different inputs is an error. The lab uses unsharded collections, whose unique `_id` index rejects duplicate reservation IDs.
+
+```python title="transaction_lab.py — requires a replica set"
+"""Reservation lab for MongoDB 8.0 replica sets and PyMongo 4.15.3.
+
+Uses and removes a uniquely named disposable database. Never targets an existing
+application database. Set MONGODB_URI to a disposable replica set before running.
+"""
+
+import os
+from typing import Any
+from uuid import uuid4
+
+from pymongo import MongoClient, ReadPreference
+from pymongo.client_session import ClientSession
+from pymongo.database import Database
+from pymongo.read_concern import ReadConcern
+from pymongo.write_concern import WriteConcern
+
+
+class OutOfStock(Exception):
+    pass
+
+
+class InjectedFailure(Exception):
+    pass
+
+
+def reserve(
+    db: Database[dict[str, Any]],
+    request_id: str,
+    sku: str,
+    quantity: int,
+    *,
+    fail_after_debit: bool = False,
+) -> str:
+    if type(quantity) is not int or quantity <= 0:
+        raise ValueError("quantity must be a positive integer")
+
+    def work(session: ClientSession) -> str:
+        previous = db.reservations.find_one({"_id": request_id}, session=session)
+        if previous is not None:
+            if (previous["sku"], previous["quantity"]) != (sku, quantity):
+                raise ValueError("request ID reused with different input")
+            return request_id
+        changed = db.inventory.update_one(
+            {"_id": sku, "available": {"$gte": quantity}},
+            {"$inc": {"available": -quantity}},
+            session=session,
+        )
+        if changed.matched_count != 1:
+            raise OutOfStock(sku)
+        if fail_after_debit:
+            raise InjectedFailure("after debit")
+        db.reservations.insert_one(
+            {"_id": request_id, "sku": sku, "quantity": quantity},
+            session=session,
+        )
+        return request_id
+
+    with db.client.start_session() as session:
+        return session.with_transaction(
+            work,
+            read_concern=ReadConcern("snapshot"),
+            write_concern=WriteConcern("majority"),
+            read_preference=ReadPreference.PRIMARY,
+        )
+
+
+def main() -> None:
+    uri = os.environ.get("MONGODB_URI", "mongodb://localhost:27017/?replicaSet=rs0")
+    with MongoClient[dict[str, Any]](uri, serverSelectionTimeoutMS=3000) as client:
+        info = client.server_info()
+        if info["versionArray"][:2] != [8, 0]:
+            raise RuntimeError("This lab targets MongoDB 8.0.x")
+        if "setName" not in client.admin.command("hello"):
+            raise RuntimeError("Use a disposable replica set for this lab")
+        db = client.get_database(
+            "sea_txn_lab_" + uuid4().hex,
+            write_concern=WriteConcern("majority"),
+            read_concern=ReadConcern("majority"),
+        )
+        try:
+            db.create_collection("inventory")
+            db.create_collection("reservations")
+            db.inventory.insert_one({"_id": "mug", "available": 3})
+
+            def state(label: str, available: int, count: int) -> None:
+                item = db.inventory.find_one({"_id": "mug"})
+                assert item is not None
+                actual = (item["available"], db.reservations.count_documents({}))
+                assert actual == (available, count), (label, actual)
+                reserved = sum(row["quantity"] for row in db.reservations.find({}))
+                assert item["available"] + reserved == 3, "stock invariant broken"
+                print(label, *actual)
+
+            try:
+                reserve(db, "invalid", "mug", 0)
+            except ValueError:
+                state("invalid", 3, 0)
+            else:
+                raise AssertionError("nonpositive quantity must be rejected")
+
+            try:
+                reserve(db, "failed", "mug", 2, fail_after_debit=True)
+            except InjectedFailure:
+                state("aborted", 3, 0)
+            else:
+                raise AssertionError("injected failure must escape the callback")
+
+            result = reserve(db, "order-1", "mug", 2)
+            assert result == "order-1"
+            state("committed", 1, 1)
+            assert db.reservations.find_one({"_id": "order-1"}) == {
+                "_id": "order-1", "sku": "mug", "quantity": 2,
+            }
+            result = reserve(db, "order-1", "mug", 2)
+            assert result == "order-1"
+            state("replayed", 1, 1)
+            try:
+                reserve(db, "order-1", "mug", 1)
+            except ValueError as error:
+                assert str(error) == "request ID reused with different input"
+                state("mismatched", 1, 1)
+            else:
+                raise AssertionError("changed request input must be rejected")
+
+            try:
+                reserve(db, "order-2", "mug", 2)
+            except OutOfStock:
+                state("rejected", 1, 1)
+            else:
+                raise AssertionError("insufficient stock must be rejected")
+        finally:
+            client.drop_database(db.name)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+**Execution flow.** Invalid quantity is rejected before a session opens. The injected exception tests **rollback**, discarding the changes after the decrement. Next a reservation commits. Replaying its ID skips another debit; changing its quantity fails. Insufficient stock raises before insertion. Assertions check both collections, the stock equation, and every expected exception.
+
+The models counted reserved **units**; this script prints the number of reservation **documents**. A reservation for two mugs is one document.
+
+With PyMongo 4.15.3 installed and `MONGODB_URI` set to a disposable replica set, run this from the repository root. Without that variable the script expects `rs0` at localhost port 27017.
+
+```bash
+python3 content/stages/4-databases/mongodb/transactions-and-limits/transaction_lab.py
+```
+
+```output
+invalid 3 0
+aborted 3 0
+committed 1 1
+replayed 1 1
+mismatched 1 1
+rejected 1 1
+```
+
+<details>
+<summary>Start a disposable local replica set</summary>
+
+Prerequisites: Python 3.13, `pip`, and MongoDB 8.0's `mongod` executable on your `PATH`. Use the [official installation instructions](https://www.mongodb.com/docs/v8.0/installation/) for your operating system. On macOS or Linux, paste this whole block from the repository root. It installs the driver into temporary storage, binds only to localhost, initializes one member, runs the lab, and cleans up on exit. Port 27189 must be free. This unauthenticated server is only for local practice.
+
+```bash
+(
+set -eu
+txn_dir=$(mktemp -d "${TMPDIR:-/tmp}/mongodb-transactions.XXXXXX")
+txn_pid=''
+cleanup() {
+    if [ -n "$txn_pid" ]; then
+        kill "$txn_pid" 2>/dev/null || true
+        wait "$txn_pid" 2>/dev/null || true
+    fi
+    rm -rf "$txn_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="$txn_dir"
+export PYTHONDONTWRITEBYTECODE=1
+python3 -m pip install --quiet --no-cache-dir --no-compile \
+    --target "$txn_dir/python" 'pymongo==4.15.3'
+export PYTHONPATH="$txn_dir/python"
+mkdir "$txn_dir/data"
+mongod --dbpath "$txn_dir/data" --replSet rs0 \
+    --bind_ip 127.0.0.1 --port 27189 --nounixsocket \
+    --wiredTigerCacheSizeGB 0.25 --oplogSize 32 \
+    --logpath "$txn_dir/mongod.log" >"$txn_dir/startup.log" 2>&1 &
+txn_pid=$!
+export TXN_LAB_PID="$txn_pid"
+export MONGODB_URI='mongodb://127.0.0.1:27189/?replicaSet=rs0'
+python3 - <<'PY'
+import os
+from typing import Any
+from pymongo import MongoClient
+
+with MongoClient[dict[str, Any]](
+    "mongodb://127.0.0.1:27189/?directConnection=true", serverSelectionTimeoutMS=15000,
+) as client:
+    if client.admin.command("serverStatus")["pid"] != int(os.environ["TXN_LAB_PID"]):
+        raise RuntimeError("Port 27189 belongs to another server; stop this lab")
+    client.admin.command("replSetInitiate", {
+        "_id": "rs0", "members": [{"_id": 0, "host": "127.0.0.1:27189"}],
+    })
+with MongoClient[dict[str, Any]](
+    os.environ["MONGODB_URI"], serverSelectionTimeoutMS=15000,
+) as client:
+    client.admin.command("ping")
+PY
+python3 content/stages/4-databases/mongodb/transactions-and-limits/transaction_lab.py
+)
+```
+
+`--replSet` enables replica-set mode; `replSetInitiate` configures its member. The cache and oplog options reduce this lab's footprint, but do not cap total RAM or disk usage. [Server options](https://www.mongodb.com/docs/v8.0/reference/program/mongod/), [initialization command](https://www.mongodb.com/docs/v8.0/reference/command/replSetInitiate/).
+
+</details>
+
+### Debugging demonstration: a debit survives an abort
+
+If the injected failure leaves stock reduced, debug the boundary before adding retries:
+
+1. Reproduce in the disposable lab using `fail_after_debit=True`. To inject the bug, remove only `session=session` from the inventory update in `reserve()`.
+2. Compare both collections after the helper exits. Stock must stay at three, with no reservation.
+3. Inspect the decrement and insert for the same `session=session` argument. Check reads too.
+4. Check that the failure escapes the callback; catching it and returning permits a commit.
+5. Restore the session or exception propagation and rerun the failure case, then the success case.
+
+With that omission, the assertion reports `('aborted', (1, 0))`: the debit ran outside the transaction. Restoring it produces `aborted 3 0`. If a failure instead leaves a reservation without a debit, inspect the insert's session. Reuse this procedure: inject failure between writes, inspect both sides, trace session membership, then verify exception propagation.
+
+The exercises test session forwarding with a recording object. Those tests detect a missing argument; only the real-server failure test verifies MongoDB rollback.
+
+**Alternative implementations.** Keeping a reservation inside its inventory document is **embedding**. If the combined data has bounded size, one guarded update may suffice. The lower-level `start_transaction()` API offers manual control, but you must then implement transaction and commit retry handling yourself.
+
+## Mental model
+
+> Choose the smallest database boundary that contains the entire business rule, and assume its callback may run again.
+
+The work-sheet picture simplifies storage and replication. It does not make an email transactional, guarantee an immediate answer after a network failure, or ensure that separate later reads share one snapshot.
+
+## How it works underneath
+
+Suppose Buyer 2 read one mug before Buyer 1 bought it. MongoDB can keep the older document version available for Buyer 2's snapshot. Its **storage engine**, the part that manages stored data, tracks these versions. Reading the old version does not grant permission to overwrite Buyer 1's newer change. Competing writes can force an abort, as the timeline showed.
+
+At the protocol level, the driver attaches a logical session identifier and transaction number to commands. The first participating operation starts the server transaction; creating a Python session alone sends no transaction writes. Later commands must carry that same context. A snapshot can retain old versions while writes accumulate, explaining why a transaction with few network calls can still consume cache and expire.
+
+An **error label** is metadata the driver uses to choose recovery behavior. The label tells the helper what to repeat:
+
+| Situation | Meaning | Recovery |
+|---|---|---|
+| `TransientTransactionError` | This attempt cannot complete normally | Retry the whole transaction using a fresh attempt |
+| `UnknownTransactionCommitResult` | The client cannot determine whether commit succeeded | Retry commit for that transaction |
+| Application rejection, such as out of stock | The business condition failed | Report rejection; repeating immediately cannot create stock |
+
+The PyMongo helper handles the labeled cases above within its retry limits; a commit `MaxTimeMSExpired` error is not retried by this helper. A lost commit reply does not prove rollback. A customer clicking checkout again later starts a new application request. That is why the lab stores a stable request ID. [Retry semantics](https://pymongo.readthedocs.io/en/4.15.3/api/pymongo/client_session.html).
+
+<Callout type="deeper" title="Two different clocks">
+MongoDB's default transaction lifetime is 60 seconds per attempt. PyMongo 4.15.3's helper stops retrying after 120 seconds have elapsed. These are different limits. Neither means that a missing reply proves rollback. The helper's retry window is also not a hard deadline that interrupts arbitrary Python code inside the callback.
+</Callout>
+
+<Callout type="deeper" title="A snapshot is not a rule checker">
+Suppose two doctors occupy separate documents and at least one must remain on call. Both transactions read that two doctors are available, then each updates only its own doctor to off duty. Separate writes need not conflict. The application must represent the shared rule in a shared guarded document or use another coordination mechanism. This example illustrates **write skew**: individually valid decisions combine into an invalid result.
+</Callout>
+
+## Misconceptions
+
+Two size terms appear below. **BSON** is MongoDB's binary document representation. **MiB** means mebibyte, or 1,048,576 bytes.
+
+<Callout type="misconception" title="MongoDB cannot transact across documents">
+It can. The useful question is whether your invariant requires it, and whether the deployment supports it.
+</Callout>
+
+<Callout type="misconception" title="One `update_many` call is one transaction">
+Each document update is atomic; the entire set needs an explicit transaction if partial progress is unacceptable.
+</Callout>
+
+<Callout type="misconception" title="Starting a session includes all my client operations">
+Only operations passed that session participate in its transaction. The Python indentation does not enroll them.
+</Callout>
+
+<Callout type="misconception" title="A timeout means nothing was committed">
+The reply may be lost after commit. Preserve the request ID and reconcile the outcome instead of blindly submitting a new debit.
+</Callout>
+
+<Callout type="misconception" title="Every transaction has a 16 MiB total limit">
+The document limit is 16 MiB. Modern transactions can use multiple operation-log entries; this does not remove memory and lifetime constraints.
+</Callout>
+
+<Callout type="still-confused" title="Check the accounting equation">
+Ignore the API names and write `available + reserved units = 3`. The failed two-write example gives `1 + 0`, which breaks the rule. A committed two-mug reservation gives `1 + 2`; an abort leaves `3 + 0`. Now circle every database change needed to move between valid states: that circle is your proposed transaction boundary.
+</Callout>
+
+## In practice
+
+### Limits that change the design
+
+A **lock** controls access to a shared database resource. The **cache** is memory the storage engine uses while working with data. Large or long transactions hold resources longer and leave less room for other work.
+
+| Limit or restriction | Design consequence |
+|---|---|
+| Default transaction lifetime is 60 seconds; expiry is cleaned up periodically | Keep work short; do not treat the timeout as a scheduling target |
+| Default wait for required locks is 5 milliseconds | Competing work can cause an abort; investigate repeated conflicts |
+| Large transactions consume storage-engine cache | Reduce the work when `TransactionTooLargeForCache` reports that it cannot fit |
+| Each BSON document is limited to 16 MiB | Bound embedded arrays; a transaction cannot enlarge one document's limit |
+| Transactions have operation restrictions | Prepare collections and indexes beforehand; run `explain` outside the transaction |
+
+The [production constraints](https://www.mongodb.com/docs/v8.0/core/transactions-production-consideration/) and [document limits](https://www.mongodb.com/docs/v8.0/reference/limits/) explain these bounds.
+
+<Callout type="deeper" title="Defaults and restrictions are separate limits">
+Administrators can change the lifetime and lock-wait settings. The **oplog**, or operation log used to copy changes between servers, can hold a transaction in multiple entries. Each entry must still fit the document size limit. Some collection and index creation is allowed inside transactions, with restrictions. Preparing them beforehand keeps this lab simple; `explain`, which reports a query's execution plan, is prohibited inside transactions. [Operation restrictions](https://www.mongodb.com/docs/v8.0/core/transactions-operations/).
+</Callout>
+
+### Operational habits
+
+On a self-managed server, inspect configured limits before changing them. This diagnostic uses the lab's driver and connection variable. With the temporary setup, insert it just before the closing `PY` line so it runs before cleanup. It needs permission for [`getParameter`](https://www.mongodb.com/docs/v8.0/reference/command/getParameter/); hosted services may restrict it.
+
+```python title="Inspect transaction limits outside a transaction"
+import os
+from typing import Any
+from pymongo import MongoClient
+
+with MongoClient[dict[str, Any]](
+    os.environ["MONGODB_URI"], serverSelectionTimeoutMS=3000,
+) as client:
+    limits = client.admin.command({
+        "getParameter": 1,
+        "transactionLifetimeLimitSeconds": 1,
+        "maxTransactionLockRequestTimeoutMillis": 1,
+    })
+    print("lifetime seconds:", limits["transactionLifetimeLimitSeconds"])
+    print("lock wait milliseconds:", limits["maxTransactionLockRequestTimeoutMillis"])
+```
+
+```text title="Observed defaults, MongoDB 8.0.17 / PyMongo 4.15.3"
+lifetime seconds: 60
+lock wait milliseconds: 5
+```
+
+These are configured values, not measurements of elapsed time. Administrators or another version can change them. The diagnostic and setup commands were run on the versions above.
+
+Record request IDs, duration, retry counts, and error labels without logging credentials or customer payloads. Validate authorization and input before opening the transaction. Database permissions still apply to every participating operation.
+
+Keep network calls and human decisions outside the transaction. Tune the query and its index before extending timeouts. Review the normal path and failure paths: business rejection, application crash, write conflict, and ambiguous commit each need an expected outcome.
+
+Here, the unique `_id` index narrows the stock guard to one candidate document. Adding an index on `available` alone would add maintenance work without improving that lookup. A frequently purchased item can still have write conflicts: faster lookup does not remove competition for its stock.
+
+The reservation commits, then the process crashes before sending email. To preserve the missing work, save an **outbox** document containing the pending notification in the same transaction. A separate worker retries delivery later. Delivery still depends on a working sender and destination. It may repeat after a crash, so use a stable message ID and a receiver that handles duplicates. Saving intent does not guarantee delivery by itself.
+
+When not to bother: a single profile update or counter increment is already atomic. A large import can often use small batches and a saved progress record. For all-or-nothing publication, load a new dataset version and validate it first. Then atomically change a small record pointing to the active version. Each reader must keep using its selected version for the whole read. Retain old versions until their readers finish.
+
+## Design perspective
+
+Checkout may reserve stock, wait for payment, and then confirm an order. A **staged workflow** records those steps as states, such as pending and paid. Each short database change moves the order to its next state. Failed steps need a recovery path, such as releasing the reserved stock once.
+
+| Choice | Fits when | Cost or limitation |
+|---|---|---|
+| One embedded document | Related data has bounded size and one owner | Document growth and contention on that document |
+| Short transaction | Several documents share an immediate invariant | Retry handling, cache use, and coordination |
+| Staged workflow | Work includes remote services or long delays | Explicit pending states and recovery logic |
+
+<Figure caption="Choose the boundary from the rule" alt="Decide whether one bounded document holds the rule. Otherwise decide whether all work is short database work; choose a transaction or a staged workflow accordingly.">
+
+```mermaid alt="Decision flow from one document to a short transaction or staged workflow."
+flowchart TB
+    A{"One bounded document?"} -->|yes| B["One guarded update"]
+    A -->|no| C{"Short work in one deployment?"}
+    C -->|yes| D["Multi-document transaction"]
+    C -->|no| E["Staged workflow and recovery"]
+```
+
+<Fragment slot="guide">
+**Components:** diamonds ask about the rule; boxes select a design. **How information moves:** follow yes/no edges downward. **What each step means:** choose a bounded document, a short transaction, or stages. **Why it is drawn this way:** external work changes the architecture, not just the API. Continue with [embedding](/learn/4-databases/mongodb/embedding-vs-referencing/), the transaction lab above, or the staged checkout exercise below.
+</Fragment>
+</Figure>
+
+The reservation design concentrates competing stock writes on the relevant inventory item. That conflict is useful: two buyers cannot independently approve the last unit. For a very popular item, measure retry pressure before changing the model.
+
+<Callout type="deeper" title="Concurrent requests and reads across shards">
+Two simultaneous calls with the same request ID and different stock items may produce a duplicate-key error at insertion. Calls for the same item usually conflict on its inventory write first. The unique reservation ID prevents a second committed reservation. After leaving the failed transaction, the service must read that ID with appropriate consistency and compare the saved inputs before reporting success. An absent result during an unresolved commit is not proof of failure. Keep receipt records for the whole replay window; deleting them too early permits another debit. The lab's replay is sequential; it does not test this race.
+
+Across shards, more servers must coordinate. Separate outside reads with `local` read concern can observe one shard's committed changes before another's. Readers that need one consistent multi-document view must use suitable read guarantees. [Transaction visibility](https://www.mongodb.com/docs/v8.0/core/transactions/).
+</Callout>
+
+<Callout type="design" title="The review question">
+Which rule would break after a partial write, which documents enforce it, and what happens if the caller repeats the request without knowing the first outcome?
+</Callout>
+
+## Exercises
+
+Start with the invariant, then repair session handling, construct a guarded request, and defend a workflow design. Coding exercises run offline; their recording objects do not implement a database.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+### Terms and syntax to keep close
+
+| Term or expression | Meaning |
+|---|---|
+| Invariant | A rule every accepted state must preserve |
+| `client.start_session()` | Create context; not a transaction by itself |
+| `session.with_transaction(work)` | Run the callback with transaction lifecycle and supported retries |
+| `session=session` | Attach one operation to that context |
+| `matched_count` | Documents matching the update, not proof of commit |
+| `ReadConcern("snapshot")` | Select a point-in-time transaction read view |
+| `WriteConcern("majority")` | Require majority acknowledgment for commit |
+
+### Rules and interview checks
+
+Keep transaction callbacks short and sequential. Check business conditions explicitly. Distinguish repeating commit, repeating a transaction attempt, and repeating a business request.
+
+Ask yourself: why can suppressing an exception after a debit permit a partial business operation to commit? Why can an index reduce transaction duration without adding atomicity? Why can two disjoint writes break a shared rule even though each transaction commits correctly?
+
+The answers connect exception propagation, access paths, and invariant design. The next lesson separates replication acknowledgment from routing reads, so you can explain the settings used here instead of memorizing them.
+
+<KeyPoints />
+
+## Go deeper
+
+The references describe the MongoDB 8.0 and PyMongo 4.15.3 baseline. They are linked for reading and are not bundled offline.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Explain which two document changes must commit together and predict the state after an injected failure.
+- Build the stock guard, pass the same session everywhere, and distinguish transaction retry from commit retry.
+- Choose an atomic boundary and describe how to resolve a repeated request or deliver an external notification.
+</Checkpoint>
+
+<MasteryChecklist />

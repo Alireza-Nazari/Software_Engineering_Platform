@@ -1,0 +1,592 @@
+---
+id: s4/wide-column/ttl-and-bigtable
+code: "4.27.04"
+title: "DynamoDB TTL, and the Bigtable model behind HBase"
+description: "Enforce an expiration deadline independently of cleanup, and model versioned values using Bigtable row keys and column families."
+stage: 4
+module: wide-column
+slug: ttl-and-bigtable
+order: 4
+origin: roadmap
+# The review rubric requires the full template. The plan's awareness flag
+# selects an incompatible short template; retain the full lesson and its warning.
+awareness: false
+status: complete
+version: "1.0.2"
+updated: 2026-12-16
+syllabusItems: [S4-M06-I012]
+prerequisites: [s4/wide-column/dynamodb]
+related: [s4/wide-column/cassandra-data-model, s4/wide-column/write-path-and-tombstones]
+usedLater: [s4/neo4j-and-cypher/property-graph-model]
+forwardRefs: []
+estimatedMinutes: 35
+difficulty: intermediate
+tags: [ttl, dynamodb, bigtable, hbase, column-families, retention]
+objectives:
+  - "Distinguish a DynamoDB item's expiration deadline from its eventual deletion."
+  - "Implement a deadline check that rejects expired sessions, including the equality boundary."
+  - "Identify the row, column family, qualifier, and timestamp of a versioned cell."
+  - "Choose a row-key layout and retention policy for a small telemetry workload."
+mastery:
+  recognize:
+    - "Identify Unix seconds as the unit required for a DynamoDB TTL Number attribute."
+  explain:
+    - "Explain why an expired item can still be returned and charged for before deletion."
+    - "Explain how HBase follows Bigtable's sparse, sorted, versioned data model."
+  implement:
+    - "Write a session deadline check and a function that selects the newest eligible cell version."
+  debug:
+    - "Expose an equality-boundary bug using tests immediately before, at, and after expiry."
+  design:
+    - "Propose row keys and separate column families for readings and device metadata."
+  evaluate:
+    - "Reject a design that relies on background cleanup to enforce a strict access deadline."
+references:
+  - title: "Using time to live (TTL) in DynamoDB"
+    author: Amazon Web Services
+    type: docs
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html
+    section: "TTL attribute format and asynchronous deletion"
+    version: "Live DynamoDB documentation, checked 2026-12-16"
+    why: "Defines what TTL deletes, when deletion can occur, and which attribute representation it accepts."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Working with expired items and time to live (TTL)"
+    author: Amazon Web Services
+    type: docs
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ttl-expired-items.html
+    section: "Filter expired items from read operations; Conditionally write to expired items"
+    version: "Live DynamoDB documentation, checked 2026-12-16"
+    why: "Connects expiration rules to read filters, write conditions, and costs before deletion."
+    free: true
+    offline: false
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Bigtable: A Distributed Storage System for Structured Data"
+    author: "Fay Chang, Jeffrey Dean, Sanjay Ghemawat, and coauthors"
+    type: paper
+    url: https://storage.googleapis.com/gweb-research2023-media/pubtools/4443.pdf
+    section: "2 Data Model; 5 Implementation; Figure 1"
+    version: "OSDI 2006"
+    why: "The original account of sorted rows, column families, timestamped versions, and tablets."
+    free: true
+    offline: true
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Apache HBase Reference Guide: Data Model"
+    author: Apache HBase Team
+    type: docs
+    url: https://hbase.apache.org/docs/datamodel/
+    section: "Column Family; Cells; Versions; Sort Order"
+    version: "Live reference guide, checked 2026-12-16; HBase 2.x model"
+    why: "Explains HBase's cell coordinates, dynamic qualifiers, and timestamp ordering."
+    free: true
+    offline: true
+    license: "Apache License 2.0"
+    verified: true
+    verifiedAt: "2026-12-16"
+  - title: "Garbage collection overview"
+    author: Google Cloud
+    type: docs
+    url: https://docs.cloud.google.com/bigtable/docs/garbage-collection
+    section: "Timestamps; Types of garbage collection; Default settings; When data is deleted"
+    version: "Live managed Bigtable documentation, checked 2026-12-16"
+    why: "Shows why a retention policy and a read filter serve different purposes in managed Bigtable."
+    free: true
+    offline: true
+    license: "CC BY 4.0 for documentation text"
+    verified: true
+    verifiedAt: "2026-12-16"
+---
+
+## Why this matters
+
+A session expires at noon, but its database record is still present at 12:01. If your application treats “found in the database” as “valid,” the session keeps working. Separately, a sensor database can keep years of old values unless you decide which versions to retain.
+
+## Where it fits
+
+[DynamoDB](/learn/4-databases/wide-column/dynamodb/) introduced keys. Here, deadlines and version retention add time to that model and connect it to Bigtable and HBase.
+
+You will meet these choices in session stores and **telemetry**, measurements sent by devices. Next, [the property graph model](/learn/4-databases/neo4j-and-cypher/property-graph-model/) organizes data as nodes connected by named relationships.
+
+<Figure caption="From keys to lifetime to another data model" alt="DynamoDB keys lead to this lesson's deadlines and versions, then to comparing graph relationships.">
+
+```mermaid alt="Three lesson topics in learning order, from top to bottom."
+flowchart TB
+  K["DynamoDB keys"] --> T["Deadlines and versions"]
+  T --> G["Graph relationships"]
+```
+
+<Fragment slot="guide">
+**Components:** lesson topics. **How information moves:** downward in study order. **What each step means:** identify, retain, then compare data. **Why it is drawn this way:** the links above connect models. **Simplification:** other database lessons are omitted.
+</Fragment>
+</Figure>
+
+## Intuitive explanation
+
+A library pass says “valid until noon.” An attendant checks its deadline; a cleaner later removes it from a drawer. Waiting for cleanup would allow late entry.
+
+The pass represents a record; its printed deadline is an **expiration timestamp**, naming an instant. The attendant is application code; the cleaner is background deletion. **Time to live (TTL)** describes how long data should last. DynamoDB's TTL feature takes an absolute deadline, rather than a duration. At the deadline, access stops:
+
+```python run title="door_check.py"
+expires_at = 100
+print(99 < expires_at)
+print(100 < expires_at)
+```
+
+```output
+True
+False
+```
+
+For sensor history, picture one folder per device per day. A “readings” divider holds temperature cards stamped with measurement times. Two cards can share a label but record different values at different times.
+
+## Core explanation
+
+> Check usability when using data; let retention reclaim storage later.
+
+### DynamoDB: expiration has two jobs
+
+A session starts at `1800000000` and lasts ten minutes (`600` seconds): its deadline is `1800000600`. **Unix seconds** count seconds since January 1, 1970, at 00:00 UTC, the standard time reference. [Computing TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/time-to-live-ttl-before-you-start.html)
+
+An **item** is one DynamoDB record. An **attribute** is a named value within it. Enable TTL on the table and choose an attribute name, such as `expires_at`. Write each deadline into that attribute using DynamoDB's numeric type, **Number**. TTL ignores attributes with other types. [AWS TTL documentation](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html)
+
+Separate the two decisions:
+
+1. **Logical expiration:** the deadline when our application stops accepting a session. It accepts only while `now < expires_at`.
+2. **Background deletion:** DynamoDB removes eligible expired items later, typically within a few days. This is not a deadline guarantee. [AWS TTL documentation](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html)
+
+During the gap, an expired item can remain readable and incur storage and read costs. [Expired-item behavior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ttl-expired-items.html) A **strongly consistent read** reflects all previously successful writes. If cleanup has not deleted the item, this read can still return it. [Read consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html)
+
+| Goal | Common wrong way | Right way |
+|---|---|---|
+| Create a ten-minute session | Store `600` as TTL | Store creation time in seconds plus `600` |
+| Check a session | Accept any existing item | Require a valid deadline strictly after `now` |
+| Read one item | Expect a TTL filter on `GetItem` | Check the returned deadline in application code |
+| List live items | Assume TTL hides expired records | Filter `Query` or `Scan` results by the deadline |
+
+`GetItem` reads one key and has no filter-expression parameter. Check its returned deadline in application code. [GetItem parameters](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_GetItem.html)
+
+`Query` selects items using keys; `Scan` visits every item in a table or index. Both read in pages. A **filter expression** is a rule that removes items from those read results. **Read capacity** measures the database read work you pay for. Filtering spends that capacity before discarding items. [Query filters](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.FilterExpression.html), [Scan behavior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Scan.html)
+
+<Callout type="deeper" title="Invalid deadlines">
+Missing TTL attributes bypass cleanup; our session policy rejects them. A **millisecond** is one-thousandth of a second: passing milliseconds as seconds moves expiry far into the future. AWS excludes deadlines more than five years in the past. Toy values such as `100` test application logic only. [TTL eligibility](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/time-to-live-ttl-before-you-start.html)
+</Callout>
+
+### Bigtable: coordinates identify a value
+
+Device 007 reports `20.0` degrees, then `21.5`. An **as-of read** chooses the newest retained measurement at or before a specified time.
+
+**Bigtable** is Google's database design and managed cloud service. **Apache HBase** is an open-source database based on the Bigtable model. Both organize data into rows containing named columns and timestamped versions. [Bigtable overview](https://docs.cloud.google.com/bigtable/docs/overview), [Apache HBase](https://hbase.apache.org/)
+
+For our device folder, the database names are:
+
+| Coordinate | Example | Meaning |
+|---|---|---|
+| **Row key** | `device-007#2026-12-16` | Identifies one row: our device-day folder |
+| **Column family** | `readings` | Groups columns with shared storage settings: the divider |
+| **Column qualifier** | `temperature` | Names a column within the family: the card label |
+| **Version timestamp** | `2000` in the toy lab | Distinguishes values in the same column: the card's time |
+| Value | `b"21.5"` | Stores the measurement as bytes |
+
+Within one table, row, family, qualifier, and timestamp identify one **cell version**. A column's name is written `family:qualifier`. Python's `b` prefix means bytes; `b"21.5"` encodes characters, not a floating-point number. Writing the same four coordinates replaces that version; preserving two readings requires distinct coordinates. [HBase data model](https://hbase.apache.org/docs/datamodel/)
+
+A device without a humidity reading needs no humidity placeholder. This is **sparse** storage: only populated cells exist. The table's **schema**, its declared structure, defines the families. New qualifiers can appear as measurements arrive. [HBase data model](https://hbase.apache.org/docs/datamodel/)
+
+Bigtable is a sorted map: keys identify values in byte order. `device-007#2026-12-15` sorts before `device-007#2026-12-16`, grouping consecutive days. [Bigtable paper, section 2](https://storage.googleapis.com/gweb-research2023-media/pubtools/4443.pdf)
+
+<Callout type="deeper" title="Timestamp units">
+HBase version timestamps normally use Unix milliseconds. The managed Bigtable Data API uses **microseconds**, millionths of a second. Its default timestamp precision is one millisecond: timestamps must be multiples of 1,000 microseconds. DynamoDB TTL instead uses Unix seconds. Version timestamps measure age only when they represent real times. [HBase versions](https://hbase.apache.org/docs/datamodel/), [Bigtable timestamps](https://docs.cloud.google.com/bigtable/docs/garbage-collection)
+</Callout>
+
+### Retain versions deliberately
+
+A **retention policy** decides which versions to keep. “Keep two versions” can retain year-old readings when nothing newer arrives, or discard a minute-old reading after two newer writes. “Keep seven days” instead limits age.
+
+Managed Bigtable configures **garbage collection**, removal of unneeded versions, per column family. Eligible data can still appear in reads until collection. Use matching read filters when visibility matters. [Bigtable garbage collection](https://docs.cloud.google.com/bigtable/docs/garbage-collection)
+
+Policies combine **deletion eligibility**, not promises to retain data:
+
+| Bigtable rule | Eligible for deletion when… |
+|---|---|
+| Age | Version is older than the age limit |
+| Count | Version is outside the newest N |
+| Union (OR) | Either rule matches |
+| Intersection (AND) | Both rules match |
+
+An intersection can retain old versions; a union can discard recent ones. Set policies explicitly: HBase-client creation defaults to one version; other Bigtable tools default to unlimited versions. [Bigtable defaults](https://docs.cloud.google.com/bigtable/docs/garbage-collection)
+
+**Metadata**, such as a device's room, can use a separate family and longer retention than `readings`.
+
+<Callout type="deeper" title="HBase differs">
+HBase's column-family TTL is a duration in seconds. With the default `MIN_VERSIONS=0`, ordinary reads skip TTL-expired versions; file maintenance later reclaims storage. A positive minimum version count can preserve older versions. Unlike managed Bigtable, ordinary HBase reads enforce this age rule. [HBase retention settings](https://hbase.apache.org/docs/regionserver-sizing/), [HBase 2.6 read logic](https://hbase.apache.org/2.6/devapidocs/src-html/org/apache/hadoop/hbase/regionserver/querymatcher/ScanWildcardColumnTracker.html)
+</Callout>
+
+## Diagrams and flows
+
+<Figure caption="Follow four coordinates to a value" alt="In one table, device-007 leads to readings, then temperature, then versions 2000 with value 21.5 and 1000 with value 20.0.">
+
+```mermaid alt="Read down through row, family and qualifier, then choose one of two timestamped values."
+flowchart TB
+  R["Row: device-007"] --> F["Family: readings"]
+  F --> Q["Qualifier: temperature"]
+  Q --> V2["2000: 21.5"]
+  Q --> V1["1000: 20.0"]
+```
+
+<Fragment slot="guide">
+**Components:** coordinates and values. **How information moves:** downward to a version. **What each step means:** narrow the lookup; an as-of cutoff of 1500 selects 1000. **Why it is drawn this way:** versions share a column. **Simplification:** other rows and columns are omitted.
+</Fragment>
+</Figure>
+
+<Figure caption="Filtering does not undo read work" alt="A Query reads two candidates, discards both as expired, and returns an empty page with a continuation key.">
+
+```mermaid alt="Read downward from two read candidates through the expiry filter to an empty page that still has a continuation key."
+flowchart TB
+  K["1. Read two candidates"] --> F["2. Both expired: discard"]
+  F --> R["3. Empty page + next key"]
+```
+
+<Fragment slot="guide">
+**Components:** read, filter, response. **How information moves:** downward. **What each step means:** read work happens before filtering; continue using the key. **Why it is drawn this way:** zero returned items can still cost reads. **Simplification:** this is one page, not database diagnostics.
+</Fragment>
+</Figure>
+
+<Figure caption="Cleanup between a read and an update" alt="An application reads an expired item, cleanup deletes it, and a later conditional update fails because the item no longer exists.">
+
+```mermaid alt="Time flows downward across application, DynamoDB, and cleanup; deletion happens between a read and an update."
+sequenceDiagram
+  participant A as Application
+  participant D as DynamoDB
+  participant C as TTL cleanup
+  A->>D: 1. GetItem
+  D-->>A: Expired item
+  C->>D: 2. Delete
+  A->>D: 3. Conditional update
+  D-->>A: Condition fails
+```
+
+<Fragment slot="guide">
+**Components:** application, database, cleanup. **How information moves:** arrows are requests and replies; time flows down. **What each step means:** read, delete, reject update. **Why it is drawn this way:** reading does not reserve an item. **Simplification:** separate operations, not one transaction.
+</Fragment>
+</Figure>
+
+A **condition expression** is a true-or-false test, also called a **predicate**, that DynamoDB checks when applying a write. Require the item to exist so an update cannot recreate it after deletion. If expired sessions cannot be renewed, also require the stored deadline to be later than the request's `now`. [Conditional writes with TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ttl-expired-items.html), [UpdateItem behavior](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_UpdateItem.html)
+
+## Code laboratory
+
+All Python cells ran independently on **CPython 3.13.1**, using its standard library; solutions pass **mypy 2.4.1 `--strict`**. Outputs are from local runs. These are application models, not database clients. The `type` statement names a type alias and requires Python 3.12+.
+
+### Minimal: calculate the deadline
+
+Use a fixed clock so the expiration boundary is repeatable.
+
+```python run title="deadline.py"
+created_at = 1_800_000_000
+lifetime_seconds = 600
+expires_at = created_at + lifetime_seconds
+print("deadline:", expires_at)
+for now in (expires_at - 1, expires_at, expires_at + 1):
+    print(now, "valid:", now < expires_at)
+```
+
+```output
+deadline: 1800000600
+1800000599 valid: True
+1800000600 valid: False
+1800000601 valid: False
+```
+
+**Execution flow.** Add a duration once, then compare each request's time with the stored instant. The equality case is already expired.
+
+### Intermediate and debugging: present does not mean valid
+
+The session stays stored throughout. Compare the deliberately buggy `<=` decision with the correct guard. Inputs are decoded dictionaries whose present deadlines are integers in Unix seconds.
+
+```python run title="session_guard.py"
+def accepts_session(item: dict[str, int] | None, now: int) -> bool:
+    if item is None:
+        return False
+    deadline = item.get("expires_at")
+    return deadline is not None and now < deadline
+
+stored = {"expires_at": 100}
+for now in (99, 100, 101):
+    buggy = now <= stored["expires_at"]  # Deliberate equality bug.
+    print(now, "buggy:", buggy, "fixed:", accepts_session(stored, now))
+print("missing deadline:", accepts_session({}, now))
+print("missing item:", accepts_session(None, now))
+```
+
+```output
+99 buggy: True fixed: True
+100 buggy: True fixed: False
+101 buggy: False fixed: False
+missing deadline: False
+missing item: False
+```
+
+**Debugging procedure.** Reproduce with a fixed clock; inspect units; test before, at, and after expiry; replace `<=` with `<`; keep these cases as regression tests. Presence-only checks fail at both 100 and 101.
+
+### Advanced: retrieve a cell version
+
+These synthetic timestamps use milliseconds. Predict the three outputs first.
+
+```python run title="cell_versions.py"
+type CellKey = tuple[str, str, str, int]
+cells: dict[CellKey, bytes] = {
+    ("device-007", "readings", "temperature", 1000): b"20.0",
+    ("device-007", "readings", "temperature", 2000): b"21.5",
+    ("device-007", "metadata", "room", 1000): b"lab",
+}
+
+def read_at(row: str, family: str, qualifier: str, at: int) -> bytes | None:
+    matches = [
+        (stamp, value)
+        for (r, f, q, stamp), value in cells.items()
+        if (r, f, q) == (row, family, qualifier) and stamp <= at
+    ]
+    return max(matches, key=lambda pair: pair[0])[1] if matches else None
+
+print(read_at("device-007", "readings", "temperature", 1500))
+print(read_at("device-007", "readings", "temperature", 2500))
+print(read_at("device-007", "readings", "humidity", 2500))
+```
+
+```output
+b'20.0'
+b'21.5'
+None
+```
+
+**Execution flow.** At `1500`, version `2000` is too new. At `2500`, both qualify, so choose `2000`. Missing humidity returns `None`. Match row, family, and qualifier before comparing timestamps.
+
+<Callout type="deeper" title="Limits of the model">
+An as-of read cannot recover deleted history. This function scans every entry; databases organize data for lookup. The cutoff is inclusive (`timestamp <= at`); client APIs may use exclusive upper bounds. No cell simulates a cleanup scheduler.
+</Callout>
+
+### Advanced: combine retention rules
+
+All three versions belong to one column. At day 20, compare age-only, count-only, union, and intersection survivors. No value sits exactly on the age boundary.
+
+```python run title="retention_rules.py"
+days = [19, 18, 5]  # Newest first.
+for rule in ("age", "count", "union", "intersection"):
+    kept: list[int] = []
+    for rank, day in enumerate(days, start=1):
+        too_old = 20 - day > 7
+        excess = rank > 1
+        delete = {
+            "age": too_old,
+            "count": excess,
+            "union": too_old or excess,
+            "intersection": too_old and excess,
+        }[rule]
+        if not delete:
+            kept.append(day)
+    print(rule, kept)
+```
+
+```output
+age [19, 18]
+count [19]
+union [19]
+intersection [19, 18]
+```
+
+**Common mistake.** Union removes day 18 despite its young age. Intersection preserves day 19 even if it later becomes ancient while remaining the newest version.
+
+### Real world: an empty filtered page is not the end
+
+**Pagination** splits results into pages. This **fixture**, a fixed test dataset, models a production bug: an empty filtered page hides a later live session. Its string `next_key` stands for DynamoDB's `LastEvaluatedKey`, actually a key-attribute map. [DynamoDB pagination](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.Pagination.html)
+
+```python run title="filtered_pages.py"
+pages: dict[str | None, tuple[list[tuple[str, int]], str | None]] = {
+    None: ([("old-a", 90), ("old-b", 100)], "old-b"),
+    "old-b": ([("live-session", 110)], None),
+}
+now = 100
+found: list[str] = []
+next_key: str | None = None
+while True:
+    candidates, next_key = pages[next_key]
+    items = [name for name, deadline in candidates if now < deadline]
+    print("read:", len(candidates), "returned:", items)
+    found.extend(items)
+    if next_key is None:
+        break
+print("all:", found)
+```
+
+```output
+read: 2 returned: []
+read: 1 returned: ['live-session']
+all: ['live-session']
+```
+
+**Common mistake.** Stopping at empty `items` loses data. Send the actual API's returned key as `ExclusiveStartKey`; stop only when the marker is absent or empty. Regressions must include an empty first page. Item counts here are not capacity units, which also depend on item sizes and consistency.
+
+**Alternative implementation.** A software development kit (**SDK**), a library for calling a service, can supply a paginator. It handles continuation, but still needs your expiry filter.
+
+## Mental model
+
+**Check the pass at the door; clean the drawer later.**
+
+Usability and storage are separate facts. The simplification is who checks: application code for DynamoDB sessions, read filters for managed Bigtable retention, and ordinarily HBase's read path for its TTL.
+
+## How it works underneath
+
+An old value can remain in one file while a newer version lives in another. Hiding the old value from reads does not erase those bytes.
+
+An **LSM tree**, or log-structured merge tree, collects writes in memory and moves them into sorted files. A **write-ahead log** records changes for recovery after a failure. A **flush** writes the memory buffer to a file. **Compaction** merges files and can discard obsolete versions. These separate steps explain delayed space reclamation. [HBase regions and storage](https://hbase.apache.org/docs/architecture/regions/)
+
+<Figure caption="Simplified LSM storage path in the Bigtable family" alt="A write enters a recovery log and memory buffer. The buffer flushes into sorted files, which compaction merges into retained data.">
+
+```mermaid alt="Writes reach a log and a memory buffer; flushing creates sorted files, and compaction merges them."
+flowchart TB
+  W(["Write"]) -->|log| L[("Recovery log")]
+  W -->|buffer| M["Memory buffer"]
+  M -->|flush| S[("Sorted files")]
+  S -->|merge| C["Compaction"]
+  C -->|retain| R[("Retained versions")]
+```
+
+<Fragment slot="guide">
+**Components:** log, buffer, files, compactor. **How information moves:** toward rewritten files. **What each step means:** recover, buffer, flush, merge. **Why it is drawn this way:** filtering cannot rewrite existing files. **Simplification:** recovery and replication are omitted; this is not DynamoDB's internal design.
+</Fragment>
+</Figure>
+
+Bigtable partitions consecutive row-key ranges into **tablets**; HBase calls them **regions**. Sorting helps readers find nearby rows. Disproportionate traffic creates a **hotspot**, an overloaded range. Device prefixes group rows without guaranteeing balanced traffic. [Bigtable architecture overview](https://docs.cloud.google.com/bigtable/docs/overview), [HBase row-key design](https://hbase.apache.org/docs/regionserver-sizing/)
+
+HBase orders row, family, qualifier, then **descending** timestamp. Newest versions are encountered first, making version limits practical. [HBase sort order](https://hbase.apache.org/docs/datamodel/) A local ordering probe illustrates that rule; it does not inspect HBase files:
+
+```python run title="version_order.py"
+coordinates = [("d1", "readings", "temperature", t) for t in (1000, 3000, 2000)]
+ordered = sorted(coordinates, key=lambda k: (k[0], k[1], k[2], -k[3]))
+print([key[3] for key in ordered])
+```
+
+```output
+[3000, 2000, 1000]
+```
+
+## Misconceptions
+
+<Callout type="misconception" title="TTL deletes my session at the deadline">
+Expiry makes a DynamoDB item eligible for deletion. Your application must independently enforce the access deadline.
+</Callout>
+
+<Callout type="misconception" title="Filtering expired items makes the read free">
+Filtering removes results after the read. It does not erase the capacity already consumed.
+</Callout>
+
+<Callout type="misconception" title="Every row needs every qualifier">
+Sparse rows contain only the cells written for them. An absent measurement does not require a stored null value.
+</Callout>
+
+<Callout type="misconception" title="A timestamp is the expiration time everywhere">
+A DynamoDB TTL timestamp is a deadline. A Bigtable or HBase cell timestamp identifies a version; an age policy uses it to determine retention.
+</Callout>
+
+<Callout type="still-confused" title="Track two independent facts">
+Track “stored?” and “usable?” Before expiry: yes/yes. Between expiry and cleanup: yes/no. After cleanup: no/no. With deadline `100` and `now=100`, an item still present is already unusable.
+</Callout>
+
+## In practice
+
+Use explicit unit names: `expires_at_seconds` and `timestamp_ms`. This command decodes the deadline as UTC; it ran on CPython 3.13.1. [Python's timestamp conversion](https://docs.python.org/3.13/library/datetime.html#datetime.datetime.fromtimestamp)
+
+```bash title="Check the timestamp as UTC with Python 3.13"
+python3 -c 'from datetime import datetime, timezone; print(datetime.fromtimestamp(1800000600, timezone.utc).isoformat())'
+```
+
+```output
+2027-01-15T08:10:00+00:00
+```
+
+Before deployment, verify TTL is enabled on the intended attribute. Validate types and units on writes; monitor expired-item accumulation. Synchronize clocks. Check age/count policies explicitly, including how many versions read requests return.
+
+Share one deadline guard across handlers and **caches**, copies that avoid database reads. TTL does not authenticate a user or check revocation; those remain separate authorization checks.
+
+<Callout type="deeper" title="Clocks and copies">
+Write conditions compare with your supplied `now`, not a database clock. Delays can make it stale; define when authorization is checked. Review backup retention separately: live-data expiry does not erase every copy.
+</Callout>
+
+For a small dataset, an expiry column and scheduled cleanup in your existing relational database may be simpler. Cleanup is useful housekeeping, but it cannot trigger work at an exact instant.
+
+## Design perspective
+
+| Requirement | Suitable mechanism | Cost or limitation |
+|---|---|---|
+| Reject an expired session | Deadline check on every use | Requires a trustworthy clock and consistent application rules |
+| Reclaim stale DynamoDB items | TTL | Asynchronous; storage can outlive usability |
+| Keep bounded device history | Families with age/version policies | Historic reads depend on what survives |
+| Read one device's recent data | Device prefix plus bounded time bucket | One very busy device can still create a hotspot |
+| Keep a small deployment simple | Existing relational database | Schedule cleanup; retain deadline checks |
+
+A **time bucket** groups a fixed interval, such as one day. With `device-007#2026-12-16`, a reader can request one device-day row. Put temperature and humidity in `readings`, then use timestamps to distinguish measurements. Put longer-lived device details in `metadata` on a stable row such as `device-007#meta`. This avoids repeating the same room label every day. [Time-series schema patterns](https://docs.cloud.google.com/bigtable/docs/schema-design-time-series)
+
+At one measurement per minute, each device-day has 1,440 versions per measured qualifier. A one-version policy loses that history. A daily bucket bounds time, not bytes; a busy device may need event-varying **shard prefixes**, labels that spread its events across rows. Reads must combine those rows; a prefix based only on device ID cannot split its traffic.
+
+<Figure caption="Choose the mechanism from the promise" alt="An exact usability deadline requires an application check. Storage cleanup uses retention. Historical queries also need versions and suitable keys.">
+
+```mermaid alt="Start with the requirement and follow the labeled branch to the mechanism."
+flowchart TB
+  Q{"What is needed?"}
+  Q -->|access| A["Check on use"]
+  Q -->|cleanup| B["Set retention"]
+  Q -->|history| C["Keys + versions"]
+```
+
+<Fragment slot="guide">
+**Components:** requirements and mechanisms. **How information moves:** along a labeled branch. **What each step means:** choose a responsibility. **Why it is drawn this way:** one service can need all three. **Simplification:** branches are not exclusive. Revisit [DynamoDB](/learn/4-databases/wide-column/dynamodb/) for access, [write paths](/learn/4-databases/wide-column/write-path-and-tombstones/) for cleanup, and [Cassandra keys](/learn/4-databases/wide-column/cassandra-data-model/) for query-oriented modeling.
+</Fragment>
+</Figure>
+
+Historically, Bigtable's Webtable grouped pages by reversed domain and stored copies at crawl timestamps: keys control locality; timestamps identify versions. The 2006 paper describes the original system, not every modern implementation detail. [Bigtable paper, section 2](https://storage.googleapis.com/gweb-research2023-media/pubtools/4443.pdf)
+
+<Callout type="design" title="The review question">
+“Which code rejects this value after its deadline, and which process eventually removes its stored versions?” Require a separate answer for each responsibility.
+</Callout>
+
+## Exercises
+
+Predict first, then implement the boundary check and version selection. Finish by defending a retention design.
+
+<Exercises />
+
+## Quiz
+
+<Quiz />
+
+## Engineering notes
+
+| Term or notation | Reminder |
+|---|---|
+| TTL deadline | Absolute Unix seconds in a DynamoDB Number attribute |
+| `now < expires_at` | Our application's valid-session rule |
+| `family:qualifier` | A column within a wide-column row |
+| Version timestamp | Identifies a stored value's version, not its expiry deadline |
+| Compaction | Merges stored files and can reclaim obsolete versions |
+
+In an interview, explain why a strongly consistent read can still return an expired DynamoDB item, then explain why keeping two versions does not mean keeping two days. Connect cleanup back to [write paths and tombstones](/learn/4-databases/wide-column/write-path-and-tombstones/): a tombstone records a deletion so storage can respect it before reclaiming old data.
+
+<KeyPoints />
+
+## Go deeper
+
+References were checked on December 16, 2026. Examples ran locally; database behavior was verified against official documentation, not a live deployment.
+
+<References />
+
+## Checkpoint
+
+<Checkpoint>
+- Reject a stored session at its exact deadline without waiting for deletion.
+- Identify all four coordinates of a versioned cell and predict an as-of read.
+- Choose row keys and retention rules while naming their access and storage trade-offs.
+</Checkpoint>
+
+<MasteryChecklist />

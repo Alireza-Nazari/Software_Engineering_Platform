@@ -32,7 +32,7 @@ Stack: Astro 7 (static output), MDX, React 19 islands, Tailwind 4, Dexie, Pagefi
 ## 2. Current state
 
 **Platform: built and working.** All routes exist. On 2026-12-22 the content linter reported 0 errors
-(50 warnings) and all 412 unit tests passed. `npm run build` also passed: 3,003 pages
+(50 warnings) and all 412 unit tests passed, also on a fresh clone. The type check fails (section 9). `npm run build` also passed: 3,003 pages
 in about 15 minutes on a busy 16 GB Mac.
 
 **Content: about half written.**
@@ -204,6 +204,7 @@ Lessons learned the hard way:
 | Problem | Detail |
 |---|---|
 | GitHub Actions fails on every push | `.github/workflows/ci.yml` runs the linter before `coverage/plan.json` exists. Add an `npm run syllabus` step after `npm ci`. `npm run verify` has the same problem on a fresh clone. Later CI steps have not been reached, so they may have their own failures |
+| Type check fails | `npm run check` reports 196 errors, so `npm run verify` stops there. 194 are in example files inside stage 5 lessons (React, Next.js, JavaScript), which the project's type check should not include because their packages are not installed here. Exclude `content/stages` example files in `tsconfig.json`, but keep checking them some other way. The other 2 are in `src/pages/learn/[stage]` and need a real fix |
 | 386 lessons still marked draft | See section 2 |
 | Stage content is thin | Stage overviews exist only for stages 0 and 1, and a project only for stage 0. Overviews, projects, cheat sheets and exams for the rest are required by SPEC Part 4.4 and Part 11 |
 | Offline download is too large | The core offline bundle is 130 MB; SPEC Part 12 allows 50 MB. The build only warns about it |
@@ -213,7 +214,7 @@ Lessons learned the hard way:
 
 ## 10. What to do next
 
-1. Fix CI as described in section 9 and get it green.
+1. Fix CI and the type check as described in section 9 and get CI green.
 2. Review, revise and merge the 247 finished drafts (stage 4: about 110, stage 6: about 90). This is the
    cheapest progress available.
 3. Go through the 386 lessons marked draft: check each one, fix what fails, then set `status: complete`.
@@ -230,8 +231,8 @@ Lessons learned the hard way:
 
 > You are taking over SE Academy, an offline-first software engineering academy. Read `HANDOFF.md` completely,
 > then `SPEC.md`, `docs/CONTRACTS.md` and `docs/review-rubric.md`. Set the project up as described in
-> HANDOFF section 4 and confirm that the linter, type check, unit tests and build pass on this machine.
-> Report the real results, including failures.
+> HANDOFF section 4 and run the linter, type check, unit tests and build on this machine.
+> Report the real results, including failures. Known failures are listed in HANDOFF section 9.
 >
 > Then work through HANDOFF section 10 in order. Follow the owner's rules in section 8 without exception:
 > no paid API keys, no loss of quality, and no stage 8 or 9 work without permission. Never present something as

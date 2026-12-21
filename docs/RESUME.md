@@ -1,3 +1,5 @@
+> **Outdated.** This describes 2026-11-10. For the current state, read [`HANDOFF.md`](../HANDOFF.md).
+
 # Paused state (2026-11-10)
 
 Work on lesson content is paused. Nothing is running.

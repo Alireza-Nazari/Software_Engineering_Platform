@@ -61,9 +61,8 @@ in about 15 minutes on a busy 16 GB Mac.
 
 Regenerate these numbers with `npm run coverage`, then read `coverage/report.md`.
 
-> **The 247 finished drafts were only on the owner's Mac when this was written.** Run
-> `git branch -r | grep -c team/l-` after cloning. If the count is only about 300, ask the owner to push
-> the missing branches before you draft anything in stages 4 and 6, or you will write lessons twice.
+All 266 draft branches are on GitHub (pushed 2026-12-22). Look for an existing branch before you draft a
+lesson, or you will write it twice.
 
 ## 3. Which document answers what
 
@@ -207,6 +206,7 @@ Lessons learned the hard way:
 | GitHub Actions fails on every push | `.github/workflows/ci.yml` runs the linter before `coverage/plan.json` exists. Add an `npm run syllabus` step after `npm ci`. `npm run verify` has the same problem on a fresh clone. Later CI steps have not been reached, so they may have their own failures |
 | 386 lessons still marked draft | See section 2 |
 | Stage content is thin | Stage overviews exist only for stages 0 and 1, and a project only for stage 0. Overviews, projects, cheat sheets and exams for the rest are required by SPEC Part 4.4 and Part 11 |
+| Offline download is too large | The core offline bundle is 130 MB; SPEC Part 12 allows 50 MB. The build only warns about it |
 | `CONTRIBUTING.md` is missing | Required by SPEC Part 17 |
 | Old branches | `team/pilot-*`, `worktree-wf_*` and branches ending in `-w2`, `-w5` and similar are leftovers. Do not merge them. Ask before deleting |
 | Lessons were tested on macOS | Some outputs may differ on Linux. Fix a mismatch by checking it, not by deleting the example |
@@ -219,7 +219,7 @@ Lessons learned the hard way:
 3. Go through the 386 lessons marked draft: check each one, fix what fails, then set `status: complete`.
 4. Write the missing lessons of stages 3, 5, 4, 6 and 7.
 5. Add overviews, projects, cheat sheets and exams per stage.
-6. Finish the platform: editor upgrade (CodeMirror), Lighthouse at 95 or better, accessibility (WCAG 2.1 AA),
+6. Finish the platform: smaller offline bundle, editor upgrade (CodeMirror), Lighthouse at 95 or better, accessibility (WCAG 2.1 AA),
    offline zip on Windows and Linux, `CONTRIBUTING.md`.
 7. Stages 8 and 9, when the owner agrees.
 8. Final audit against SPEC Part 17.
